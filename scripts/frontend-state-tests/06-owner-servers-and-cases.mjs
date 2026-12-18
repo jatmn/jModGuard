@@ -28,7 +28,6 @@ import {
   caseRecord,
   casesView,
   commandFixture,
-  configuredDashboard,
   directoryServer,
   flushMembers,
   iconAction,
@@ -58,11 +57,11 @@ test('Bot servers is hidden from users without instance authority', () => {
   owner.app.navigate('servers');
   assert.ok(navLabels(owner).some(label => label.includes('Bot servers')), 'owner sees the section in the Fleet hub');
   const nonOwner = harness(async () => response({ servers: [] }));
-  nonOwner.app.navigate('dashboard');
+  nonOwner.app.navigate('analytics');
   assert.equal(nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'), null, 'a user without a system admin grant never sees the Fleet hub');
   assert.ok(!navLabels(nonOwner).some(label => label.includes('Bot servers')), 'a user without a system admin grant never sees the section');
   nonOwner.app.navigate('servers');
-  assert.equal(nonOwner.app.state.tab, 'dashboard');
+  assert.equal(nonOwner.app.state.tab, 'analytics');
 });
 
 test('the Server admins page is available only to the owner', async () => {
@@ -79,7 +78,7 @@ test('the Server admins page is available only to the owner', async () => {
 
   const regular = harness(async (url) => { throw new Error(`unexpected fetch ${url}`); });
   regular.app.navigate('server-admins');
-  assert.equal(regular.app.state.tab, 'dashboard');
+  assert.equal(regular.app.state.tab, 'analytics');
   assert.equal(regular.document.querySelector('#tabs [data-tab="server-admins"]'), null);
 });
 
@@ -337,7 +336,7 @@ test('dashboard role access hides settings tabs and keeps reads in place', async
   h.app.state.guilds[0].can_ban_members = false;
   h.app.state.config = null;
   h.app.navigate('rules');
-  assert.equal(h.app.state.tab, 'dashboard');
+  assert.equal(h.app.state.tab, 'analytics');
   h.app.navigate('cases');
   assert.equal(h.app.state.tab, 'cases');
   assert.equal(h.document.querySelector('[data-tab="rules"]'), null);
@@ -348,12 +347,12 @@ test('dashboard role access hides settings tabs and keeps reads in place', async
   h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId, tab: 'settings' }));
   h.location.search = `?tab=settings&guild=${guildId}`;
   h.app.restoreWorkspace();
-  assert.equal(h.app.state.tab, 'dashboard');
-  assert.equal(h.location.search, `?tab=dashboard&guild=${guildId}`);
+  assert.equal(h.app.state.tab, 'analytics');
+  assert.equal(h.location.search, `?tab=analytics&guild=${guildId}`);
 });
 
 test('workspace access and preview profiles match navigation and available controls', async () => {
-  const dashboard = ['dashboard', 'analytics', 'cases', 'bans', 'members', 'actions', 'events'];
+  const dashboard = ['analytics', 'cases', 'bans', 'members', 'actions', 'events'];
   const settings = [...dashboard, 'rules', 'badwords', 'known-spam', 'known-bad-images', 'settings', 'logchannels', 'commands', 'templates'];
   const banControls = ['ban', 'edit reason', 'unban', 'cancel ban', 'cancel unban'];
   const settingsEdits = ['custom rule', 'add words', 'add spam', 'add image', 'template save', 'log routing'];
@@ -370,13 +369,13 @@ test('workspace access and preview profiles match navigation and available contr
     ['unknown access', 'unrecognized', null, '', [], []],
     ['dashboard', 'dashboard', null, 'Read-only access', dashboard, []],
     ['dashboard with Ban Members', 'dashboard', null, 'Dashboard access', dashboard, banControls],
-    ['settings', 'settings', null, 'Changes saved with each action', settings, ['protection', 'settings save', ...settingsEdits]],
-    ['Discord admin', 'manage', null, 'Changes saved with each action', settings, ['protection', ...banControls, 'settings save', 'access roles', 'case removal', 'copy', 'custom command', ...settingsEdits]],
-    ['manage only', 'manage', null, 'Changes saved with each action', settings, ['protection', 'settings save', 'access roles', 'copy', 'custom command', ...settingsEdits]],
+    ['settings', 'settings', null, 'Changes saved with each action', settings, ['settings save', ...settingsEdits]],
+    ['Discord admin', 'manage', null, 'Changes saved with each action', settings, [...banControls, 'settings save', 'access roles', 'case removal', 'copy', 'custom command', ...settingsEdits]],
+    ['manage only', 'manage', null, 'Changes saved with each action', settings, ['settings save', 'access roles', 'copy', 'custom command', ...settingsEdits]],
     ['member preview', null, 'member', previewStatus, [], []],
     ['moderator preview', 'dashboard', 'moderator', previewStatus, dashboard, []],
-    ['settings preview', 'settings', 'settings', previewStatus, settings, ['protection']],
-    ['administrator preview', 'manage', 'administrator', previewStatus, settings, ['protection', 'access roles']],
+    ['settings preview', 'settings', 'settings', previewStatus, settings, []],
+    ['administrator preview', 'manage', 'administrator', previewStatus, settings, ['access roles']],
   ]) {
     const guilds = access === null ? [] : [{
       id: '10', name: 'First', access, manage: access === 'manage',
@@ -414,11 +413,11 @@ test('workspace access and preview profiles match navigation and available contr
       for (const hubBtn of hubButtons) {
         if (hubBtn.dataset.tab) seen.push(hubBtn.dataset.tab);
         else {
-          h.app.navigate(hubBtn.dataset.hub === 'analytics' ? 'analytics' : hubBtn.dataset.hub === 'config' ? 'rules' : 'events');
+          h.app.navigate(hubBtn.dataset.hub === 'command' ? 'analytics' : hubBtn.dataset.hub === 'config' ? 'rules' : 'events');
           for (const item of h.document.querySelectorAll('#tabs [data-tab]')) seen.push(item.dataset.tab);
         }
       }
-      if (expectedNav.length) h.app.navigate('dashboard');
+      if (expectedNav.length) h.app.navigate('analytics');
       return seen;
     };
     assert.deepEqual(collectNavTabs().sort(), [...expectedNav].sort(), label);
@@ -437,7 +436,6 @@ test('workspace access and preview profiles match navigation and available contr
     const controls = [];
     const has = (selector) => h.nodes.get(selector);
     const button = (name) => [...h.document.querySelectorAll('#content button')].some(n => n.textContent === name);
-    if (button('Review protection')) controls.push('protection');
     h.app.navigate('bans');
     await settle();
     if (button('Ban user')) controls.push('ban');
@@ -473,7 +471,7 @@ test('workspace access and preview profiles match navigation and available contr
     if (label === 'Discord admin' || profile === 'administrator') {
       for (const tab of ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics']) {
         h.app.navigate(tab);
-        assert.equal(h.app.state.tab, 'dashboard', label);
+        assert.equal(h.app.state.tab, 'analytics', label);
       }
       assert.ok(!calls.some(url => /\/api\/(owner|database-usage|platform|preview|updates)/.test(url)), label);
     }
@@ -490,7 +488,7 @@ test('configured bot owner can open the fleet workspace without a server selecti
   });
   await h.app.init();
   await settle();
-  assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub), ['analytics', 'fleet']);
+  assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub), ['command', 'fleet']);
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
     ['platform-analytics', 'resources', 'usage']);
   assert.equal(h.nodes.get('.sf-rail-guilds'), null);
@@ -504,15 +502,15 @@ test('configured bot owner can open the fleet workspace without a server selecti
   assert.deepEqual(calls, ['/api/me', '/api/owner-servers']);
 });
 
-test('a list link for an inaccessible server falls back to Dashboard on an accessible server', async () => {
+test('a list link for an inaccessible server falls back to Command Center on an accessible server', async () => {
   const h = harness(async (url) => response(url.endsWith('/api/me')
     ? { user: { id: '42' }, guilds: [{ id: '20', name: 'Second', access: 'dashboard' }] }
     : { enrollment_id: 'membership', rules: [], commands: [] }));
   h.location.search = `?list=cases&guild=10&sort=date&case=${CASE_ID}`;
   await h.app.init();
   assert.equal(h.app.state.guildId, '20');
-  assert.equal(h.app.state.tab, 'dashboard');
-  assert.equal(h.location.search, '?tab=dashboard&guild=20');
+  assert.equal(h.app.state.tab, 'analytics');
+  assert.equal(h.location.search, '?tab=analytics&guild=20');
 });
 
 test('settings role access omits Manage Server cards from Settings', async () => {
@@ -1957,6 +1955,9 @@ test('Cases resets its filters, sort and pending search on a server switch', asy
   assert.ok([...h.timers.values()].some(timer => timer.delay === 300));
 
   await fire(railButtons()[1], 'click');
+  assert.equal(h.app.state.tab, 'analytics');
+  h.app.navigate('cases');
+  await settle();
   const request = calls.findLast(call => call.startsWith(`POST /api/guilds/${second.id}/cases?`));
   assert.ok(request, 'the new guild loads Cases');
   const query = new URLSearchParams(request.split('?')[1]);
@@ -2177,7 +2178,7 @@ test('Bot servers removal is a red leave icon', async () => {
 
 test('every sidebar item shows its colored SVG icon beside its unchanged label', () => {
   const labels = {
-    dashboard: 'Dashboard', analytics: 'Analytics', cases: 'Cases', bans: 'Bans', members: 'Members',
+    analytics: 'Command Center', cases: 'Cases', bans: 'Bans', members: 'Members',
     actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
     'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
     logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates',
@@ -2188,7 +2189,7 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
   };
   const h = ownerHarness(async () => response({ servers: [] }));
   h.app.state.guilds[0].can_handle_deletions = true;
-  const hubSeeds = ['dashboard', 'analytics', 'rules', 'bans', 'servers'];
+  const hubSeeds = ['analytics', 'rules', 'bans', 'servers'];
   const seen = new Map();
   for (const seed of hubSeeds) {
     h.app.navigate(seed);
@@ -2227,7 +2228,7 @@ test('sidebar groups pages by purpose and current role', async () => {
       if (btn.dataset.tab) {
         result.push([id, btn.dataset.tab]);
       } else {
-        const seed = { analytics: 'analytics', config: 'rules', records: 'events', fleet: 'servers' }[id];
+        const seed = { command: 'analytics', config: 'rules', records: 'events', fleet: 'servers' }[id];
         h.app.navigate(seed);
         result.push([id, ...[...h.document.querySelectorAll('#tabs [data-tab]')].map(item => item.getAttribute('data-tab'))]);
       }
@@ -2236,10 +2237,9 @@ test('sidebar groups pages by purpose and current role', async () => {
   };
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.state.guilds[0].can_handle_deletions = true;
-  owner.app.navigate('dashboard');
+  owner.app.navigate('analytics');
   assert.deepEqual(collectHubs(owner), [
-    ['command', 'dashboard'],
-    ['analytics', 'analytics', 'platform-analytics', 'resources', 'usage'],
+    ['command', 'analytics', 'platform-analytics', 'resources', 'usage'],
     ['config', 'rules', 'badwords', 'known-spam', 'known-bad-images', 'commands', 'templates', 'logchannels', 'settings'],
     ['records', 'events', 'bans', 'members', 'actions', 'cases', 'deletions'],
     ['fleet', 'servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins'],
@@ -2255,17 +2255,16 @@ test('sidebar groups pages by purpose and current role', async () => {
   const readOnly = harness(async () => response({}));
   readOnly.app.state.guilds[0].access = 'dashboard';
   readOnly.app.state.config = null;
-  readOnly.app.navigate('dashboard');
+  readOnly.app.navigate('analytics');
   assert.deepEqual(collectHubs(readOnly), [
-    ['command', 'dashboard'],
-    ['analytics', 'analytics'],
+    ['command', 'analytics'],
     ['records', 'events', 'bans', 'members', 'actions', 'cases'],
   ], 'read-only access shows no Configuration or Fleet hub');
 });
 
 test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
   // Emoji, pictographs, and the whole arrow, technical, geometric, symbol and dingbat blocks the
-  // old glyph icons came from. No arrow is exempt: the Dashboard's text arrows became SVGs (#608).
+  // old glyph icons came from. No arrow is exempt.
   const glyph = /[\p{Extended_Pictographic}\p{Emoji_Presentation}←-⇿∀-⋿⌀-⏿■-◿☀-➿⬀-⯿\u{1F100}-\u{1F1FF}]/u;
   for (const arrow of ['\u2190', '\u2192', '\u2197', '\u21BB', 'h("span", { "aria-hidden": "true" }, "\u2192")', '"Review protection \u2192"'])
     assert.ok(glyph.test(arrow), `the scan flags ${JSON.stringify(arrow)}`);
@@ -2289,80 +2288,76 @@ test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
 });
 
 // #653: display reads render this tab's cached copy at once, then revalidate.
-const statValue = (h, label) => [...h.nodes.get('#content').querySelectorAll('[data-testid="dashboard-stat"]')]
-  .find((tile) => tile.querySelector('[data-testid="dashboard-stat-label"]').textContent.startsWith(label))
-  .querySelector('[data-testid="dashboard-stat-value"]').textContent;
+function openServerDirectory(h) {
+  h.app.state.me.is_bot_owner = true;
+  h.app.state.config = { enrollment_id: 'membership', rules: [] };
+  h.app.navigate('servers');
+}
+
+const directoryName = h => h.nodes.get('#content tbody tr td:first-child').textContent;
 
 const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
 
-const dashboardCacheConfig = () => ({ ...configuredDashboard(), enrollment_id: 'membership' });
-
 const readCacheKeys = (session) => [...session.keys()].filter((key) => key.startsWith('jmodguard.read:'));
 
-test('Dashboard counts render from the tab cache on return and reload, then revalidate in the background', async () => {
+test('Bot servers render from the tab cache on return and reload, then revalidate in the background', async () => {
   const session = new Map();
   let reads = 0, release = null, fail = false;
   const fetchImpl = async (url) => {
-    assert.match(url, /\/stats$/);
+    assert.equal(url, '/api/owner-servers');
     reads += 1;
     if (reads > 1) await new Promise((resolve) => { release = resolve; });
     if (fail) throw new Error('offline');
-    return response({ events: reads, warns: 0, bans: 0, cases: 0 });
+    return response({ servers: [{ ...directoryServer, name: String(reads) }] });
   };
   const h = harness(fetchImpl, new Map(), session);
-  h.app.state.config = dashboardCacheConfig();
-  h.app.state.tab = 'dashboard';
-  h.app.renderTab();
+  openServerDirectory(h);
   await settle();
-  assert.equal(statValue(h, 'Moderation records'), '1');
+  assert.equal(directoryName(h), '1');
   assert.match(lastUpdated(h), /^Last updated /);
   assert.equal(readCacheKeys(session).length, 1, 'this tab keeps the response');
 
-  // Returning shows the cached counts at once while the same read revalidates.
+  // Returning shows the cached directory at once while the same read revalidates.
   h.app.navigate('rules');
   await settle();
-  h.app.navigate('dashboard');
-  assert.equal(statValue(h, 'Moderation records'), '1', 'the first view commit restores the snapshot');
+  h.app.navigate('servers');
+  assert.equal(directoryName(h), '1', 'the first view commit restores the snapshot');
   await settle();
   assert.equal(reads, 2);
-  assert.equal(statValue(h, 'Moderation records'), '1', 'no Loading… flash');
+  assert.equal(directoryName(h), '1', 'no Loading… flash');
   assert.equal(lastUpdated(h), 'Refreshing…');
   release();
   await settle();
-  assert.equal(statValue(h, 'Moderation records'), '2');
+  assert.equal(directoryName(h), '2');
   assert.match(lastUpdated(h), /^Last updated /);
 
   // A failed revalidation keeps the last good copy on screen.
   fail = true;
-  await fire(h.nodes.get('#refresh-dashboard'), 'click');
+  await fire(cacheRefreshButton(h.nodes.get('#content')), 'click');
   assert.equal(reads, 3);
   release();
   await settle();
-  assert.equal(statValue(h, 'Moderation records'), '2');
+  assert.equal(directoryName(h), '2');
   assert.match(lastUpdated(h), /^Last updated /);
 
   // A reload in this tab starts from the stored copy, not from Loading….
   fail = false;
   const reloaded = harness(fetchImpl, new Map(), session);
-  reloaded.app.state.config = dashboardCacheConfig();
-  reloaded.app.state.tab = 'dashboard';
-  reloaded.app.renderTab();
+  openServerDirectory(reloaded);
   await settle();
   assert.equal(reads, 4);
-  assert.equal(statValue(reloaded, 'Moderation records'), '2');
+  assert.equal(directoryName(reloaded), '2');
   assert.equal(lastUpdated(reloaded), 'Refreshing…');
   release();
   await settle();
-  assert.equal(statValue(reloaded, 'Moderation records'), '4');
+  assert.equal(directoryName(reloaded), '4');
 
   // Another account in the same tab never sees it, and auth loss clears it.
   const other = harness(fetchImpl, new Map(), session);
   other.app.state.me = { user: { id: '223456789012345678' } };
-  other.app.state.config = dashboardCacheConfig();
-  other.app.state.tab = 'dashboard';
-  other.app.renderTab();
+  openServerDirectory(other);
   await settle();
-  assert.equal(statValue(other, 'Moderation records'), 'Loading…');
+  assert.equal(directoryName(other), 'Loading…');
   release();
   await settle();
   assert.equal(readCacheKeys(session).length, 2);
@@ -2382,15 +2377,14 @@ async function runReadRefresh(h, advanceMs) {
 
 test('cached reads schedule from completion and defer warm hidden revalidation', async () => {
   let reads = 0, release;
-  const fetchStats = async (url) => {
-    if (String(url).includes('/analytics')) return response({ series: [], heatmap: [] });
+  const fetchServers = async url => {
+    assert.equal(url, '/api/owner-servers');
     reads += 1;
     if (reads === 1) await new Promise(resolve => { release = resolve; });
-    return response({ events: reads, warns: 0, bans: 0 });
+    return response({ servers: [{ ...directoryServer, name: String(reads) }] });
   };
-  const h = harness(fetchStats);
-  h.app.state.config = dashboardCacheConfig();
-  h.app.renderTab();
+  const h = harness(fetchServers);
+  openServerDirectory(h);
   await settle();
   h.advanceTime(100);
   release();
@@ -2398,12 +2392,11 @@ test('cached reads schedule from completion and defer warm hidden revalidation',
   await runReadRefresh(h, 180000);
   assert.equal(reads, 2, 'ordinary response latency does not skip the refresh deadline');
 
-  const restored = harness(fetchStats, new Map(), h.session);
-  restored.app.state.config = dashboardCacheConfig();
+  const restored = harness(fetchServers, new Map(), h.session);
   restored.document.visibilityState = 'hidden';
-  restored.app.renderTab();
+  openServerDirectory(restored);
   await settle();
-  assert.equal(statValue(restored, 'Moderation records'), '2');
+  assert.equal(directoryName(restored), '2');
   assert.equal(reads, 2, 'a warm hidden view renders without starting a refresh');
   restored.document.visibilityState = 'visible';
   restored.document.dispatchEvent(new restored.window.Event('visibilitychange'));
@@ -2416,25 +2409,22 @@ test('cached reads schedule from completion and defer warm hidden revalidation',
 
 test('a preview keeps live refresh while bypassing the owner display snapshots', async () => {
   const session = new Map();
-  const owner = harness(async (url) => response(String(url).includes('/analytics') ? { series: [], heatmap: [] } : { events: 3, warns: 0, bans: 0 }), new Map(), session);
-  owner.app.state.config = dashboardCacheConfig();
-  owner.app.renderTab();
-  await settle();
+  const owner = harness(async () => response(banRows()), new Map(), session);
+  owner.app.state.me.is_bot_owner = true;
+  await bansView(owner);
+  assert.equal(readCacheKeys(session).length, 1);
   const saved = [...session];
   let reads = 0, release;
-  const preview = harness(async (url) => {
-    if (String(url).includes('/analytics')) return response({ series: [], heatmap: [] });
+  const preview = harness(async () => {
     if (++reads === 1) await new Promise(resolve => { release = resolve; });
-    return response({ events: 7, warns: 0, bans: 0 });
+    return response(banRows());
   }, new Map(), session);
   preview.app.state.me.preview = {};
-  preview.app.state.config = dashboardCacheConfig();
-  preview.app.renderTab();
-  await settle();
-  assert.equal(statValue(preview, 'Moderation records'), 'Loading…');
+  const panel = await bansView(preview);
+  assert.match(panel.querySelector('tbody').textContent, /Loading/);
   release();
   await settle();
-  assert.equal(statValue(preview, 'Moderation records'), '7');
+  assert.match(panel.querySelector('tbody').textContent, /Test-User-1/);
   await runReadRefresh(preview, 180000);
   assert.equal(reads, 2);
   assert.deepEqual([...session], saved);
@@ -2702,11 +2692,8 @@ test('a new enrollment cannot restore the previous Bans rows or their actions', 
 test('a real guild denial purges sibling copies and restored moderator identities', async () => {
   const session = new Map();
   const data = { ...banRows(), moderators: [{ id: '1234', name: 'Cached moderator' }] };
-  const previous = harness(async (url) => url.endsWith('/stats')
-    ? response({ events: 3, warns: 0, bans: 0 })
-    : response(data), new Map(), session);
-  previous.app.state.config = dashboardCacheConfig();
-  previous.app.renderTab();
+  const previous = harness(async url => response(url.includes('/events?') ? { events: [] } : data), new Map(), session);
+  auditLogView(previous);
   await settle();
   await bansView(previous);
   assert.equal(readCacheKeys(session).length, 2);
@@ -2739,29 +2726,27 @@ test('an authorization-only Discord rate limit removes the guild copy', async ()
 
 test('a malformed successful direct read cannot publish a fresh snapshot', async () => {
   let malformed = false;
-  const h = harness(async () => malformed ? response({ events: 'invalid' }) : response({ events: 3, warns: 0, bans: 0 }));
-  h.app.state.config = dashboardCacheConfig();
-  h.app.renderTab();
+  const h = harness(async () => response({ servers: malformed ? 'invalid' : [directoryServer] }));
+  openServerDirectory(h);
   await settle();
   const saved = [...h.session];
   const stamp = lastUpdated(h);
   malformed = true;
-  await fire(h.nodes.get('#refresh-dashboard'), 'click');
-  assert.equal(statValue(h, 'Moderation records'), '3');
+  await fire(cacheRefreshButton(h.nodes.get('#content')), 'click');
+  assert.equal(directoryName(h), directoryServer.name);
   assert.equal(lastUpdated(h), stamp);
   assert.deepEqual([...h.session], saved);
   assert.match(h.nodes.get('#content').querySelector('[role="alert"]').textContent, /invalid display response/);
 
   const [key] = readCacheKeys(h.session);
-  h.session.set(key, JSON.stringify({ at: fixtureClockEpoch(), data: { events: 'invalid' } }));
+  h.session.set(key, JSON.stringify({ at: fixtureClockEpoch(), data: { servers: 'invalid' } }));
   const restored = harness(async () => {
     throw new Error('offline');
   }, new Map(), h.session);
-  restored.app.state.config = dashboardCacheConfig();
-  restored.app.renderTab();
-  assert.equal(statValue(restored, 'Moderation records'), 'Loading…', 'an invalid persisted shape is a cache miss');
+  openServerDirectory(restored);
+  assert.equal(directoryName(restored), 'Loading…', 'an invalid persisted shape is a cache miss');
   await settle();
-  assert.equal(statValue(restored, 'Moderation records'), 'Unavailable');
+  assert.match(directoryName(restored), /offline/);
 });
 
 for (const [list, view] of [['bans', bansView], ['events', auditLogView]]) {
@@ -3119,145 +3104,6 @@ test('a due owner refresh cannot repopulate the cache while sign-out is pending'
   assert.deepEqual(readCacheKeys(h.session), []);
 });
 
-// #608: every Dashboard Overview tile and Getting started link shows one decorative icon from the
-// shared map, in the color of the page or action it summarizes.
-// [label, DASHBOARD_ICONS key, icon, color, sidebar item with the same meaning]
-const DASHBOARD_TILES = [
-  ['Rules enabled', 'rules-enabled', 'shield', 'success', 'rules'],
-  ['Rules in dry-run', 'rules-dry-run', 'eye', 'info', null],
-  ['Commands enabled', 'commands-enabled', 'terminal', 'info', 'commands'],
-  ['Log channels', 'log-channels', 'hash', 'neutral', 'logchannels'],
-  ['Moderation records', 'moderation-records', 'list', 'neutral', 'events'],
-  ['Warns', 'warns', 'alert-triangle', 'warning', null],
-  ['Bans', 'bans', 'hammer', 'danger', 'bans'],
-  ['Cases', 'cases', 'briefcase', 'warning', 'cases'],
-  ['Prefix', 'prefix', 'sliders', 'neutral', 'settings'],
-  ['Bot nickname', 'bot-name', 'bot', 'info', 'actions'],
-  ['Badword patterns', 'badword-patterns', 'message-x', 'warning', 'badwords'],
-];
-
-const SETUP_LINKS = [
-  ['01', 'Enable an automod rule', 'Review rules and test them in dry-run.', 'rules', 'shield', 'success'],
-  ['02', 'Enable a command', 'Choose commands and moderator permissions.', 'commands', 'terminal', 'info'],
-  ['03', 'Route a log channel', 'Connect event reports to Discord channels.', 'logchannels', 'hash', 'neutral'],
-];
-
-function assertDecorativeIcon(icon, name, intent, where) {
-  assert.ok(icon, `${where} has an icon`);
-  assert.equal(icon.localName, 'svg', `${where} draws an SVG`);
-  assert.equal(icon.getAttribute('aria-hidden'), 'true', `${where} icon is decorative`);
-  assert.equal(icon.getAttribute('focusable'), 'false', `${where} icon is not focusable`);
-  assert.equal(icon.getAttribute('data-icon'), name, `${where} icon`);
-  assert.ok(iconSet.ICON_PATHS[name]?.length, `${where} draws a shared icon`);
-  assert.ok(icon.classList.contains('icon') && icon.classList.contains(`icon-${intent}`), `${where} is drawn in its ${intent} color`);
-}
-
-// Returns the setup links shown; asserts every tile and link icon on a rendered dashboard.
-function assertDashboardIcons(dashboard, name) {
-  const tiles = [...dashboard.querySelectorAll('[data-testid="dashboard-stat"]')];
-  assert.equal(tiles.length, DASHBOARD_TILES.length, `${name}: every tile renders`);
-  for (const [index, tile] of tiles.entries()) {
-    const [label, , icon, intent] = DASHBOARD_TILES[index];
-    const title = tile.querySelector('[data-testid="dashboard-stat-label"]');
-    assert.ok(title.textContent.startsWith(label), `${name}: tile ${index + 1} keeps its label ${label}`);
-    const svgs = tile.querySelectorAll('svg');
-    assert.equal(svgs.length, 1, `${name}: ${label} has one icon`);
-    assert.equal(title.firstElementChild, svgs[0], `${name}: ${label} icon leads its label`);
-    assertDecorativeIcon(svgs[0], icon, intent, `${name}: ${label}`);
-    // Tiles have no setup link: the only control in any tile is the counts explainer.
-    assert.deepEqual([...tile.querySelectorAll('a, button')].map(control => control.getAttribute('aria-label')),
-      label === 'Moderation records' ? ['About these counts'] : [], `${name}: ${label} controls`);
-    if (label !== 'Moderation records') assert.equal(title.textContent, label, `${name}: ${label} adds no glyph`);
-  }
-  const links = [...dashboard.querySelectorAll('.setup-link')];
-  for (const [index, link] of links.entries()) {
-    const [number, title, description, , icon, intent] = SETUP_LINKS[index];
-    assert.equal(link.textContent, `${number}${title}${description}`, `${name}: setup link ${number} keeps its label, no arrow`);
-    const svgs = link.querySelectorAll('svg');
-    assert.equal(svgs.length, 1, `${name}: setup link ${number} has one icon`);
-    const content = link.querySelector('.mantine-Button-label') ?? link;
-    assert.equal(content.lastElementChild, svgs[0], `${name}: setup link ${number} icon sits where the arrow was`);
-    assertDecorativeIcon(svgs[0], icon, intent, `${name}: setup link ${number}`);
-  }
-  assert.doesNotMatch(textOf(dashboard), /→/, `${name}: no text arrow on the Dashboard`);
-  return links.length;
-}
-
-test('every Dashboard tile and setup link shows a colored SVG icon from the shared map', async () => {
-  // The map itself: each tile reuses the icon and color of the sidebar page or action it counts.
-  assert.deepEqual(Object.keys(iconSet.DASHBOARD_ICONS).length, DASHBOARD_TILES.length);
-  for (const [label, key, icon, intent, tab] of DASHBOARD_TILES) {
-    assert.deepEqual({ ...iconSet.DASHBOARD_ICONS[key] }, { icon, intent }, label);
-    if (tab) assert.deepEqual({ ...iconSet.DASHBOARD_ICONS[key] }, { ...iconSet.NAV_ICONS[tab] }, `${label} matches its ${tab} sidebar item`);
-  }
-  assert.deepEqual({ ...iconSet.DASHBOARD_ICONS.warns }, { ...iconSet.ACTION_ICONS.warn });
-  for (const [number, , , tab, icon, intent] of SETUP_LINKS) assert.deepEqual({ ...iconSet.NAV_ICONS[tab] }, { icon, intent }, number);
-
-  // Incomplete setup: Getting started with three links. Each link still opens its page.
-  const h = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  h.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
-  h.app.state.tab = 'dashboard';
-  h.app.renderTab();
-  await settle();
-  const content = h.nodes.get('#content');
-  assert.equal(assertDashboardIcons(content, 'incomplete setup'), SETUP_LINKS.length);
-  const header = content.querySelector('.page-header');
-  assert.deepEqual([...header.querySelectorAll('button')].map(button => button.textContent), ['Review protection', 'View audit log']);
-  assert.equal(header.querySelectorAll('svg').length, 0, 'page header actions stay text, like other page toolbars');
-  for (const [index, [, , , tab]] of SETUP_LINKS.entries()) {
-    const fresh = harness(async () => response({ events: 0, warns: 0, bans: 0, cases: 0 }));
-    fresh.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
-    fresh.app.state.tab = 'dashboard';
-    fresh.app.renderTab();
-    await settle();
-    await fire(fresh.nodes.get('#content').querySelectorAll('.setup-link')[index], 'click', {});
-    assert.equal(fresh.app.state.tab, tab, `setup link ${index + 1} still opens ${tab}`);
-  }
-
-  // Complete setup: no Getting started card, so only tiles (no setup links) carry icons.
-  const done = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  done.app.state.config = configuredDashboard();
-  const dashboard = done.app.tabDashboard();
-  await settle();
-  assert.equal(assertDashboardIcons(dashboard, 'complete setup'), 0);
-  assert.equal(dashboard.querySelectorAll('.dashboard-stats svg').length, DASHBOARD_TILES.length, 'one icon per tile');
-
-  // Loading and unavailable counts keep the same tile icons.
-  for (const fetchImpl of [() => new Promise(() => {}), async () => { throw new Error('offline'); }]) {
-    const pending = harness(fetchImpl);
-    pending.app.state.config = configuredDashboard();
-    const view = pending.app.tabDashboard();
-    await settle();
-    assertDashboardIcons(view, 'stats loading or unavailable');
-  }
-});
-
-test('Dashboard tiles stay visible while setup links follow workspace access', async () => {
-  const views = {
-    owner: ownerHarness(async () => response({ events: 1, warns: 0, bans: 0, cases: 0 })),
-    'non-owner': harness(async () => response({ events: 1, warns: 0, bans: 0, cases: 0 })),
-    'read-only role': harness(async () => response({ events: 1, warns: 0, bans: 0, cases: 0 })),
-  };
-  views['read-only role'].app.state.guilds[0].access = 'dashboard';
-  const icons = {};
-  for (const [name, h] of Object.entries(views)) {
-    h.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
-    h.app.state.tab = 'dashboard';
-    h.app.renderTab();
-    await settle();
-    const content = h.nodes.get('#content');
-    const readOnly = name === 'read-only role';
-    assert.equal(assertDashboardIcons(content, name), readOnly ? 0 : SETUP_LINKS.length, name);
-    icons[name] = [...content.querySelectorAll('.dashboard-stats svg')].map(svg => `${svg.getAttribute('data-icon')}:${svg.getAttribute('class')}`);
-    const note = content.querySelector('.setup-note');
-    if (name === 'owner') assert.match(textOf(note), /As bot owner, you can also edit Global defaults/, name);
-    else if (readOnly) assert.equal(note, null);
-    else assert.doesNotMatch(textOf(note), /Global defaults/, name);
-  }
-  assert.deepEqual(icons['non-owner'], icons.owner, 'no owner-only icon');
-  assert.deepEqual(icons['read-only role'], icons.owner);
-});
-
 test("the sidebar's own buttons show their colored SVG icons beside unchanged labels", async () => {
   const assertSidebarIcon = (control, key, label) => {
     assert.ok(control, `missing ${label}`);
@@ -3271,7 +3117,7 @@ test("the sidebar's own buttons show their colored SVG icons beside unchanged la
     assert.ok(icon.classList.contains(`icon-${iconSet.NAV_ICONS[key].intent}`), `${label} keeps its meaning color`);
   };
   const owner = ownerHarness(async () => response({ servers: [] }));
-  owner.app.navigate('dashboard');
+  owner.app.navigate('analytics');
   const tools = owner.document.querySelector('#server-rail #owner-tools');
   assertSidebarIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
   assertSidebarIcon(findNode(tools, n => n.localName === 'button' && n.textContent === 'View as…'), 'view-as', 'View as…');
@@ -3279,6 +3125,6 @@ test("the sidebar's own buttons show their colored SVG icons beside unchanged la
 
   const preview = harness();
   preview.app.state.me.preview = true;
-  preview.app.navigate('dashboard');
+  preview.app.navigate('analytics');
   assertSidebarIcon(findNode(preview.document.querySelector('#server-rail #owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
 });

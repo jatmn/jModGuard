@@ -50,7 +50,7 @@ export const banRows = () => ({
   names: { '9007199254740997': { display_name: 'Directory-Name', username: 'directory-user' } },
 });
 
-// Getting started is complete with one enabled rule, one enabled command and one routed log channel.
+// This server has one enabled rule, one enabled command and one routed log channel.
 export const configuredDashboard = () => ({
   settings: { prefix: '!', bot_name: 'Guard' },
   rules: [{ rule_id: 'mention_spam', effective: { enabled: true, dry_run: false } }, { rule_id: 'invites', effective: { enabled: false, dry_run: true } }],

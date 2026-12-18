@@ -105,10 +105,10 @@ test("WebUI ships Mantine components without the retired UI libraries", () => {
 
 test("WebUI CSS retains used widgets and excludes unused component families", () => {
   const css = fs.readFileSync(path.join(repo, "dist/frontend/style.css"), "utf8");
-  for (const name of ["alert", "badge", "menu", "sf-card", "sf-card-body", "sf-empty-panel", "sf-modal-footer", "stat"]) {
+  for (const name of ["alert", "badge", "menu", "sf-card", "sf-card-body", "sf-empty-panel", "sf-modal-footer", "an-kpis"]) {
     assert.ok(new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), "missing " + name);
   }
-  for (const name of ["alert-info", "btn", "card", "card-actions", "card-body", "card-border", "card-title", "checkbox", "grid", "hero", "hero-content", "hero-copy", "input", "list", "list-col-grow", "list-row", "modal", "modal-action", "modal-box", "modal-overlay", "ok", "select", "standalone-action", "table", "table-zebra", "textarea", "toggle"]) {
+  for (const name of ["alert-info", "btn", "card", "card-actions", "card-body", "card-border", "card-title", "checkbox", "grid", "hero", "hero-content", "hero-copy", "input", "list", "list-col-grow", "list-row", "modal", "modal-action", "modal-box", "modal-overlay", "ok", "select", "standalone-action", "stat", "stats", "table", "table-zebra", "textarea", "toggle"]) {
     assert.ok(!new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), `retired/unused .${name} must not be emitted`);
   }
   assert.ok(css.includes(".table-scroll{"), "horizontal table scroll wrapper must stay emitted");

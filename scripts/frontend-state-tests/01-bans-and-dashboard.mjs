@@ -739,42 +739,6 @@ test('Bot actions names ban requests and explains their results', async () => {
   }
 });
 
-test('dashboard moderation counts stay with their requested server', async () => {
-  const pending = [];
-  const { app } = harness((url, options) => new Promise(resolve => pending.push({ url, method: options.method, resolve })));
-  app.state.config = { settings: { prefix: '!', bot_name: '' }, rules: [], commands: [], log_channels: [], badwords: [] };
-  const first = app.tabDashboard();
-  app.state.guildId = app.state.guilds[1].id;
-  const second = app.tabDashboard();
-  const stats = pending.filter(p => p.url.endsWith('/stats'));
-  assert.equal(stats[0].url, `/api/guilds/${app.state.guilds[0].id}/stats`);
-  assert.equal(stats[1].url, `/api/guilds/${app.state.guilds[1].id}/stats`);
-  assert.equal(stats[0].method, 'POST');
-  assert.equal(stats[1].method, 'POST');
-  const value = (root, label) => Array.from(findNode(root, n => n.className === 'stat' && textOf(n).includes(label)).children).find((c) => c.className === 'stat-value').textContent;
-  stats[1].resolve(response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  await settle();
-  assert.equal(value(second, 'Moderation records'), '7');
-  assert.equal(value(second, 'Warns'), '2');
-  assert.equal(value(second, 'Bans'), '1');
-  assert.equal(value(second, 'Cases'), '4');
-  stats[0].resolve(response({ events: 900, warns: 8, bans: 3 }));
-  await settle();
-  assert.equal(value(first, 'Moderation records'), '900');
-  assert.equal(value(second, 'Moderation records'), '7');
-});
-
-test('dashboard does not show zero moderation counts when stats are unavailable', async () => {
-  const { app } = harness(async () => { throw new Error('offline'); });
-  app.state.config = { settings: { prefix: '!', bot_name: '' }, rules: [], commands: [], log_channels: [], badwords: [] };
-  const dashboard = app.tabDashboard();
-  await settle();
-  for (const label of ['Moderation records', 'Warns', 'Bans', 'Cases']) {
-    const card = findNode(dashboard, n => n.className === 'stat' && textOf(n).includes(label));
-    assert.equal(Array.from(card.children).find((c) => c.className === 'stat-value').textContent, 'Unavailable');
-  }
-});
-
 test('server setup links only missing steps, protects drafts and clears after a saved command', async () => {
   const command = commandFixture('help', { kind: 'help' }, { enabled: false });
   const config = () => ({ ...configuredDashboard(), enrollment_id: 'membership', commands: [builtinRecord({ ...command })] });
@@ -784,14 +748,14 @@ test('server setup links only missing steps, protects drafts and clears after a 
   }, new Map(), new Map(), null);
   h.app.state.guilds[0].enrollment_status = 'set_up';
   h.app.state.config = config();
-  h.app.navigate('dashboard');
-  const guide = () => h.document.querySelector('#content :is(.getting-started, .setup-guidance)');
-  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
-  assert.deepEqual([...guide().querySelectorAll('.setup-link strong')].map(b => b.textContent), ['Enable a command']);
+  h.app.navigate('analytics');
+  const guide = () => h.document.querySelector('#content .setup-guidance');
+  assert.equal(h.document.querySelectorAll('.setup-guidance').length, 1);
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable a command']);
   h.app.markDirty();
   await fire(guide().querySelector('button'), 'click');
   await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
-  assert.equal(h.app.state.tab, 'dashboard');
+  assert.equal(h.app.state.tab, 'analytics');
   assert.ok(h.app.isDirty());
   await fire(guide().querySelector('button'), 'click');
   await fire(h.nodes.get('[data-confirm-accept]'), 'click');
@@ -807,9 +771,9 @@ test('setup guidance follows the selected server and respects view permissions',
   const next = Promise.withResolvers();
   const h = harness(async url => url.endsWith('/config') ? next.promise : response({}));
   h.app.state.config = { ...configuredDashboard(), rules: [], log_channels: [{ effective: '0' }] };
-  h.app.navigate('dashboard');
-  const guide = () => h.document.querySelector('#content :is(.getting-started, .setup-guidance)');
-  assert.deepEqual([...guide().querySelectorAll('.setup-link strong')].map(b => b.textContent), ['Enable an automod rule', 'Route a log channel']);
+  h.app.navigate('analytics');
+  const guide = () => h.document.querySelector('#content .setup-guidance');
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable an automod rule', 'Route a log channel']);
   await fire(h.document.querySelectorAll('.sf-rail-guilds button')[1], 'click');
   assert.equal(guide(), null, 'no stale guide during a server switch');
   next.resolve(response(configuredDashboard()));
@@ -825,9 +789,7 @@ test('setup guidance follows the selected server and respects view permissions',
   assert.equal(guide(), null, 'preview');
 });
 
-const gettingStarted = (root) => findNode(root, n => String(n.className).split(/\s+/).includes('getting-started'));
-
-test('dashboard hides Getting started only once every setup step has data', async () => {
+test('Command Center lists only the missing setup steps', async () => {
   const cases = [
     ['configured server', configuredDashboard(), []],
     ['zero rules', { ...configuredDashboard(), rules: [] }, ['Enable an automod rule']],
@@ -838,104 +800,70 @@ test('dashboard hides Getting started only once every setup step has data', asyn
     ['partial records', { ...configuredDashboard(), rules: [{ rule_id: 'x' }], commands: [{ name: 'ban', effective: null }] }, ['Enable an automod rule', 'Enable a command']],
   ];
   for (const [name, config, steps] of cases) {
-    const { app } = harness(async () => response({ events: 1, warns: 0, bans: 0, cases: 0 }));
-    app.state.config = config;
-    const dashboard = app.tabDashboard();
+    const h = harness(async () => response(analyticsSummary()));
+    h.app.state.config = config;
+    h.app.navigate('analytics');
     await settle();
-    assert.equal(Boolean(gettingStarted(dashboard)), steps.length > 0, name);
-    assert.deepEqual([...dashboard.querySelectorAll('.setup-link strong')].map(link => link.textContent), steps, name);
-    // The stat grid renders even when collections are missing.
-    assert.ok(Boolean(findNode(dashboard, n => String(n.className).split(/\s+/).includes('dashboard-stats'))), name);
+    const guide = h.document.querySelector('.setup-guidance');
+    assert.equal(Boolean(guide), steps.length > 0, name);
+    assert.deepEqual([...h.document.querySelectorAll('.setup-guidance button')].map(button => button.textContent), steps, name);
   }
 });
 
-test('dashboard setup state comes from configuration, not the stats read or its failure', async () => {
-  for (const fetchImpl of [() => new Promise(() => {}), async () => { throw new Error('offline'); }]) {
-    for (const [config, shown] of [[configuredDashboard(), false], [{ ...configuredDashboard(), rules: [] }, true]]) {
-      const { app } = harness(fetchImpl);
-      app.state.config = config;
-      const dashboard = app.tabDashboard();
-      await settle();
-      assert.equal(Boolean(gettingStarted(dashboard)), shown);
-      assert.match(textOf(dashboard), /Loading…|Unavailable/);
-    }
+test('Command Center opens on launch and restores both legacy destinations for the selected server', async () => {
+  for (const [source, tab] of [
+    ['default'], ['saved'], ['saved', 'dashboard'], ['saved', 'analytics'],
+    ['link', 'dashboard'], ['link', 'analytics'], ['link', 'unknown'],
+  ]) {
+    const calls = [];
+    const h = harness(async url => {
+      calls.push(url);
+      if (url === '/api/me') return response({ ...h.app.state.me, guilds: h.app.state.guilds });
+      if (url.endsWith('/config')) return response(ANALYTICS_CONFIG);
+      return response(analyticsSummary());
+    });
+    const [first, second] = h.app.state.guilds;
+    if (source === 'saved') h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId: second.id, tab }));
+    if (source === 'link') h.location.search = `?tab=${tab}&guild=${second.id}`;
+    const guild = source === 'default' || tab === 'unknown' ? first : second;
+    await h.app.init();
+    await settle();
+    assert.equal(h.location.search, `?tab=analytics&guild=${guild.id}`, `${source} ${tab}`);
+    assert.deepEqual([...h.document.querySelectorAll('#hub-nav button')].map(button => button.textContent),
+      ['Command Center', 'Configuration', 'Records']);
+    assert.equal(h.nodes.get('#content h2').textContent, 'Command Center');
+    assert.equal(kpiValue(h.nodes.get('#content'), 'Members'), '4,321');
+    assert.deepEqual(calls, ['/api/me', `/api/guilds/${guild.id}/config`, `/api/guilds/${guild.id}/analytics?days=30`]);
   }
-  // Before configuration loads, the workspace shows its loading panel and no setup guide.
+});
+
+test('Command Center waits for the selected server configuration', async () => {
   const h = harness(() => new Promise(() => {}));
   h.app.state.config = null;
   h.app.state.configRead = { activity: 'loading', error: null };
   h.app.renderTab();
   await settle();
   assert.match(textOf(h.nodes.get('#content')), /Loading your workspace/);
-  assert.equal(h.document.querySelector('.getting-started, .setup-guidance'), null, 'no setup guide while loading');
+  assert.equal(h.document.querySelector('.setup-guidance'), null, 'no setup guide while loading');
+  assert.equal(h.document.querySelector('#content .an-kpis'), null);
 });
 
-test('dashboard shows the configured and measured stats in one compact grid', async () => {
-  const { app } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  app.state.config = configuredDashboard();
-  const dashboard = app.tabDashboard();
+test('Command Center trend explainer is an accessible, keyboard-reachable tooltip', async () => {
+  const { app, document } = harness(async () => response(analyticsSummary()));
+  app.state.config = ANALYTICS_CONFIG;
+  const panel = app.tabAnalytics();
   await settle();
-  const grids = Array.from(dashboard.querySelectorAll('[data-testid="dashboard-stats"]'));
-  assert.equal(grids.length, 1, 'one stat grid');
-  const tiles = Array.from(grids[0].querySelectorAll('[data-testid="dashboard-stat"]'));
-  const value = (label) => tiles
-    .find((n) => n.querySelector('[data-testid="dashboard-stat-label"]').textContent.startsWith(label))
-    ?.querySelector('[data-testid="dashboard-stat-value"]').textContent;
-  const expected = [
-    ['Rules enabled', '1 / 2'], ['Rules in dry-run', '1'], ['Commands enabled', '1 / 2'], ['Log channels', '1'],
-    ['Moderation records', '7'], ['Warns', '2'], ['Bans', '1'], ['Cases', '4'],
-    ['Prefix', '!'], ['Bot nickname', 'Guard'], ['Badword patterns', '3'],
-  ];
-  assert.equal(value('Routine chat collection'), undefined);
-  assert.equal(tiles.length, expected.length, 'no stat dropped or duplicated');
-  for (const [label, shown] of expected) assert.equal(value(label), shown, label);
-  const header = dashboard.querySelector('.page-header');
-  assert.ok(Boolean(header), 'expected a page header');
-  assert.equal(header.querySelectorAll('h2').length, 1);
-  assert.equal(header.querySelector('h2').textContent, 'Command Center');
-  assert.equal(Boolean(header.querySelector('p')), false, 'the header carries no paragraph copy');
-  assert.match(header.querySelector('.page-header-detail').textContent, /First/);
-  assert.deepEqual(Array.from(header.querySelectorAll('button')).map((b) => b.textContent), ['Review protection', 'View audit log']);
-  for (const button of header.querySelectorAll('button')) {
-    assert.equal(button.getAttribute('data-size'), 'sm');
-  }
-});
-
-test('dashboard distinguishes an unset bot nickname from unavailable settings', async () => {
-  for (const [settings, expected] of [
-    [{ prefix: '!', bot_name: '' }, 'Not set'],
-    [undefined, 'Unavailable'],
-  ]) {
-    const { app } = harness(async () => response({ events: 0, warns: 0, bans: 0, cases: 0 }));
-    app.state.config = { ...configuredDashboard(), settings };
-    const dashboard = app.tabDashboard();
-    await settle();
-    const tile = [...dashboard.querySelectorAll('[data-testid="dashboard-stat"]')]
-      .find((stat) => stat.querySelector('[data-testid="dashboard-stat-label"]').textContent === 'Bot nickname');
-    assert.ok(tile, 'dashboard includes the bot nickname tile');
-    assert.equal(tile.querySelector('[data-testid="dashboard-stat-value"]').textContent, expected);
-  }
-});
-
-test('dashboard count explainer is an accessible, keyboard-reachable tooltip', async () => {
-  const { app, document } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  app.state.config = configuredDashboard();
-  const dashboard = app.tabDashboard();
-  await settle();
-  const trigger = dashboard.querySelector('button[aria-label="About these counts"]');
+  const trigger = panel.querySelector('button[aria-label="About these trends"]');
   assert.ok(Boolean(trigger), 'expected an info tooltip trigger');
   assert.equal(trigger.tagName, 'BUTTON');
   assert.equal(trigger.getAttribute('type'), 'button');
   assert.notEqual(trigger.tabIndex, -1, 'keyboard focusable');
-  assert.equal(trigger.getAttribute('aria-label'), 'About these counts');
-  // The trigger sits with the stat it explains.
-  assert.match(trigger.closest('[data-testid="dashboard-stat"]').querySelector('[data-testid="dashboard-stat-label"]').textContent, /^Moderation records/);
+  assert.equal(trigger.getAttribute('aria-label'), 'About these trends');
   assert.equal(trigger.getAttribute('aria-describedby'), null, 'closed until hover or focus');
   assert.equal(document.querySelector('[role="tooltip"]'), null, 'hidden until hover or focus');
   const tip = await openTooltip(trigger);
   assert.equal(tip.getAttribute('role'), 'tooltip');
-  assert.equal(tip.textContent,
-    'Moderation records exclude routine history and older plan summaries whose action type was not recorded. Those summaries remain in the Audit Log.');
+  assert.match(tip.textContent, /Counts come from what the bot recorded/);
   await fire(trigger, 'keydown', { key: 'Escape' });
   assert.equal(document.querySelector('[role="tooltip"]'), null, 'Escape dismisses the explainer');
   assert.equal(trigger.getAttribute('aria-describedby'), null);
@@ -947,13 +875,13 @@ test('dashboard count explainer is an accessible, keyboard-reachable tooltip', a
   assert.equal(document.querySelector('[role="tooltip"]'), null);
 });
 
-test('count tooltip stays open while the pointer moves from the trigger onto its text', async () => {
-  const { app, document } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  app.state.config = configuredDashboard();
-  const dashboard = app.tabDashboard();
+test('trend tooltip stays open while the pointer moves from the trigger onto its text', async () => {
+  const { app, document } = harness(async () => response(analyticsSummary()));
+  app.state.config = ANALYTICS_CONFIG;
+  const panel = app.tabAnalytics();
   await settle();
-  const trigger = dashboard.querySelector('button[aria-label="About these counts"]');
-  const outside = trigger.closest('[data-testid="dashboard-stat"]').querySelector('[data-testid="dashboard-stat-value"]');
+  const trigger = panel.querySelector('button[aria-label="About these trends"]');
+  const outside = panel.querySelector('h2');
   trigger.getBoundingClientRect = () => ({ left: 100, top: 200, right: 124, bottom: 224, width: 24, height: 24, x: 100, y: 200 });
   await fire(trigger, 'mouseenter', { relatedTarget: outside, clientX: 112, clientY: 212 });
   const tip = document.getElementById(trigger.getAttribute('aria-describedby'));
@@ -976,12 +904,12 @@ test('count tooltip stays open while the pointer moves from the trigger onto its
   assert.doesNotMatch(css, /\.info-tip\b|\.info-tip-text\b|\.info-tip-trigger\b/);
 });
 
-test('hover-opened count tooltip closes on Escape wherever focus is and drops its listener', async () => {
-  const h = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  h.app.state.config = configuredDashboard();
-  const dashboard = h.app.tabDashboard();
+test('hover-opened trend tooltip closes on Escape wherever focus is and drops its listener', async () => {
+  const h = harness(async () => response(analyticsSummary()));
+  h.app.state.config = ANALYTICS_CONFIG;
+  const panel = h.app.tabAnalytics();
   await settle();
-  const trigger = dashboard.querySelector('.tooltip-trigger');
+  const trigger = panel.querySelector('.tooltip-trigger');
   assert.equal(h.documentListeners.has('keydown'), false, 'no listener while closed');
   await fire(trigger, 'mouseenter');
   const tip = h.document.getElementById(trigger.getAttribute('aria-describedby'));
@@ -1082,7 +1010,7 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   const panel = app.tabAnalytics();
   await settle();
   const header = panel.querySelector('.page-header');
-  assert.equal(header.querySelector('h2').textContent, 'Analytics');
+  assert.equal(header.querySelector('h2').textContent, 'Command Center');
   assert.equal(Boolean(header.querySelector('p')), false, 'the header carries no paragraph copy');
   assert.match(header.querySelector('.page-header-detail').textContent, /First · last 30 days \(UTC\)/);
   // The explanation lives in the collapsible info tip, not a paragraph on the page.
@@ -1704,7 +1632,7 @@ test('workspace validates membership, tab, user identity and malformed storage',
   storage.set(app.workspaceKey(), JSON.stringify({ guildId: '0', tab: 'bogus' }));
   app.restoreWorkspace();
   assert.equal(app.state.guildId, app.state.guilds[0].id);
-  assert.equal(app.state.tab, 'dashboard');
+  assert.equal(app.state.tab, 'analytics');
   app.state.guildId = app.state.guilds[1].id;
   app.persistWorkspace();
   app.state.me.user.id = 'someone-else';

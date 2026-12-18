@@ -3,7 +3,6 @@ import {
   NodeAbortSignal,
   dispatch,
   fire,
-  fixtureClockEpoch,
   harness,
   launchFirefox,
   openTooltip,
@@ -20,9 +19,6 @@ import {
   casesView,
   configuredDashboard,
   ownerHarness,
-  unknownDatabase,
-  usageDatabase,
-  usageOverview,
 } from './shared.mjs';
 
 // #1060: moderators handle deletion requests; an ID alone is never enough.
@@ -417,7 +413,7 @@ test('guild log channels omit stale system mappings and block access to the syst
   assert.doesNotMatch(content.textContent, /System/i);
   assert.equal(h.document.querySelector('#tabs [data-tab="system-log-channels"]'), null);
   h.app.navigate('system-log-channels');
-  assert.equal(h.app.state.tab, 'dashboard');
+  assert.equal(h.app.state.tab, 'analytics');
   assert.ok(!calls.includes('/api/system-log-channels'));
 });
 
@@ -464,10 +460,9 @@ test('system admins explicitly approve migrated channel IDs in their own workspa
   assert.equal(button().disabled, true);
 });
 
-test('Command Center inline shield controls cycle Off, Dry, and Live with captured enrollment', async () => {
+test('Rule inspector controls switch to Dry and Off with captured enrollment', async () => {
   const saves = [];
   const h = harness(async (url, options) => {
-    if (url.endsWith('/stats')) return response({ events: 12, warns: 3, bans: 1, cases: 4 });
     if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
     if (url.includes('/rules/mention_spam') && options.method === 'PUT') {
       const body = JSON.parse(options.body);
@@ -493,10 +488,10 @@ test('Command Center inline shield controls cycle Off, Dry, and Live with captur
     log_channels: [{ event: 'automod', effective: '123456789012345678' }],
     badwords: [],
   };
-  h.app.navigate('dashboard');
+  h.app.navigate('rules');
   await settle();
-  const group = h.document.querySelector('.sf-tri[aria-label="Mention spam mode"]');
-  assert.ok(group, 'inline 3-state shield toggle renders for settings editors');
+  const group = h.document.querySelector('.sf-tri[aria-label="Mention spam inspector mode"]');
+  assert.ok(group, 'inspector toggle renders for settings editors');
   const dryBtn = [...group.querySelectorAll('button')].find((b) => b.textContent === 'Dry');
   await fire(dryBtn, 'click');
   await settle();
@@ -505,7 +500,7 @@ test('Command Center inline shield controls cycle Off, Dry, and Live with captur
   assert.equal(saves[0].body.data.enabled, true);
   assert.equal(saves[0].body.data.dry_run, true);
 
-  const offBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Mention spam mode"] button')].find((b) => b.textContent === 'Off');
+  const offBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Mention spam inspector mode"] button')].find((b) => b.textContent === 'Off');
   await fire(offBtn, 'click');
   await settle();
   assert.equal(saves.length, 2);
@@ -515,123 +510,16 @@ test('Command Center inline shield controls cycle Off, Dry, and Live with captur
   const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));
   ro.app.state.guilds[0].access = 'dashboard';
   ro.app.state.config = h.app.state.config;
-  ro.app.navigate('dashboard');
+  ro.app.navigate('rules');
   await settle();
+  assert.equal(ro.app.state.tab, 'analytics');
   assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
-});
-
-test('Command Center owner infrastructure strip respects active placement, uses fleet metric when unknown, and reserves stale badge for retained samples', async () => {
-  const ownerCalls = [];
-  const guildId = '111111111111111111';
-  const unmigratedDedicated = usageDatabase({
-    id: 'dedicated-registered',
-    kind: 'guild',
-    pages: 9000,
-    policy: { kind: 'dedicated', guild_id: guildId },
-  });
-  const sharedOne = usageDatabase({
-    id: 'shared-1',
-    kind: 'guild',
-    pages: 100,
-    policy: { kind: 'shared' },
-  });
-  const sharedTwo = usageDatabase({
-    id: 'shared-2',
-    kind: 'guild',
-    pages: 256,
-    policy: { kind: 'shared' },
-  });
-  const botResource = {
-    generated_at_ms: fixtureClockEpoch(),
-    processes: {
-      bot: {
-        info: { ready: true },
-        current: {
-          availability: 'available',
-          age_ms: 1000,
-          stale_after_ms: 120000,
-          stale: false,
-          cpu_tenths: 62,
-          memory: { program_bytes: 88080384, limit: { Bytes: 268435456 } },
-          gauges: { shard_latency_ms: 42 },
-        },
-      },
-    },
-  };
-
-  // Case 1: Active placement points at shared-2 while a dedicated store is registered for the same guild.
-  const placed = ownerHarness(async (url) => {
-    ownerCalls.push(url);
-    if (url === '/api/database-usage') return response(usageOverview([unmigratedDedicated, sharedOne, sharedTwo]));
-    if (url.startsWith('/api/owner/resources')) return response(botResource);
-    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
-    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
-  });
-  placed.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
-  placed.app.navigate('dashboard');
-  await settle();
-  const strip = placed.document.querySelector('.sf-infra');
-  assert.ok(strip, 'owner sees the infrastructure strip');
-  assert.ok(ownerCalls.includes('/api/database-usage'));
-  assert.ok(ownerCalls.some((u) => u.startsWith('/api/owner/resources')));
-  assert.match(strip.textContent, /Guild store DB/);
-  assert.match(strip.textContent, /1\.05 MB/, 'active placement selects shared-2 over unmigrated dedicated and shared-1');
-  assert.match(strip.textContent, /84 MiB \/ 256 MiB/);
-  assert.match(strip.textContent, /6\.20%.*42 ms/);
-  assert.doesNotMatch(strip.textContent, /Stale sample/);
-
-  // Case 2: Unknown placement uses an explicitly fleet-level metric rather than guessing guild placement.
-  const fleet = ownerHarness(async (url) => {
-    if (url === '/api/database-usage') return response(usageOverview([sharedOne, sharedTwo]));
-    if (url.startsWith('/api/owner/resources')) return response(botResource);
-    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
-    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
-  });
-  fleet.app.state.config = configuredDashboard();
-  fleet.app.navigate('dashboard');
-  await settle();
-  assert.match(fleet.document.querySelector('.sf-infra').textContent, /Fleet DB peak/);
-
-  // Case 3: Unmeasured first probe shows Unavailable without a Stale sample badge; retained stale sample shows the badge.
-  const unmeasured = ownerHarness(async (url) => {
-    if (url === '/api/database-usage') return response(usageOverview([unknownDatabase()]));
-    if (url.startsWith('/api/owner/resources')) return response(botResource);
-    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
-    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
-  });
-  unmeasured.app.state.config = configuredDashboard();
-  unmeasured.app.navigate('dashboard');
-  await settle();
-  assert.match(unmeasured.document.querySelector('.sf-infra').textContent, /Unavailable/);
-  assert.doesNotMatch(unmeasured.document.querySelector('.sf-infra').textContent, /Stale sample/);
-
-  const retainedStale = ownerHarness(async (url) => {
-    if (url === '/api/database-usage') return response(usageOverview([{ ...sharedTwo, status: 'stale', stale: true }]));
-    if (url.startsWith('/api/owner/resources')) return response(botResource);
-    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
-    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
-  });
-  retainedStale.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
-  retainedStale.app.navigate('dashboard');
-  await settle();
-  assert.match(retainedStale.document.querySelector('.sf-infra').textContent, /Stale sample/);
-
-  const nonOwnerCalls = [];
-  const nonOwner = harness(async (url) => {
-    nonOwnerCalls.push(url);
-    return response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 5, warns: 1, bans: 0, cases: 1 });
-  });
-  nonOwner.app.state.config = configuredDashboard();
-  nonOwner.app.navigate('dashboard');
-  await settle();
-  assert.equal(nonOwner.document.querySelector('.sf-infra'), null, 'non-owner never sees infrastructure strip');
-  assert.ok(!nonOwnerCalls.some((u) => /database-usage|owner\/resources/.test(u)));
 });
 
 test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbon ignores disabled dry-run rules', async () => {
   const h = ownerHarness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e2' } : {}));
   h.app.state.config = configuredDashboard();
-  h.app.navigate('dashboard');
+  h.app.navigate('analytics');
   await settle();
   // configuredDashboard() has 1 enabled non-dry rule and 1 disabled rule with dry_run: true.
   const ribbon = h.document.querySelector('.sf-ribbon');
@@ -639,9 +527,14 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
 
   const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
   assert.equal(railButtons().length, 2, 'rail lists each server');
+  h.app.navigate('rules');
+  await fire(railButtons()[0], 'click');
+  assert.equal(h.app.state.tab, 'rules', 'reselecting the active server keeps its current page');
   await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
+  assert.equal(h.app.state.tab, 'analytics', 'selecting a server from a guild page opens Command Center');
+  assert.equal(h.nodes.get('#content h2').textContent, 'Command Center');
   const fleetHub = () => h.document.querySelector('#hub-nav [data-hub="fleet"]');
   assert.equal(h.document.querySelector('[data-rail-fleet]'), null);
   assert.equal(fleetHub().textContent, 'Fleet & Access');
@@ -651,7 +544,12 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   // Clicking the already-selected server from Fleet returns to its workspace.
   await fire(railButtons()[1], 'click');
   await settle();
-  assert.equal(h.app.state.tab, 'dashboard', 'clicking already-selected server from Fleet opens Command Center');
+  assert.equal(h.app.state.tab, 'analytics', 'clicking already-selected server from Fleet opens Command Center');
+
+  await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
+  assert.equal(h.app.state.tab, 'resources');
+  await fire(railButtons()[1], 'click');
+  assert.equal(h.app.state.tab, 'analytics', 'returning from an owner page opens Command Center');
 
   // Clicking a different server from Fleet switches guild and opens Command Center.
   await fire(fleetHub(), 'click');
@@ -659,7 +557,7 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   await fire(railButtons()[0], 'click');
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
-  assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
+  assert.equal(h.app.state.tab, 'analytics', 'clicking another server from Fleet opens its Command Center');
 });
 
 test('expandable server rail shows enlarged icons, names, status, account controls, persists state, and survives blocked storage', async () => {
@@ -680,7 +578,7 @@ test('expandable server rail shows enlarged icons, names, status, account contro
     h.app.state.guilds = makeGuilds();
     h.app.state.guildId = h.app.state.guilds[0].id;
     h.app.state.config = configuredDashboard();
-    h.app.navigate('dashboard');
+    h.app.navigate('analytics');
     return h;
   };
 
@@ -742,13 +640,13 @@ test('expandable server rail shows enlarged icons, names, status, account contro
   await settle();
   assert.equal(h.app.state.guildId, '987654321098765433');
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
-  const pending = h.nodes.get('.getting-started button');
+  const pending = h.nodes.get('.setup-guidance button');
   assert.match(pending.textContent, /Enrollment pending.*Your servers/);
-  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
+  assert.equal(h.document.querySelectorAll('.setup-guidance').length, 1);
   await fire(pending, 'click');
   await settle();
   assert.equal(h.app.state.tab, 'server-enrollment');
-  const notices = h.document.querySelectorAll('.getting-started, .setup-guidance');
+  const notices = h.document.querySelectorAll('.setup-guidance');
   assert.equal(notices.length, 1, 'Your servers only shows the enrollment notice for a manager');
   assert.equal(notices[0].getAttribute('aria-label'), 'Server enrollment');
   assert.match(notices[0].textContent, /Awaiting approval/);

@@ -120,8 +120,8 @@ test('command switches submit only enabled, disable during save, and roll back o
   await settle();
   assert.equal(toggle('greet').checked, false);
   assert.equal(toggle('greet').disabled, false);
-  h.app.navigate('dashboard');
-  assert.match(h.nodes.get('#content').textContent, /Commands enabled1 \/ 2/);
+  h.app.navigate('analytics');
+  assert.match(h.nodes.get('.sf-ribbon').textContent, /Commands1\/2/);
 });
 
 test('command state stays read-only without the permission to change its scope', async () => {
@@ -657,7 +657,7 @@ test('acknowledged command deletion exposes Retry when the config refresh fails'
 });
 
 test('read views retain request deadlines and cancel obsolete reads without rendering errors', async () => {
-  for (const tab of ['dashboard', 'events', 'bans', 'actions']) {
+  for (const tab of ['analytics', 'events', 'bans', 'actions']) {
     const signals = [];
     const h = harness((_url, options) => new Promise((_resolve, reject) => {
       signals.push(options.signal);
@@ -670,7 +670,7 @@ test('read views retain request deadlines and cancel obsolete reads without rend
     assert.ok(deadlines.length > 0, tab + ' must bound loading');
     for (const deadline of deadlines) await deadline.fn();
     assert.ok(signals.every(signal => signal.aborted), tab + ' aborts timed-out reads');
-    assert.match(textOf(h.nodes.get('#content')), tab === 'dashboard' ? /Unavailable/ : /Request timed out/);
+    assert.match(textOf(h.nodes.get('#content')), /Request timed out/);
     assert.equal([...h.timers.values()].some(timer => timer.delay === 30000), false);
     h.app.navigate(tab);
     await settle();
@@ -2511,7 +2511,6 @@ test('Workspace pages keep explanatory text short and move details into collapse
     rules: [badword, knownSpam], commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'util', description: 'Ping', permission: 'everyone', enabled: true } }],
   };
   const expected = {
-    dashboard: /Save in each editor/,
     rules: /Each rule catches one kind of abuse/,
     badwords: /Block words and phrases/,
     'known-spam': /Ban members who post spam/,

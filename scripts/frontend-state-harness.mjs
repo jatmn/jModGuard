@@ -76,7 +76,7 @@ import {
 } from "./list-controls.js";
 import { parseSnowflake as __jmgParseSnowflake, splitIds as __jmgSplitIds } from "./snowflake.js";
 __jmgOut.value = {
-  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListEmptyRow: __jmgListEmptyRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard: rulesUi.ruleCard, spamConfigured: __jmgSpamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake: __jmgParseSnowflake, splitIds: __jmgSplitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody: __jmgBuildCustomRuleSaveBody, newCustomRuleDraft: __jmgNewCustomRuleDraft, isCustomRuleId: __jmgIsCustomRuleId, COMMAND_BEHAVIORS: __jmgCommandBehaviors, PLAN_STEP_LABELS: __jmgPlanStepLabels, planStepFor: __jmgPlanStepFor},
+  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListEmptyRow: __jmgListEmptyRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabSettings, renderTab, ruleCard: rulesUi.ruleCard, spamConfigured: __jmgSpamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake: __jmgParseSnowflake, splitIds: __jmgSplitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody: __jmgBuildCustomRuleSaveBody, newCustomRuleDraft: __jmgNewCustomRuleDraft, isCustomRuleId: __jmgIsCustomRuleId, COMMAND_BEHAVIORS: __jmgCommandBehaviors, PLAN_STEP_LABELS: __jmgPlanStepLabels, planStepFor: __jmgPlanStepFor},
   WebuiTheme,
   setMainView: () => ui.set({ view: "main-view" }),
   renderRoot: () => root.render(h(App)),
@@ -121,7 +121,7 @@ export const createChartHelpers = new Function(
 
 const iconSetBundle = await bundleFrontendExports(
   fileURLToPath(new URL('../frontend/icons.js', import.meta.url)),
-  ['ICON_PATHS', 'ICON_INTENTS', 'ACTION_ICONS', 'NAV_ICONS', 'DASHBOARD_ICONS'],
+  ['ICON_PATHS', 'ICON_INTENTS', 'ACTION_ICONS', 'NAV_ICONS'],
   baseRuntime,
 );
 export const createIconSet = new Function(
@@ -313,7 +313,7 @@ export function harness(fetchImpl = async () => {}, storage = new Map(), session
       React.createElement(Component, props)));
     return container;
   }
-  for (const name of ['tabActions', 'tabBans', 'tabKnownBadImages', 'tabKnownSpam', 'tabMembers', 'tabCases', 'tabTemplates', 'tabLogChannels', 'tabDashboard', 'tabAnalytics', 'tabSettings', 'TabOwnerServers', 'TabDeletions', 'TabOwnerDeletions']) {
+  for (const name of ['tabActions', 'tabBans', 'tabKnownBadImages', 'tabKnownSpam', 'tabMembers', 'tabCases', 'tabTemplates', 'tabLogChannels', 'tabAnalytics', 'tabSettings', 'TabOwnerServers', 'TabDeletions', 'TabOwnerDeletions']) {
     const Component = app[name];
     app[name] = () => mount(Component);
   }

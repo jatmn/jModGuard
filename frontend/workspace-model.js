@@ -16,7 +16,7 @@ import {
  * @typedef {MeGuildAccess | "deletions" | "bot-servers" | "enrollment" | "approver" | "system-logs" | "owner"} WorkspaceTabAccess
  * @typedef {readonly [string, string, WorkspaceTabAccess]} WorkspaceNavItem
  * @typedef {readonly [string, readonly WorkspaceNavItem[]]} WorkspaceNavGroup
- * @typedef {{ tab: "server-enrollment" | "rules" | "commands" | "logchannels", label: string, help: string }} SetupStep
+ * @typedef {{ tab: "server-enrollment" | "rules" | "commands" | "logchannels", label: string }} SetupStep
  * @typedef {{
  *   readonly id: string,
  *   readonly label: string,
@@ -57,8 +57,7 @@ export const WORKSPACE_STATE_FIELDS = ["me", "guilds", "guildId", "tab", "config
 
 /** @type {readonly WorkspaceHub[]} */
 export const WORKSPACE_HUBS = [
-  { id: "command", label: "Command Center", icon: "layout-grid", intent: "info", tabs: ["dashboard"] },
-  { id: "analytics", label: "Analytics", icon: "bar-chart", intent: "analytics", tabs: ["analytics", "platform-analytics", "resources", "usage"] },
+  { id: "command", label: "Command Center", icon: "bar-chart", intent: "analytics", tabs: ["analytics", "platform-analytics", "resources", "usage"] },
   { id: "config", label: "Configuration", icon: "sliders", intent: "neutral", tabs: ["rules", "badwords", "known-spam", "known-bad-images", "commands", "templates", "logchannels", "settings"] },
   { id: "records", label: "Records", icon: "list", intent: "neutral", tabs: ["events", "bans", "members", "actions", "cases", "deletions"] },
   { id: "fleet", label: "Fleet & Access", icon: "crown", intent: "info", tabs: ["servers", "server-enrollment", "server-approvals", "system-log-channels", "server-admins", "owner-deletions", "system-admins"] },
@@ -68,8 +67,7 @@ export const WORKSPACE_HUBS = [
 /** @type {readonly WorkspaceNavGroup[]} */
 export const workspaceNavigation = [
   ["Overview", [
-    ["dashboard", "Dashboard", "dashboard"],
-    ["analytics", "Analytics", "dashboard"],
+    ["analytics", "Command Center", "dashboard"],
   ]],
   ["Moderation", [
     ["cases", "Cases", "dashboard"],

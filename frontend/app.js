@@ -53,7 +53,7 @@ import { ACTION_ICONS, Icon, NAV_ICONS } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
 import { createCasesTab } from "./cases-ui.js";
 import { createCommandsTab } from "./commands-ui.js";
-import { createDashboardTabs } from "./dashboard-ui.js";
+import { createCommandCenterTab } from "./dashboard-ui.js";
 import { createDeletionTabs } from "./deletions-ui.js";
 import { createEnrollmentTabs } from "./enrollment-ui.js";
 import { createIdPicker, ruleNamesHint } from "./id-picker-ui.js";
@@ -582,31 +582,17 @@ function OwnerTools({ expanded }) {
   );
 }
 
-/**
- * @param {string} guildId
- * @param {string | null} [targetTab]
- */
-async function switchGuild(guildId, targetTab = state.tab) {
+/** @param {string} guildId */
+async function switchGuild(guildId) {
+  if (guildId === state.guildId && isGuildTab(state.tab)) return;
   if (restoringWorkspaceHistory || ui.getSnapshot().activity === "busy") return;
   if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
   const previousGuild = state.guildId, previousTab = state.tab;
   state.guildId = guildId;
-  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : targetTab);
+  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : "analytics");
   pendingCase = null;
   writeWorkspaceLocation(workspaceQuery(), true);
   await showWorkspacePage(previousGuild, previousTab);
-}
-
-/** @param {string} guildId */
-async function selectServerFromRail(guildId) {
-  const onFleetOrOwner = !isGuildTab(state.tab);
-  if (guildId === state.guildId) {
-    if (onFleetOrOwner) {
-      navigate(selectedGuild()?.enrolled === false ? "server-enrollment" : "dashboard");
-    }
-    return;
-  }
-  await switchGuild(guildId, onFleetOrOwner ? "dashboard" : state.tab);
 }
 
 const {
@@ -702,7 +688,7 @@ const rulesUi = createRulesTab({
   trackDraft,
   useServerNames,
 });
-const { tabRules, editRule, quickSetRuleMode, saveRuleToggle } = rulesUi;
+const { tabRules, editRule, saveRuleToggle } = rulesUi;
 
 const { TabDatabaseUsage, TabPlatformAnalytics, TabBotResources } = createOwnerOpsTabs({
   ActionButton,
@@ -814,28 +800,13 @@ const { tabMembers } = createMembersTab({
   },
 });
 
-const {
-  tabDashboard,
-  tabAnalytics,
-  clearAnalyticsCache,
-  clearOwnerInfraCache,
-} = createDashboardTabs({
-  ActionButton,
-  IconButton,
+const { tabAnalytics, clearAnalyticsCache } = createCommandCenterTab({
   apiRead,
-  canEditSettings,
-  editRule,
   getConfig: () => state.config,
   getGuildId: currentGuildId,
-  getSetupSteps,
-  isBotOwner,
   isPreview,
   memberDirectoryBadge,
-  navigate,
-  quickSetRuleMode,
   selectedGuild,
-  tabAllowed,
-  useCachedApiRead,
 });
 
 const { tabSettings } = createSettingsTab({
@@ -1304,7 +1275,7 @@ function Workspace({ appearance }) {
                       "aria-label": statusText ? `${guild.name} — ${statusText}` : guild.name,
                       "aria-current": selected ? "true" : undefined,
                       title: pending ? `${guild.name} (Pending)` : guild.name,
-                      onClick: () => selectServerFromRail(guild.id),
+                      onClick: () => switchGuild(guild.id),
                     },
                     h(
                       "span",
@@ -1468,8 +1439,8 @@ function Workspace({ appearance }) {
                     h(
                       "div",
                       { className: "sf-login-pillars" },
-                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Command Center"), h("span", null, "Live shield toggles and guild posture at a glance.")),
-                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Data & Analytics"), h("span", null, "Enforcement trends, UTC heatmaps, and fleet telemetry.")),
+                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Command Center"), h("span", null, "Membership changes and moderation activity at a glance.")),
+                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Records"), h("span", null, "Audit logs, cases, bans, and bot actions.")),
                       h("div", { className: "sf-login-pillar" }, h("strong", null, "Configuration"), h("span", null, "Automod rules, slash commands, templates, and log routing.")),
                     ),
                     h(
@@ -1568,22 +1539,20 @@ function getSetupSteps() {
     steps.push({
       tab: "server-enrollment",
       label: `${MANAGED_SERVER_STATUS[status]} · Your servers`,
-      help: "Check approval and enrollment for this server.",
     });
   }
   if (canEditSettings()) {
     const progress = setupProgress(cfg);
-    if (!progress.rules) steps.push({ tab: "rules", label: "Enable an automod rule", help: "Review rules and test them in dry-run." });
-    if (!progress.commands) steps.push({ tab: "commands", label: "Enable a command", help: "Choose commands and moderator permissions." });
+    if (!progress.rules) steps.push({ tab: "rules", label: "Enable an automod rule" });
+    if (!progress.commands) steps.push({ tab: "commands", label: "Enable a command" });
     const pending = cfg.log_channels?.find(row => row.pending_action)?.pending_action;
     if (pending) {
       steps.push({
         tab: "logchannels",
         label: botActionPhase(pending) === "active" ? "Review pending log channel change" : "Review log channel result",
-        help: "Check whether the bot applied the change.",
       });
     } else if (!progress.logchannels) {
-      steps.push({ tab: "logchannels", label: "Route a log channel", help: "Connect event reports to Discord channels." });
+      steps.push({ tab: "logchannels", label: "Route a log channel" });
     }
   }
   return steps.filter(({ tab }) => tabAllowed(tab));
@@ -1665,8 +1634,6 @@ function Content() {
         ),
       { role: "status" },
     );
-  // The dashboard presents these same steps in its Getting started card.
-  if (tab === "dashboard") return h(tabDashboard);
   const TabComponent = components[tab];
   return TabComponent ? h(React.Fragment, null, h(SetupGuidance), h(TabComponent)) : null;
 }
@@ -1782,7 +1749,6 @@ async function logout() {
   if (ui.getSnapshot().activity === "busy") return;
   if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
   stopPrivateWatchers();
-  clearOwnerInfraCache();
   clearAnalyticsCache();
   clearWorkbenchViewState();
   state.guildId = null;
@@ -1811,7 +1777,7 @@ const state = {
   guilds: [],
   guildId: null,
   config: null,
-  tab: "dashboard",
+  tab: "analytics",
   configRead: { activity: "idle", error: null },
 };
 
@@ -1924,7 +1890,8 @@ let pendingHistoryLeave = false;
 function readWorkspaceLink(query) {
   const { list, guild, caseId } = readListLocation(query);
   if (list && WORKSPACE_LISTS.has(list)) return { tab: list, guild, caseId };
-  const tab = query.get("tab");
+  const requested = query.get("tab");
+  const tab = requested === "dashboard" ? "analytics" : requested;
   return { tab: tab && tabAccess.has(tab) ? tab : null, guild, caseId: null };
 }
 
@@ -2289,7 +2256,7 @@ function tabAllowed(tab) {
  */
 function workspaceTab(tab) {
   if (tab && tabAllowed(tab)) return tab;
-  if (tabAllowed("dashboard")) return "dashboard";
+  if (tabAllowed("analytics")) return "analytics";
   if (tabAllowed("deletions")) return "deletions";
   if (isSystemAdmin() && !state.me?.can_enroll_server) return "server-approvals";
   if (!isBotOwner() && canRequestServerEnrollment()) return "server-enrollment";
@@ -2384,7 +2351,6 @@ function stopPrivateWatchers() {
 function handleAuthLoss(error) {
   if (!isUnauthenticated(error)) return false;
   stopPrivateWatchers();
-  if (typeof clearOwnerInfraCache === "function") clearOwnerInfraCache();
   if (typeof clearAnalyticsCache === "function") clearAnalyticsCache();
   clearWorkbenchViewState();
   if (currentPreviewToken()) {

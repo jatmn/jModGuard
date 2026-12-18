@@ -123,7 +123,7 @@ The public source install does not upload a separate frontend to Bunny; an opera
 | Dependency | Used for | Build decision |
 |---|---|---|
 | React and ReactDOM | Rendering and component lifecycle in the workspace and Administration | Both entry pages share one React runtime |
-| Mantine Core and Hooks | Theme, panels, buttons, status badges, editor dialogs, native field composition, tables, tooltips, and Analytics controls | Bundle the used components and their CSS layers |
+| Mantine Core and Hooks | Theme, panels, buttons, status badges, editor dialogs, native field composition, tables, tooltips, and Command Center controls | Bundle the used components and their CSS layers |
 | Mantine Notifications | Transient status and error toast notifications across the workspace and Administration | Bundle the notifications host and its CSS layer |
 | esbuild, es-module-lexer and jsdom | Build, module checks, and React/DOM regression tests | Build and test only |
 
@@ -166,21 +166,18 @@ Both themes share one root-scaled desktop scale (`html { font-size: 106.25%; }`,
 scaling proportionally with browser default font size and zoom) with ~15px
 (`.875rem`) body text, ~32px (`1.875rem`) default controls, ~25.5px (`1.5rem`)
 compact controls, 17px (`1rem`) card padding, ~13px (`.75rem`) section gaps and
-~21px (`1.25rem`) stat numerals at a 16px browser default. `--target-min` keeps
+~19px (`1.125rem`) KPI numerals at a 16px browser default. `--target-min` keeps
 icon buttons and info tooltip triggers at least 24px, and controls share a
 visible focus ring. On narrow or touch screens, default fields grow to `2.5rem`
 (~42.5px at default browser text size).
 Workspace tabs open with a single header line instead of hero cards; status
 panels for loading, server discovery and configuration errors keep a compact
-hero. The Dashboard shows **Getting started** only when there are setup steps
-or pending changes for you to review. A server needs one enabled automod rule,
-one enabled command and one routed log channel. Missing collections count as
-incomplete. The Dashboard's stat explainer is an info
-tooltip: a focusable button described by the tooltip text, shown on hover or
-focus, kept open while the pointer moves onto its text, and dismissed
-with Escape wherever focus is. `scripts/frontend-contrast-test.mjs` guards
+hero. The Command Center trend explainer opens from a focusable button.
+The tooltip describes that button and appears on hover or keyboard
+focus. It stays open while the pointer moves onto its text. Press Escape
+to dismiss it from anywhere. `scripts/frontend-contrast-test.mjs` guards
 the scale, focus ring, target sizes and colors; the browser check in
-`scripts/frontend-state-test.mjs` measures the Dashboard at 1280×800.
+`scripts/frontend-state-test.mjs` measures Command Center at 1280×800.
 
 Use the **same git tag or commit** as the bot and API when the page needs
 new endpoints. CSS-only updates can ship without a new image.
@@ -320,7 +317,7 @@ by role** maps Discord role IDs to a permission level in that server.
 
 | Level | Includes |
 |---|---|
-| `dashboard` | Read-only Dashboard, Analytics, Audit Log, Members, Bans, Bot actions and Cases (including evidence downloads). Settings tabs are hidden. |
+| `dashboard` | Read-only Command Center, Audit Log, Members, Bans, Bot actions and Cases (including evidence downloads). Settings tabs are hidden. |
 | `moderator` | Everything in `dashboard`, plus handling [deletion requests](DELETION-REQUESTS.md) for that server. |
 | `settings` | Everything in `moderator`, plus edits to automod rules, badwords, known spam, known-bad images, templates, log channels and filters, and bot settings for that server. Commands are visible but read-only. |
 
@@ -386,24 +383,29 @@ servers they manage, a profile picker and **View as…**. In a preview, use
 sideways while the rail controls stay in view. Open **Fleet & Access** from
 the top navigation.
 
-On the Dashboard, **Getting started** links to the steps still needed for the
-selected server. Other server pages show the same steps in the **Server setup**
-bar. If a log channel change is pending, open **Log Channels** to check its result.
+**Command Center** is the default page. Switching to an enrolled server opens
+its Command Center if you have dashboard access. On a server page, clicking
+the active server again keeps your page and unsaved edits. From **Fleet &
+Access** or an owner page, clicking that server returns to its Command Center.
+
+Bookmarks and saved sections for either `dashboard` or `analytics` open the
+same view. Bot owners can also open **Platform analytics**, **Bot Resources**
+and **Database Usage** from the Command Center tabs.
+
+Use **Configuration** for automod rules, spam lists, commands, templates, log
+channels and settings. **Records** includes the Audit Log, Bans, Members,
+Bot actions, Cases and Deletions. Navigation shows only the pages you can
+access. On small screens the navigation bar and tables scroll horizontally.
+
+The **Server setup** bar links to the steps still needed for the selected
+server. If a log channel change is pending, open **Log Channels** to check
+its result.
 
 On **Your servers**, use **Go to** to focus the selected server’s request,
 invitation or finish button. The jump clears a search that hides the server.
 Activate the button there to continue. While you wait for approval, **Show
 server** takes you to the entry.
 
-The sidebar keeps your server and all moderation sections within reach. It groups
-pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
-Members, Bot actions, Audit Log, Deletions), **Automod** (Automod Rules, Badwords, Known spam,
-Known-bad images), **Configuration** (Settings, Log Channels, Commands, Templates)
-and, for the bot owner, **Owner**. A group whose pages your access hides has no
-heading. On small screens, navigation becomes a horizontally scrollable bar. Tables scroll
-within the workspace, and editors support keyboard navigation.
-
-The dashboard separates setup guidance, protection settings and moderation counts.
 Rule badges distinguish enforcement state from global defaults and server overrides.
 Every automod rule editor uses one layout ([#621](https://github.com/jatmn/jModGuard/issues/621)):
 Enabled and Dry-run toggles in the header, a one-line summary that updates as you edit
@@ -433,7 +435,7 @@ server is selected. Browser storage is optional; if blocked, the app still works
 but selection will not survive a reload. Settings themselves always come from the
 API and are never restored from browser storage.
 
-The Dashboard overview counts, Audit log, Bans and owner Bot servers lists keep
+The Audit Log, Bans and owner Bot servers lists keep
 their last usable response in memory and in this tab's `sessionStorage`, per
 signed-in account and API origin. Guild copies also match the loaded bot
 enrollment. Lists match the filters, cursor and selected page size. When a copy
@@ -480,8 +482,7 @@ the workspace then refreshes current configuration. If that refresh fails, use
 
 | Tab | What it does |
 |---|---|
-| **Dashboard** | server configuration plus identified moderation records, warns and bans; unavailable counts are explicit |
-| **Analytics** | command-center dashboard for one range (7, 30 or 90 days, one selector for every panel): a compact KPI strip (member directory size with a partial/unverified badge, net growth, joins, leaves, warnings, bans, spam hits, mod actions, timeouts), each with its change against the previous period of the same length and a daily sparkline; aligned daily enforcement bars; joins/leaves with a running net-change line; top automod rules, mod actions by type and by moderator (names from the stored member directory); and a weekday × UTC hour heat map. Hover or arrow keys show exact per-day values. One captured membership-bound summary read per range, served from stored records only; the API caches complete answers for 30 seconds per membership and range and the browser reuses loaded ranges for 60 seconds |
+| **Command Center** | activity and membership trends for one range (7, 30 or 90 days, one selector for every panel): a compact KPI strip (member directory size with a partial/unverified badge, net growth, joins, leaves, warnings, bans, spam hits, mod actions, timeouts), each with its change against the previous period of the same length and a daily sparkline; aligned daily enforcement bars; joins/leaves with a running net-change line; top automod rules, mod actions by type and by moderator (names from the stored member directory); and a weekday × UTC hour heat map. Hover or arrow keys show exact per-day values. One captured membership-bound summary read per range, served from stored records only; the API caches complete answers for 30 seconds per membership and range and the browser reuses loaded ranges for 60 seconds |
 | **Automod Rules** | per-rule editor: params JSON, action escalation table, whitelists, dry-run, scope, reset-to-global |
 | **Badwords** | add/remove regex patterns (server; global if bot owner), live tester; invalid legacy patterns show **not enforced** |
 | **Commands** | form editor with a live summary (Basics, What it does, Who can use it and where, Logging): typed behavior settings, role/channel name pickers, a log event dropdown; **Also allow these roles** lets members with a chosen server role use a `mod` or `admin` command without that permission (Manage Server only; per server, not in the global scope; see [Commands](COMMANDS.md#permission-levels)); custom commands use the **step editor** (one compact row per step); built-ins take per-server overrides (name and behavior kind fixed, permission never below the shipped level) with **Reset to default**; delete custom commands; the bot owner sees a collapsed read-only raw behavior view |
@@ -707,9 +708,9 @@ PUT    /api/guilds/{id}/bans/{ban_id}/reason  # Ban Members; jModGuard reason on
 POST   /api/guilds/{id}/ban            # Ban Members; queued real Discord ban
 POST   /api/guilds/{id}/unban
 GET    /api/guilds/{id}/stats          # guild-scoped aggregates only
-POST   /api/guilds/{id}/stats          # same body as GET; SPA dashboard counts
-GET    /api/guilds/{id}/analytics      # ?days=7|30|90 (default 30): every Analytics panel + member directory size
-POST   /api/guilds/{id}/analytics      # same body as GET; SPA analytics tab
+POST   /api/guilds/{id}/stats          # same body as GET
+GET    /api/guilds/{id}/analytics      # ?days=7|30|90 (default 30): every Command Center panel + member directory size
+POST   /api/guilds/{id}/analytics      # same body as GET; SPA Command Center
 POST   /api/platform/analytics         # owner-only, ?days=7|30|90 (default 30): fleet trends, previous-range totals, per-server rows, member directory totals
                                        # include_members=false omits the directory totals and skips all guild-store reads
 POST   /api/platform/analytics/members # owner-only current member directory totals, coverage, and captured guild IDs
@@ -797,7 +798,7 @@ can move a case across the cursor when sorting by outcome.
   A failed log-channel receipt reads
   `POST /api/guilds/{id}/logchannels/{event}`. Rules, badwords, commands,
   templates, and the Settings tab already render from that POST config
-  document. Dashboard counts, the audit log, bans, case lists, a case,
+  document. Command Center trends, the audit log, bans, case lists, a case,
   and its evidence list also use POST. Case history stays GET because
   POST on that path adds a note. Evidence file download stays GET. Expose
   publicly only behind HTTPS (see SETUP.md §8). On Bunny, API-path edge
@@ -841,34 +842,11 @@ Each meaning has one icon and one fixed color, the same on every page and in bot
 Row and record actions on report pages are compact 24px icon buttons. Each keeps its name as
 its accessible label and hover tooltip, its confirmation dialog, and the shared busy/disabled
 state. Form-footer buttons such as **Save** keep their text. Navigation and Administration
-icons appear beside their labels, including a purple bar chart for Analytics and teal people
+icons appear beside their labels, including a purple bar chart for Command Center and teal people
 for Members. Sidebar icons sit on small tiles to stay readable on the highlighted item and
 keep their labels for screen readers when collapsed. The server rail uses the same icon set for
 **Administration** (crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow,
 gray) and **Sign out** (door with arrow, gray).
-
-Each Dashboard Overview tile shows a small icon before its label, in the icon and color of the
-page or action it counts, so a tile matches its sidebar item:
-
-| Dashboard tile | Icon | Color |
-|---|---|---|
-| Rules enabled | shield (as Automod Rules) | green |
-| Rules in dry-run | eye (watches without acting) | blue |
-| Commands enabled | terminal prompt (as Commands) | blue |
-| Log channels | # (as Log Channels) | gray |
-| Moderation records | list (as Audit Log) | gray |
-| Warns | triangle with an exclamation mark | amber |
-| Bans | hammer (as Bans) | red |
-| Cases | briefcase (as Cases) | amber |
-| Prefix | sliders (as Settings) | gray |
-| Bot nickname | robot | blue |
-| Badword patterns | speech bubble with x (as Badwords) | amber |
-
-The **Getting started** links show the icon of the page they open. Look for a green
-shield for automod rules, a blue terminal prompt for commands, a gray # for log
-channels and a blue server for enrollment. The icons use the same 16px size as
-other inline icons and are hidden from screen readers. The header actions
-**Review protection** and **View audit log** stay text, like other page toolbars.
 
 Icon colors are their own `--icon-*` palette in `frontend/style.css`, separate from the theme's
 primary and accent colors. Light and Dark use a lighter or darker shade of the same color, and

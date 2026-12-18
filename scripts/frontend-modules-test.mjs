@@ -1117,7 +1117,7 @@ test("template-variables lists event variables, gap notes, and guards unknown/pr
   assert.equal(unknownVars.every((v) => v.gap === null), true);
 });
 
-test("workspace-model covers navigation hubs, setup state, rule quick-switch, analytics, and bot-action cancels", () => {
+test("workspace-model covers navigation hubs, rule quick-switch, analytics, and bot-action cancels", () => {
   const navTabs = workspaceNavigation.flatMap(([, items]) => items.map(([tab]) => tab));
   const hubTabs = WORKSPACE_HUBS.flatMap((hub) => hub.tabs);
   assert.deepEqual([...navTabs].sort(), [...hubTabs].sort());
@@ -1513,9 +1513,6 @@ test("read-cache validates display shapes, enforces bounds, evicts on quota, and
   assert.equal(isReadObject([]), false);
   assert.equal(isReadObject(null), false);
 
-  assert.equal(validDisplayRead({ events: 1, warns: 2, bans: 0 }, "stats"), true);
-  assert.equal(validDisplayRead({ events: 1, warns: 2, bans: 0, cases: 5 }, "stats"), true);
-  assert.equal(validDisplayRead({ events: -1, warns: 0, bans: 0 }, "stats"), false);
   assert.equal(validDisplayRead({ cases: [{ id: "1" }], next_cursor: null, names: {} }, "cases"), true);
   assert.equal(validDisplayRead({ cases: ["bad"] }, "cases"), false);
 

@@ -683,7 +683,7 @@ test('View as hands the preview bearer through a URL fragment', async () => {
     return response({ token: 'new-preview-token' });
   });
   h.app.state.me.is_bot_owner = true;
-  h.app.navigate('dashboard');
+  h.app.navigate('analytics');
   const tools = h.nodes.get('#server-rail #owner-tools');
   const profile = tools.querySelector('select[aria-label="Preview profile"]');
   assert.deepEqual([...profile.options].map(option => option.value), ['administrator', 'moderator', 'settings', 'member']);
@@ -1320,9 +1320,8 @@ test('server rail shows CDN icons and falls back to letter avatars for missing o
   assert.deepEqual(calls.slice(before), [], 'selecting the current server does not reload it');
 });
 
-test('server rail selection runs the guarded switch and keeps drafts when leaving is cancelled', async () => {
-  let allow = false;
-  const { h, calls, railButtons } = await switcherHarness(switcherGuilds, () => allow);
+test('the server rail prompts about drafts only when switching to a different server', async () => {
+  const { h, calls, railButtons } = await switcherHarness(switcherGuilds, null);
   h.app.state.config = { templates: [{event: 'member_join', effective: 'Welcome'}] };
   h.app.navigate('templates');
   await settle();
@@ -1330,19 +1329,30 @@ test('server rail selection runs the guarded switch and keeps drafts when leavin
   draft.value = 'Unsaved template';
   await fire(draft, 'input');
   const before = calls.length;
+  await fire(railButtons()[0], 'click');
+  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null);
+  assert.equal(h.app.state.tab, 'templates');
+  assert.equal(h.document.querySelector('.template-card textarea'), draft);
+  assert.equal(h.app.isDirty(), true);
+
   await fire(railButtons()[1], 'click');
+  await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[0].id);
   assert.equal(h.nodes.get('#workspace-name').textContent, 'Alpha');
   assert.equal(draft.value, 'Unsaved template');
   assert.equal(h.app.isDirty(), true);
   assert.deepEqual(calls.slice(before), []);
 
-  allow = true;
   await fire(railButtons()[1], 'click');
+  await fire(h.nodes.get('[data-confirm-accept]'), 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[1].id);
   assert.equal(JSON.parse(h.storage.get(h.app.workspaceKey())).guildId, switcherGuilds[1].id);
   assert.equal(h.app.isDirty(), false, 'switching discards the confirmed drafts');
-  assert.deepEqual(calls.slice(before), [`POST /api/guilds/${switcherGuilds[1].id}/config`]);
+  assert.equal(h.app.state.tab, 'analytics');
+  assert.deepEqual(calls.slice(before), [
+    `POST /api/guilds/${switcherGuilds[1].id}/config`,
+    `POST /api/guilds/${switcherGuilds[1].id}/analytics?days=30`,
+  ]);
 });
 
 test('rule exception name batches keep edits and discard the prior guild response', async () => {

@@ -51,18 +51,18 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
   const navLabels = (h) => [...h.document.querySelectorAll('#tabs li')].map(n => n.textContent.trim());
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.navigate('analytics');
-  assert.deepEqual(navLabels(owner), ['Analytics', 'Platform analytics', 'Bot Resources', 'Database Usage']);
+  assert.deepEqual(navLabels(owner), ['Command Center', 'Platform analytics', 'Bot Resources', 'Database Usage']);
   owner.app.navigate('servers');
   assert.deepEqual(navLabels(owner), ['Bot servers', 'System log channels', 'Server admins', 'Deletions (all servers)', 'System admins']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
-  nonOwner.app.navigate('dashboard');
+  nonOwner.app.navigate('analytics');
   assert.equal(nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'), null);
   assert.ok(!navLabels(nonOwner).some(label => /Database Usage|Platform analytics|Bot Resources/.test(label)));
   for (const tab of ['usage', 'platform-analytics', 'resources']) {
     nonOwner.app.navigate(tab);
     await settle();
-    assert.equal(nonOwner.app.state.tab, 'dashboard', tab);
+    assert.equal(nonOwner.app.state.tab, 'analytics', tab);
   }
   assert.ok(!calls.some(url => /database-usage|platform|resources/.test(url)), 'a non-owner never requests owner data');
 });
@@ -896,7 +896,7 @@ const ownerResourcePath = '/api/owner/resources?range=24h';
 
 const workspaceConfigPath = guild => `/api/guilds/${guild.id}/config`;
 
-const workspaceStatsPath = guild => `/api/guilds/${guild.id}/stats`;
+const workspaceAnalyticsPath = guild => `/api/guilds/${guild.id}/analytics?days=30`;
 
 test('a granted admin can request enrollment before they have a workspace', async () => {
   const guild = { id: '9007199254740995', name: 'Delegate community' };
@@ -956,7 +956,7 @@ test('Your servers asks for both approvals only after a new applicant submits', 
   await settle();
   const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
-  assert.equal(h.document.querySelector('#tabs [data-tab="dashboard"]'), null);
+  assert.equal(h.document.querySelector('[data-tab="analytics"]'), null);
   assert.deepEqual(mutations, []);
   await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
   assert.deepEqual(mutations, [{}]);
@@ -1062,7 +1062,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
       ],
     });
     if (url === workspaceConfigPath(active)) return response({ enrollment_id: membership });
-    if (url === workspaceStatsPath(active)) return response({});
+    if (url === workspaceAnalyticsPath(active)) return response({});
     if (url === '/api/server-enrollments') return response({
       grant: { grant_id: 'current-grant' },
       managed_servers: [
@@ -1580,7 +1580,7 @@ function restoreResourcesFixture(guilds, configRead, preview = false, identity =
     if (url === '/api/me') return response({ user, guilds, is_bot_owner: true, preview, ...identity });
     if (url === ownerResourcePath) return response(resourceSnapshot());
     if (url.endsWith('/config')) return configRead(url);
-    if (url.endsWith('/stats')) return response({});
+    if (url.endsWith('/analytics?days=30')) return response({});
     throw new Error(`unexpected request ${url}`);
   });
   if (preview) h.session.set('jmodguard_preview', 'fixture-preview');
@@ -1739,7 +1739,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
   assert.match(content.textContent, /No system admins/);
 });
 
-test('restored Bot Resources defers a slow guild configuration until Dashboard opens', async () => {
+test('restored Bot Resources defers a slow guild configuration until Command Center opens', async () => {
   const [guild] = switcherGuilds;
   const config = Promise.withResolvers();
   const { h, calls, urls } = restoreResourcesFixture([guild], () => config.promise);
@@ -1754,9 +1754,10 @@ test('restored Bot Resources defers a slow guild configuration until Dashboard o
   assert.match(h.nodes.get('#content').textContent, /Loading your workspace/);
   config.resolve(response({ enrollment_id: 'guild-membership' }));
   await settle();
-  const dashboardCalls = calls.filter(({ url }) => url === workspaceStatsPath(guild) || url === `/api/guilds/${guild.id}/analytics?days=30`);
-  assert.ok(dashboardCalls.some(({ url }) => url === workspaceStatsPath(guild)));
-  assert.ok(dashboardCalls.every(({ method, headers }) => method === 'POST' && headers['x-jmodguard-enrollment'] === 'guild-membership'));
+  const analytics = calls.filter(({ url }) => url === workspaceAnalyticsPath(guild));
+  assert.equal(analytics.length, 1);
+  assert.equal(analytics[0].method, 'POST');
+  assert.equal(analytics[0].headers['x-jmodguard-enrollment'], 'guild-membership');
 });
 
 for (const switchServer of [false, true]) {
@@ -1772,31 +1773,35 @@ for (const switchServer of [false, true]) {
 
     await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
     assert.equal(urls().at(-1), workspaceConfigPath(first));
+    await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
+    assert.equal(h.nodes.get('#content h2')?.textContent, 'Bot Resources');
+    const ownerCalls = urls().slice();
     if (switchServer) {
       await fire(h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')[1], 'click');
       assert.equal(h.app.state.guildId, second.id);
       assert.equal(h.nodes.get('#workspace-name').textContent, second.name);
-      assert.ok(urls().includes(workspaceConfigPath(second)));
+      assert.equal(h.nodes.get('#content h2').textContent, 'Command Center');
+      await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
     }
-    await fire(h.nodes.get('#hub-nav [data-hub="analytics"]'), 'click');
-    await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
-    const header = h.nodes.get('#content h2');
-    assert.equal(header?.textContent, 'Bot Resources');
-    const ownerCalls = urls().slice();
+    const beforeResponse = urls().slice();
+    const mountedHeader = h.nodes.get('#content h2');
     pending.resolve(response({ enrollment_id: 'first-membership' }));
     await settle();
-    assert.deepEqual(urls(), ownerCalls);
-    assert.equal(h.nodes.get('#content h2'), header);
+    assert.deepEqual(urls(), beforeResponse);
+    assert.equal(mountedHeader.textContent, 'Bot Resources');
+    assert.equal(h.nodes.get('#content h2'), mountedHeader);
 
     await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
     const targetGuild = switchServer ? second : first;
-    const statsCall = calls.slice(ownerCalls.length).find(({ url }) => url === workspaceStatsPath(targetGuild));
-    assert.ok(statsCall);
-    assert.equal(statsCall.headers['x-jmodguard-enrollment'], switchServer ? 'second-membership' : 'first-membership');
+    const afterUrls = urls().slice(ownerCalls.length);
+    if (switchServer) assert.equal(afterUrls[0], workspaceConfigPath(second));
+    assert.ok(afterUrls.includes(workspaceAnalyticsPath(targetGuild)));
+    const analyticsCall = calls.slice(ownerCalls.length).find(({ url }) => url === workspaceAnalyticsPath(targetGuild));
+    assert.equal(analyticsCall.headers['x-jmodguard-enrollment'], switchServer ? 'second-membership' : 'first-membership');
   });
 }
 
-test('retrying server discovery on Bot Resources defers a fresh enrollment until Dashboard opens', async () => {
+test('retrying server discovery on Bot Resources defers a fresh enrollment until Command Center opens', async () => {
   const [guild] = switcherGuilds;
   const identity = { role_discovery_incomplete: true };
   let enrollment = 'old-membership';
@@ -1806,9 +1811,8 @@ test('retrying server discovery on Bot Resources defers a fresh enrollment until
   await h.app.init();
   await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   await settle();
-  const firstStats = calls.find(({ url }) => url === workspaceStatsPath(guild));
-  assert.equal(firstStats.headers['x-jmodguard-enrollment'], 'old-membership');
-  await fire(h.nodes.get('#hub-nav [data-hub="analytics"]'), 'click');
+  const firstSummary = calls.find(({ url }) => url === workspaceAnalyticsPath(guild));
+  assert.equal(firstSummary.headers['x-jmodguard-enrollment'], 'old-membership');
   await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
 
   enrollment = 'replacement-membership';
@@ -1821,14 +1825,14 @@ test('retrying server discovery on Bot Resources defers a fresh enrollment until
   const discoveryCalls = urls().slice(beforeRetry).filter(url => url === '/api/me' || url === workspaceConfigPath(guild));
   assert.deepEqual(discoveryCalls, ['/api/me']);
 
-  const beforeDashboard = calls.length;
+  const beforeCommandCenter = calls.length;
   await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   await settle();
-  const afterCalls = calls.slice(beforeDashboard);
+  const afterCalls = calls.slice(beforeCommandCenter);
   assert.equal(afterCalls[0].url, workspaceConfigPath(guild));
-  const freshStats = afterCalls.find(({ url }) => url === workspaceStatsPath(guild));
-  assert.ok(freshStats);
-  assert.equal(freshStats.headers['x-jmodguard-enrollment'], 'replacement-membership');
+  const freshSummary = afterCalls.find(({ url }) => url === workspaceAnalyticsPath(guild));
+  assert.ok(freshSummary);
+  assert.equal(freshSummary.headers['x-jmodguard-enrollment'], 'replacement-membership');
 });
 
 test('restored Bot Resources honors preview permissions and owner sessions without servers', async () => {
@@ -1838,7 +1842,7 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
   await settle();
   assert.ok(preview.urls().includes('/api/me'));
   assert.ok(preview.urls().includes(workspaceConfigPath(guild)));
-  assert.ok(preview.urls().includes(workspaceStatsPath(guild)));
+  assert.ok(preview.urls().includes(workspaceAnalyticsPath(guild)));
   assert.ok(!preview.urls().some(url => /owner|database-usage|platform/.test(url)));
   assert.ok(preview.calls.every(({ headers }) => headers['x-jmodguard-preview'] === 'fixture-preview'));
   assert.equal(preview.h.nodes.get('#tabs [data-tab="resources"]'), null);

@@ -2043,5 +2043,5 @@ export function createRulesTab(deps) {
     );
   }
 
-  return { tabRules, ruleCard, editRule, quickSetRuleMode, saveRuleToggle };
+  return { tabRules, ruleCard, editRule, saveRuleToggle };
 }

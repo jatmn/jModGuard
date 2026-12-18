@@ -1511,11 +1511,11 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
   assert.equal(h.app.state.config.log_channels[0].pending_action.id, 'log-job');
   assert.equal(h.app.isDirty(), false);
-  h.app.navigate('dashboard');
+  h.app.navigate('analytics');
   assert.equal(confirmations, 0);
-  const guide = () => h.document.querySelector('.getting-started, .setup-guidance');
-  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
-  assert.equal(guide().querySelectorAll('.setup-link').length, 1, 'the dashboard links only to the pending change');
+  const guide = () => h.document.querySelector('.setup-guidance');
+  assert.equal(h.document.querySelectorAll('.setup-guidance').length, 1);
+  assert.equal(guide().querySelectorAll('button').length, 1, 'the setup bar links only to the pending change');
   assert.match(guide().textContent, /pending log channel change/i);
   await fire(guide().querySelector('button'), 'click');
   assert.equal(h.app.state.tab, 'logchannels');
@@ -1681,7 +1681,7 @@ test('queued log-channel receipts reconcile without a configuration refresh', as
     enrollment_id: 'membership',
     log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
   };
-  h.app.state.tab = 'dashboard';
+  h.app.state.tab = 'analytics';
   assert.equal(h.app.applyQueuedLogChannel(pending), true);
   await h.app.reconcileQueuedLogChannel(pending);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');

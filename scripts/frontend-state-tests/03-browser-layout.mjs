@@ -79,11 +79,11 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await click('.skip-link');
   assert.equal(await read('document.activeElement.id'), 'content', 'the skip link focuses the workspace');
   assert.equal(await read('location.hash'), '', 'the skip link does not push a fragment-only history entry');
-  await click('[data-hub="analytics"]');
+  await click('[data-hub="config"]');
   await browser.send('browsingContext.traverseHistory', { context: browser.context, delta: -1 });
   await wait(`${page('command')} && location.pathname === '/'`, 'Back after changing pages must return to the first workspace page');
   await read('history.forward()');
-  await wait(page('analytics'), 'Forward must restore Analytics');
+  await wait(page('config'), 'Forward must restore Configuration');
 
   await click('[data-hub="records"]');
   await click('[data-tab="cases"]');
@@ -91,14 +91,18 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   const size = '[...document.querySelectorAll("#content label")].find(label => label.firstChild?.textContent === "Rows per page")?.control';
   await wait(`(${size})?.value === '50'`, 'the first server starts at 50 rows');
   await click('[aria-label="Second server"]');
+  await wait(`${page('command')} && ${node('.an-kpis')}`, 'switching from Cases opens Command Center');
+  await click('[data-hub="records"]');
+  await click('[data-tab="cases"]');
   await wait(`${query('guild')} === '${guilds[1].id}' && (${size})?.value === '50'`, 'the second server starts at the default');
   await read(`const select = ${size}; select.value = '100'; select.dispatchEvent(new Event('change', { bubbles: true }));`);
+  // Move between the two Cases entries across Command Center and Records.
   await wait(`${query('page_size')} === '100'`, 'changing the second server size updates the URL');
-  await read('history.back()');
+  await read('history.go(-3)');
   await wait(`${query('guild')} === '${guilds[0].id}' && (${size})?.value === '50'`, 'Back restores the first server size');
-  await read('history.forward()');
+  await read('history.go(3)');
   await wait(`${query('guild')} === '${guilds[1].id}' && (${size})?.value === '100'`, 'Forward restores the second server size');
-  await read('history.back()');
+  await read('history.go(-3)');
   await wait(`${query('guild')} === '${guilds[0].id}' && (${size})?.value === '50'`, 'the first server keeps 50 rows');
   await read(`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(${search}, 'lookup');
     ${search}.dispatchEvent(new Event('input', { bubbles: true }))`);
@@ -120,7 +124,7 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await wait(`!${dialog} && !${query('case')}`, 'Forward returns to the list after an explicit Close');
   await click('[aria-label="Second server"]');
   const secondGuildQuery = `${query('guild')} === '${guilds[1].id}'`;
-  await wait(`${secondGuildQuery} && ${search}?.value === ''`, 'the new server has its own Cases view');
+  await wait(`${secondGuildQuery} && ${page('command')} && !${query('q')}`, 'the new server opens without the Cases filter');
   await read('history.back()');
   await wait(`${query('guild')} === '${guilds[0].id}' && ${search}?.value === 'lookup'`, 'Back restores the previous server and its filter');
   await read('history.forward()');
@@ -210,7 +214,7 @@ test('a fragment-only preview stays read-only on the round trip through Administ
     });
     return result.value;
   };
-  const dashboardHubs = 'command,analytics,records';
+  const dashboardHubs = 'command,records';
   const hubs = () => read('#hub-nav', '[...element.querySelectorAll("[data-hub]")].map(hub => hub.dataset.hub).join(",")');
   await open(`${origin}/#preview=${preview}`);
   assert.equal(await hubs(), dashboardHubs);
@@ -636,28 +640,28 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     assert.ok(largeExpanded.headerHeight < 800, `sticky hub header fits inside 800px viewport (got ${largeExpanded.headerHeight})`);
     assert.equal(largeExpanded.longTruncated, false, 'stacked enlarged-text rail wraps long server names without clipping');
 
-    // Side-by-side just above the 42rem stacking breakpoint (1366x800 at 32px browser default font): expanded rail stays beside workspace with zero horizontal overflow and Shield controls in view.
+    // Side-by-side just above the 42rem stacking breakpoint (1366x800 at 32px browser default font): expanded rail stays beside workspace with zero horizontal overflow and date range controls in view.
     await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 1366, height: 800 } });
     const sideBySideLarge = await evalLarge(`(async () => {
       const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       await frame();
       const rail = document.querySelector('#server-rail');
-      const shieldControls = [...document.querySelectorAll('.sf-shield-row button')];
-      const maxControlRight = shieldControls.reduce((max, el) => Math.max(max, el.getBoundingClientRect().right), 0);
+      const rangeControls = [...document.querySelectorAll('.an-range button')];
+      const maxControlRight = rangeControls.reduce((max, el) => Math.max(max, el.getBoundingClientRect().right), 0);
       return JSON.stringify({
         expanded: rail.classList.contains('sf-rail-expanded'),
         position: getComputedStyle(rail).position,
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
-        shieldControlCount: shieldControls.length,
+        rangeControlCount: rangeControls.length,
         maxControlRight,
       });
     })()`);
     assert.equal(sideBySideLarge.expanded, true);
     assert.equal(sideBySideLarge.position, 'sticky', '1366x800 at 32px font exercises the side-by-side expanded rail just above 42rem');
-    assert.ok(sideBySideLarge.shieldControlCount > 0, 'Shield row controls rendered');
+    assert.ok(sideBySideLarge.rangeControlCount > 0, 'Date range controls rendered');
     assert.ok(sideBySideLarge.scrollWidth <= sideBySideLarge.innerWidth + 0.5, `side-by-side enlarged-text expanded rail causes no horizontal overflow (${sideBySideLarge.scrollWidth} > ${sideBySideLarge.innerWidth})`);
-    assert.ok(sideBySideLarge.maxControlRight <= sideBySideLarge.innerWidth + 0.5, `Shield row controls stay inside viewport (${sideBySideLarge.maxControlRight} > ${sideBySideLarge.innerWidth})`);
+    assert.ok(sideBySideLarge.maxControlRight <= sideBySideLarge.innerWidth + 0.5, `Date range controls stay inside viewport (${sideBySideLarge.maxControlRight} > ${sideBySideLarge.innerWidth})`);
   } finally {
     await largeBrowser.close();
   }
@@ -798,23 +802,17 @@ test('wrapped navigation keeps content and server details accessible at enlarged
 const densityProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('[data-testid="dashboard-stats"]'); i++) await wait();
-  for (let i = 0; i < 200 && /Loading/.test(document.querySelector('[data-testid="dashboard-stats"]').textContent); i++) await wait();
+  for (let i = 0; i < 200 && !document.querySelector('.an-heatmap'); i++) await wait();
   await frame();
   const rect = element => { const { left, top, bottom, width, height } = element.getBoundingClientRect(); return { left, top, bottom, width, height }; };
-  const statBoxes = [...document.querySelectorAll('[data-testid="dashboard-stats"] [data-testid="dashboard-stat"]')].map(rect);
-  const lastStatTop = Math.max(...statBoxes.map(stat => stat.top));
   const result = { theme: document.documentElement.dataset.theme, viewport: innerHeight, scrollY,
     rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
     bodyFont: parseFloat(getComputedStyle(document.body).fontSize),
-    statFont: parseFloat(getComputedStyle(document.querySelector('[data-testid="dashboard-stat-value"]')).fontSize),
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     workspace: rect(document.querySelector('.workspace')), content: rect(document.querySelector('#content')),
-    stats: rect(document.querySelector('[data-testid="dashboard-stats"]')), header: rect(document.querySelector('.page-header')),
-    statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
-    lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
-    setupSections: document.querySelectorAll('.getting-started, .setup-guidance').length,
-    setupActions: [...document.querySelectorAll('.getting-started button')].map(button => {
+    kpis: rect(document.querySelector('.an-kpis')), header: rect(document.querySelector('.page-header')),
+    setupSections: document.querySelectorAll('.setup-guidance').length,
+    setupActions: [...document.querySelectorAll('.setup-guidance button')].map(button => {
       const label = button.querySelector('.mantine-Button-label');
       return { height: rect(button).height, fits: label.scrollWidth <= label.clientWidth };
     }),
@@ -847,7 +845,6 @@ const densityProbe = `(async () => {
 })()`;
 
 test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { timeout: 180000 }, async t => {
-  // The stub configuration has no rules, commands or log channels, so Getting started is shown too.
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
   if (!session) return;
   const { server, browser } = session;
@@ -872,18 +869,12 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       assert.equal(m.rootFont, 16 * ROOT_UI_SCALE, `${name}: root font scale`);
       assert.ok(Math.abs(m.bodyFont - 16 * ROOT_UI_SCALE * 0.875) <= 0.05, `${name}: body text (${m.bodyFont}px)`);
       assert.ok(m.bodyFont > 14 && m.bodyFont <= 16, `${name}: body text scaled slightly above 14px (${m.bodyFont}px)`);
-      assert.ok(m.statFont > 20 && m.statFont <= 22, `${name}: stat numeral ${m.statFont}px`);
       for (const control of ['sm', 'xs', 'square', 'checkbox', 'switch'])
         assert.ok(m.controls[control].height >= 24 && m.controls[control].width >= 24, `${name}: ${control} ${JSON.stringify(m.controls[control])}`);
       assert.ok(m.trigger.height >= 24 && m.trigger.width >= 24, `${name}: tooltip trigger ${JSON.stringify(m.trigger)}`);
       assert.ok(m.tabs >= 24, `${name}: navigation targets ${m.tabs}px`);
       assert.equal(m.outline, 'solid 2px', `${name}: focus ring`);
       assert.ok(m.tipShown && m.tip.width > 0, `${name}: focus shows the tooltip`);
-      const lastRowTiles = width > 1100 ? 3 : 1;
-      assert.equal(m.lastStatWidths.length, lastRowTiles, `${name}: final row tile count`);
-      const lastTileWidth = (m.stats.width - 2) / lastRowTiles; // Exclude the two 1px borders.
-      for (const tileWidth of m.lastStatWidths)
-        assert.ok(Math.abs(tileWidth - lastTileWidth) < 1, `${name}: final row shares the available width evenly`);
       if (width <= 720) {
         // Narrow screens scale fields back up to the touch size.
         for (const control of ['btn', 'input', 'select'])
@@ -893,11 +884,8 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       for (const control of ['btn', 'input', 'select'])
         assert.ok(m.controls[control].height > 30 && m.controls[control].height <= 33, `${name}: ${control} ${m.controls[control].height}px`);
       assert.ok(m.header.height <= 40, `${name}: one-line page header ${m.header.height}px`);
-      // Protection, activity and configuration each occupy one desktop row.
-      assert.equal(m.statRows, 3, `${name}: stat grid rows`);
-      // Acceptance: every stat is visible without scrolling.
       assert.equal(m.scrollY, 0, name);
-      assert.ok(m.stats.bottom <= m.viewport, `${name}: stat grid ends at ${m.stats.bottom}px of ${m.viewport}px`);
+      assert.ok(m.kpis.bottom <= m.viewport, `${name}: KPI strip ends at ${m.kpis.bottom}px of ${m.viewport}px`);
     }
     await browser.send('script.removePreloadScript', { script: preload });
   }
@@ -906,8 +894,6 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
 const analyticsLayoutProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#hub-nav [data-hub="analytics"]'); i++) await wait();
-  document.querySelector('#hub-nav [data-hub="analytics"]').click();
   for (let i = 0; i < 200 && !document.querySelector('.an-kpis'); i++) await wait();
   for (let i = 0; i < 200 && !document.querySelector('.an-heatmap'); i++) await wait();
   await frame();
@@ -948,7 +934,7 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
     }
     const prompts = [];
     window.confirm = message => { prompts.push(message); return false; };
-    (await element('#hub-nav [data-hub="analytics"]')).click();
+    (await element('#hub-nav [data-hub="command"]')).click();
     const metric = await element('select[aria-label="Enforcement metric"]');
     metric.value = 'bans';
     metric.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1142,7 +1128,7 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
         }
         throw new Error('Missing ' + selector);
       };
-      (await waitFor('#hub-nav [data-hub="analytics"]')).click();
+      (await waitFor('#hub-nav [data-hub="command"]')).click();
       (await waitFor('#tabs [data-tab="${tab}"]')).click();
       await waitFor('${ready}');
     })()`);
