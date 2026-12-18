@@ -98,9 +98,6 @@ bun install --cwd tools/webui --frozen-lockfile --ignore-scripts
 bun run --cwd tools/webui build
 ```
 
-With the locked dependencies installed, the same build can run on Bun with
-`bun --bun run --cwd tools/webui build`.
-
 Rebuild after editing `frontend/` or `tools/webui/`. Output is in
 `dist/frontend/`, ignored by Git. GitHub Actions runs these steps before checks and
 release packaging. The bot and API `--no-default-features` builds need no WebUI build.

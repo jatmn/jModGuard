@@ -2,6 +2,10 @@
 
 Automated weekly Dependabot updates cover ordinary Cargo workspace and `tools/eslint` Bun packages (`.github/dependabot.yml`). The entries below are held manually and have explicit revisit triggers:
 
+## TypeScript checks
+
+The TypeScript checker comes with Bun 1.5.0 and follows its TypeScript 7.1 semantics. When bumping Bun, update both host manifests and CI together and run both strict checks with `make check-frontend`.
+
 ## Container base images
 
 - There is no Docker Dependabot job. `Dockerfile.bot` and `Dockerfile.api` pin `rust:1.100.0-trixie` and `debian:trixie-slim` by `linux/amd64` digest.

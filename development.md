@@ -20,6 +20,8 @@ make check-contracts  # workflow, flakes, selector, facts, Z3 SMT models, shellc
 make eval-agent       # deterministic offline governance evals and canary tests
 ```
 
+The strict TypeScript checks use the checker shipped with the pinned Bun runtime. See [dependency pins](docs/DEPENDENCY-PINS.md) when upgrading Bun.
+
 - `--only` runs only the named group without affected consumers or boundary checks; inspect full CI selection for paths with `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.
 - After a follow-up edit (such as a review repair), rerun only checks for the touched code rather than re-running `--affected` or the full suite; never omit a distinct regression merely to lower the test count.
 - Use `make check-affected` (`bash scripts/ci-preflight.sh --affected`, or `--base origin/<base-branch>` for non-`main` PRs) only to reproduce a CI failure locally or when CI cannot run. Run `bash scripts/ci-remote-database.sh` when changing remote SQL/transaction behavior and local libSQL container feedback is needed.

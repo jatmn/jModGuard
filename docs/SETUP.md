@@ -22,6 +22,8 @@ use [DEPLOY-BUNNY.md](DEPLOY-BUNNY.md). For EC2, [DEPLOY-AWS.md](DEPLOY-AWS.md)
   Docker builder images). `rustup` will select that pin automatically in this
   directory.
 - Bun 1.5.0 for the embedded WebUI build (see `tools/webui/package.json`).
+- Node.js 20.19+ on the 20.x line, 22.13+ on 22.x, or 24+ for the host
+  preflight and frontend test runner.
 - A Discord account (the bot owner).
 - Somewhere to run it: a Linux machine that stays online (VPS, home
   server, Raspberry Pi class box is fine).

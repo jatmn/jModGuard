@@ -11,7 +11,7 @@ fail() {
 if ! command -v node >/dev/null 2>&1; then
   fail "missing node; install Node.js ^20.19.0, ^22.13.0, or >=24 for host ESLint"
 fi
-if [[ "$(bun --version)" != "1.5.0" ]]; then
+if ! command -v bun >/dev/null 2>&1 || [[ "$(bun --version)" != "1.5.0" ]]; then
   fail "install Bun 1.5.0 alongside Node.js for the WebUI and host checks"
 fi
 

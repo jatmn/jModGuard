@@ -26,6 +26,10 @@ cd "$REPO_ROOT"
 bun lint -c "$CONFIG" frontend scripts/check-test-flakes.mjs scripts/check-test-flakes.test.mjs scripts/ci-workflow-test.mjs scripts/frontend-test-assert.mjs scripts/package-webui.mjs scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs tools/webui/build.mjs tools/eslint/*.js
 echo "PASS: browser and host tooling JavaScript matches the ESLint rules"
 
+# Bun also prints GitHub annotations for each diagnostic in Actions. Keep
+# them on the real lint above, then count only the text in failing fixtures.
+unset GITHUB_ACTIONS
+
 # Exit 1 is a reported rule error. Exit 0 means the name was allowed.
 # Any other status is an ESLint failure, not proof that the rule ran.
 probe_status=0
