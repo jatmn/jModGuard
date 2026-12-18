@@ -147,7 +147,7 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
 
 .menu { display: flex; flex-direction: column; padding: .5rem; list-style: none; }
 .menu li { min-width: 0; }
-.menu button, .menu [role=option] {
+.menu button {
   display: flex;
   align-items: center;
   gap: .5rem;
@@ -156,8 +156,8 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
   border-radius: var(--radius-field);
   text-align: start;
 }
-.menu button:hover:not(:disabled), .menu [role=option]:hover { background: var(--side-hover); }
-.menu .menu-active, .menu [aria-selected=true] { background: var(--selected); color: var(--selected-text); font-weight: 650; }
+.menu button:hover:not(:disabled) { background: var(--side-hover); }
+.menu .menu-active { background: var(--selected); color: var(--selected-text); font-weight: 650; }
 
 .badge, .alert { --status-tone: var(--muted); }
 .badge-success, .alert-success { --status-tone: var(--good); }

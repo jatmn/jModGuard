@@ -116,13 +116,13 @@ export function ServerIcon({ guild, size = 20 }) {
 }
 
 /**
- * @param {{ status?: string | null, id?: string }} props
+ * @param {{ status?: string | null }} props
  */
-export function ServerEnrollmentMarker({ status, id }) {
+export function ServerEnrollmentMarker({ status }) {
   if (status !== "set_up" && status !== "pending") return null;
   const ready = status === "set_up";
   const label = ready ? "Set up" : "Enrollment pending";
-  return h("span", { id, title: label, className: "server-enrollment-marker" },
+  return h("span", { title: label, className: "server-enrollment-marker" },
     h(Icon, { name: ready ? "check-circle" : "clock", intent: ready ? "success" : "warning" }),
     h("span", { className: "sr-only" }, label),
   );

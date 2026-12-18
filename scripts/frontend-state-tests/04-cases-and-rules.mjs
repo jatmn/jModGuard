@@ -1303,129 +1303,26 @@ test('activity-log events from the config payload render template and log-channe
   assert.match(logs[1].querySelector('textarea').value, /^42$/);
 });
 
-test('server switcher shows each server icon or letter avatar, with the selected icon on the closed control', async () => {
-  const { h, calls, trigger, list, options } = await switcherHarness(switcherGuilds);
-  // The closed control shows the selected server's CDN icon (hash from /api/me) beside its name.
-  const closedIcon = trigger().querySelector('img.server-icon');
-  assert.ok(closedIcon, 'selected server icon on the closed control');
-  assert.equal(closedIcon.getAttribute('src'), iconUrl(switcherGuilds[0]));
-  assert.equal(closedIcon.getAttribute('alt'), '');
-  assert.equal(trigger().querySelector('.server-picker-name').textContent, 'Alpha');
-  const label = h.document.querySelector('label[for="guild-select"]');
-  assert.equal(label.textContent, 'Your server');
-  assert.equal(trigger().localName, 'button');
-  assert.deepEqual(trigger().getAttribute('aria-labelledby').split(' ').map(id => h.document.getElementById(id).textContent), ['Your server', 'Alpha']);
-  assert.equal(trigger().getAttribute('aria-haspopup'), 'listbox');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false');
-  assert.equal(list().hidden, true);
-  assert.equal(options().length, 0);
-
+test('server rail shows CDN icons and falls back to letter avatars for missing or broken icons', async () => {
+  const { h, calls, railButtons } = await switcherHarness(switcherGuilds);
+  const [first, second] = railButtons();
+  const image = first.querySelector('img.server-icon');
+  assert.equal(image.getAttribute('src'), iconUrl(switcherGuilds[0]));
+  assert.equal(image.getAttribute('alt'), '');
+  assert.equal(second.querySelector('img'), null);
+  assert.equal(second.querySelector('.server-icon-letter').textContent, 'B');
+  await fire(image, 'error');
+  assert.equal(first.querySelector('img'), null);
+  assert.equal(first.querySelector('.server-icon-letter').textContent, 'A');
   const before = calls.length;
-  await fire(trigger(), 'click');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'true');
-  assert.equal(list().hidden, false);
-  assert.equal(list().getAttribute('role'), 'listbox');
-  assert.equal(h.document.getElementById(list().getAttribute('aria-labelledby')).textContent, 'Your server');
-  assert.equal(h.document.activeElement, list());
-  assert.deepEqual(options().map(option => option.querySelector('.server-picker-name').textContent), switcherGuilds.map(guild => guild.name));
-  assert.deepEqual(options().map(option => option.getAttribute('aria-selected')), ['true', 'false', 'false']);
-  assert.equal(list().getAttribute('aria-activedescendant'), options()[0].id);
-  assert.equal(options()[0].querySelector('img.server-icon').getAttribute('src'), iconUrl(switcherGuilds[0]));
-  assert.equal(options()[1].querySelector('img'), null, 'a server without an icon hash has no image');
-  assert.equal(options()[1].querySelector('.server-icon-letter').textContent, 'B');
-  assert.equal(options()[2].querySelector('img.server-icon').getAttribute('src'), iconUrl(switcherGuilds[2]));
-  // Long names keep the full name available while the visible text is truncated.
-  const longName = options()[2].querySelector('.server-picker-name');
-  assert.equal(longName.title, switcherGuilds[2].name);
-  assert.equal(longName.textContent, switcherGuilds[2].name);
-  assert.deepEqual(calls.slice(before), [], 'opening the switcher makes no API or Discord requests');
-
-  await fire(h.document.body, 'mousedown');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false', 'an outside click closes the list');
-  assert.equal(h.app.state.guildId, switcherGuilds[0].id);
-});
-
-test('server switcher name truncation keeps open rows inside the list and reuses the compact select sizing', () => {
-  const css = fs.readFileSync(new URL('../../frontend/style.css', import.meta.url), 'utf8');
-  const rule = selector => css.match(new RegExp('^' + selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}', 'm'))?.[1] ?? '';
-  for (const declaration of [/min-width:\s*0/, /overflow:\s*hidden/, /text-overflow:\s*ellipsis/, /white-space:\s*nowrap/])
-    assert.match(rule('.server-picker-name'), declaration);
-  assert.match(rule('.server-icon'), /width:\s*1\.25rem/);
-  assert.match(rule('.server-icon'), /border-radius:\s*50%/);
-  assert.match(rule('.server-picker-trigger'), /width:\s*100%/);
-  assert.match(rule('.server-picker-trigger'), /min-height:\s*var\(--compact-height\)/);
-  assert.match(rule('.server-picker-list > li'), /flex-wrap:\s*nowrap/);
-  assert.match(rule('.server-picker-list > li'), /(?:^|;)\s*min-width:\s*0/);
-  for (const declaration of [/(?:^|;)\s*width:\s*100%/, /max-width:\s*100%/, /(?:^|;)\s*min-width:\s*0/, /display:\s*flex/])
-    assert.match(rule('.server-picker-list [role=option]'), declaration);
-  assert.match(rule('.server-icon'), /flex:\s*0 0 auto/);
-  // The trigger reuses the shared compact control height token, not a new size scale.
-  const source = fs.readFileSync(new URL('../../frontend/app.js', import.meta.url), 'utf8');
-  assert.match(source, /className: "w-full server-picker-trigger"/);
-});
-
-test('server switcher keyboard moves the active option, selects with Enter and closes with Escape', async () => {
-  const { h, calls, trigger, list, options, key } = await switcherHarness(switcherGuilds);
-  const active = () => list().getAttribute('aria-activedescendant');
-  await key(trigger(), 'ArrowDown');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'true');
-  assert.equal(active(), options()[0].id);
-  await key(list(), 'ArrowDown');
-  assert.equal(active(), options()[1].id);
-  assert.ok(options()[1].classList.contains('menu-focus'));
-  await key(list(), 'ArrowDown');
-  await key(list(), 'ArrowDown');
-  assert.equal(active(), options()[2].id, 'ArrowDown stops at the last option');
-  await key(list(), 'ArrowUp');
-  assert.equal(active(), options()[1].id);
-  await key(list(), 'Home');
-  assert.equal(active(), options()[0].id);
-  await key(list(), 'End');
-  assert.equal(active(), options()[2].id);
-  const before = calls.length;
-  await key(list(), 'Escape');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false');
-  assert.equal(h.document.activeElement, trigger(), 'Escape returns focus to the trigger');
-  assert.equal(h.app.state.guildId, switcherGuilds[0].id, 'Escape keeps the selection');
-  assert.deepEqual(calls.slice(before), []);
-
-  // Enter on the current server is a no-op.
-  await key(trigger(), 'ArrowDown');
-  await key(list(), 'Enter');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false');
+  await fire(first, 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[0].id);
   assert.deepEqual(calls.slice(before), [], 'selecting the current server does not reload it');
-
-  // Tab closes the list and returns focus to the trigger.
-  await fire(trigger(), 'click');
-  await key(list(), 'Tab');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false');
-  assert.equal(h.document.activeElement, trigger());
-
-  await key(trigger(), 'ArrowUp');
-  await key(list(), 'End');
-  await key(list(), 'Enter');
-  assert.equal(trigger().getAttribute('aria-expanded'), 'false');
-  assert.equal(h.document.activeElement, trigger());
-  assert.equal(h.app.state.guildId, switcherGuilds[2].id);
-  assert.ok(calls.slice(before).includes(`POST /api/guilds/${switcherGuilds[2].id}/config`), 'the new server configuration loads');
-  assert.equal(JSON.parse(h.storage.get(h.app.workspaceKey())).guildId, switcherGuilds[2].id);
-  assert.equal(trigger().querySelector('img.server-icon').getAttribute('src'), iconUrl(switcherGuilds[2]));
-  assert.equal(trigger().querySelector('.server-picker-name').title, switcherGuilds[2].name);
-
-  // Space selects too.
-  await fire(trigger(), 'click');
-  assert.equal(active(), options()[2].id, 'the list opens on the selected server');
-  await key(list(), 'ArrowUp');
-  await key(list(), ' ');
-  assert.equal(h.app.state.guildId, switcherGuilds[1].id);
-  assert.equal(trigger().querySelector('img'), null);
-  assert.equal(trigger().querySelector('.server-icon-letter').textContent, 'B');
 });
 
-test('server switcher selection runs the guarded switch and keeps drafts when leaving is cancelled', async () => {
+test('server rail selection runs the guarded switch and keeps drafts when leaving is cancelled', async () => {
   let allow = false;
-  const { h, calls, trigger, options } = await switcherHarness(switcherGuilds, () => allow);
+  const { h, calls, railButtons } = await switcherHarness(switcherGuilds, () => allow);
   h.app.state.config = { templates: [{event: 'member_join', effective: 'Welcome'}] };
   h.app.navigate('templates');
   await settle();
@@ -1433,18 +1330,17 @@ test('server switcher selection runs the guarded switch and keeps drafts when le
   draft.value = 'Unsaved template';
   await fire(draft, 'input');
   const before = calls.length;
-  await fire(trigger(), 'click');
-  await fire(options()[1], 'click');
+  await fire(railButtons()[1], 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[0].id);
-  assert.equal(trigger().querySelector('.server-picker-name').textContent, 'Alpha');
+  assert.equal(h.nodes.get('#workspace-name').textContent, 'Alpha');
   assert.equal(draft.value, 'Unsaved template');
   assert.equal(h.app.isDirty(), true);
   assert.deepEqual(calls.slice(before), []);
 
   allow = true;
-  await fire(trigger(), 'click');
-  await fire(options()[1], 'click');
+  await fire(railButtons()[1], 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[1].id);
+  assert.equal(JSON.parse(h.storage.get(h.app.workspaceKey())).guildId, switcherGuilds[1].id);
   assert.equal(h.app.isDirty(), false, 'switching discards the confirmed drafts');
   assert.deepEqual(calls.slice(before), [`POST /api/guilds/${switcherGuilds[1].id}/config`]);
 });
@@ -1453,7 +1349,7 @@ test('rule exception name batches keep edits and discard the prior guild respons
   const saved = '9007199254740997';
   const draft = '9007199254740998';
   const pending = [];
-  const { h, trigger, options } = await switcherHarness(switcherGuilds, () => true, (url, request) => {
+  const { h, railButtons } = await switcherHarness(switcherGuilds, () => true, (url, request) => {
     if (url.endsWith('/server-names')) return response(pickerNames);
     if (url.endsWith('/members/names')) {
       return new Promise(resolve => pending.push({ url, signal: request.signal, resolve }));
@@ -1463,8 +1359,7 @@ test('rule exception name batches keep edits and discard the prior guild respons
 
   await h.app.editRule(rule);
   assert.equal(pending[0].url, `/api/guilds/${switcherGuilds[0].id}/members/names`);
-  await fire(trigger(), 'click');
-  await fire(options()[1], 'click');
+  await fire(railButtons()[1], 'click');
   assert.equal(pending[0].signal.aborted, true);
 
   const modal = await h.app.editRule(rule);
@@ -1484,32 +1379,6 @@ test('rule exception name batches keep edits and discard the prior guild respons
   assert.deepEqual(chips(), ['Current guild name', `User ${draft}`]);
   assert.equal(h.app.isDirty(), true);
   assert.equal(pending.length, 2);
-});
-
-test('server switcher with one server or none', async () => {
-  const one = await switcherHarness([switcherGuilds[0]]);
-  assert.equal(one.trigger().querySelector('img.server-icon').getAttribute('src'), iconUrl(switcherGuilds[0]));
-  assert.equal(one.trigger().querySelector('.server-picker-name').textContent, 'Alpha');
-  await fire(one.trigger(), 'click');
-  assert.equal(one.options().length, 1);
-  assert.equal(one.options()[0].getAttribute('aria-selected'), 'true');
-
-  const none = await switcherHarness([]);
-  assert.equal(none.trigger(), null);
-  assert.equal(none.h.nodes.get('#guild-select-list'), null);
-  assert.equal(none.options().length, 0);
-});
-
-test('server switcher falls back to the letter avatar when an icon fails to load', async () => {
-  const { h, trigger, options } = await switcherHarness(switcherGuilds);
-  await fire(trigger().querySelector('img.server-icon'), 'error');
-  assert.equal(trigger().querySelector('img'), null);
-  assert.equal(trigger().querySelector('.server-icon-letter').textContent, 'A');
-  await fire(trigger(), 'click');
-  await fire(options()[2].querySelector('img.server-icon'), 'error');
-  assert.equal(options()[2].querySelector('img'), null);
-  assert.equal(options()[2].querySelector('.server-icon-letter').textContent, 'C');
-  assert.equal(h.app.state.guildId, switcherGuilds[0].id);
 });
 
 test('failed copy-source load reports the error and leaves copy unavailable', async () => {

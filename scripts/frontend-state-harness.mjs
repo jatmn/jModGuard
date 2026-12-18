@@ -81,10 +81,10 @@ __jmgOut.value = {
   setMainView: () => ui.set({ view: "main-view" }),
   renderRoot: () => root.render(h(App)),
   instrumentDraftRenders: (count) => {
-    const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
+    const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalOwnerTools = OwnerTools;
     FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
     FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
-    ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
+    OwnerTools = (props) => { count('sidebar'); return originalOwnerTools(props); };
   },
   instrumentMemberRowRenders: (count) => {
     __jmgTestHooks.wrapPagedTable = (original, { renderRow, ...props }) => h(original, {

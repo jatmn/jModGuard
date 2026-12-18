@@ -691,7 +691,7 @@ test('expandable server rail shows enlarged icons, names, status, account contro
   const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
   const account = () => rail().querySelector('button#logout-btn');
 
-  // Default collapsed state: enlarged 32px rail icons vs 20px ServerPicker icon, icon-only rows with accessible names.
+  // Default collapsed state: enlarged 32px rail icons, icon-only rows with accessible names.
   assert.equal(rail().classList.contains('sf-rail-expanded'), false);
   assert.equal(rail().getAttribute('data-rail-expanded'), 'false');
   assert.equal(toggle().tagName, 'BUTTON');
@@ -701,7 +701,6 @@ test('expandable server rail shows enlarged icons, names, status, account contro
   assert.equal(toggle().getAttribute('aria-label'), 'Expand server rail');
   assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('width'), '32');
   assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('height'), '32');
-  assert.equal(h.document.querySelector('#guild-select img.server-icon').getAttribute('width'), '20');
   assert.equal(h.document.querySelectorAll('.sf-srv-name').length, 0, 'collapsed rail hides server name labels');
   assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
   assert.ok(railButtons()[0].querySelector('.sf-srv-dot:not(.sf-srv-dot-pending)'));
