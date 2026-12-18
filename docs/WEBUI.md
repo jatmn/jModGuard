@@ -371,6 +371,11 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 
 ## Workspace and saved changes
 
+Use the server icons to switch servers. **Expand server rail** shows names and
+setup status and keeps the rail open across pages and reloads. Turn off the
+**Keep open** pin to collapse the rail the next time you change pages.
+**Collapse server rail** returns to icons immediately.
+
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
 Members, Bot actions, Audit Log, Deletions), **Automod** (Automod Rules, Badwords, Known spam,

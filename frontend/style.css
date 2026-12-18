@@ -52,7 +52,7 @@ body { background: var(--bg); }
 #main-view { display: flex; flex-direction: column; min-height: 100dvh; width: 100%; }
 .sf-body { display: flex; align-items: stretch; flex: 1; min-height: 0; width: 100%; }
 .sidebar { border-right: 1px solid var(--shell-border); position: relative; width: 4.25rem; flex: 0 0 4.25rem; min-height: 0; background: var(--sidebar); color: var(--side-text); padding: .625rem .375rem; display: flex; flex-direction: column; align-items: center; gap: .5rem; overflow: visible; }
-.sidebar.sf-rail-expanded { width: min(14.5rem, 34vw); flex: 0 0 min(14.5rem, 34vw); align-items: stretch; padding: .625rem .5rem; }
+.sidebar.sf-rail-expanded { width: min(12rem, 34vw); flex: 0 0 min(12rem, 34vw); align-items: stretch; padding: .625rem .5rem; }
 .brand { display: flex; align-items: center; justify-content: center; gap: .5rem; min-width: 0; font-size: 1rem; font-weight: 750; letter-spacing: -.0375rem; padding: 0; }
 .brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; flex-shrink: 0; background: var(--selected); color: var(--selected-text); border: 1px solid var(--side-border); border-radius: .625rem; font-size: var(--ui-font-size); font-weight: 800; letter-spacing: -.0625rem; }
 .sf-brand-name { color: var(--side-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -893,6 +893,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-rail { flex-shrink: 0; }
 .sf-rail-head { display: flex; flex-direction: column; align-items: center; gap: .375rem; width: 100%; flex-shrink: 0; }
 .sf-rail-expanded .sf-rail-head { flex-direction: row; justify-content: space-between; align-items: center; gap: .5rem; }
+.sf-rail-expanded .brand { margin-inline-end: auto; }
 .sf-rail-toggle {
   display: inline-flex;
   align-items: center;
@@ -910,11 +911,13 @@ svg.icon-neutral { color: var(--icon-neutral); }
   cursor: pointer;
   transition: border-color .14s ease, background-color .14s ease;
 }
+.sf-rail-toggle[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
+.sf-rail-toggle[aria-pressed="false"] svg { transform: rotate(45deg); }
 .sf-rail-toggle:hover:not(:disabled) { border-color: var(--accent); background: var(--side-hover); }
 .sf-rail-div { width: 1.75rem; height: 1px; background: var(--side-border); flex-shrink: 0; }
 .sf-rail-expanded .sf-rail-div { width: 100%; }
 .sf-rail-guilds { display: flex; flex-direction: column; align-items: center; gap: .375rem; width: 100%; }
-.sf-rail-expanded .sf-rail-guilds { align-items: stretch; }
+.sf-rail-expanded .sf-rail-guilds { align-items: stretch; gap: .25rem; }
 .sf-rail-bottom { display: flex; flex-direction: column; align-items: center; gap: .375rem; margin-top: auto; padding-top: .5rem; border-top: 1px solid var(--side-border); width: 100%; }
 .sf-rail-expanded .sf-rail-bottom { align-items: stretch; }
 .sf-srv-btn {
@@ -939,10 +942,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
   width: 100%;
   max-width: 100%;
   height: auto;
-  min-height: 2.875rem;
-  padding: .375rem .5rem;
+  min-height: max(2.375rem, var(--target-min));
+  padding: .125rem .375rem;
   justify-content: flex-start;
-  gap: .625rem;
+  gap: .375rem;
   border-radius: .6875rem;
   text-align: start;
 }
@@ -952,6 +955,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-srv-active .server-icon-letter { background: transparent; color: var(--accent-text); }
 .sf-srv-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .sf-srv-btn .server-icon { width: 2rem; height: 2rem; }
+.sf-rail-expanded .sf-srv-btn .server-icon { width: 1.625rem; height: 1.625rem; }
 .sf-srv-btn .server-icon-letter { font-size: .875rem; }
 .sf-srv-btn svg.nav-icon { width: 1.5rem; height: 1.5rem; padding: .25rem; border-radius: .5rem; }
 .sf-srv-dot { position: absolute; right: -.125rem; bottom: -.125rem; width: .625rem; height: .625rem; border-radius: 50%; border: 2px solid var(--sidebar); background: var(--good); }
@@ -1110,7 +1114,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sidebar:not(.sf-rail-expanded) .sf-rail-toggle,
   .sidebar:not(.sf-rail-expanded) .brand-mark { width: min(2rem, 34px); height: min(2rem, 34px); }
   .sf-rail-head { flex-direction: row; align-items: center; width: auto; flex-shrink: 0; }
-  .sf-rail-toggle svg { transform: rotate(90deg); }
+  .sf-rail-toggle[data-rail-toggle] svg { transform: rotate(90deg); }
   .sf-rail-div { width: 1px; height: 1.5rem; }
   .sf-rail-guilds { flex-direction: row; flex-wrap: nowrap; width: auto; flex-shrink: 0; }
   .sf-rail-bottom { flex-direction: row; width: auto; flex-shrink: 0; margin-top: 0; margin-inline-start: auto; padding-top: 0; padding-inline-start: .5rem; border-top: 0; border-inline-start: 1px solid var(--side-border); }

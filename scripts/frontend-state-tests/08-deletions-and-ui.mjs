@@ -761,6 +761,36 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(blocked.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
 });
 
+test('an unpinned server rail collapses only after changing workspace pages', async () => {
+  const storage = new Map([['jmodguard.railExpanded', 'true']]);
+  const h = harness(undefined, storage, undefined, null);
+  h.app.state.config = { ...configuredDashboard(), global_settings: {}, settings_override: {} };
+  h.app.navigate('settings');
+  await settle();
+  const expanded = () => h.nodes.get('[data-rail-toggle]').getAttribute('aria-expanded');
+  const pin = h.nodes.get('.sf-rail-head button[aria-label="Keep open"]');
+  assert.equal(pin?.getAttribute('aria-pressed'), 'true', 'saved expansion restores a pinned rail');
+  await fire(pin, 'click');
+  assert.equal(pin.getAttribute('aria-pressed'), 'false');
+  assert.equal(storage.get('jmodguard.railExpanded'), 'false');
+  await fire(h.nodes.get('#tabs [data-tab="settings"]'), 'click');
+  assert.equal(expanded(), 'true', 'refreshing this page leaves the unpinned rail open');
+
+  const input = h.nodes.get('#content input[type="text"]');
+  input.value = 'new';
+  await fire(input, 'input');
+  const rules = () => h.nodes.get('#tabs [data-tab="rules"]');
+  await fire(rules(), 'click');
+  await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
+  assert.equal(h.app.state.tab, 'settings');
+  assert.equal(expanded(), 'true', 'keeping the draft cancels navigation and collapse');
+  await fire(rules(), 'click');
+  await fire(h.nodes.get('[data-confirm-accept]'), 'click');
+  assert.equal(h.app.state.tab, 'rules');
+  assert.equal(expanded(), 'false');
+  assert.equal(h.nodes.get('.sf-rail-head [aria-pressed]'), null);
+});
+
 test('Automod Rules workbench selects rules via keyboard, compares underlying values, handles onboarding expected state, and hides empty search', async () => {
   const puts = [];
   const h = harness(async (url, options) => {

@@ -435,6 +435,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       ariaExpanded: toggle.getAttribute('aria-expanded'),
       position: getComputedStyle(rail).position,
       railWidth: railRect.width,
+      rowHeight: buttons[0].getBoundingClientRect().height,
+      pinned: rail.querySelector('.sf-rail-head [aria-pressed]')?.getAttribute('aria-pressed'),
       railBottom: railRect.bottom,
       headerTop: headerRect.top,
       ribbonBottom: ribbonRect.bottom,
@@ -473,6 +475,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopExpanded.expanded, true, 'Enter on focused rail toggle expands rail');
   assert.equal(desktopExpanded.ariaExpanded, 'true');
   assert.ok(desktopExpanded.railWidth >= desktopCollapsed.railWidth + 120, `expanded rail widens (${desktopCollapsed.railWidth} -> ${desktopExpanded.railWidth})`);
+  assert.ok(desktopExpanded.railWidth <= 13 * 16 * ROOT_UI_SCALE, 'expanded rail fits in 13rem');
+  assert.ok(desktopExpanded.rowHeight >= 24 && desktopExpanded.rowHeight < desktopCollapsed.rowHeight, 'compact rows retain a usable target');
   assert.equal(desktopExpanded.firstName, 'Operations Command');
   assert.equal(desktopExpanded.firstStatus, 'Set up');
   assert.equal(desktopExpanded.secondStatus, 'Pending');
@@ -521,6 +525,14 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(mobileListScroll.lastVisible, true, 'scrolling expanded mobile list reaches the last server row');
   assert.equal(mobileExpanded.longTruncated, false, 'mobile expanded server names wrap instead of clipping distinguishing suffixes');
   assert.equal(mobileExpanded.pageOverflowX, false, 'mobile expanded rail causes no horizontal overflow');
+
+  await evalJson(`(() => { document.querySelector('.sf-rail-head [aria-pressed]').focus(); return JSON.stringify(true); })()`);
+  await pressKey(' ');
+  const unpinned = await evalJson(measureRail);
+  assert.equal(unpinned.expanded, true, 'Space unpins without collapsing the rail');
+  assert.equal(unpinned.pinned, 'false');
+  await pressKey('\uE007');
+  assert.equal((await evalJson(measureRail)).pinned, 'true', 'Enter pins the rail again');
 
   // Scroll down on mobile while expanded: sticky header pins cleanly below ribbon.
   const mobileScrolled = await evalJson(`(async () => {

@@ -1312,11 +1312,13 @@ function useWorkspaceNavOffsets(view, preview, showSubBar) {
 
 const RAIL_EXPANDED_STORAGE_KEY = "jmodguard.railExpanded";
 
-function readRailExpanded() {
+/** @typedef {"collapsed" | "pinned" | "temporary"} RailMode */
+/** @returns {RailMode} */
+function readRailMode() {
   try {
-    return window.localStorage.getItem(RAIL_EXPANDED_STORAGE_KEY) === "true";
+    return window.localStorage.getItem(RAIL_EXPANDED_STORAGE_KEY) === "true" ? "pinned" : "collapsed";
   } catch (_) {
-    return false;
+    return "collapsed";
   }
 }
 
@@ -1333,22 +1335,27 @@ function writeRailExpanded(expanded) {
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
   const confirmOpen = useStore(confirmUi, snapshot => Boolean(snapshot.dialog));
-  const [railExpanded, setRailExpanded] = useState(readRailExpanded);
-  const toggleRailExpanded = () => {
-    setRailExpanded((prev) => {
-      const next = !prev;
-      writeRailExpanded(next);
-      return next;
-    });
+  const [railMode, setRailMode] = useState(readRailMode);
+  const railExpanded = railMode !== "collapsed";
+  const railPinned = railMode === "pinned";
+  /** @param {RailMode} mode */
+  const chooseRailMode = (mode) => {
+    setRailMode(mode);
+    writeRailExpanded(mode === "pinned");
   };
+
+  // Wait for a committed page change, including history traversal and guarded navigation.
+  useLayoutEffect(() => {
+    setRailMode(mode => mode === "temporary" ? "collapsed" : mode);
+  }, [display.tab]);
 
   useEffect(() => {
     /** @param {StorageEvent} event */
     const onStorage = (event) => {
       if (event.key === RAIL_EXPANDED_STORAGE_KEY) {
-        setRailExpanded(event.newValue === "true");
+        setRailMode(event.newValue === "true" ? "pinned" : "collapsed");
       } else if (event.key === null) {
-        setRailExpanded(false);
+        setRailMode("collapsed");
       }
     };
     window.addEventListener("storage", onStorage);
@@ -1439,8 +1446,21 @@ function Workspace({ appearance }) {
                 h(
                   "div",
                   { className: "brand", title: "jModGuard" },
-                  h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
-                  railExpanded && h("span", { className: "sf-brand-name" }, "jModGuard"),
+                  railExpanded
+                    ? h("span", { className: "sf-brand-name" }, "jModGuard")
+                    : h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
+                ),
+                railExpanded && h(
+                  UnstyledButton,
+                  {
+                    type: "button",
+                    className: "sf-rail-toggle",
+                    "aria-label": "Keep open",
+                    "aria-pressed": railPinned,
+                    title: railPinned ? "Unpin to collapse when you change pages" : "Keep open across pages and reloads",
+                    onClick: () => chooseRailMode(railPinned ? "temporary" : "pinned"),
+                  },
+                  h(Icon, { name: "pin" }),
                 ),
                 h(
                   UnstyledButton,
@@ -1452,7 +1472,7 @@ function Workspace({ appearance }) {
                     "aria-controls": "server-rail",
                     "aria-label": railExpanded ? "Collapse server rail" : "Expand server rail",
                     title: railExpanded ? "Collapse server rail" : "Expand server rail",
-                    onClick: toggleRailExpanded,
+                    onClick: () => chooseRailMode(railExpanded ? "collapsed" : "pinned"),
                   },
                   h(Icon, { name: railExpanded ? "chevron-left" : "chevron-right" }),
                 ),
