@@ -78,7 +78,7 @@ body { background: var(--bg); }
 .workspace-header strong { display: block; font-size: var(--ui-font-size); overflow-wrap: anywhere; }
 #workspace-status { flex: 0 0 auto; color: var(--muted); font-size: .6875rem; text-align: right; }
 #content { width: 100%; max-width: 1440px; padding: 1rem 1.25rem 1.5rem; margin: 0 auto; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--ui-gap); }
-#content > div:not(.sf-empty-panel):not(.contents):not(.stats):not(.alert):not(.sf-card) { display: flex; flex-direction: column; gap: var(--ui-gap); }
+#content > div:not(.sf-empty-panel):not(.contents):not(.alert):not(.sf-card) { display: flex; flex-direction: column; gap: var(--ui-gap); }
 .workspace-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin: 0 1.25rem; padding: .625rem 0; border-top: 1px solid var(--shell-border); color: var(--muted); font-size: .6875rem; }
 
 /* Shared Sentinel Paper card surface, body, title, actions and empty panel. */
@@ -215,10 +215,6 @@ body { background: var(--bg); }
 #content h2 { font-size: 1.125rem; line-height: 1.3; font-weight: 750; letter-spacing: -.01em; }
 #content h3 { font-size: .9375rem; line-height: 1.35; font-weight: 700; }
 #content p { line-height: 1.5; }
-/* Compact stats. */
-.stats .stat { padding: .5rem .75rem; row-gap: .125rem; }
-.stat-title { color: var(--muted); font-size: .75rem; }
-.stat-value { font-size: var(--stat-value-size); line-height: 1.3; }
 /* A one-line page header replaces the old multi-line hero cards. */
 .page-header { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem .75rem; min-width: 0; }
 #content .page-header h2 { margin: 0; }
@@ -258,22 +254,6 @@ body { background: var(--bg); }
 .rule-list-card .scope-tag { color: var(--accent); }
 .override-tag { color: var(--muted); }
 
-.getting-started { border-left: 4px solid var(--card-accent) !important; }
-.setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
-.setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; padding: .5rem .625rem; border-color: var(--control-border); border-radius: .5rem; text-align: left; font-weight: inherit; }
-.setup-link:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--input-border); }
-.setup-link .mantine-Button-inner, .setup-link .mantine-Button-label { width: 100%; align-items: flex-start; justify-content: flex-start; white-space: normal; overflow: visible; }
-.setup-link .mantine-Button-label { gap: .5rem; }
-.setup-link .mantine-Button-label > span:nth-child(2) { flex: 1; min-width: 0; }
-.setup-link strong, .setup-link span span { display: block; }
-.setup-link span span { color: var(--muted); font-size: .8125rem; margin-top: .125rem; line-height: 1.4; }
-.setup-number { color: var(--accent); font-size: .8125rem; font-weight: 750; }
-.setup-note { border-top: 1px solid var(--shell-border); padding-top: .5rem; color: var(--muted); font-size: .8125rem; }
-.dashboard-section { display: flex; flex-direction: column; gap: .5rem; }
-.dashboard-section .stats { display: flex; flex-wrap: wrap; overflow: visible; background: var(--panel); border: 1px solid var(--shell-border); }
-.dashboard-section .stat { flex: 1 0 25%; min-width: 0; border-right: 1px solid var(--shell-border); border-bottom: 1px solid var(--shell-border); }
-.dashboard-section .stat-value { overflow-wrap: anywhere; white-space: normal; }
-.dashboard-section .stat-title { display: flex; align-items: center; gap: .125rem; white-space: normal; }
 .dashboard-note { display: flex; align-items: baseline; gap: .75rem; padding: .5rem .75rem; border: 1px solid var(--hero-border); border-left: 3px solid var(--card-accent); border-radius: .5rem; background: var(--hero); font-size: .8125rem; }
 .dashboard-note strong { flex-shrink: 0; }
 .dashboard-note p { color: var(--muted); }
@@ -441,8 +421,6 @@ body { background: var(--bg); }
 .ignore-fields textarea { min-height: 6rem; resize: vertical; }
 
 @media (max-width: 1100px) {
-  .setup-links { grid-template-columns: 1fr; }
-  .dashboard-section .stat { flex-basis: 50%; }
   .routing-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
   .routing-actions { grid-column: 1 / -1; }
 }
@@ -858,8 +836,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 /* ==== end Bot Resources (#652) ==== */
 
 /* ==========================================================================
-   Sentinel Fleet Workbench: telemetry ribbon, server/fleet rail, 4-hub header,
-   Bento Command Center, inline shield controls, and owner infrastructure strip.
+   Sentinel Fleet Workbench: telemetry ribbon, server rail and hub header.
    Uses the shared light and dark theme tokens directly.
    ========================================================================== */
 .sf-ribbon {
@@ -1052,39 +1029,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-sub-tabs .menu-active { background: var(--selected); color: var(--selected-text); border-color: var(--selected-border); font-weight: 700; }
 .sf-sub-tabs svg.nav-icon { width: 1rem; height: 1rem; padding: 0; border-radius: 0; background: transparent; }
 
-/* Elevated Bento Cards & Command Center Layout */
-.dashboard-section .stats.dashboard-stats {
-  border-radius: var(--radius-box);
-  box-shadow: 0 2px 10px #040b1814;
-  border-top: 2px solid var(--card-accent);
-}
-[data-theme="dark"] .dashboard-section .stats.dashboard-stats { box-shadow: 0 2px 12px #040b1852; }
-
-.sf-bento-mid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: var(--ui-gap); align-items: start; }
-.sf-bento-card { display: flex; flex-direction: column; gap: .625rem; padding: .75rem .875rem; min-width: 0; }
 .sf-bento-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .375rem .625rem; }
 .sf-bento-head h3 { margin: 0; font-size: .9375rem; font-weight: 700; }
 .sf-sub-heading { font-size: .75rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); margin: .25rem 0 0; }
-
-/* Active Shields Quick-Control Matrix */
-.sf-shield-list { display: flex; flex-direction: column; gap: .375rem; margin: 0; padding: 0; list-style: none; }
-.sf-shield-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: .375rem .5rem;
-  padding: .4375rem .625rem;
-  border: 1px solid var(--shell-border);
-  border-radius: var(--radius-field);
-  background: var(--panel2);
-  min-width: 0;
-}
-.sf-shield-meta { display: flex; flex-direction: column; gap: .125rem; min-width: 0; flex: 1 1 10rem; }
-.sf-shield-name-row { display: flex; align-items: center; gap: .375rem; flex-wrap: wrap; }
-.sf-shield-name { font-weight: 650; font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
-.sf-shield-desc { font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sf-shield-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem; flex-shrink: 0; max-width: 100%; }
 
 /* 3-State Segmented Control (Off / Dry / Live) — keeps >=24px target height */
 .sf-tri {
@@ -1115,24 +1062,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 [data-theme="dark"] .sf-tri button.sf-tri-on { border-color: var(--good-border); }
 [data-theme="dark"] .sf-tri button.sf-tri-dry { border-color: var(--warn-border); }
 
-/* Owner Infrastructure & Fleet Health Strip */
-.sf-infra { border-top: 2px solid var(--card-accent); }
-.sf-infra-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .625rem .875rem; }
-.sf-infra-item { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
-.sf-infra-row { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; font-size: .75rem; font-variant-numeric: tabular-nums; }
-.sf-infra-track { height: 7px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--input-border); overflow: hidden; }
-.sf-infra-fill { height: 100%; border-radius: 999px; background: var(--accent); }
-.sf-infra-fill-good { background: var(--good); }
-.sf-infra-fill-warn { background: var(--warn); }
-.sf-infra-fill-bad { background: var(--bad); }
-
-@media (max-width: 1050px) {
-  .sf-bento-mid { grid-template-columns: minmax(0, 1fr); }
-}
 @media (max-width: 720px) {
   .sf-ribbon { padding-inline: .75rem; }
   .sf-sub-bar { padding-inline: .75rem; }
-  .sf-shield-row { flex-wrap: wrap; }
   .sidebar:not(.sf-rail-expanded) { flex-wrap: wrap; padding: min(.5rem, 8px) .75rem; }
   /* Scroll just the server icons. Keep account and owner actions in view. */
   .sidebar:not(.sf-rail-expanded) .sf-rail-guilds { flex: 1 1 min(9rem, 40%); overflow-x: auto; padding: 4px; }

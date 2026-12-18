@@ -26,7 +26,7 @@ PDT beside PST). Before the bot admits a genuinely new enrollment, the page says
 the first bot initialization and disables run controls. Once a saved run exists,
 its controls become available. Missing metadata for an already admitted
 enrollment instead needs attention; it never authorizes a new initial seed.
-Analytics reports **not imported** until the bot creates that first job. A
+Command Center reports **not imported** until the bot creates that first job. A
 queued or running import shows **stalled** after more than one hour without
 progress, or after twice the expected page interval when that is longer. Its
 status shows the saved reason and next attempt.
@@ -74,7 +74,7 @@ for a recorded gap that audit-only recovery cannot clear. It uses the existing
 request pace and backoff. Automatic runs start at least six hours after the
 last full Reconcile started. An administrator can select **Reconcile from
 Discord** sooner once the previous run finishes.
-The Members status and Analytics badge show the gap's reason and time.
+The Members status and Command Center badge show the gap's reason and time.
 Coverage shows **reconciling** when recovery is queued or running and
 **unverified** before the bot queues eligible work, during cooldown or backoff,
 or when the job needs attention. A blocked run reports why and how it resumes.

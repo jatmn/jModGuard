@@ -1511,7 +1511,7 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
   assert.equal(h.app.state.config.log_channels[0].pending_action.id, 'log-job');
   assert.equal(h.app.isDirty(), false);
-  h.app.navigate('dashboard');
+  h.app.navigate('analytics');
   assert.equal(confirmations, 0);
   h.app.navigate('logchannels');
   assert.match(textOf(h.nodes.get('#content')), /queued/);
@@ -1671,7 +1671,7 @@ test('queued log-channel receipts reconcile without a configuration refresh', as
     enrollment_id: 'membership',
     log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
   };
-  h.app.state.tab = 'dashboard';
+  h.app.state.tab = 'analytics';
   assert.equal(h.app.applyQueuedLogChannel(pending), true);
   await h.app.reconcileQueuedLogChannel(pending);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');

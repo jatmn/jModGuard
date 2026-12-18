@@ -201,5 +201,3 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
   --table-hover-color: var(--panel2);
 }
 .mantine-Table-th { font-size: var(--ui-font-size-sm); color: var(--muted); }
-.stats { display: flex; border-radius: var(--radius-box); }
-.stat { display: grid; align-content: start; }

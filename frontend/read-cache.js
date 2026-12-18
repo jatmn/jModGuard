@@ -56,23 +56,13 @@ export function isReadObject(data) {
 }
 
 /**
- * Validate a display-read response payload against an expected collection
- * key (or `"stats"`).
+ * Validate a display-read response payload against an expected collection key.
  * @param {unknown} data
  * @param {string} shape
  * @returns {data is Record<string, unknown>}
  */
 export function validDisplayRead(data, shape) {
   if (!isReadObject(data)) return false;
-  if (shape === "stats") {
-    return (
-      ["events", "warns", "bans"].every(
-        (key) => typeof data[key] === "number" && Number.isSafeInteger(data[key]) && data[key] >= 0,
-      ) &&
-      (data.cases == null ||
-        (typeof data.cases === "number" && Number.isSafeInteger(data.cases) && data.cases >= 0))
-    );
-  }
   const collection = data[shape];
   return (
     Array.isArray(collection) &&

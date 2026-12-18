@@ -43,7 +43,6 @@ export const ICON_PATHS = {
   pin: ["M6 3h12", "M8 3v7l-4 4v1h16v-1l-4-4V3", "M12 15v7"],
   sun: ["M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0", "M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5"],
   // Navigation.
-  "layout-grid": ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h6v6h-6z"],
   "bar-chart": ["M4 4v16h16", "M9 16v-5", "M13 16V8", "M17 16v-3"],
   shield: ["M12 3l7 3v5c0 4.5-3 8-7 10c-4-2-7-5.5-7-10V6z", "M9 12l2 2l4-4"],
   "message-x": [
@@ -90,8 +89,7 @@ export const ICON_PATHS = {
 export const ICON_INTENTS = ["danger", "success", "info", "warning", "analytics", "members", "neutral"];
 
 // One meaning per action, shared by every page: destructive red, restorative
-// green, edits and views blue, warnings amber, copy/cancel gray. Actions join the
-// set when a page uses them (warn: the Dashboard's Warns count).
+// green, edits and views blue, warnings amber, copy/cancel gray.
 /** @satisfies {Record<string, IconSpec>} */
 export const ACTION_ICONS = {
   ban: { icon: "hammer", intent: "danger" },
@@ -105,17 +103,15 @@ export const ACTION_ICONS = {
   copy: { icon: "copy", intent: "neutral" },
   cancel: { icon: "x-circle", intent: "neutral" },
   approve: { icon: "check-circle", intent: "success" },
-  warn: { icon: "alert-triangle", intent: "warning" },
   attention: { icon: "alert-circle", intent: "danger" },
   update: { icon: "arrow-up-circle", intent: "warning" },
   back: { icon: "arrow-left", intent: "neutral" },
 };
 
 // Sidebar and page navigation. Meanings match the Discord templates' emoji where
-// they overlap (#592: hammer for Bans, bar chart for Analytics); the Web UI draws SVGs.
+// they overlap (#592: hammer for Bans, bar chart for Command Center); the Web UI draws SVGs.
 /** @satisfies {Record<string, IconSpec>} */
 export const NAV_ICONS = {
-  dashboard: { icon: "layout-grid", intent: "info" },
   analytics: { icon: "bar-chart", intent: "analytics" },
   rules: { icon: "shield", intent: "success" },
   badwords: { icon: "message-x", intent: "warning" },
@@ -146,24 +142,6 @@ export const NAV_ICONS = {
   "view-as": { icon: "eye", intent: "info" },
   "exit-preview": { icon: "arrow-left", intent: "neutral" },
   "sign-out": { icon: "log-out", intent: "neutral" },
-};
-
-// Dashboard Overview tiles (#608). Each count shows the icon and color of the page or
-// action it counts, so a tile and the sidebar item it summarizes look the same. The
-// Getting started links show the sidebar icon of the page they open (NAV_ICONS).
-/** @satisfies {Record<string, IconSpec>} */
-export const DASHBOARD_ICONS = {
-  "rules-enabled": NAV_ICONS.rules,
-  "rules-dry-run": ACTION_ICONS.view,
-  "commands-enabled": NAV_ICONS.commands,
-  "log-channels": NAV_ICONS.logchannels,
-  "moderation-records": NAV_ICONS.events,
-  warns: ACTION_ICONS.warn,
-  bans: NAV_ICONS.bans,
-  cases: NAV_ICONS.cases,
-  prefix: NAV_ICONS.settings,
-  "bot-name": NAV_ICONS.actions,
-  "badword-patterns": NAV_ICONS.badwords,
 };
 
 // Decorative: the accessible name always comes from the surrounding control or text.

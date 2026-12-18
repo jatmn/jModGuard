@@ -683,7 +683,7 @@ test('View as hands the preview bearer through a URL fragment', async () => {
     return response({ token: 'new-preview-token' });
   });
   h.app.state.me.is_bot_owner = true;
-  h.app.navigate('dashboard');
+  h.app.navigate('analytics');
   const tools = h.nodes.get('#server-rail #owner-tools');
   const profile = tools.querySelector('select[aria-label="Preview profile"]');
   assert.deepEqual([...profile.options].map(option => option.value), ['administrator', 'moderator', 'settings', 'member']);
@@ -1446,7 +1446,11 @@ test('server switcher selection runs the guarded switch and keeps drafts when le
   await fire(options()[1], 'click');
   assert.equal(h.app.state.guildId, switcherGuilds[1].id);
   assert.equal(h.app.isDirty(), false, 'switching discards the confirmed drafts');
-  assert.deepEqual(calls.slice(before), [`POST /api/guilds/${switcherGuilds[1].id}/config`]);
+  assert.equal(h.app.state.tab, 'analytics');
+  assert.deepEqual(calls.slice(before), [
+    `POST /api/guilds/${switcherGuilds[1].id}/config`,
+    `POST /api/guilds/${switcherGuilds[1].id}/analytics?days=30`,
+  ]);
 });
 
 test('rule exception name batches keep edits and discard the prior guild response', async () => {

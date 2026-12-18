@@ -56,8 +56,7 @@ export const WORKSPACE_STATE_FIELDS = ["me", "guilds", "guildId", "tab", "config
 
 /** @type {readonly WorkspaceHub[]} */
 export const WORKSPACE_HUBS = [
-  { id: "command", label: "Command Center", icon: "layout-grid", intent: "info", tabs: ["dashboard"] },
-  { id: "analytics", label: "Analytics", icon: "bar-chart", intent: "analytics", tabs: ["analytics", "platform-analytics", "resources", "usage"] },
+  { id: "command", label: "Command Center", icon: "bar-chart", intent: "analytics", tabs: ["analytics", "platform-analytics", "resources", "usage"] },
   { id: "config", label: "Configuration", icon: "sliders", intent: "neutral", tabs: ["rules", "badwords", "known-spam", "known-bad-images", "commands", "templates", "logchannels", "settings"] },
   { id: "records", label: "Records", icon: "list", intent: "neutral", tabs: ["events", "bans", "members", "actions", "cases", "deletions"] },
   { id: "fleet", label: "Fleet & Access", icon: "crown", intent: "info", tabs: ["servers", "server-enrollment", "server-approvals", "system-log-channels", "server-admins", "owner-deletions", "system-admins"] },
@@ -67,8 +66,7 @@ export const WORKSPACE_HUBS = [
 /** @type {readonly WorkspaceNavGroup[]} */
 export const workspaceNavigation = [
   ["Overview", [
-    ["dashboard", "Dashboard", "dashboard"],
-    ["analytics", "Analytics", "dashboard"],
+    ["analytics", "Command Center", "dashboard"],
   ]],
   ["Moderation", [
     ["cases", "Cases", "dashboard"],
@@ -155,24 +153,6 @@ export function workspaceStatusFor({ activity, edits }, { preview, access, canEd
   if (activity === "busy") return "Working…";
   if (edits === "dirty") return "Unsaved changes";
   return "Changes saved with each action";
-}
-
-// One enabled automod rule, one enabled command and one routed log channel: one
-// per setup step. Missing collections count as incomplete, so the guide stays.
-/**
- * @param {{
- *   readonly rules?: readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[],
- *   readonly commands?: readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[],
- *   readonly log_channels?: readonly ({ readonly effective?: string | number | null } | null | undefined)[],
- * } | null | undefined} cfg
- */
-export function setupComplete(cfg) {
-  /** @param {readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[] | undefined} records */
-  const enabled = (records) => (records ?? []).some((record) => Boolean(record?.effective?.enabled));
-  const routed = (cfg?.log_channels ?? []).some(
-    (entry) => Boolean(entry?.effective) && String(entry?.effective) !== "0",
-  );
-  return enabled(cfg?.rules) && enabled(cfg?.commands) && routed;
 }
 
 /**

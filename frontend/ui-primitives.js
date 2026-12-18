@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useId, useState } from "react";
 import { Box, Button, Checkbox, Modal, Paper, Switch, Table, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
-import { DASHBOARD_ICONS, Icon } from "./icons.js";
+import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
 import { UNAVAILABLE } from "./resource-format.js";
 import { usageAgeMs } from "./usage-model.js";
@@ -258,23 +258,6 @@ export function emptyPanel(title, body, action, attrs) {
 
 export function ownerAccessRequired() {
   return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
-}
-
-/**
- * Dashboard tiles pass a DASHBOARD_ICONS key; the decorative icon leads the label (#608).
- *
- * @param {React.ReactNode} label
- * @param {React.ReactNode} value
- * @param {keyof typeof DASHBOARD_ICONS | null} [icon]
- */
-export function stat(label, value, icon) {
-  const tile = icon && DASHBOARD_ICONS[icon];
-  return h(
-    "div",
-    { className: "stat", "data-testid": "dashboard-stat" },
-    h("div", { className: "stat-title", "data-testid": "dashboard-stat-label" }, tile && h(Icon, { name: tile.icon, intent: tile.intent }), ...[label].flat()),
-    h("div", { className: "stat-value", "data-testid": "dashboard-stat-value" }, value),
-  );
 }
 
 /**
