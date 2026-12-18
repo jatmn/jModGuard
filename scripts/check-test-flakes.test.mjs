@@ -361,6 +361,7 @@ test("cleanup credits test reductions only up to the gap closed", () => {
     assert.match(render(10, 0), /-10 percentage points .*50 → 40[\s\S]*10 lines \(20.00%\)/);
     assert.match(render(10, -10), /closes 7 lines/);
     assert.match(render(60, 0), /closes 50 lines \(100.00%\)/);
+    assert.match(render(0, 0), /No measured Rust or Web UI changes/);
     assert.match(render(0, 100), /no net test reduction[\s\S]*without test edits/);
 });
 
@@ -368,7 +369,7 @@ test("one test cost comment survives edits and a reverted diff", () => {
     const marker = "<!-- jmodguard-test-cost -->";
     const comments = Array(100).fill({ user: { login: "author" }, body: marker });
     const writes = [];
-    const api = (path, flag, verb, field, body) => {
+    const api = (path, _flag, verb, _field, body) => {
         if (!verb) return path.endsWith("page=1") ? comments.slice(0, 100) : comments.slice(100);
         writes.push([verb, path]);
         comments[100] = { id: 7, user: { login: "github-actions[bot]" }, body: body.slice(5) };

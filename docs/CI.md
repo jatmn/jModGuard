@@ -212,8 +212,9 @@ Moves count as removal and addition. Computed or macro-generated tests can be mi
 
 On PRs to `main`, GitHub Actions updates one **Test cost** comment when the PR
 opens, reopens, changes commits or gets edited. It skips PRs with no measured
-changes and clears the previous report if those changes are reverted. The
-comment uses the default branch's checker. The PR plan remains the merge gate,
+changes and clears the previous report if those changes are reverted. A nonempty
+`Test cost:` line in the description requests a report even for tooling-only PRs.
+The comment uses the default branch's checker. The PR plan remains the merge gate,
 including on PRs that change the checker itself.
 
 Read the **Added** ratio as added test lines per 100 added production lines.

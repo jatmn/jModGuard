@@ -39,6 +39,7 @@ export function report(diff, before, after, pr) {
     const gate = over && !explained(pr.body) ? "**Explanation required** — add a `Test cost:` line explaining the distinct risk and why cheaper tests cannot cover it." :
         over ? "**Explanation present** — reviewers should verify the justification." : "**No explanation required.**";
     const notes = [];
+    if (!churn && !productAdded && !productRemoved) notes.push("No measured Rust or Web UI changes. General tooling is excluded.");
     if (warn) notes.push("Review fixture reuse, duplicate cases and avoidable waits.");
     if (productAdded && !churn) notes.push("Production changed without test edits. Identify the existing regression check or the missing case.");
     if (growth < 0) notes.push("Verify removed assertions are redundant or the behavior was retired.");
@@ -103,7 +104,7 @@ async function main() {
         const [base, head] = run("git", "rev-parse", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
         if (base !== pr.base.sha || head !== pr.head.sha) continue;
         const diff = testCost(base, "FETCH_HEAD");
-        const measured = diff.churn || diff.productAdded || diff.productRemoved;
+        const measured = diff.churn || diff.productAdded || diff.productRemoved || explained(pr.body);
         const before = measured && testCost(null, base);
         const after = measured && testCost(null, "FETCH_HEAD");
         const live = current();
