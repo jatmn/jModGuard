@@ -1746,7 +1746,12 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
 
 test('Bot Resources shows both processes on the status CPU basis with activity and cost drivers', async () => {
   const calls = [];
-  const h = ownerHarness(async (url, options) => { calls.push([url, options.method]); return response(resourceSnapshot()); });
+  const snapshot = resourceSnapshot();
+  snapshot.processes.api.history.per_minute.db_ops = 2;
+  snapshot.processes.bot.history.totals.db_primary_begin_timeouts = 31;
+  snapshot.processes.bot.history.breakdowns.db_primary_begin_ms = [['>5s', 9], ['<=1s', 8], ['<=5s', 7], ['<=50ms', 6], ['<=250ms', 5], ['<=10ms', 4]];
+  snapshot.processes.api.history.breakdowns.db_primary_begin_ms = [['<=5s', 4], ['<=250ms', 3]];
+  const h = ownerHarness(async (url, options) => { calls.push([url, options.method]); return response(snapshot); });
   h.app.navigate('resources');
   await settle();
   assert.deepEqual(calls, [['/api/owner/resources?range=24h', 'POST']], 'one owner read');
@@ -1779,14 +1784,31 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   assert.equal(resourceTileValue(h, 'p95 latency'), '100 ms');
   assert.equal(resourceTileValue(h, 'Active sessions'), '1');
   assert.equal(resourceTileValue(h, 'OAuth 429s'), '1');
-  const ranks = (label) => [...page.querySelector(`ol[aria-label="${label}"]`).querySelectorAll('li')]
+  const ranks = (label, section = page) => [...section.querySelector(`ol[aria-label="${label}"]`).querySelectorAll('li')]
     .map((row) => [row.querySelector('.an-rank-label').textContent, row.querySelector('.an-rank-count').textContent]);
   assert.deepEqual(ranks('Discord requests by route'), [['/users/@me/guilds', '40'], ['/users/@me', '20']]);
   assert.deepEqual(ranks('Discord 429s by route'), [['/users/@me/guilds', '2']]);
-  const costs = Object.fromEntries([...page.querySelectorAll('.br-costs tbody tr')].map((row) => [row.querySelector('th').textContent, [...row.querySelectorAll('td')].map((cell) => cell.textContent)]));
-  assert.deepEqual(costs['Database round trips'], ['20.0', '20.0']);
-  assert.deepEqual(costs['API response bytes'], ['—', '200.0 KB/min']);
-  assert.match(costs['Database rows read'][0], /^Unavailable/);
+  const costs = page.querySelector('[aria-labelledby="resources-costs"]');
+  assert.equal(costs.querySelector('table'), null);
+  assert.doesNotMatch(textOf(costs), /rows read/i);
+  const botCosts = costs.querySelector('.an-kpis[aria-label="Bot cost drivers"]');
+  const apiCosts = costs.querySelector('.an-kpis[aria-label="API cost drivers"]');
+  assert.equal(kpiValue(botCosts, 'DB trips/min'), '20.0');
+  assert.equal(kpiValue(apiCosts, 'DB trips/min'), '2.00');
+  assert.equal(kpiValue(botCosts, 'BEGIN timeouts'), '31');
+  assert.equal(kpiValue(apiCosts, 'BEGIN timeouts'), '0');
+  assert.equal(kpi(botCosts, 'Response bytes'), undefined);
+  assert.equal(kpiValue(apiCosts, 'Response bytes'), '200.0 KB/min');
+  const details = costs.querySelector('details');
+  const summary = details.querySelector('summary');
+  assert.match(summary.textContent, /code path.*BEGIN latency/);
+  assert.equal(details.open, false);
+  await fire(summary, 'click');
+  assert.equal(details.open, true);
+  assert.deepEqual(ranks('Bot primary BEGIN latency', details), [['<=10ms', '4'], ['<=50ms', '6'], ['<=250ms', '5'], ['<=1s', '8'], ['<=5s', '7'], ['>5s', '9']]);
+  assert.deepEqual(ranks('API primary BEGIN latency', details), [['<=250ms', '3'], ['<=5s', '4']]);
+  await fire(summary, 'click');
+  assert.equal(details.open, false);
   assert.doesNotMatch(textOf(page), /Local memory block estimate|Hosting cost estimate|cgroup/i);
   // A bucket without samples breaks the line; it is not drawn at zero.
   const cpuChart = bot.querySelector('.br-metric svg');
@@ -1839,8 +1861,8 @@ test('Bot Resources says Unavailable for unread values and never shows them as z
   for (const label of ['Gateway/min', 'Discord 429s', 'Shard latency', 'Guilds', 'Requests/min', 'p95 latency', 'Active sessions', '5xx']) {
     assert.equal(resourceTileValue(h, label), '—', `${label} is unavailable, not 0`);
   }
-  const costs = [...h.nodes.get('#content').querySelectorAll('.br-costs tbody tr')].map((row) => textOf(row));
-  assert.ok(costs.every((row) => !/\b0(\.0+)?\b/.test(row)), costs.join(' | '));
+  const costs = [...h.nodes.get('#content').querySelectorAll('[aria-labelledby="resources-costs"] .an-kpi-value')];
+  assert.ok(costs.length && costs.every(value => value.textContent === '—'), 'all cost drivers are unavailable');
   assert.ok([...h.nodes.get('#content').querySelectorAll('.br-chart-empty')].length >= 4, 'empty charts say so');
 });
 

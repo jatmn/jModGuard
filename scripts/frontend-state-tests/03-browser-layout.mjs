@@ -1158,8 +1158,13 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
 ]) test(`${heatmapOnly ? 'heatmap cells and labels' : 'chart plots and labels'} fit with a ${defaultFontSize}px browser default font`, { timeout: 120000 }, async t => {
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
     const days = Number(url.searchParams.get('days')) || 30;
-    if (url.pathname === '/api/owner/resources') json(resourceSnapshot());
-    else if (url.pathname === platformMembersPath) json(platformSnapshot().members);
+    if (url.pathname === '/api/owner/resources') {
+      const snapshot = resourceSnapshot();
+      for (const { history } of Object.values(snapshot.processes)) {
+        history.breakdowns.db_primary_paths = [['guild db/guild_data/moderation:1281', 60], ['guild db/guild_data/moderation:1282', 45]];
+      }
+      json(snapshot);
+    } else if (url.pathname === platformMembersPath) json(platformSnapshot().members);
     else if (url.pathname.endsWith('/analytics')) {
       const analytics = browserAnalytics(days);
       const series = days === 90 ? analytics.series.map((day, i) => ({ ...day, warns: 9900 + i })) : analytics.series;
@@ -1329,6 +1334,16 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
         assert.ok(m.overflow <= 0, `${name}: no horizontal page overflow`);
         assert.equal(m.cardTops[0] === m.cardTops[1], width >= 1280, `${name}: desktop cards align and mobile cards stack`);
       }
+    }
+    if (tab === 'resources' && defaultFontSize === 16) {
+      const paths = JSON.parse(await evaluate(`(() => {
+        const details = document.querySelector('[aria-labelledby="resources-costs"] details');
+        details.querySelector('summary').click();
+        return JSON.stringify([...details.querySelectorAll('ol[aria-label$="by code path"] .an-rank-label')]
+          .filter(node => node.clientWidth && node.scrollWidth <= node.clientWidth).map(node => node.textContent));
+      })()`));
+      assert.deepEqual(paths, ['guild db/guild_data/moderation:1281', 'guild db/guild_data/moderation:1282',
+        'guild db/guild_data/moderation:1281', 'guild db/guild_data/moderation:1282'], 'both processes show distinct, unclipped code paths at 320px');
     }
     if (tab.includes('analytics') && defaultFontSize === 32) await t.test(`${tab} at 320px: 90-day bars stay inside their hover columns`, async () => {
       const probes = JSON.parse(await evaluate(`(async () => {

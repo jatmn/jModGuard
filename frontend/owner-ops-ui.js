@@ -66,7 +66,6 @@ import {
   pageHeader,
   resourceFacts,
   resourceMetric,
-  resourceValue,
   usageMetric,
 } from "./ui-primitives.js";
 import {
@@ -940,12 +939,21 @@ function resourceTile(label, value, meaning) {
   );
 }
 
+/** @param {string} label */
+function beginThresholdMs(label) {
+  const bound = /^<=(\d+)(ms|s)$/.exec(label);
+  // The overflow bucket (>5s) has no upper bound.
+  return bound ? Number(bound[1]) * (bound[2] === "s" ? 1000 : 1) : Infinity;
+}
+
 /**
  * @param {ResourceProcessHistory | null | undefined} history
  * @param {string} family
  */
 function breakdownRows(history, family) {
-  return (history?.breakdowns?.[family] ?? []).map(([label, count]) => ({ key: label, label, count }));
+  const rows = (history?.breakdowns?.[family] ?? []).map(([label, count]) => ({ key: label, label, count }));
+  if (family === "db_primary_begin_ms") rows.sort((a, b) => beginThresholdMs(a.label) - beginThresholdMs(b.label));
+  return rows;
 }
 
 /**
@@ -1248,13 +1256,6 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
   const bytesPerMinute = (value) => (value == null ? null : `${formatBytes(value)}/min`);
   /** @param {() => React.ReactNode} render */
   const panelBody = (render) => (snapshot ? render() : h("p", { className: "an-empty muted", "aria-busy": result.loading ? "true" : "false" }, result.error ? UNAVAILABLE : "Loading…"));
-  /**
-   * @param {string} label
-   * @param {string} name
-   * @param {(value: number | null) => string | null} [format]
-   */
-  const costRow = (label, name, format = formatRate) =>
-    h(Table.Tr, { key: name }, h(Table.Th, { scope: "row" }, label), ...[botHistory, apiHistory].map((history, i) => h(Table.Td, { key: i }, resourceValue(format(rangeRate(history, name))))));
   const provider = snapshot?.provider;
   const configuredProvider = provider && provider.status === "configured" ? provider : null;
   const visibleProvider = provider && (provider.status === "configured" || provider.status === "unavailable") ? provider : null;
@@ -1351,39 +1352,34 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
         "Cost drivers",
         "resources-costs",
         panelBody(() => [
-          h(
-            "div",
-            { key: "table", className: "table-scroll", tabIndex: 0, role: "region", "aria-label": "Cost drivers per minute" },
-            h(
-              Table,
-              { className: "br-costs" },
-              h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, { scope: "col" }, `Average per minute, ${rangeLabel}`), h(Table.Th, { scope: "col" }, "Bot"), h(Table.Th, { scope: "col" }, "API"))),
-              h(
-                Table.Tbody,
-                null,
-                costRow("Database round trips", "db_ops"),
-                costRow("Database read transactions", "db_reads"),
-                costRow("Database write transactions", "db_writes"),
-                costRow("Primary-routed core database statements", "db_primary_statements"),
-                costRow("Primary-routed guild-store statements", "db_guild_primary_statements"),
-                h(Table.Tr, { key: "begin-timeouts" }, h(Table.Th, { scope: "row" }, `Primary BEGIN timeouts, ${rangeLabel}`), ...[botHistory, apiHistory].map((history, i) => {
-                  const totalTimeouts = rangeTotal(history, "db_primary_begin_timeouts");
-                  return h(Table.Td, { key: i }, resourceValue(totalTimeouts == null ? null : formatExact(totalTimeouts)));
-                })),
-                costRow("Logical Discord REST requests", "discord_rest"),
-                costRow("Log output", "log_bytes", (value) => bytesPerMinute(value)),
-                h(Table.Tr, { key: "bytes" }, h(Table.Th, { scope: "row" }, "API response bytes"), h(Table.Td, null, "—"), h(Table.Td, null, resourceValue(bytesPerMinute(rangeRate(apiHistory, "api_bytes_out"))))),
-                h(Table.Tr, { key: "rows" }, h(Table.Th, { scope: "row" }, "Database rows read"), h(Table.Td, { colSpan: 2 }, resourceValue(null), " — the database client does not report rows read.")),
+          ...RESOURCE_PROCESSES.map(([id, title]) => {
+            const history = snapshot?.processes?.[id]?.history;
+            const totalTimeouts = rangeTotal(history, "db_primary_begin_timeouts");
+            return h("div", { key: id, className: "br-costs" },
+              h("h4", { className: "du-metric-label" }, `${title} · ${rangeLabel}`),
+              h(SentinelCard, { component: "section", className: "an-kpis", "aria-label": `${title} cost drivers` },
+                resourceTile("DB trips/min", formatRate(rangeRate(history, "db_ops")), "Database round trips per minute"),
+                resourceTile("Read tx/min", formatRate(rangeRate(history, "db_reads")), "Database read transactions per minute"),
+                resourceTile("Write tx/min", formatRate(rangeRate(history, "db_writes")), "Database write transactions per minute"),
+                resourceTile("Core primary/min", formatRate(rangeRate(history, "db_primary_statements")), "Primary-routed core database statements per minute"),
+                resourceTile("Guild primary/min", formatRate(rangeRate(history, "db_guild_primary_statements")), "Primary-routed guild-store statements per minute"),
+                resourceTile("BEGIN timeouts", totalTimeouts == null ? null : formatExact(totalTimeouts), `Primary BEGIN timeouts, ${rangeLabel}`),
+                resourceTile("REST requests/min", formatRate(rangeRate(history, "discord_rest")), "Logical Discord REST requests per minute"),
+                resourceTile("Log output", bytesPerMinute(rangeRate(history, "log_bytes"))),
+                id === "api" && resourceTile("Response bytes", bytesPerMinute(rangeRate(history, "api_bytes_out")), "API response bytes per minute"),
               ),
+            );
+          }),
+          h("details", { key: "breakdown", className: "du-details" },
+            h("summary", null, "Primary statements by code path and BEGIN latency"),
+            h("div", { className: "br-pair br-paths" },
+              h("div", null, h("h4", { className: "du-metric-label" }, "Bot primary statements by code path"), h(RankList, { rows: breakdownRows(botHistory, "db_primary_paths"), label: "Bot primary statements by code path", empty: botHistory?.minutes ? "No primary statements in this range." : UNAVAILABLE })),
+              h("div", null, h("h4", { className: "du-metric-label" }, "API primary statements by code path"), h(RankList, { rows: breakdownRows(apiHistory, "db_primary_paths"), label: "API primary statements by code path", empty: apiHistory?.minutes ? "No primary statements in this range." : UNAVAILABLE })),
             ),
-          ),
-          h("div", { key: "primary-paths", className: "br-pair" },
-            h("div", null, h("h4", { className: "du-metric-label" }, "Bot primary statements by code path"), h(RankList, { rows: breakdownRows(botHistory, "db_primary_paths"), label: "Bot primary statements by code path", empty: botHistory?.minutes ? "No primary statements in this range." : UNAVAILABLE })),
-            h("div", null, h("h4", { className: "du-metric-label" }, "API primary statements by code path"), h(RankList, { rows: breakdownRows(apiHistory, "db_primary_paths"), label: "API primary statements by code path", empty: apiHistory?.minutes ? "No primary statements in this range." : UNAVAILABLE })),
-          ),
-          h("div", { key: "primary-begin", className: "br-pair" },
-            h("div", null, h("h4", { className: "du-metric-label" }, "Bot primary BEGIN latency"), h(RankList, { rows: breakdownRows(botHistory, "db_primary_begin_ms"), label: "Bot primary BEGIN latency", empty: botHistory?.minutes ? "No primary transactions in this range." : UNAVAILABLE })),
-            h("div", null, h("h4", { className: "du-metric-label" }, "API primary BEGIN latency"), h(RankList, { rows: breakdownRows(apiHistory, "db_primary_begin_ms"), label: "API primary BEGIN latency", empty: apiHistory?.minutes ? "No primary transactions in this range." : UNAVAILABLE })),
+            h("div", { className: "br-pair" },
+              h("div", null, h("h4", { className: "du-metric-label" }, "Bot primary BEGIN latency"), h(RankList, { rows: breakdownRows(botHistory, "db_primary_begin_ms"), label: "Bot primary BEGIN latency", empty: botHistory?.minutes ? "No primary transactions in this range." : UNAVAILABLE })),
+              h("div", null, h("h4", { className: "du-metric-label" }, "API primary BEGIN latency"), h(RankList, { rows: breakdownRows(apiHistory, "db_primary_begin_ms"), label: "API primary BEGIN latency", empty: apiHistory?.minutes ? "No primary transactions in this range." : UNAVAILABLE })),
+            ),
           ),
           h("p", { key: "response-bytes", className: "an-note muted" }, "API response bytes count responses with a known length."),
         ]),

@@ -542,9 +542,11 @@ output, API response bytes).
 Primary-routed statements count every statement a process sends in a transaction the
 provider routes to the primary (all but `BEGIN READONLY`), including that `BEGIN` and its
 `COMMIT` or `ROLLBACK`, plus the bot's writer-lease renewals. Core and guild-store databases are
-totalled apart. The cost table ranks them by the code location that opened the transaction
-(for example `db/moderation:<line>`, prefixed `guild ` for a guild store) and shows coarse core
-`BEGIN` latency buckets and `BEGIN` timeouts. No SQL text or identifiers are recorded. A
+totalled apart. **Cost drivers** shows per-minute averages and total primary `BEGIN`
+timeouts for each process. Expand **Primary statements by code path and BEGIN latency**
+to see statements ranked by the code location that opened the transaction
+(for example `db/moderation:<line>`, prefixed `guild ` for a guild store) and core
+`BEGIN` latency buckets in ascending threshold order. No SQL text or identifiers are recorded. A
 prepared query counts once. Each stored minute and hour keeps its 24 busiest labels per
 family and process, ranked by count rather than arrival; the rest count as `other`. The
 1-hour and 24-hour ranges rank across every saved minute. The 7-day and 30-day ranges read

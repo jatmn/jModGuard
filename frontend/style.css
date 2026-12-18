@@ -841,8 +841,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .br-legend-item { display: inline-flex; align-items: center; gap: .25rem; white-space: nowrap; }
 .br-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--br-tone); }
 .br-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); gap: .5rem 1rem; margin-top: .5rem; }
-.br-pair h4 { margin: 0 0 .125rem; }
-.br-costs th[scope="row"] { font-weight: 500; }
+.br-pair h4, .br-costs h4 { margin: 0 0 .125rem; }
+.br-paths .an-rank-row { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) 3.25rem; }
+.br-paths .an-rank-label, .br-costs .an-kpi-label, .br-costs .an-kpi-value { white-space: normal; overflow-wrap: anywhere; }
 /* ==== end Bot Resources (#652) ==== */
 
 /* ==========================================================================
