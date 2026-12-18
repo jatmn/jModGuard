@@ -158,9 +158,11 @@ test("light mode keeps its original separators, button, rail and selection color
     ["--good-border", "--good"], ["--warn-border", "--warn"], ["--bad-border", "--bad"],
   ]) assert.equal(light[name], light[original], name);
   for (const surface of ["--hero", "--panel"]) assert.ok(contrast(light["--hero-border"], light[surface]) >= 3);
+  assert.ok(contrast(light["--shell-border"], light["--panel"]) >= 3, "light modal and confirmation frames on --panel");
+  assert.ok(contrast(light["--shell-border"], light["--panel2"]) >= 3, "light quote stripe on --panel2");
 });
 
-test("dark card, table and chip dividers are visible without competing with controls", () => {
+test("dark decorative dividers are visible without competing with controls", () => {
   const dark = tokens(':root[data-theme="dark"]');
   const badges = rule('[data-theme="dark"] :is(.an-badge, .rule-list-card .rule-badge, .badge)', controls);
   const share = declaration(badges, "border-color").match(/^color-mix\(in oklab, currentColor (\d+)%, var\(--panel\)\)$/);
@@ -186,6 +188,7 @@ test("dark card, table and chip dividers are visible without competing with cont
   ]) {
     assert.equal(declaration(rule(selector), property), "1px solid var(--shell-border)", selector);
   }
+  assert.equal(declaration(rule(".template-preview .discord-markdown blockquote"), "border-left"), "3px solid var(--shell-border)");
 });
 
 test("dark control edges and scrollbars stay muted next to labels", () => {
@@ -266,7 +269,7 @@ test("dark mode structural surfaces form clearly separated layers", () => {
     "dark button surfaces step cleanly above --panel",
   );
 
-  // Guard against collapsing back into flat near-navy layers (both WCAG contrast & OKLab dL).
+  // Check layer separation with both WCAG contrast and OKLab lightness.
   const separations = [
     ["--bg", "--panel", 1.20, 0.08],
     ["--bg", "--panel2", 1.50, 0.14],
@@ -476,7 +479,7 @@ test("daisy-era .modal-box, .modal-action, and .modal-overlay classes are remove
 });
 
 test("Mantine Modal shell, typography, close button, and footer keep Sentinel tokens, targets, and contrast", () => {
-  assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--control-border)");
+  assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--shell-border)");
   assert.equal(declaration(rule(".mantine-Modal-content"), "background"), "var(--panel)");
   assert.equal(declaration(rule(".mantine-Modal-header"), "border-bottom"), "1px solid var(--shell-border)");
   assert.equal(declaration(rule(".mantine-Modal-header"), "background"), "var(--panel)");
@@ -516,7 +519,6 @@ test("Mantine Modal shell, typography, close button, and footer keep Sentinel to
       ["modal close icon on hover", colors["--text"], colors["--btn-hover"], 4.5],
       ["modal close border on panel", colors["--control-border"], colors["--panel"], 3],
       ["modal close hover border on hover", colors["--control-hover-border"], colors["--btn-hover"], 3],
-      ["modal border on panel", colors["--control-border"], colors["--panel"], 3],
     ]) {
       const ratio = contrast(fg, bg);
       assert.ok(ratio >= floor, `${theme} ${label}: ${ratio.toFixed(2)}:1 (need >= ${floor}:1)`);
@@ -1054,6 +1056,7 @@ for (const [theme, rootSelector, analyticsSelector] of [
   test(`${theme} analytics series and secondary text stay readable on panels`, () => {
     const shell = tokens(rootSelector);
     const series = tokens(analyticsSelector);
+    assert.equal(declaration(rule(".an-baseline, .an-gridline line"), "stroke"), "var(--shell-border)");
     const names = ["--an-warns", "--an-bans", "--an-spam", "--an-mod", "--an-timeouts", "--an-joins", "--an-leaves"];
     for (const name of names) {
       assert.ok(series[name], `${theme} defines ${name}`);
@@ -1336,13 +1339,12 @@ test("frontend uses in-app confirmation modals instead of native browser dialogs
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus[1].split(/,\s*/).includes(".mantine-CloseButton-root"), "shared :focus-visible ring covers .mantine-CloseButton-root");
   assert.equal(declaration(rule(".sf-confirm-dialog"), "background"), "var(--panel)");
-  assert.equal(declaration(rule(".sf-confirm-dialog"), "border"), "1px solid var(--control-border)");
+  assert.equal(declaration(rule(".sf-confirm-dialog"), "border"), "1px solid var(--shell-border)");
   assert.equal(declaration(rule(".sf-confirm-title"), "color"), "var(--text)");
   assert.equal(declaration(rule(".sf-confirm-message"), "color"), "var(--text)");
   for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
     const colors = tokens(selector);
     assert.ok(contrast(colors["--text"], colors["--panel"]) >= 4.5, `${theme} confirm dialog text on --panel`);
-    assert.ok(contrast(colors["--control-border"], colors["--panel"]) >= 3, `${theme} confirm dialog border on --panel`);
     assert.ok(contrast(colors["--text"], colors["--panel2"]) >= 4.5, `${theme} Sentinel list alternating row text`);
   }
 });
