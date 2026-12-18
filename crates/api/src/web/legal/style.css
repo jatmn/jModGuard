@@ -25,10 +25,10 @@
 @media screen and (prefers-color-scheme: dark) {
   .legal-site {
     color-scheme: dark;
-    --bg: #070b12; --panel: #152236; --panel2: #213452; --shell-border: #6f89a8;
-    --text: #e8f1ff; --muted: #adc2dc; --accent: #8ec4ff; --accent-hover: #b3d8ff;
-    --selected: #225594; --selected-text: #f2f8ff;
-    --hero: #1b365c; --hero-border: #729ed1; --hero-text: #c4dbf5;
+    --bg: #0f1319; --panel: #212830; --panel2: #313b48; --shell-border: #3e4855;
+    --text: #d7dee7; --muted: #aab6c5; --accent: #89b6ea; --accent-hover: #a3c8f1;
+    --selected: #365979; --selected-text: #edf5ff;
+    --hero: #2b3c50; --hero-border: #465b72; --hero-text: #c4d3e6;
   }
 }
 .legal-site a { color: var(--accent); text-decoration: underline; text-underline-offset: .16em; }
