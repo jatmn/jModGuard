@@ -133,7 +133,7 @@ The public source install does not upload a separate frontend to Bunny; an opera
 Core styles come before the components that build on them.
 `frontend/controls.css` sets the compact control dimensions, shared states, and
 the first-party `NativeSelect` chevron styling.
-`frontend/style.css` defines the pale-blue and navy palettes, the workspace
+`frontend/style.css` defines the pale blue and dark slate palettes, the workspace
 layout, and styles for app-specific views. `dist/webui-metafile.json` records
 the build inputs and output contributions for auditing. The release ships the
 built assets with library notices. Browsers fetch no external module server or
@@ -767,7 +767,7 @@ matching, dry-run/enforcement behavior and hash-only retention.
 
 ### Appearance
 
-Choose Light, Dark, or System from the Appearance selector on the sign-in screen or sidebar. Light uses a pale blue workspace; Dark pairs it with navy surfaces and soft blue accents. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. Mantine components use the same panel, text, border, and blue accent tokens as the workspace.
+Choose Light, Dark, or System from the Appearance selector on the sign-in screen or sidebar. Light uses a pale blue workspace. Dark uses layered slate surfaces and muted dividers. Blue highlights keyboard focus, selections, and primary actions. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. Mantine components use the same panel, text, border, and blue accent tokens as the workspace.
 
 ### Icons
 

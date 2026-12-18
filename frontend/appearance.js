@@ -42,7 +42,7 @@ function buttonVariantColors(variant = "default", color) {
         bg: `color-mix(in oklab, var(${status}) 6%, var(--panel))`,
         hover: `color-mix(in oklab, var(${status}) 12%, var(--panel))`,
         color: `var(${status})`,
-        bd: `1px solid var(${status})`,
+        bd: `1px solid var(${status}-border)`,
       };
     }
     return {
@@ -57,7 +57,7 @@ function buttonVariantColors(variant = "default", color) {
       bg: "var(--btn-subtle-bg)",
       hover: "var(--btn-hover)",
       color: "var(--text)",
-      bd: "1px solid var(--shell-border)",
+      bd: "1px solid var(--control-border)",
     };
   }
   if (variant === "transparent") {

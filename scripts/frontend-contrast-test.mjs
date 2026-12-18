@@ -54,8 +54,13 @@ function tokens(selector, source = css) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const block = source.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`));
   assert.ok(block, `missing ${selector} theme tokens`);
-  return Object.fromEntries([...block[1].matchAll(/(--[\w-]+):\s*(#[\da-fA-F]{6})/g)]
+  const palette = Object.fromEntries([...block[1].matchAll(/(--[\w-]+):\s*(#[\da-fA-F]{6})/g)]
     .map(([, name, color]) => [name, color]));
+  // Resolve direct aliases in the same palette (e.g. light control edges keep the old shell color).
+  for (const [, name, ref] of block[1].matchAll(/(--[\w-]+):\s*var\((--[\w-]+)\)/g)) {
+    if (palette[ref]) palette[name] = palette[ref];
+  }
+  return palette;
 }
 
 function luminance(hex) {
@@ -120,23 +125,20 @@ function resolveCssColor(value, palette) {
 }
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
-  test(`${theme} controls and structural borders have >= 3:1 boundaries on their surfaces`, () => {
+  test(`${theme} essential control boundaries have >= 3:1 contrast on their surfaces`, () => {
     const colors = tokens(selector);
-    for (const surface of ["--input", "--panel", "--panel2", "--side-panel", "--bg", "--btn-bg", "--btn-subtle-bg", "--btn-hover"]) {
-      const ratio = contrast(colors["--input-border"], colors[surface]);
-      assert.ok(ratio >= 3, `${theme} --input-border on ${surface}: ${ratio.toFixed(2)}:1`);
-    }
-    for (const surface of ["--bg", "--panel", "--panel2", "--input", "--btn-subtle-bg"]) {
-      const ratio = contrast(colors["--shell-border"], colors[surface]);
-      assert.ok(ratio >= 3, `${theme} --shell-border on ${surface}: ${ratio.toFixed(2)}:1`);
-    }
-    for (const surface of ["--sidebar", "--side-panel", "--selected"]) {
-      const ratio = contrast(colors["--side-border"], colors[surface]);
-      assert.ok(ratio >= 3, `${theme} --side-border on ${surface}: ${ratio.toFixed(2)}:1`);
-    }
-    for (const surface of ["--hero", "--panel"]) {
-      const ratio = contrast(colors["--hero-border"], colors[surface]);
-      assert.ok(ratio >= 3, `${theme} --hero-border on ${surface}: ${ratio.toFixed(2)}:1`);
+    for (const [border, surfaces] of [
+      ["--input-border", ["--input", "--panel", "--panel2", "--side-panel", "--bg", "--btn-bg", "--btn-subtle-bg"]],
+      ["--control-border", ["--bg", "--panel", "--panel2", "--input", "--btn-subtle-bg", "--hero"]],
+      ["--control-hover-border", ["--btn-hover"]],
+      ["--btn-hover-border", ["--btn-hover"]],
+      ["--rail-border", ["--sidebar", "--side-panel", "--panel"]],
+      ["--selected-border", ["--sidebar", "--side-panel", "--selected", "--panel", "--panel2"]],
+    ]) {
+      for (const surface of surfaces) {
+        const ratio = contrast(colors[border], colors[surface]);
+        assert.ok(ratio >= 3, `${theme} ${border} on ${surface}: ${ratio.toFixed(2)}:1`);
+      }
     }
     assert.ok(contrast(colors["--accent"], colors["--input"]) >= 3,
       `${theme} checked checkbox must contrast with its field background`);
@@ -146,6 +148,102 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       `${theme} unchecked switch thumb must contrast with its track background`);
   });
 }
+
+test("light mode keeps its original separators, button, rail and selection colors", () => {
+  const light = tokens(":root");
+  for (const [name, original] of [
+    ["--control-border", "--shell-border"], ["--control-hover-border", "--input-border"],
+    ["--btn-hover-border", "--text"], ["--card-accent", "--accent"],
+    ["--rail-border", "--side-border"], ["--selected-border", "--side-border"],
+    ["--good-border", "--good"], ["--warn-border", "--warn"], ["--bad-border", "--bad"],
+  ]) assert.equal(light[name], light[original], name);
+  for (const surface of ["--hero", "--panel"]) assert.ok(contrast(light["--hero-border"], light[surface]) >= 3);
+});
+
+test("dark card, table and chip dividers are visible without competing with controls", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const badges = rule('[data-theme="dark"] :is(.an-badge, .rule-list-card .rule-badge, .badge)', controls);
+  const share = declaration(badges, "border-color").match(/^color-mix\(in oklab, currentColor (\d+)%, var\(--panel\)\)$/);
+  assert.ok(share, "status pills should use a soft mix of their label and panel colors");
+  for (const tone of ["--accent", "--muted", "--good", "--bad", "--warn"]) {
+    const border = mixOklab(dark[tone], dark["--panel"], Number(share[1]) / 100);
+    assert.ok(contrast(border, dark["--panel"]) <= 2.25, `${tone} badge edge too bright`);
+  }
+  for (const [border, surfaces] of [
+    ["--shell-border", ["--bg", "--panel", "--panel2", "--input", "--btn-subtle-bg", "--sidebar"]],
+    ["--hero-border", ["--hero", "--panel"]],
+    ["--side-border", ["--sidebar", "--side-panel"]],
+    ["--card-accent", ["--panel", "--hero"]],
+  ]) {
+    for (const surface of surfaces) {
+      const ratio = contrast(dark[border], dark[surface]);
+      assert.ok(ratio >= 1.15 && ratio <= 2.25, `${border} on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+  for (const [selector, property] of [
+    [".sf-list-row", "border-bottom"], [".commands-table td", "border-bottom"],
+    [".id-chip", "border"], [".du-chip", "border"], [".administration-header", "border-bottom"],
+  ]) {
+    assert.equal(declaration(rule(selector), property), "1px solid var(--shell-border)", selector);
+  }
+});
+
+test("dark control edges and scrollbars stay muted next to labels", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const scrollbar = declaration(rule(':root[data-theme="dark"]'), "scrollbar-color");
+  assert.equal(scrollbar, "var(--input-border) var(--panel)");
+  assert.ok(contrast(dark["--input-border"], dark["--panel"]) >= 3, "scrollbar thumb on track");
+  for (const [border, surface] of [
+    ["--input-border", "--input"], ["--input-border", "--btn-bg"], ["--rail-border", "--sidebar"],
+  ]) {
+    assert.ok(contrast(dark[border], dark[surface]) <= 5.25, `${border} too bright on ${surface}`);
+    assert.ok(contrast(dark["--muted"], dark[border]) >= 1.5, `${border} competes with secondary text`);
+  }
+});
+
+test("dark workspace and owner headings, copy and secondary labels stay distinct and readable", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  assert.equal(declaration(rule('[data-theme="dark"] :where(h1, h2, h3, h4)'), "color"), "var(--heading)");
+  assert.ok(luminance(dark["--heading"]) > luminance(dark["--text"]));
+  assert.ok(luminance(dark["--text"]) > luminance(dark["--muted"]));
+  for (const fg of ["--heading", "--text", "--muted", "--accent", "--good", "--warn", "--bad"]) {
+    for (const surface of ["--bg", "--panel", "--panel2", "--hero", "--input", "--side-hover"]) {
+      const ratio = contrast(dark[fg], dark[surface]);
+      assert.ok(ratio >= 4.5, `${fg} on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+test("dark shield and rule selections keep a visible edge inside the segmented control", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const track = resolveCssColor(declaration(rule(".sf-tri"), "background"), dark);
+  for (const mode of ["on", "dry", "off"]) {
+    const selector = `.sf-tri button.sf-tri-${mode}`;
+    const body = rule(selector);
+    const fill = resolveCssColor(declaration(body, "background"), dark);
+    const text = resolveCssColor(declaration(body, "color"), dark);
+    const borderRule = mode === "off" ? body : rule(`[data-theme="dark"] ${selector}`);
+    const border = resolveCssColor(declaration(borderRule, "border-color"), dark);
+    assert.ok(contrast(text, fill) >= 4.5, `${mode} label`);
+    for (const surface of [track, fill, dark["--panel2"]]) {
+      const ratio = contrast(border, surface);
+      assert.ok(ratio >= 3, `${mode} border on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+test("dark server and command selections stay visible when keyboard focus moves", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const selectedRow = resolveCssColor(declaration(rule(".sf-cmd-row-selected td"), "background"), dark);
+  for (const [selector, fill] of [
+    ['.server-picker-list [aria-selected="true"]', dark["--selected"]],
+    [".sf-cmd-row-selected td:first-child", selectedRow],
+  ]) {
+    assert.equal(declaration(rule(`[data-theme="dark"] ${selector}`), "box-shadow"), "inset 3px 0 var(--accent)");
+    assert.ok(contrast(dark["--accent"], fill) >= 3, selector);
+  }
+  assert.equal(declaration(rule(".server-picker-list [role=option].menu-focus"), "outline"), "2px solid var(--accent)");
+});
 
 test("dark mode structural surfaces form clearly separated layers", () => {
   const dark = tokens(':root[data-theme="dark"]');
@@ -269,7 +367,12 @@ test("component borders use the contrast-tested theme colors", () => {
   const logHoverIdx = css.indexOf(".sf-log-nav-btn:hover:where(:not(:disabled))");
   const logActiveIdx = css.indexOf(".sf-log-nav-btn.sf-log-nav-active");
   assert.ok(logHoverIdx >= 0 && logActiveIdx > logHoverIdx, "active Log Channels nav rule must follow equal-specificity hover rule");
-  assert.match(css, /\.sf-log-nav-btn:hover:where\(:not\(:disabled\)\)\s*\{[^}]*border-color:\s*var\(--shell-border\)/);
+  assert.equal(declaration(rule(".sf-log-nav-btn:hover:where(:not(:disabled))"), "border-color"), "var(--control-border)");
+  assert.equal(declaration(rule(".sf-log-nav-btn.sf-log-nav-active"), "border-color"), "var(--selected-border)");
+  assert.equal(declaration(rule(".setup-link"), "border-color"), "var(--control-border)");
+  assert.equal(declaration(rule(".setup-link:hover:not(:disabled)"), "border-color"), "var(--input-border)");
+  assert.equal(declaration(rule(".sf-rail-toggle"), "border"), "1px solid var(--rail-border)");
+  assert.equal(declaration(rule(".sf-srv-btn"), "border"), "1px solid var(--rail-border)");
 });
 
 test("daisy-era form control classes are removed from frontend sources", () => {
@@ -373,7 +476,7 @@ test("daisy-era .modal-box, .modal-action, and .modal-overlay classes are remove
 });
 
 test("Mantine Modal shell, typography, close button, and footer keep Sentinel tokens, targets, and contrast", () => {
-  assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--control-border)");
   assert.equal(declaration(rule(".mantine-Modal-content"), "background"), "var(--panel)");
   assert.equal(declaration(rule(".mantine-Modal-header"), "border-bottom"), "1px solid var(--shell-border)");
   assert.equal(declaration(rule(".mantine-Modal-header"), "background"), "var(--panel)");
@@ -394,6 +497,8 @@ test("Mantine Modal shell, typography, close button, and footer keep Sentinel to
   assert.match(shortViewport, /\.sf-modal-body\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/);
 
   const closeRule = rule(".mantine-Modal-close");
+  assert.equal(declaration(closeRule, "border"), "1px solid var(--control-border)");
+  assert.equal(declaration(rule(".mantine-Modal-close:hover:not(:disabled)"), "border-color"), "var(--control-hover-border)");
   assert.equal(declaration(closeRule, "min-width"), "var(--target-min)");
   assert.equal(declaration(closeRule, "min-height"), "var(--target-min)");
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
@@ -409,9 +514,9 @@ test("Mantine Modal shell, typography, close button, and footer keep Sentinel to
       ["modal title on panel", colors["--text"], colors["--panel"], 4.5],
       ["modal close icon on rest", colors["--text"], colors["--btn-subtle-bg"], 4.5],
       ["modal close icon on hover", colors["--text"], colors["--btn-hover"], 4.5],
-      ["modal close border on panel", colors["--shell-border"], colors["--panel"], 3],
-      ["modal close hover border on hover", colors["--input-border"], colors["--btn-hover"], 3],
-      ["modal border on panel", colors["--shell-border"], colors["--panel"], 3],
+      ["modal close border on panel", colors["--control-border"], colors["--panel"], 3],
+      ["modal close hover border on hover", colors["--control-hover-border"], colors["--btn-hover"], 3],
+      ["modal border on panel", colors["--control-border"], colors["--panel"], 3],
     ]) {
       const ratio = contrast(fg, bg);
       assert.ok(ratio >= floor, `${theme} ${label}: ${ratio.toFixed(2)}:1 (need >= ${floor}:1)`);
@@ -534,6 +639,14 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     assert.ok(redOutBd && contrast(redOutBd, panel) >= 4.5, `${theme} destructive outline border vs --panel`);
     assert.ok(contrast(redOutFg, redOutBg) >= 4.5, `${theme} destructive outline text: ${contrast(redOutFg, redOutBg).toFixed(2)}:1`);
     assert.ok(contrast(redOutFg, redOutHover) >= 4.5, `${theme} destructive outline hover text: ${contrast(redOutFg, redOutHover).toFixed(2)}:1`);
+
+    for (const color of ["red", "green", "yellow"]) {
+      const vars = emittedControlVars(Button, { variant: "outline", color }, "button");
+      const border = resolveCssColor(vars["--button-bd"], colors);
+      for (const surface of [panel, colors["--panel2"], resolveCssColor(vars["--button-bg"], colors)]) {
+        assert.ok(contrast(border, surface) >= 3, `${theme} ${color} outline on ${surface}`);
+      }
+    }
 
     // Transparent link button stays underlined accent text.
     const linkVars = emittedControlVars(Button, { variant: "transparent" }, "button");
@@ -832,7 +945,7 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       assert.ok(text >= 4.5, `${theme} --icon-${intent} as text on --panel: ${text.toFixed(2)}:1`);
     }
     // The icon button focus ring and hover outline stay visible on the same surfaces.
-    for (const [token, floor] of [["--accent", 3], ["--text", 3]])
+    for (const [token, floor] of [["--accent", 3], ["--btn-hover-border", 3]])
       for (const surface of ["--panel", "--panel2", "--hero", "--bg"]) {
         const ratio = contrast(colors[token], colors[surface]);
         assert.ok(ratio >= floor, `${theme} ${token} ring on ${surface}: ${ratio.toFixed(2)}:1`);
@@ -879,7 +992,8 @@ test("icon buttons keep a 24px target and a visible focus ring", () => {
   }
   assert.match(iconCssRule(".mantine-ActionIcon-root:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
   assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /background-color:\s*var\(--ai-hover,\s*var\(--btn-hover\)\)/);
-  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /border-color:\s*var\(--text\)/);
+  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /border-color:\s*var\(--btn-hover-border\)/);
+  assert.match(iconCssRule('[data-theme="dark"] :is(.mantine-Button-root, .mantine-ActionIcon-root)[data-variant="filled"] svg.icon'), /color:\s*inherit/);
   // Busy and disabled actions grey their icon with the control.
   assert.match(iconCssRule(':is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
   // Sidebar icons sit on their own --panel tile so the inverted active row keeps their color.
@@ -946,6 +1060,7 @@ for (const [theme, rootSelector, analyticsSelector] of [
       // WCAG 1.4.11: chart marks need 3:1 against the panel they sit on.
       const ratio = contrast(series[name], shell["--panel"]);
       assert.ok(ratio >= 3, `${theme} ${name} on panel: ${ratio.toFixed(2)}:1`);
+      assert.ok(contrast(series[name], shell["--panel2"]) >= 3, `${theme} ${name} on ranking track`);
     }
     assert.equal(new Set(names.map((name) => series[name].toLowerCase())).size, names.length, `${theme} series colors are distinct`);
     for (const selector of [".an-kpi-label", ".an-delta"])
@@ -1195,7 +1310,7 @@ test("server rail enlarges icons in rem units while preserving compact picker ic
     const pairs = [
       ["rail toggle icon/text on rest", colors["--side-text"], colors["--side-panel"], 4.5],
       ["rail toggle icon/text on hover", colors["--side-text"], colors["--side-hover"], 4.5],
-      ["rail toggle border on sidebar", colors["--side-border"], colors["--sidebar"], 3],
+      ["rail toggle border on sidebar", colors["--rail-border"], colors["--sidebar"], 3],
       ["rail brand name on sidebar", colors["--side-text"], colors["--sidebar"], 4.5],
       ["expanded server name on rest", colors["--text"], colors["--panel"], 4.5],
       ["expanded server name on hover", colors["--text"], colors["--side-hover"], 4.5],
@@ -1221,13 +1336,13 @@ test("frontend uses in-app confirmation modals instead of native browser dialogs
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus[1].split(/,\s*/).includes(".mantine-CloseButton-root"), "shared :focus-visible ring covers .mantine-CloseButton-root");
   assert.equal(declaration(rule(".sf-confirm-dialog"), "background"), "var(--panel)");
-  assert.equal(declaration(rule(".sf-confirm-dialog"), "border"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".sf-confirm-dialog"), "border"), "1px solid var(--control-border)");
   assert.equal(declaration(rule(".sf-confirm-title"), "color"), "var(--text)");
   assert.equal(declaration(rule(".sf-confirm-message"), "color"), "var(--text)");
   for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
     const colors = tokens(selector);
     assert.ok(contrast(colors["--text"], colors["--panel"]) >= 4.5, `${theme} confirm dialog text on --panel`);
-    assert.ok(contrast(colors["--shell-border"], colors["--panel"]) >= 3, `${theme} confirm dialog border on --panel`);
+    assert.ok(contrast(colors["--control-border"], colors["--panel"]) >= 3, `${theme} confirm dialog border on --panel`);
     assert.ok(contrast(colors["--text"], colors["--panel2"]) >= 4.5, `${theme} Sentinel list alternating row text`);
   }
 });
