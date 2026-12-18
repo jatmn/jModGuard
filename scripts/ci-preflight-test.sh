@@ -381,6 +381,9 @@ sed -E '/^[[:blank:]]*run_node_test[[:blank:]]+scripts\/frontend-state-test\.mjs
 
 contract_test_files=(scripts/check-test-flakes.test.mjs tools/agent-evals/run.test.mjs scripts/pullfrog-command-check.test.mjs)
 
+# Each fixture selects its own frontend mode and shards, independent of the outer run.
+unset JMODGUARD_FRONTEND_MODE JMODGUARD_FRONTEND_STATE_SHARDS JMODGUARD_FRONTEND_STATE_SHARD_LIST
+
 run_fixture_preflight() {
   local major="$1" label="$2"
   shift 2
@@ -673,7 +676,7 @@ bad_scope_rc=0
 JMODGUARD_FRONTEND_MODE=state JMODGUARD_FRONTEND_STATE_SHARD_LIST=3/4,4/4 \
   run_fixture_preflight 26 'frontend state slice' --only frontend
 for shard_idx in 3 4; do
-  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/4 node --test --test-timeout=60000 scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
+  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/4 node --test --test-timeout=60000 --test-reporter=tap --test-reporter-destination=stdout --test-reporter=./scripts/ci-slow-tests.mjs --test-reporter-destination=stderr scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
     || fail "frontend state slice missing shard ${shard_idx}/4"
 done
 if grep -Eq 'JMODGUARD_TEST_SHARD=(1|2)/4 ' "$fixture/preflight.log"; then

@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { timeoutBudgets } from "./check-test-flakes.mjs";
+import slowTests from "./ci-slow-tests.mjs";
+import { matchesMerge, report, reportNumber, syncReview, updateComment } from "./check-test-flakes-comment.mjs";
+import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
 const allowlist = "tools/test-flake-allowlist.tsv";
@@ -61,6 +63,8 @@ function fixture(t) {
     git("init", "-q");
     write(allowlist, entry);
     write("src/service.rs", sample("1_000"));
+    write("scripts/frontend-state-tests/01-split.mjs", frontendBudgets(1000, 1000));
+    write("scripts/frontend-state-tests/01-cases.mjs", "old();\n".repeat(50));
     write("src/test.rs", compilerSource);
     write("scripts/frontend-budget-test.mjs", frontendBudgets(1000, 1000));
     git("add", ".");
@@ -72,11 +76,13 @@ function fixture(t) {
 test("the contracts gate rejects a budget increase, runner retries, and allowlist growth", (t) => {
     const { write, run } = fixture(t);
     write("src/service.rs", sample("1_001"));
+    write("scripts/frontend-state-tests/01-split.mjs", frontendBudgets(1000, 1001));
     write(".config/nextest.toml", "[profile.default]\nretries = { backoff = \"fixed\", count = 2 }\n");
     write(allowlist, entry.replace("\t2\t", "\t3\t"));
     const result = run("contracts");
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /timeout increased/);
+    assert.match(result.stderr, /service\.rs:.*timeout increased/);
+    assert.match(result.stderr, /01-split\.mjs:.*timeout increased/);
     assert.match(result.stderr, /nextest retries mask test failures/);
     assert.match(result.stderr, /exception must shrink/);
 });
@@ -131,6 +137,10 @@ test("a verified GitHub merge checkout uses its main parent even with a stale ev
         JMODGUARD_DIFF_BASE: base,
         JMODGUARD_DIFF_HEAD: feature,
     };
+    const pr = { state: "open", mergeable: true, merge_commit_sha: env.GITHUB_SHA, base: { ref: "main", sha: base }, head: { sha: feature } };
+    assert.ok(matchesMerge(pr, env.GITHUB_SHA, feature));
+    assert.ok(!matchesMerge(pr, base, feature));
+    assert.ok(!matchesMerge(pr, env.GITHUB_SHA, base));
     const inherited = run("contracts", { env });
     assert.equal(inherited.status, 0, inherited.stderr);
     const ordinary = run("contracts", { env: { ...env, GITHUB_REF: "refs/heads/feature" } });
@@ -307,4 +317,108 @@ test("JMODGUARD_REQUIRE_DESCENDANT=1 accepts an ancestor base and falls back for
         },
     });
     assert.equal(unrelated.status, 0, unrelated.stderr);
+});
+
+test("test cost distinguishes churn, inline tests, production growth and PR justification", t => {
+    const { cwd, git, write, run } = fixture(t);
+    const file = "scripts/frontend-state-tests/01-cases.mjs";
+    const env = { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(cwd, "event.json") };
+    write(file, "newCase();\n".repeat(50));
+    const inventory = run("cost", { env }, "--inventory");
+    assert.equal(inventory.status, 0, inventory.stderr);
+    assert.match(inventory.stdout, /Tests and fixtures: 69, product: 3 nonblank lines/);
+    const rewrite = run("cost", { env });
+    assert.equal(rewrite.status, 0, rewrite.stderr);
+    assert.match(rewrite.stdout, /::warning.*net 0, churn 100/);
+    write("src/another.rs", "fn f() {}\n".repeat(100) + "#[cfg(test)]\nmod cases {\n" + "    case!();\n".repeat(27) + "}\n");
+    write("event.json", JSON.stringify({ pull_request: { body: "" } }));
+    const boundary = run("cost", { env });
+    assert.equal(boundary.status, 0, "exactly 30% is allowed");
+    assert.match(boundary.stdout, /net 30, churn 130.*product net 100/);
+    write("tests/extra.rs", "case!();\n");
+    const over = run("cost", { env });
+    assert.equal(over.status, 1, over.stdout + over.stderr);
+    assert.match(over.stderr, /::error .*CHANGES_REQUESTED.*Test cost:/);
+    write("event.json", JSON.stringify({ pull_request: { body: "Test cost: exercise restart recovery" } }));
+    assert.equal(run("cost", { env }).status, 0);
+
+    git("add", "src", "scripts", "tests");
+    const tree = git("write-tree");
+    write(file, "unrelated checkout edit");
+    const previous = process.cwd();
+    process.chdir(cwd);
+    t.after(() => process.chdir(previous));
+    const diff = testCost("HEAD", tree);
+    const before = testCost(null, "HEAD"), after = testCost(null, tree);
+    const render = body => report(diff, before, after, { head: { sha: tree }, body });
+    const blocked = render("");
+    assert.ok(blocked.includes(`state=CHANGES_REQUESTED head=${tree}`));
+    assert.match(blocked, /🚫 CHANGES REQUESTED[\s\S]*Required change[\s\S]*Test cost:/);
+    assert.ok(blocked.includes("| 🧪 Tests and fixtures | 69 | +81 | −50 | **+31** | 100 |"));
+    assert.match(render("Test cost: restart"), /state=ADVISORY[\s\S]*Explanation provided[\s\S]*31\.00%/);
+
+    const bot = { login: "github-actions[bot]" }, state = "CHANGES_REQUESTED";
+    const reviews = [{ user: bot, state, id: 1, body: "Another workflow" }];
+    const writes = [];
+    const api = (path, _flag, verb, ...args) => {
+        if (!verb) return reviews;
+        writes.push([path, verb]);
+        if (verb !== "POST") return;
+        assert.ok(args.includes("event=REQUEST_CHANGES") && args.includes("commit_id=" + tree));
+        const body = args.at(-1).slice(5);
+        const review = { user: bot, state, id: 2, body, commit_id: tree };
+        reviews.push(review, { ...review, user: { login: "human" }, id: 3 });
+        return review;
+    };
+    const sync = body => syncReview(api, 42, { head: { sha: tree }, body }, diff);
+    sync("");
+    sync("");
+    sync("Test cost: restart");
+    assert.deepEqual(writes, [["pulls/42/reviews", "POST"], ["pulls/42/reviews/2/dismissals", "PUT"]]);
+});
+
+test("cleanup credits test reductions only up to the gap closed", () => {
+    const before = { added: 80, product: 100 };
+    const render = (removed, product) => report({
+        added: 0, removed, growth: -removed, churn: removed, productAdded: Math.max(0, product),
+        productRemoved: Math.max(0, -product), product,
+    }, before, { added: 80 - removed, product: 100 + product }, { head: { sha: "abc" } });
+    assert.match(render(10, 0), /50 → 40.*-10 percentage points[\s\S]*10 lines \(20.00%\)/);
+    assert.match(render(10, -10), /closes 7 lines/);
+    assert.match(render(60, 0), /closes 50 lines \(100.00%\)/);
+    assert.match(render(0, 0), /state=NO_CHANGES[\s\S]*No measured changes/);
+    assert.match(render(0, 100), /state=ADVISORY[\s\S]*without test edits/);
+});
+
+test("one test cost comment survives edits and a reverted diff", () => {
+    const marker = "<!-- jmodguard-test-cost -->";
+    const comments = Array(100).fill({ user: { login: "author" }, body: marker });
+    const writes = [];
+    const api = (path, _flag, verb, _field, body) => {
+        if (!verb) return path.endsWith("page=1") ? comments.slice(0, 100) : comments.slice(100);
+        writes.push([verb, path]);
+        comments[100] = { id: 7, user: { login: "github-actions[bot]" }, body: body.slice(5) };
+    };
+    for (const body of [null, marker, marker, marker + " changed", null, null]) updateComment(api, 42, body);
+    assert.deepEqual(writes, [["POST", "issues/42/comments"], ["PATCH", "issues/comments/7"], ["PATCH", "issues/comments/7"]]);
+    const comment = comments[100], from = comment.body;
+    assert.match(from, /No Rust or Web UI[\s\S]*- \[ \] 🔄 \*\*Re-run test cost\*\*$/);
+    const click = { action: "edited", issue: { number: 42, pull_request: {}, state: "open" }, comment, changes: { body: { from } } };
+    comment.body = from.replace("[ ]", "[x]").replaceAll("\n", "\r\n");
+    assert.equal(reportNumber(click), 42);
+    assert.equal(reportNumber({ ...click, comment: { ...comment, user: { login: "author" } } }), undefined);
+    assert.equal(reportNumber({ ...click, comment: { ...comment, body: comment.body + " changed" } }), undefined);
+    updateComment(api, 42, null);
+    assert.equal(comments[100].body, from);
+    assert.equal(reportNumber({ ...click, comment: comments[100], changes: { body: { from: comment.body } } }), undefined);
+});
+
+test("only the slowest qualifying frontend result is annotated", async () => {
+    const pass = ms => ({ type: "test:pass", data: { name: "case", details: { duration_ms: ms } } });
+    const warnings = [];
+    for await (const line of slowTests([pass(9999)])) warnings.push(line);
+    assert.equal(warnings.length, 0);
+    for await (const line of slowTests([pass(11000), pass(10000)])) warnings.push(line);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /::warning.*11000 ms/);
 });

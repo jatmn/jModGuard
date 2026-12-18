@@ -94,6 +94,12 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
+      - name: Review test cost
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: JMODGUARD_DIFF_BASE="$PR_BASE" JMODGUARD_DIFF_HEAD="$PR_HEAD" node scripts/check-test-flakes.mjs cost
       - id: reuse
         name: Verify earlier PR validation
         if: github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null

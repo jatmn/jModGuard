@@ -246,7 +246,7 @@ classify() {
       add supply-chain
       return
       ;;
-    scripts/ci-frontend-node-timeout.sh)
+    scripts/ci-frontend-node-timeout.sh|scripts/ci-slow-tests.mjs)
       # Shared minimum for frontend --test-timeout gating and its runner self-test.
       add frontend
       add runner-tests

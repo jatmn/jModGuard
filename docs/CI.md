@@ -181,6 +181,95 @@ there; any other unfixable advisory is handled by pinning or dropping that
 package. Preflight fails on the expiry date while the ignore remains. Scheduled
 runs still fail closed on every other advisory.
 
+### Test cost
+
+Run `node scripts/check-test-flakes.mjs cost` from the repo root to inspect a change.
+For a repository baseline, run `node scripts/check-test-flakes.mjs cost --inventory`
+on a clean checkout and record the commit. The inventory includes local edits
+and nonignored new files. It reports test and fixture lines per 100 product lines.
+The 30% goal applies across the repository. Preserve distinct regression checks.
+
+The PR plan
+checks the merge checkout against its base parent before validation reuse, even
+on description edits. Locally the checker uses the same base as the flake checks.
+It estimates nonblank Rust and Web UI lines, including test helpers and inline
+Rust test sections recognized by the timeout scanner. It excludes general tooling.
+Moves count as removal and addition. Computed or macro-generated tests can be missed.
+
+- At 100 test additions plus deletions, CI warns even on a net reduction.
+- At 30 or more net new test lines exceeding 30% of net product growth, CI
+  warns and requires a nonempty line beginning with `Test cost:` in the PR
+  description. This also covers test-only additions. CI checks presence and
+  reviewers assess the reason. Explain the distinct failure and why cheaper
+  coverage cannot reach it. For example, `Test cost: the existing in-memory
+  fixture cannot reproduce recovery after a process restart.` Keep it on one line.
+- Frontend CI reports the slowest passing Node test per file or shard when it
+  takes at least 10 seconds. Nextest retains its 60-second SLOW signal.
+  Compare like-for-like timings before attributing a slowdown. A timing
+  warning alone never fails CI. Existing timeout, sleep and retry checks apply.
+
+### PR test cost comment
+
+On PRs to `main`, GitHub Actions updates one **Test cost** comment when the PR
+opens, reopens, changes commits or gets edited. It skips PRs with no measured
+changes and clears the previous report if those changes are reverted. A nonempty
+`Test cost:` line in the description requests a report even for tooling-only PRs.
+The comment uses the default branch's checker. The PR plan remains the merge gate,
+including on PRs that change the checker itself.
+
+To refresh the report manually, tick **🔄 Re-run test cost** at the bottom of
+the bot comment. Anyone who can edit that comment can use the checkbox.
+The workflow checks the latest merge and description, updates the same comment,
+resets the checkbox and reconciles the test cost review. It leaves the CI suite
+alone. If a refresh fails before the reset, uncheck it and tick it again.
+
+For automation, read the latest `github-actions[bot]` comment beginning with
+`<!-- jmodguard-test-cost -->`. Its second line contains
+`<!-- test-cost state=CHANGES_REQUESTED head=FULL_SHA -->` for a blocker.
+Match the full PR head and refresh the comment on description edits even when
+the SHA stays the same. A missing or stale report cannot establish a pass.
+
+- 🚫 **CHANGES_REQUESTED** means the required explanation is missing. CI fails
+  and the bot requests changes on the PR. Consolidate equivalent tests or
+  explain the distinct risk and why a cheaper case cannot cover it.
+- 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup,
+  explained growth and production additions without test edits.
+- ✅ **PASS** means this policy has no finding. ℹ️ **NO_CHANGES** means the
+  PR has no measured changes. Neither establishes overall CI success.
+
+The bot keeps one active test cost request and dismisses only its own marked
+request when the violation clears, including on description edits. It never
+approves the PR. On PRs authored by GitHub Actions, the comment and CI carry
+the verdict because the bot cannot review itself. If GitHub denies review
+creation or dismissal, check the report workflow and have a maintainer
+resolve any stale request. Confirm required checks and open reviews separately.
+
+Read the **Added** ratio as added test lines per 100 added production lines.
+**Net** uses net changes and shows `n/a` without positive production growth.
+**Base** and **After merge** use independent inventories, so moving code into
+a test module can reclassify unchanged lines. These estimates describe test
+size. They cannot establish which lines executed or whether a regression
+would fail. Reviewers should check the surviving assertion on cleanup PRs and
+ask which existing test covers production changes with no test edits.
+
+The cleanup gap is test lines above 30% of production lines, rounded up to
+whole lines and floored at zero. A PR gets credit for net test lines removed,
+capped by the decrease in that gap. For example, removing 10 test lines and
+10 production lines closes 7 lines of a 50-line gap (14%). The overall change
+since [#1378](https://github.com/jatmn/jModGuard/issues/1378) uses its initial
+`ede9f5f` snapshot and includes production changes. Neither measure authorizes
+discarding distinct tests.
+
+The separate `test-cost.yml` workflow uses `pull_request_target` and
+`issue_comment` edits with read access to contents and write access to PR
+comments and reviews. A manual request must change only the unchecked control
+on the GitHub Actions report for an open PR. Both paths run only the trusted
+default-branch checkout. It verifies GitHub's merge commit and
+PR head, then compares that merge with its first parent even if the PR metadata
+names an older base. It never checks out or executes proposed code.
+Keep PR text, paths and file contents out of the comment. No new secrets or
+test runs are required.
+
 ### Test flake checks
 
 The Dylint lane builds the repo-owned `test_flake` lint from the checkout.
@@ -204,7 +293,7 @@ lower a row when its test stops needing the exception.
 
 ## Publication and trust
 
-PR jobs use `pull_request`, `contents: read`, and no repository publishing secrets.
+PR validation jobs use `pull_request`, `contents: read`, and no repository publishing secrets.
 They never publish images. Checkout does not persist credentials. A read-only
 workflow token authenticates the repository's Cargo Git patch while private.
 Pullfrog keeps its separate owner identity/command checks.

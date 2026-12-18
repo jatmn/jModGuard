@@ -1,0 +1,39 @@
+name: Test cost report
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  issue_comment:
+    types: [edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'jatmn/jModGuard' &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.comment.user.id == 41898282 &&
+        startsWith(github.event.comment.body, '<!-- jmodguard-test-cost -->') &&
+        contains(github.event.comment.body, '- [x]') &&
+        contains(github.event.changes.body.from, '- [ ]')))
+    # Filter unrelated edits before queuing work. Both triggers update the same PR.
+    concurrency:
+      group: test-cost-${{ github.event.number || github.event.issue.number }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      # Only trusted default-branch code runs. Never check out the PR or install dependencies.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update test cost comment and review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-test-flakes-comment.mjs

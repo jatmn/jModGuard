@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -96,25 +96,29 @@ function checkShrink(before, after) {
     return violations;
 }
 
-function repository(base) {
+function repository(base, head) {
+    // The PR reporter only reads Git objects. Never materialize the proposed tree.
+    const revisions = head ? [base, head] : [base];
     const files = new Map();
     const original = new Set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0"));
-    const changed = git("diff", "--name-only", "-z", "--no-renames", base, "--").split("\0");
-    const untracked = git("ls-files", "--others", "--exclude-standard", "-z").split("\0");
+    const changed = git("diff", "--name-only", "-z", "--no-renames", ...revisions, "--").split("\0");
+    const untracked = head ? [] : git("ls-files", "--others", "--exclude-standard", "-z").split("\0");
     for (const file of [...changed, ...untracked].filter(Boolean)) {
         const hunks = original.has(file) ?
-            [...git("diff", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", file)
+            [...git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", ...revisions, "--", file)
                 .matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)]
                 .map(([, oldStart, oldCount, start, count]) => (
                     { oldStart: +oldStart, oldCount: +(oldCount ?? 1), start: +start, count: +(count ?? 1) }
                 )) : [];
         files.set(file, hunks);
     }
-    const before = (file) => original.has(file) ? git("show", `${base}:${file}`) : "";
+    const current = head && new Set(git("ls-tree", "-r", "--name-only", "-z", head).split("\0"));
+    const before = (file) => original.has(file) ? git("cat-file", "blob", `${base}:${file}`) : "";
     return {
         files,
         before,
-        after: (file) => existsSync(file) ? readFileSync(file, "utf8") : "",
+        after: head ? (file) => current.has(file) ? git("cat-file", "blob", `${head}:${file}`) : "" :
+            (file) => lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readFileSync(file, "utf8") : "",
         original,
         baseLine(file, line) {
             let offset = 0;
@@ -134,7 +138,84 @@ function repository(base) {
 }
 
 function frontendTest(file) {
-    return /^scripts\/(?:frontend.*|administration-state|package-webui)-test\.mjs$/.test(file);
+    return /^scripts\/(?:frontend.*|administration-state-test|package-webui-test)\.mjs$/.test(file);
+}
+
+export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10);
+
+// The same zero-context Git hunks and Rust test ranges drive timeout checks.
+// Count each side independently so a rewrite cannot hide behind zero net growth.
+export function testCost(base, head) {
+    const repo = repository(base ?? git("hash-object", "-t", "tree", "--stdin").trim(), head);
+    let added = 0, removed = 0, productAdded = 0, productRemoved = 0;
+    const touched = [];
+    for (const [file, hunks] of repo.files) {
+        const rust = /^(?:src|crates|tests)\/.*\.rs$/.test(file);
+        const uiTest = frontendTest(file);
+        if (!rust && !uiTest && !/^frontend\/.*\.(?:js|d\.ts|html|css)$/.test(file)) continue;
+        function count(text, side) {
+            const isTest = rust ? rustTestSection(file, text) : () => uiTest;
+            const ranges = new Set();
+            for (const h of hunks) {
+                const start = side === 1 ? h.start : h.oldStart;
+                const size = side === 1 ? h.count : h.oldCount;
+                for (let i = start; i < start + size; i++) ranges.add(i);
+            }
+            let offset = 0, tests = 0;
+            for (const [index, line] of text.split("\n").entries()) {
+                if (line.trim() && (!repo.original.has(file) || ranges.has(index + 1))) {
+                    if (isTest(offset)) tests++;
+                    else if (side === 1) productAdded++;
+                    else productRemoved++;
+                }
+                offset += line.length + 1;
+            }
+            return tests;
+        }
+        const plus = count(repo.after(file), 1), minus = count(repo.before(file), -1);
+        added += plus;
+        removed += minus;
+        if (plus + minus) touched.push({ file, churn: plus + minus, plus, minus });
+    }
+    const product = productAdded - productRemoved;
+    const growth = added - removed, churn = added + removed;
+    const over = growth >= 30 && growth > testAllowance(product);
+    return { added, removed, growth, churn, productAdded, productRemoved, product, touched, over, warn: over || churn >= 100 };
+}
+
+export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
+
+export const testCostFix = "Add a `Test cost:` line to the PR description naming the distinct risk and why cheaper tests cannot cover it.";
+
+export function testCostVerdict({ over, warn, churn, growth, productAdded, productRemoved }, body) {
+    if (over && !explained(body)) return "CHANGES_REQUESTED";
+    if (!churn && !productAdded && !productRemoved) return "NO_CHANGES";
+    if (warn || growth < 0 || (productAdded && !churn)) return "ADVISORY";
+    return "PASS";
+}
+
+function checkCost(inventory) {
+    const diff = testCost(inventory ? null : baseRevision());
+    const { added, removed, growth, churn, product, touched, warn, over } = diff;
+    if (inventory) {
+        const ratio = product ? (100 * added / product).toFixed(1) + "%" : "n/a";
+        console.log(`Tests and fixtures: ${added}, product: ${product} nonblank lines. Test/product: ${ratio} (target ~30%).`);
+        return;
+    }
+    const message = `Tests +${added}/-${removed} (net ${growth}, churn ${churn}), product net ${product} nonblank lines.`;
+    console.log(message);
+    for (const { file, plus, minus } of touched.sort((a, b) => b.churn - a.churn).slice(0, 5)) {
+        console.log(`  ${JSON.stringify(file)} +${plus}/-${minus}`);
+    }
+    if (!warn) return;
+    console.log(`::warning title=Review test cost::${message} Check fixture reuse, unique failures and timing.`);
+    if (over && process.env.GITHUB_EVENT_NAME === "pull_request") {
+        const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+        if (testCostVerdict(diff, pr.body) === "CHANGES_REQUESTED") {
+            console.error(`::error title=Test cost — CHANGES_REQUESTED::${message} ${testCostFix}`);
+            process.exitCode = 1;
+        }
+    }
 }
 
 function runnerFile(file) {
@@ -147,10 +228,11 @@ const rustDuration = String.raw`(?:(?:std|tokio)::time::)?Duration::from_(nanos|
 const budgetName = String.raw`\w*(?:timeout|deadline|time_budget)`;
 
 function rustTestSection(file, text) {
+    if (/^(?:tests\/|crates\/integration-tests\/)|\/(?:test_support\/|signing_fixture\.rs$|process_ready_test_lock\.rs$)/.test(file)) return () => true;
     if (/(?:\/tests?[/.]|(?:^|\/)(?:test(?:s|_\w*)|\w+_tests?)\.rs$)/.test(file)) return () => true;
     // Repository Rust is rustfmt-formatted. Recognize inline test functions and
     // cfg(test) fixture modules by the indentation of their closing brace.
-    const testAttribute = /^ *#\[(?:cfg\(test\)|(?:[\w:]+::)?test)(?:\]|\([^\n]*\)\])/;
+    const testAttribute = /^ *#\[(?:cfg\((?:test|feature = "test-support"|any\(test, feature = "test-support"\))\)|(?:[\w:]+::)?test)(?:\]|\([^\n]*\)\])/;
     const followingAttribute = /^[ \t]*#\[[^\]]*\]/;
     const nextClosing = new Map();
     const nextDeclaration = [];
@@ -169,11 +251,12 @@ function rustTestSection(file, text) {
         // its marker, while a closing brace must have the marker's indent.
         if (!followingAttribute.test(line)) nextDeclaration.length = 0;
         if (/\b(?:mod|fn)\b/.test(line)) {
+            const singleLine = /(?:;|\})\s*(?:\/\/.*)?$/.test(line);
             for (let depth = nextDeclaration.length; depth <= indent; depth++) {
-                nextDeclaration.push({ lineEnd, end: nextClosing.get(depth) ?? text.length });
+                nextDeclaration.push({ lineEnd, end: singleLine ? lineEnd : nextClosing.get(depth) ?? text.length });
             }
         }
-        if (line[indent] === "}") nextClosing.set(indent, offset);
+        if (line[indent] === "}") nextClosing.set(indent, lineEnd);
     }
 
     // A declaration consumes its line, including any potential marker there.
@@ -450,7 +533,13 @@ async function enforce(repo, beforeList, afterList, findings, baseline) {
 }
 
 async function main() {
-    const [mode, library, ...packages] = process.argv.slice(2);
+    const [mode, ...args] = process.argv.slice(2);
+    if (mode === "cost") {
+        if (args.length === 0) return checkCost(false);
+        if (args.length === 1 && args[0] === "--inventory") return checkCost(true);
+        throw new Error("Usage: cost [--inventory]");
+    }
+    const [library, ...packages] = args;
     if (mode === "rust-fixture") {
         const root = fileURLToPath(new URL("../tools/dylint/test-flake", import.meta.url));
         const findings = await runTestFlakeDylint(root, library, [
@@ -508,7 +597,7 @@ async function main() {
         console.log("dylint: test_flake, scalar_clip, and untyped_web_json fixtures passed");
         return;
     }
-    if (!["contracts", "rust", "eslint"].includes(mode)) throw new Error("Select contracts, rust or eslint");
+    if (!["contracts", "rust", "eslint"].includes(mode)) throw new Error("Select cost, contracts, rust or eslint");
     const base = baseRevision();
     const repo = repository(base);
     const before = repo.original.has(allowlistPath) ? readAllowlist(repo.before(allowlistPath)) : undefined;
