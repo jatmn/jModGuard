@@ -58,7 +58,7 @@ expect "contracts runner-tests" docs/CI.md
 # skip the API built without it. A real API change still runs both halves once,
 # and integration subsumes the standalone default-feature API/bot builds.
 expect "contracts frontend $api_embed_groups supply-chain" frontend/app.js frontend/administration/index.html
-expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/package-lock.json
+expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/bun.lock
 expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/build.mjs
 expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" frontend/app.js crates/api/src/lib.rs
 expect_each "contracts frontend" \
@@ -151,10 +151,10 @@ expect_scan() {
 for path in docs/INSTALL.md README.md frontend/app.js frontend/types.d.ts frontend/api-types.d.ts tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json crates/api/src/lib.rs crates/api/clippy.toml crates/api/src/web/api_contract_fixtures.json crates/bot/src/main.rs crates/bot/clippy.toml src/db.rs tools/webui/build.mjs tools/webui/mantine.d.ts .release-please-manifest.json release-please-config.json; do
   expect_scan false "$path"
 done
-for path in Cargo.lock crates/api/Cargo.toml tools/webui/package-lock.json tools/eslint/package.json docs/example/package.json .github/workflows/socket.yml .gitignore docs/example/.gitignore mystery.bin; do
+for path in Cargo.lock crates/api/Cargo.toml tools/webui/bun.lock tools/eslint/package.json docs/example/package.json .github/workflows/socket.yml .gitignore docs/example/.gitignore mystery.bin; do
   expect_scan true "$path"
 done
-expect_scan true docs/INSTALL.md tools/webui/package-lock.json
+expect_scan true docs/INSTALL.md tools/webui/bun.lock
 
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -350,7 +350,10 @@ const docs = read("docs").include;
 assert.equal(docs.length, 1);
 assert.equal(docs[0].groups, "contracts");
 assert.equal(docs[0].rust, false);
+assert.equal(docs[0].need_bun, false);
 const core = read("core").include;
+assert.equal(core.find(j => j.lane === "remote-database-integration").need_bun, true);
+assert.equal(core.find(j => j.lane === "remote-database-bunny").need_bun, false);
 assert.deepEqual(rustLanes(core), [
   ["rust-clippy-services", "api-clippy bot-clippy integration-clippy"],
   ["rust-clippy-core", "core-clippy updater-clippy boundaries"],
@@ -388,11 +391,11 @@ assert.deepEqual(
 );
 const frontend = read("frontend").include;
 assert.deepEqual(
-  frontend.filter(j => j.lane.startsWith("frontend-")).map(j => [j.lane, j.frontend_mode, j.frontend_state_shards, j.fetch_depth]),
+  frontend.filter(j => j.lane.startsWith("frontend-")).map(j => [j.lane, j.frontend_mode, j.frontend_state_shards, j.fetch_depth, j.need_bun]),
   [
-    ["frontend-lint", "lint", "", 0],
-    ["frontend-state-1", "state", "1/4,2/4", 1],
-    ["frontend-state-2", "state", "3/4,4/4", 1],
+    ["frontend-lint", "lint", "", 0, true],
+    ["frontend-state-1", "state", "1/4,2/4", 1, true],
+    ["frontend-state-2", "state", "3/4,4/4", 1, true],
   ],
 );
 assert.deepEqual(rustLanes(frontend), [

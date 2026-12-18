@@ -964,48 +964,23 @@ whitespace_check() {
   git diff --check
 }
 
-ensure_npm_prefix() {
-  local prefix=$1
-  local lockfile="$root/$prefix/package-lock.json"
-  local stamp="$root/$prefix/node_modules/.jmodguard-lock-sha"
-  local lock_key="" platform_id="" lock_sha="" lock_path="" tmp_stamp=""
-  if [ -f "$lockfile" ]; then
-    lock_sha="$(sha256sum "$lockfile" | awk '{print $1}')"
-    platform_id="$(uname -s)-$(uname -m)-$(node -v 2>/dev/null || echo unknown)"
-    lock_key="${platform_id}:${lock_sha}"
-  fi
-
-  _ensure_npm_prefix_body() {
-    if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_FORCE_NPM_CI:-0}" = 1 ] \
-      || [ ! -d "$root/$prefix/node_modules" ] \
-      || [ -z "$lock_key" ] \
-      || [ ! -f "$stamp" ] \
-      || [ "$(cat "$stamp" 2>/dev/null || true)" != "$lock_key" ]; then
-      rm -f "$stamp"
-      echo "ci-preflight: npm ci --ignore-scripts --prefix $prefix"
-      npm ci --ignore-scripts --prefix "$prefix"
-      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
-      npm audit --prefix "$prefix" --audit-level=high
-      if [ -n "$lock_key" ] && [ -d "$root/$prefix/node_modules" ]; then
-        tmp_stamp="$(mktemp "$root/$prefix/node_modules/.jmodguard-lock-sha.XXXXXX")"
-        printf '%s\n' "$lock_key" >"$tmp_stamp"
-        mv -f "$tmp_stamp" "$stamp"
-      fi
-    else
-      echo "ci-preflight: reusing cached $prefix/node_modules (lockfile and platform match)"
-      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
-      npm audit --prefix "$prefix" --audit-level=high
-    fi
+ensure_bun_prefix() {
+  local prefix=$1 lock_path
+  # Bun rechecks the manifest and lock even on warm installs. Serialize
+  # concurrent local preflights without skipping the audit on cache hits.
+  _ensure_bun_prefix_body() {
+    bun install --cwd "$prefix" --frozen-lockfile --ignore-scripts
+    bun audit --cwd "$prefix" --audit-level=high
   }
 
   if command -v flock >/dev/null 2>&1; then
-    lock_path="${TMPDIR:-/tmp}/jmodguard-npm-$(printf '%s' "$root/$prefix" | sha256sum | awk '{print $1}').lock"
+    lock_path="${TMPDIR:-/tmp}/jmodguard-bun-$(printf '%s' "$root/$prefix" | sha256sum | awk '{print $1}').lock"
     (
       flock -x 9
-      _ensure_npm_prefix_body
+      _ensure_bun_prefix_body
     ) 9>"$lock_path"
   else
-    _ensure_npm_prefix_body
+    _ensure_bun_prefix_body
   fi
 }
 
@@ -1024,8 +999,8 @@ elif should_run dylint; then
 fi
 if [ "$need_webui_build" -eq 1 ]; then
   bash scripts/require-host-eslint-node.sh
-  ensure_npm_prefix tools/webui
-  npm run build --prefix tools/webui
+  ensure_bun_prefix tools/webui
+  bun run --cwd tools/webui build
 fi
 
 # Every Rust Cargo invocation passes --locked; run the explicit workspace
@@ -1229,9 +1204,9 @@ fi
 
 if should_run pullfrog; then
   bash scripts/require-host-eslint-node.sh
-  ensure_npm_prefix tools/eslint
-  echo 'ci-preflight: eslint scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs'
-  "$root/tools/eslint/node_modules/.bin/eslint" -c "$root/tools/eslint/eslint.config.js" \
+  ensure_bun_prefix tools/eslint
+  echo 'ci-preflight: bun lint scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs'
+  bun lint -c "$root/tools/eslint/eslint.config.js" \
     scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs
   run_node_test scripts/pullfrog-command-check.test.mjs || exit $?
 fi
@@ -1249,14 +1224,14 @@ if should_run frontend; then
   bash scripts/require-host-eslint-node.sh
 
   if [ "$frontend_mode" != state ]; then
-    ensure_npm_prefix tools/eslint
+    ensure_bun_prefix tools/eslint
 
     echo 'ci-preflight: bash tools/eslint-web-selftest.sh'
     bash tools/eslint-web-selftest.sh
-    echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json'
-    "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.json"
-    echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.node.json'
-    "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.node.json"
+    echo 'ci-preflight: bun check --noEmit -p tools/eslint/tsconfig.json'
+    bun check --noEmit -p "$root/tools/eslint/tsconfig.json"
+    echo 'ci-preflight: bun check --noEmit -p tools/eslint/tsconfig.node.json'
+    bun check --noEmit -p "$root/tools/eslint/tsconfig.node.json"
     run_node_test tools/eslint/test-flake.test.js || exit $?
     node scripts/check-test-flakes.mjs eslint
 

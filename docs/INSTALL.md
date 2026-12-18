@@ -31,7 +31,7 @@ GitHub Actions publishes changed images on main. Manual commit-SHA builds publis
 eligible components; WebUI is skipped for source revisions predating that package.
 Stable tags and scheduled Nightlies use the image channels in [RELEASES.md](RELEASES.md).
 GitHub Actions does not upload WebUI files to Bunny Storage. Publish from source or the
-WebUI image using the [WebUI guide](WEBUI.md). Build the source assets with the locked npm dependencies first. Mantine is bundled into the CSS and JavaScript files.
+WebUI image using the [WebUI guide](WEBUI.md). Build the source assets with the Bun 1.5.0 and the locked dependencies first. Mantine is bundled into the CSS and JavaScript files.
 
 ## Setup
 

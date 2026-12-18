@@ -64,7 +64,7 @@ in `supply-chain` (always selected for Rust/publication plans) and once in full
 local preflight, while every Cargo invocation retains `--locked`.
 `rust-clippy-*` lanes run only static checks and skip installing `cargo-nextest`;
 non-Node Rust, supply-chain, and `remote-database-bunny` lanes skip
-`actions/setup-node` and npm caching; lanes that do not inspect Git history use
+`actions/setup-node` and Bun setup; lanes that do not inspect Git history use
 shallow `fetch-depth: 1` checkouts. Each job has its own Cargo target
 directory. The Rust and remote-database jobs restore their shared dependency
 cache (at most one designated lane per shared cache key saves on `main` pushes
@@ -79,7 +79,7 @@ delete takes one to two minutes and then finishes before any Rust work, failing
 setup if it fails; the heaviest job writes about 7 GiB. Each job logs its free
 space and which path it took. PR runs cancel
 superseded runs; trusted publication runs queue without replacement or cancellation
-(up to GitHub’s limit of 100 waiting runs). npm and
+(up to GitHub’s limit of 100 waiting runs). Bun and
 Rust caches reduce repeated downloads/compilation. PRs do not save the shared
 Rust target cache; GitHub isolates fork/PR caches from default-branch writes.
 Compiler-cache writes from PRs stay in that PR's merge-ref scope, which main and
@@ -114,7 +114,11 @@ The `quick` lane caches checksum-pinned prebuilt Z3 4.15.4 in the same
 `ci-tools-…` cache (re-verifying the pinned binary SHA-256 before execution and
 falling back to `apt-get` if unavailable) and runs
 `shellcheck` across independent script clusters in parallel.
-CI and Publish use Node 26 LTS for both npm projects.
+CI and Publish use Bun 1.5.0 to install the frozen tool dependencies with
+lifecycle scripts disabled and run the WebUI build. The frontend lane uses
+`bun lint` with the existing ESLint rules and `bun check` for both strict
+TypeScript projects. Node 26 still runs the sharded test suites with their
+heap limits and timeouts, the ESLint API checks, and publication helpers.
 Both workflows install Cosign 2.6.5 through the SHA-pinned v4 installer. The
 updater reads the v2 simple-signing envelope from the digest's signature tag.
 Switching to the v3 default bundle format requires an updater migration
@@ -170,8 +174,8 @@ loopback-only libSQL containers for the existing remote database, guild store,
 and Bunny journal tests. These fixtures do not contact Discord, Bunny accounts,
 or operator databases.
 
-Both npm audits fail on high/critical findings or endpoint errors, including
-`npm audit --prefix tools/eslint --audit-level=high`. Cargo advisory reports remain
+Both Bun audits fail on high/critical findings or endpoint errors, including
+`bun audit --cwd tools/eslint --audit-level=high`. Cargo advisory reports remain
 non-blocking for PRs/ordinary main pushes; operational audit failures always fail.
 Scheduled runs set `JMODGUARD_AUDIT_FAIL_CLOSED=1`, run all gates, and withhold
 Nightly publication when an advisory is outstanding. `RUSTSEC-2026-0258` is the

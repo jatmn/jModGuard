@@ -185,7 +185,7 @@ const noExtraKeysCheck = true;
 void noExtraKeysCheck;
 
 // Compile-time negative canaries: if `AssertNoExtraKeys`, `WidenStrings`,
-// `Record<Union, true>`, or `UsageDatabaseRecord` ever become vacuous, `tsc --noEmit`
+// `Record<Union, true>`, or `UsageDatabaseRecord` ever become vacuous, `bun check --noEmit`
 // fails with TS2578 ("Unused '@ts-expect-error' directive").
 /**
  * @typedef {{
@@ -268,7 +268,7 @@ void [
 
 /**
  * Exhaustive TypeScript union member tables. Because each table is an object
- * literal typed `Record<UnionType, true>`, `tsc --noEmit` proves that
+ * literal typed `Record<UnionType, true>`, `bun check --noEmit` proves that
  * `Object.keys(TABLE)` is the exact member set of the corresponding union in
  * `frontend/api-types.d.ts` (neither missing nor extra literals). Runtime tests
  * below assert that the live Rust fixture lists match these exact sets.

@@ -91,15 +91,12 @@ target, backups and how later Discord events can recreate entries.
 ## Getting and hosting the files
 
 Build the website files from source before hosting or compiling the API's
-default `embed-ui` feature (Node.js as supported by `tools/webui/package.json`):
+default `embed-ui` feature (Bun 1.5.0):
 
 ```bash
-npm ci --ignore-scripts --prefix tools/webui
-npm run build --prefix tools/webui
+bun install --cwd tools/webui --frozen-lockfile --ignore-scripts
+bun run --cwd tools/webui build
 ```
-
-With the locked dependencies installed, the same build can run on Bun with
-`bun --bun run --cwd tools/webui build`.
 
 Rebuild after editing `frontend/` or `tools/webui/`. Output is in
 `dist/frontend/`, ignored by Git. GitHub Actions runs these steps before checks and

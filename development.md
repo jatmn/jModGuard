@@ -15,10 +15,12 @@ make verify-fast      # fmt, service boundaries, pinned facts, shellcheck, cargo
 make check-core       # jmodguard clippy + tests + doctests
 make check-bot        # jmodguard-bot clippy + tests + doctests
 make check-api        # webui build + clippy (both feature modes) + api tests
-make check-frontend   # ESLint + strict TypeScript check + frontend suites
+make check-frontend   # Bun 1.5.0 lint + strict TypeScript check + frontend suites
 make check-contracts  # workflow, flakes, selector, facts, Z3 SMT models, shellcheck, evals
 make eval-agent       # deterministic offline governance evals and canary tests
 ```
+
+The strict TypeScript checks use the checker shipped with the pinned Bun runtime. See [dependency pins](docs/DEPENDENCY-PINS.md) when upgrading Bun.
 
 - `--only` runs only the named group without affected consumers or boundary checks; inspect full CI selection for paths with `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.
 - After a follow-up edit (such as a review repair), rerun only checks for the touched code rather than re-running `--affected` or the full suite; never omit a distinct regression merely to lower the test count.
@@ -30,7 +32,7 @@ make eval-agent       # deterministic offline governance evals and canary tests
 
 ## Dependency updates
 
-- `.github/dependabot.yml` schedules weekly grouped minor/patch updates for Cargo and `tools/eslint` npm (major updates remain separate, up to five open version-update PRs per ecosystem). `bash scripts/dependabot-config-test.sh` guards this YAML and the operator-copy contract.
+- `.github/dependabot.yml` schedules weekly grouped minor/patch updates for Cargo and `tools/eslint` Bun (major updates remain separate, up to five open version-update PRs per ecosystem). `bash scripts/dependabot-config-test.sh` guards this YAML and the operator-copy contract.
 - Manual Rust dependency pins, revisit triggers (including Chrono, Serenity/reqwest, `tokio-tungstenite`, `libsql-sqlite3-parser`, and `h2`), and Docker builder/runtime digest alignment live in **[docs/DEPENDENCY-PINS.md](docs/DEPENDENCY-PINS.md)** (and base-image rollout rules in **[docs/BUNNY-UPDATES.md](docs/BUNNY-UPDATES.md)**).
 - Dependabot version updates run as **Actions → Dependabot Updates** dynamic workflows (`dynamic/dependabot/dependabot-updates`), not `.github/workflows` files. A missing Insights update log does not mean the schedule is idle: if a job stays **queued** on a `dependabot` label and is **cancelled** at 24 hours, no runner matched.
 - Keep **Settings → Advanced Security → Dependabot on self-hosted runners** **disabled** so standard GitHub-hosted runners execute the job. This repository has no GitHub Actions self-hosted runners; CI uses standard GitHub-hosted runners. Keep Dependabot alerts and security updates enabled under **Settings → Advanced Security → Dependabot**.

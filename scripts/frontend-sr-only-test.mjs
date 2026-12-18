@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 // Visually hidden control labels must stay readable by screen readers (#600).
 // Check the built stylesheet the pages actually load;
-// ci-preflight builds it with `npm run build --prefix tools/webui` before this test.
+// ci-preflight builds it with `bun run --cwd tools/webui build` before this test.
 const css = readFileSync(new URL("../dist/frontend/style.css", import.meta.url), "utf8");
 const rulesUi = readFileSync(new URL("../frontend/rules-ui.js", import.meta.url), "utf8");
 

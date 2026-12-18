@@ -63,9 +63,9 @@ do
 done
 
 for needle in \
-  "package-ecosystem: npm" \
+  "package-ecosystem: bun" \
   'directory: "/tools/eslint"' \
-  "npm-minor-and-patch"
+  "bun-minor-and-patch"
 do
   require_contains "$yaml" "$needle"
 done
@@ -170,15 +170,15 @@ require_absent "$deploy" "This repository has no GitHub Actions jobs"
 require_contains "$preflight" "bash scripts/dependabot-config-test.sh"
 require_contains "$preflight" "Shared selected GitHub Actions check groups"
 require_contains "$preflight" "Dependabot Updates dynamic workflows are not CI"
-require_contains "$preflight" "ensure_npm_prefix tools/eslint"
-ensure_npm_body="$(awk '
-  /^ensure_npm_prefix\(\) \{/ { grab = 1 }
+require_contains "$preflight" "ensure_bun_prefix tools/eslint"
+ensure_bun_body="$(awk '
+  /^ensure_bun_prefix\(\) \{/ { grab = 1 }
   grab { print }
   grab && /^\}$/ { exit }
 ' "$root/$preflight")"
-[[ "$ensure_npm_body" == *'npm audit --prefix "$prefix" --audit-level=high'* ]] \
-  || fail "missing in $preflight ensure_npm_prefix: npm audit --prefix \"\$prefix\" --audit-level=high"
-require_contains "$ci" "npm audit --prefix tools/eslint --audit-level=high"
+[[ "$ensure_bun_body" == *'bun audit --cwd "$prefix" --audit-level=high'* ]] \
+  || fail "missing in $preflight ensure_bun_prefix: bun audit --cwd \"\$prefix\" --audit-level=high"
+require_contains "$ci" "bun audit --cwd tools/eslint --audit-level=high"
 require_contains "$development" "five open version-update PRs per ecosystem"
 
 echo 'dependabot-config-test: ok'

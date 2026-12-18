@@ -24,8 +24,8 @@ for TEST_TARGET in "${targets[@]}"; do
 done
 
 if [ "$need_webui" -eq 1 ]; then
-  npm ci --ignore-scripts --prefix tools/webui
-  npm run build --prefix tools/webui
+  bun install --cwd tools/webui --frozen-lockfile --ignore-scripts
+  bun run --cwd tools/webui build
 fi
 cargo fetch --locked
 for TEST_TARGET in "${targets[@]}"; do
