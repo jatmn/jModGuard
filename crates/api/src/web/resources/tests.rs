@@ -25,10 +25,17 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with_estimate(estimate: HostingEstimateConfig) -> Fixture {
-    let path = std::env::temp_dir().join(format!(
+    open_fixture(fixture_path(), estimate)
+}
+
+fn fixture_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
         "jmodguard_api_resources_{:032x}.db",
         rand::random::<u128>()
-    ));
+    ))
+}
+
+fn open_fixture(path: std::path::PathBuf, estimate: HostingEstimateConfig) -> Fixture {
     let db = Db::open(&path, 2).unwrap();
     let mut cfg = jmodguard::config::ApiProcessConfig::default();
     cfg.bot.owner_id = 99;
@@ -497,6 +504,60 @@ async fn paired_hour_coverage_includes_the_open_hour_after_its_first_minute() {
     }
 }
 
+#[tokio::test]
+async fn api_activity_survives_reopening_the_database_in_each_history_range() {
+    let path = fixture_path();
+    let restart = 1_800_000_000; // Four-hour boundary shared by all three charts.
+    let ranges = [("24h", 12), ("7d", 6 * 24), ("30d", 28 * 24)];
+    let save = async |db: &Db, row: Rollup| {
+        let now = row.start_secs + MINUTE_SECS;
+        db::record_resource_rollups(db, vec![(ResourceProcess::Api, row)], None, now)
+            .await
+            .unwrap();
+    };
+    {
+        let db = Db::open(&path, 2).unwrap();
+        let started = (restart - 29 * 86_400) * 1000;
+        for (_, hours) in ranges.into_iter().rev() {
+            let mut row = minute(restart - hours * HOUR_SECS, 10, 2, started);
+            row.data.latency = vec![0, 2];
+            save(&db, row).await;
+        }
+        let mut idle = minute(restart - 8 * HOUR_SECS, 10, 0, started);
+        idle.data.counters.clear();
+        save(&db, idle).await;
+    }
+
+    let f = open_fixture(path, HostingEstimateConfig::default());
+    let mut current = minute(restart, 10, 1, restart * 1000);
+    current.data.latency = vec![1];
+    save(&f.app.db, current).await;
+    let now = DateTime::from_timestamp(restart + MINUTE_SECS, 0).unwrap();
+    for (label, hours) in ranges {
+        let owner = signed_in(&f.app, 99).await;
+        let result = overview_with_clock(&f.app, owner, origin(&f.app), range(label).0, || now)
+            .await
+            .unwrap();
+        let response = response_json(result).await;
+        let points = response["processes"]["api"]["history"]["points"]
+            .as_array()
+            .unwrap();
+        let point = |age| {
+            points
+                .iter()
+                .find(|p| p["t"] == restart - age * HOUR_SECS)
+                .unwrap()
+        };
+        assert_eq!(point(hours)["rates"]["api_requests"], 2.0, "{label}");
+        assert_eq!(point(hours)["p95_ms"], 10, "{label}");
+        assert_eq!(point(8)["minutes"], 1, "recorded idle minute");
+        assert!(point(8)["p95_ms"].is_null());
+        assert_eq!(point(4)["minutes"], 0, "missing bucket");
+        assert_eq!(point(0)["rates"]["api_requests"], 1.0, "{label}");
+        assert_eq!(point(0)["p95_ms"], 5, "{label}");
+    }
+}
+
 #[test]
 fn history_downsamples_onto_a_fixed_grid_with_gaps_not_zeros() {
     let rows = vec![
@@ -955,6 +1016,18 @@ async fn expired_sessions_are_evicted_atomically_and_renewed_sessions_survive() 
     store.delete(&reused.id).await.unwrap();
     store.delete(&renewed.id).await.unwrap();
     store.delete(&active.id).await.unwrap();
+}
+
+#[test]
+fn request_latency_rounds_up_before_bucketing() {
+    for bound in resources::LATENCY_BOUNDS_MS {
+        let exact = Duration::from_millis(bound);
+        assert_eq!(request_latency_ms(exact), bound);
+        assert_eq!(
+            request_latency_ms(exact + Duration::from_nanos(1)),
+            bound + 1
+        );
+    }
 }
 
 #[tokio::test]

@@ -768,6 +768,7 @@ function diskRows(disks) {
  *   points: readonly T[],
  *   series: ReadonlyArray<{ key: string, label: string, tone: string, value: (point: T) => number | null | undefined }>,
  *   max?: number | null,
+ *   formatSample?: (value: number) => string,
  *   format: (value: number) => string,
  *   label: string,
  *   from: number,
@@ -924,6 +925,16 @@ function rangeTotal(history, name) {
   return history.totals?.[name] ?? 0;
 }
 
+/** @param {number | null | undefined} value */
+function formatRequestRate(value) {
+  return value != null && value > 0 && value < 0.01 ? "<0.01" : formatRate(value);
+}
+
+/** @param {number | null | undefined} ms */
+function latencyBound(ms) {
+  return ms == null ? null : `<= ${formatExact(ms)} ms`;
+}
+
 // `meaning` spells out a short label for the tooltip and accessible name.
 /**
  * @param {string} label
@@ -956,12 +967,13 @@ function breakdownRows(history, family) {
  * @param {number} to
  */
 function rateChart(points, title, name, from, to) {
+  const format = name === "api_requests" ? formatRequestRate : formatRate;
   return renderResourceChart({
     points,
     label: title,
     from,
     to,
-    format: (value) => formatRate(value) ?? "—",
+    format: (value) => format(value) ?? "—",
     series: [{ key: name, label: title, tone: "br-tone-avg", value: (p) => (p.minutes ? p.rates?.[name] ?? 0 : null) }],
   });
 }
@@ -1207,14 +1219,16 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
     h("div", null, h("h4", { className: "du-metric-label" }, "Gateway events per minute"), rateChart(botPoints ?? [], "Gateway events per minute", "gateway_events", from, to)),
     h("div", null, h("h4", { className: "du-metric-label" }, "Shard latency (peak)"), gaugeChart(botPoints ?? [], "Shard latency", "shard_latency_ms", from, to, (value) => `${formatExact(value)} ms`)),
   ), [botPoints, from, to]);
+  const p95Label = "p95 latency (upper bound)";
   const apiCharts = React.useMemo(() => h("div", { key: "charts", className: "br-pair" },
     h("div", null, h("h4", { className: "du-metric-label" }, "Requests per minute"), rateChart(apiPoints ?? [], "Requests per minute", "api_requests", from, to)),
-    h("div", null, h("h4", { className: "du-metric-label" }, "p95 latency"), renderResourceChart({
+    h("div", null, h("h4", { className: "du-metric-label" }, p95Label), renderResourceChart({
       points: apiPoints ?? [],
-      label: "p95 latency",
+      label: p95Label,
       from,
       to,
       format: (value) => `${formatExact(value)} ms`,
+      formatSample: (value) => latencyBound(value) ?? "—",
       series: [{ key: "p95", label: "p95 latency", tone: "br-tone-max", value: (p) => p.p95_ms ?? null }],
     })),
   ), [apiPoints, from, to]);
@@ -1241,9 +1255,6 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
         ? "History could not be refreshed; trends are from the last successful read (stale)."
         : unavailableHistory)
     : null;
-  // Latency percentiles are the upper bound of the histogram bucket they fall in.
-  /** @param {number | null | undefined} ms */
-  const latency = (ms) => (ms == null ? null : `${formatExact(ms)} ms`);
   /** @param {number | null | undefined} value */
   const bytesPerMinute = (value) => (value == null ? null : `${formatBytes(value)}/min`);
   /** @param {() => React.ReactNode} render */
@@ -1329,10 +1340,10 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
         panelBody(() => [
           h(
             SentinelCard,
-            { key: "tiles", component: "section", className: "an-kpis", "aria-label": "API activity" },
-            resourceTile("Requests/min", formatRate(rangeRate(apiHistory, "api_requests"))),
-            resourceTile("p50 latency", latency(apiHistory?.p50_ms), "p50 latency (upper bound of its bucket)"),
-            resourceTile("p95 latency", latency(apiHistory?.p95_ms), "p95 latency (upper bound of its bucket)"),
+            { key: "tiles", component: "section", className: "an-kpis br-api-kpis", "aria-label": "API activity" },
+            resourceTile("Requests/min", formatRequestRate(rangeRate(apiHistory, "api_requests"))),
+            resourceTile("p50 latency", latencyBound(apiHistory?.p50_ms), "p50 latency (upper bound of its bucket)"),
+            resourceTile("p95 latency", latencyBound(apiHistory?.p95_ms), "p95 latency (upper bound of its bucket)"),
             resourceTile("4xx", api4xx == null ? null : formatExact(api4xx)),
             resourceTile("5xx", api5xx == null ? null : formatExact(api5xx)),
             resourceTile("Active sessions", sessionsActive == null ? null : formatExact(sessionsActive)),
@@ -1340,6 +1351,9 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
             resourceTile("Discord 429s", apiDiscord429 == null ? null : formatExact(apiDiscord429)),
           ),
           apiCharts,
+          apiHistory && h("p", { key: "history-note", className: "an-note muted" },
+            "Idle periods show zero requests and no latency. Gaps in requests mean no saved samples. Health and readiness checks don’t count.",
+          ),
           h("div", { key: "ranks", className: "br-pair" },
             h("div", null, h("h4", { className: "du-metric-label" }, "Discord requests by route"), h(RankList, { rows: breakdownRows(apiHistory, "discord_rest_routes"), label: "Discord requests by route", empty: apiHistory?.minutes ? "No Discord requests in this range." : UNAVAILABLE })),
             h("div", null, h("h4", { className: "du-metric-label" }, "Discord 429s by route"), h(RankList, { rows: breakdownRows(apiHistory, "discord_429_routes"), label: "Discord 429s by route", color: "an-bans", empty: apiHistory?.minutes ? "No Discord 429s in this range." : UNAVAILABLE })),

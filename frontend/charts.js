@@ -923,13 +923,14 @@ function utcClock(seconds, withDay) {
  *   points: readonly T[],
  *   series: ReadonlyArray<{ key: string, label: string, tone: string, value: (point: T) => number | null | undefined }>,
  *   max?: number | null,
+ *   formatSample?: (value: number) => string,
  *   format: (value: number) => string,
  *   label: string,
  *   from: number,
  *   to: number,
  * }} props
  */
-export function ResourceChart({ points, series, max, format, label, from, to }) {
+export function ResourceChart({ points, series, max, format, formatSample = format, label, from, to }) {
   const layout = useChartLayout(480);
   const { width, lineHeight, fontHeight = lineHeight, gap, measureLabel, ref } = layout;
   let chartPeak = -Infinity;
@@ -1021,7 +1022,7 @@ export function ResourceChart({ points, series, max, format, label, from, to }) 
     return out;
   };
   const summary = lines
-    .map((line) => line.latest == null ? `${line.label} no samples` : `${line.label} latest ${format(line.latest)}, peak ${format(line.peak)}`)
+    .map((line) => line.latest == null ? `${line.label} no samples` : `${line.label} latest ${formatSample(line.latest)}, peak ${formatSample(line.peak)}`)
     .join("; ");
   return h(
     "figure",
