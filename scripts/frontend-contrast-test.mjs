@@ -478,6 +478,23 @@ test("daisy-era .modal-box, .modal-action, and .modal-overlay classes are remove
   }
 });
 
+test("dark modal and confirmation frames stand out against the dimmed page and panel", () => {
+  const selector = ':root[data-theme="dark"]';
+  const dark = tokens(selector);
+  // Read all eight digits because tokens() only captures RGB.
+  const overlay = declaration(rule(selector), "--overlay");
+  assert.match(overlay, /^#[\da-f]{8}$/i);
+  const rgba = Buffer.from(overlay.slice(1), "hex");
+  const alpha = rgba[3] / 255;
+  for (const surface of ["--bg", "--panel"]) {
+    const base = Buffer.from(dark[surface].slice(1), "hex");
+    const dimmed = base.map((channel, i) => Math.round(rgba[i] * alpha + channel * (1 - alpha)));
+    const ratio = contrast(dark["--shell-border"], `#${dimmed.toString("hex")}`);
+    // The 2:1 floor guards visual separation in this palette.
+    assert.ok(ratio >= 2, `dark dialog frame over dimmed ${surface}: ${ratio.toFixed(3)}:1`);
+  }
+});
+
 test("Mantine Modal shell, typography, close button, and footer keep Sentinel tokens, targets, and contrast", () => {
   assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--shell-border)");
   assert.equal(declaration(rule(".mantine-Modal-content"), "background"), "var(--panel)");
