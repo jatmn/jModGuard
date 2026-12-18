@@ -1017,7 +1017,7 @@ test("icon buttons keep a 24px target and a visible focus ring", () => {
 // Each icon color keeps 3:1 on the background its card or link actually paints, in both themes.
 const iconMaps = vm.runInNewContext(`${readFileSync(new URL("../frontend/icons.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export ", "")}\n({ DASHBOARD_ICONS, NAV_ICONS })`, { React: {} });
-const SETUP_LINK_TABS = ["rules", "commands", "logchannels"];
+const SETUP_LINK_TABS = ["server-enrollment", "rules", "commands", "logchannels"];
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
   test(`${theme} dashboard card and setup link icons keep 3:1 on their backgrounds`, () => {
     const colors = tokens(selector);

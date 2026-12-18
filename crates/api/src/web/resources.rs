@@ -551,6 +551,11 @@ pub async fn record_matched_route(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+fn request_latency_ms(elapsed: Duration) -> u64 {
+    // A duration even slightly above an inclusive bound belongs in the next bucket.
+    u64::try_from(elapsed.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 /// Counts this API's requests: total, 4xx and 5xx, latency to response
 /// headers, and response bytes when the length is known. Liveness and
 /// readiness probes are not counted.
@@ -580,7 +585,7 @@ pub async fn count_request(request: Request, next: Next) -> Response {
         500..=599 => resources::count("api_5xx", 1),
         _ => {}
     }
-    resources::observe_latency_ms(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    resources::observe_latency_ms(request_latency_ms(started.elapsed()));
     let length = response
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
