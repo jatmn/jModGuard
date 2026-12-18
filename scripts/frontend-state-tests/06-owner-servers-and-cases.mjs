@@ -423,7 +423,9 @@ test('workspace access and preview profiles match navigation and available contr
     };
     assert.deepEqual(collectNavTabs().sort(), [...expectedNav].sort(), label);
     assert.equal(Boolean(h.document.querySelector('#hub-nav')), !!expectedNav.length, label);
-    assert.equal(Boolean(h.nodes.get('#guild-select')), !!guilds.length, label);
+    assert.equal(h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn').length, guilds.length, label);
+    assert.equal(h.nodes.get('#workspace-name').textContent, guilds[0]?.name ?? 'Your servers', label);
+    assert.equal(h.nodes.get('.workspace-header .server-enrollment-marker'), null, label);
     assert.ok(h.nodes.get('#logout-btn'), label);
     assert.equal(h.nodes.get('#owner-tools a'), null, label);
     assert.doesNotMatch(h.document.body.textContent, /View as…|OWNER ADMINISTRATION/, label);
@@ -491,10 +493,11 @@ test('configured bot owner can open the fleet workspace without a server selecti
   assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub), ['analytics', 'fleet']);
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
     ['platform-analytics', 'resources', 'usage']);
-  assert.equal(h.nodes.get('#guild-select'), null);
+  assert.equal(h.nodes.get('.sf-rail-guilds'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
   h.app.navigate('servers');
+  assert.equal(h.nodes.get('#workspace-name').textContent, 'Fleet & Access');
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
     ['servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins']);
   await settle();
@@ -728,7 +731,7 @@ test('incomplete server discovery offers retry and recovers the server list', as
   await fire(retry(), 'click');
   assert.equal(attempts, 3);
   assert.equal(h.app.state.guildId, guild.id);
-  assert.equal(h.document.querySelector('#guild-select .server-picker-name').textContent, guild.name);
+  assert.equal(h.document.querySelector('#workspace-name').textContent, guild.name);
   assert.ok(!h.document.body.textContent.includes('Some server access checks could not finish'));
   assert.equal(retry(), undefined);
 });
@@ -756,6 +759,7 @@ test('access-role fields stay locked until a delayed save acknowledgement settle
   await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save access roles'), 'click');
   try {
     assert.equal(h.app.isBusy(), true);
+    assert.equal(h.nodes.get('.sf-rail-guilds .sf-srv-btn').disabled, true);
     assert.equal(role().disabled, true, 'a newer role ID must not be editable while the old mapping is saving');
     assert.equal(level().disabled, true, 'a newer access level must not be editable while the old mapping is saving');
     assert.deepEqual(submitted.roles, [{ role_id: '222222222222222222', level: 'settings' }]);
@@ -1942,7 +1946,7 @@ test('Cases opens the case linked from an automod cleanup after sign-in', async 
 });
 
 test('Cases resets its filters, sort and pending search on a server switch', async () => {
-  const { h, calls, trigger, options } = await switcherHarness(switcherGuilds);
+  const { h, calls, railButtons } = await switcherHarness(switcherGuilds);
   const [first, second] = switcherGuilds;
   h.location.search = `?list=cases&guild=${first.id}&sort=action&dir=asc&q=first&outcome=failed&case=${CASE_ID}`;
   const root = await casesView(h);
@@ -1952,8 +1956,7 @@ test('Cases resets its filters, sort and pending search on a server switch', asy
   await fire(search, 'input');
   assert.ok([...h.timers.values()].some(timer => timer.delay === 300));
 
-  await fire(trigger(), 'click');
-  await fire(options()[1], 'click');
+  await fire(railButtons()[1], 'click');
   const request = calls.findLast(call => call.startsWith(`POST /api/guilds/${second.id}/cases?`));
   assert.ok(request, 'the new guild loads Cases');
   const query = new URLSearchParams(request.split('?')[1]);

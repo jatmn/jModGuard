@@ -580,224 +580,6 @@ function OwnerTools({ expanded }) {
     ),
   );
 }
-/** @param {HTMLElement} list */
-function revealActivePickerOption(list) {
-  const activeId = list.getAttribute("aria-activedescendant");
-  const option = activeId && list.ownerDocument.getElementById(activeId);
-  if (!option) return;
-  // Scroll the list itself so moving through options leaves the page in place.
-  const listTop = list.getBoundingClientRect().top + list.clientTop;
-  const listBottom = listTop + list.clientHeight;
-  const { top, bottom } = option.getBoundingClientRect();
-  if (top < listTop) list.scrollTop += top - listTop;
-  else if (bottom > listBottom) list.scrollTop += bottom - listBottom;
-}
-
-// Native <option> elements cannot show images, so the sidebar switcher is a
-// small listbox: focus moves to the open list, which tracks the active option
-// with aria-activedescendant. It makes no requests; choosing a different server
-// runs the same guarded switch as before.
-/**
- * @param {{
- *   guilds: readonly WorkspaceGuild[],
- *   selectedId: string | null,
- *   onSelect: (guildId: string) => unknown,
- * }} props
- */
-function ServerPicker({ guilds, selectedId, onSelect }) {
-  const working = useContext(BusyContext);
-  const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
-  const pickerRef = useRef(/** @type {HTMLDivElement | null} */ (null));
-  const triggerRef = useRef(/** @type {HTMLButtonElement | null} */ (null));
-  const listRef = useRef(/** @type {HTMLUListElement | null} */ (null));
-  const selectedIndex = guilds.findIndex((guild) => guild.id === selectedId);
-  const selected = selectedIndex >= 0 ? guilds[selectedIndex] : undefined;
-  const disabled = working || !guilds.length;
-  /** @param {WorkspaceGuild} guild */
-  const optionId = (guild) => `guild-option-${guild.id}`;
-  useEffect(() => {
-    if (disabled && open) setOpen(false);
-  }, [disabled, open]);
-  useLayoutEffect(() => {
-    if (!open) return undefined;
-    const picker = pickerRef.current;
-    const list = listRef.current;
-    if (!picker || !list) return undefined;
-    const viewport = picker.ownerDocument.documentElement;
-    let listHeight = 0;
-    // clientHeight can exceed the visible viewport; the list must stay inside
-    // the shorter of the two or the last option paints below the screen.
-    const visibleHeight = () => Math.min(window.innerHeight, viewport.clientHeight || window.innerHeight);
-    const measure = () => {
-      const { top, bottom } = picker.getBoundingClientRect();
-      const viewportHeight = visibleHeight();
-      // The popup has a four-pixel gap from the trigger and the viewport edge.
-      const below = viewportHeight - bottom - 8;
-      const above = top - 8;
-      const first = list.firstElementChild;
-      const borderAndPadding = 10;
-      const optionHeight = (first?.getBoundingClientRect().height ?? 0) + borderAndPadding;
-      const placeAbove = below < optionHeight && above > below;
-      list.toggleAttribute("data-picker-above", placeAbove);
-      list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
-      const fitted = list.getBoundingClientRect();
-      const past = Math.max(fitted.bottom - viewportHeight, -fitted.top, 0);
-      if (past > 0.5) {
-        const current = parseFloat(list.style.getPropertyValue("--picker-space")) || 0;
-        list.style.setProperty("--picker-space", `${Math.max(0, current - past)}px`);
-      }
-      const height = list.clientHeight;
-      // Scrolling the page can remeasure a sticky list without moving its scrollport.
-      if (height < listHeight) revealActivePickerOption(list);
-      listHeight = height;
-    };
-    measure();
-    // The trigger can move after the first layout without a resize notification.
-    let frame = 0;
-    let frames = 0;
-    const follow = () => {
-      if (!list.isConnected) return;
-      measure();
-      frames += 1;
-      if (frames < 8) frame = window.requestAnimationFrame(follow);
-    };
-    frame = window.requestAnimationFrame(follow);
-    const observer = window.ResizeObserver && new window.ResizeObserver(measure);
-    const workspace = picker.closest("#main-view");
-    // Wrapping in nearby rows can move the picker without resizing its own box.
-    for (const node of [
-      picker, picker.closest(".sf-hub-bar"), workspace?.querySelector(".sf-ribbon"),
-      workspace?.querySelector(".sf-rail"), picker.ownerDocument.getElementById("preview-banner"),
-    ]) {
-      if (node) observer?.observe(node, { box: "border-box" });
-    }
-    window.addEventListener("resize", measure);
-    window.addEventListener("scroll", measure, { passive: true });
-    return () => {
-      window.cancelAnimationFrame(frame);
-      observer?.disconnect();
-      window.removeEventListener("resize", measure);
-      window.removeEventListener("scroll", measure);
-    };
-  }, [open]);
-  useEffect(() => {
-    if (!open) return undefined;
-    listRef.current?.focus({ preventScroll: true });
-    /** @param {MouseEvent} event */
-    const outside = (event) => {
-      if (!(event.target instanceof Node) || !pickerRef.current?.contains(event.target)) setOpen(false);
-    };
-    document.addEventListener("mousedown", outside);
-    return () => document.removeEventListener("mousedown", outside);
-  }, [open]);
-  useEffect(() => {
-    if (open && listRef.current) revealActivePickerOption(listRef.current);
-  }, [open, active]);
-  const show = () => {
-    setActive(Math.max(selectedIndex, 0));
-    setOpen(true);
-  };
-  /** @param {boolean} refocus */
-  const close = (refocus) => {
-    setOpen(false);
-    if (refocus) triggerRef.current?.focus({ preventScroll: true });
-  };
-  /** @param {number} index */
-  const choose = (index) => {
-    close(true);
-    const picked = guilds[index];
-    if (picked && picked.id !== selectedId) onSelect(picked.id);
-  };
-  /** @param {React.KeyboardEvent<HTMLUListElement>} event */
-  const onListKeyDown = (event) => {
-    /** @type {Record<string, number>} */
-    const moves = { ArrowDown: Math.min(active + 1, guilds.length - 1), ArrowUp: Math.max(active - 1, 0), Home: 0, End: guilds.length - 1 };
-    if (Object.hasOwn(moves, event.key)) {
-      event.preventDefault();
-      const target = moves[event.key];
-      if (target !== undefined) setActive(target);
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      choose(active);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      close(true);
-    } else if (event.key === "Tab") {
-      // Focus returns to the trigger, so Tab continues from there.
-      close(true);
-    }
-  };
-  const activeGuild = open ? guilds[active] : undefined;
-  return h(
-    "div",
-    { ref: pickerRef, className: "server-picker" },
-    h("label", { id: "guild-select-label", htmlFor: "guild-select", className: "sr-only" }, "Your server"),
-    h(
-      UnstyledButton,
-      {
-        ref: triggerRef,
-        id: "guild-select",
-        type: "button",
-        className: "w-full server-picker-trigger",
-        disabled,
-        "aria-haspopup": "listbox",
-        "aria-expanded": open ? "true" : "false",
-        "aria-controls": "guild-select-list",
-        "aria-labelledby": "guild-select-label guild-select-value",
-        "aria-describedby": selected?.enrollment_status && ["set_up", "pending"].includes(selected.enrollment_status) ? "guild-select-status" : undefined,
-        onClick: () => (open ? close(false) : show()),
-        onKeyDown: (/** @type {React.KeyboardEvent<HTMLButtonElement>} */ event) => {
-          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-          event.preventDefault();
-          show();
-        },
-      },
-      selected && h(ServerIcon, { guild: selected }),
-      h(
-        "span",
-        { id: "guild-select-value", className: "server-picker-name", title: selected?.name },
-        selected ? selected.name : "Select a server",
-      ),
-      h(ServerEnrollmentMarker, { status: selected?.enrollment_status, id: "guild-select-status" }),
-    ),
-    h(
-      "ul",
-      {
-        ref: listRef,
-        id: "guild-select-list",
-        role: "listbox",
-        tabIndex: -1,
-        className: "menu server-picker-list",
-        "aria-labelledby": "guild-select-label",
-        "aria-activedescendant": activeGuild ? optionId(activeGuild) : undefined,
-        hidden: !open,
-        onKeyDown: onListKeyDown,
-      },
-      open &&
-        guilds.map((guild, index) =>
-          h(
-            "li",
-            { key: guild.id, role: "none" },
-            h(
-              "div",
-              {
-                id: optionId(guild),
-                role: "option",
-                "aria-selected": guild.id === selectedId ? "true" : "false",
-                className: [guild.id === selectedId && "menu-active", index === active && "menu-focus"].filter(Boolean).join(" ") || undefined,
-                onMouseMove: () => index !== active && setActive(index),
-                onClick: () => choose(index),
-              },
-              h(ServerIcon, { guild }),
-              h("span", { className: "server-picker-name", title: guild.name }, guild.name),
-              h(ServerEnrollmentMarker, { status: guild.enrollment_status }),
-            ),
-          ),
-        ),
-    ),
-  );
-}
 
 /**
  * @param {string} guildId
@@ -1433,6 +1215,8 @@ function Workspace({ appearance }) {
   const user = display.me?.user;
   const account = user?.global_name ? `${user.username} (${user.global_name})` : user?.username;
   const signOutLabel = account ? `Sign out — ${account}` : "Sign out";
+  const selectedServer = selectedGuild();
+  const fleetLabel = activeHubId === "fleet" ? activeHub?.label : null;
   const roleBadge = workspaceRoleBadge();
   const showSubBar = (activeHub?.items.length ?? 0) > 1;
   const preview = isPreview();
@@ -1579,16 +1363,14 @@ function Workspace({ appearance }) {
                 h(
                   "div",
                   { className: "sf-hub-left" },
+                  fleetLabel && selectedServer && h("strong", null, fleetLabel),
                   h(
                     "div",
-                    { className: "workspace-title" },
-                    h("strong", { id: "workspace-name" }, activeHubId === "fleet" ? "Fleet & Access" : (selectedGuild()?.name || "Your servers")),
-                    roleBadge && h(Badge, { component: "span", className: "badge badge-info" }, roleBadge),
+                    { className: "workspace-title", role: "status" },
+                    h("strong", { id: "workspace-name" }, selectedServer?.name || fleetLabel || "Your servers"),
+                    h(ServerEnrollmentMarker, { status: selectedServer?.enrollment_status }),
                   ),
-                  display.guilds.length > 0 && h(
-                    ServerPicker,
-                    { guilds: display.guilds, selectedId: display.guildId, onSelect: switchGuild },
-                  ),
+                  roleBadge && h(Badge, { component: "span", className: "badge badge-info" }, roleBadge),
                   display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
                     "Some server access checks could not finish. ",
                     h(ActionButton, { size: "xs", onClick: async () => {

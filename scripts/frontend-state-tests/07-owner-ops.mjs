@@ -1093,12 +1093,22 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   h.location.assign = url => inviteVisits.push(url);
   await h.app.init();
   await settle();
-  await fire(h.nodes.get('#guild-select'), 'click');
-  const option = guildId => h.document.querySelector(`#guild-option-${guildId}`);
-  assert.ok(option(id).querySelector('[data-icon="check-circle"]'));
-  assert.ok(option(pending.id).querySelector('[data-icon="clock"]'));
-  assert.equal(option(notInvited.id).querySelector('[data-icon]'), null);
-  await fire(option(pending.id), 'click');
+  const header = h.document.querySelector('.workspace-header');
+  const marker = () => header.querySelector('.server-enrollment-marker');
+  assert.equal(header.querySelector('select, [aria-haspopup="listbox"], [role="listbox"]'), null);
+  assert.equal(header.querySelector('#workspace-name').textContent, active.name);
+  assert.ok(marker().querySelector('[data-icon="check-circle"]'));
+  assert.equal(marker().textContent, 'Set up');
+
+  const servers = () => h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn');
+  await fire(servers()[2], 'click');
+  assert.equal(header.querySelector('#workspace-name').textContent, notInvited.name);
+  assert.equal(marker(), null);
+  await fire(servers()[1], 'click');
+  assert.equal(header.querySelector('#workspace-name').textContent, pending.name);
+  assert.match(header.querySelector('.sf-hub-left').textContent, /Fleet & Access/);
+  assert.ok(marker().querySelector('[data-icon="clock"]'));
+  assert.equal(marker().textContent, 'Enrollment pending');
 
   const content = h.nodes.get('#content');
   const row = guild => [...content.querySelectorAll('li')].find(item => item.textContent.includes(guild.name));
@@ -1115,7 +1125,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.deepEqual(inviteVisits, [inviteUrl]);
   botJoined = true;
   await fire(buttonIn(content, 'Refresh'), 'click');
-  assert.equal(h.nodes.get('#guild-select-value').textContent, pending.name);
+  assert.equal(header.querySelector('#workspace-name').textContent, pending.name);
   assert.equal(buttonIn(row(approved), 'Invite bot'), undefined);
   await fire(buttonIn(row(approved), 'Finish enrollment'), 'click');
   assert.deepEqual(enrollmentActions, [
@@ -1735,28 +1745,26 @@ for (const switchServer of [false, true]) {
 
     await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
     assert.equal(urls().at(-1), workspaceConfigPath(first));
+    if (switchServer) {
+      await fire(h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')[1], 'click');
+      assert.equal(h.app.state.guildId, second.id);
+      assert.equal(h.nodes.get('#workspace-name').textContent, second.name);
+      assert.ok(urls().includes(workspaceConfigPath(second)));
+    }
     await fire(h.nodes.get('#hub-nav [data-hub="analytics"]'), 'click');
     await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
     const header = h.nodes.get('#content h2');
     assert.equal(header?.textContent, 'Bot Resources');
     const ownerCalls = urls().slice();
-    if (switchServer) {
-      await fire(h.nodes.get('#guild-select'), 'click');
-      await fire(h.document.querySelectorAll('#guild-select-list [role=option]')[1], 'click');
-      assert.equal(h.app.state.guildId, second.id);
-      assert.equal(h.nodes.get('#guild-select-value').textContent, second.name);
-    }
     pending.resolve(response({ enrollment_id: 'first-membership' }));
     await settle();
     assert.deepEqual(urls(), ownerCalls);
     assert.equal(h.nodes.get('#content h2'), header);
 
     await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
-    const afterUrls = urls().slice(ownerCalls.length);
     const targetGuild = switchServer ? second : first;
-    if (switchServer) assert.equal(afterUrls[0], workspaceConfigPath(second));
-    assert.ok(afterUrls.includes(workspaceStatsPath(targetGuild)));
     const statsCall = calls.slice(ownerCalls.length).find(({ url }) => url === workspaceStatsPath(targetGuild));
+    assert.ok(statsCall);
     assert.equal(statsCall.headers['x-jmodguard-enrollment'], switchServer ? 'second-membership' : 'first-membership');
   });
 }
@@ -1814,7 +1822,7 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
   await settle();
   assert.deepEqual(owner.urls(), ['/api/me', ownerResourcePath]);
   assert.equal(owner.h.nodes.get('#content h2')?.textContent, 'Bot Resources');
-  assert.equal(owner.h.nodes.get('#guild-select'), null);
+  assert.equal(owner.h.nodes.get('#workspace-name').textContent, 'Your servers');
 });
 
 test('Bot Resources shows both processes on the status CPU basis with activity and cost drivers', async () => {
