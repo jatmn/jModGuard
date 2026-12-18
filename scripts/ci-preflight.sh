@@ -570,6 +570,10 @@ run_node_test() {
     && [[ "$node_major" =~ ^[1-9][0-9]*$ ]] && (( node_major >= frontend_node_test_timeout_min_major )); then
     test_args+=(--test-timeout=60000)
   fi
+  if [ -n "${JMODGUARD_FRONTEND_MODE:-}" ]; then
+    test_args+=(--test-reporter=tap --test-reporter-destination=stdout
+      --test-reporter=./scripts/ci-slow-tests.mjs --test-reporter-destination=stderr)
+  fi
   if [ "$file" = scripts/frontend-state-test.mjs ]; then
     if [ -n "${JMODGUARD_FRONTEND_STATE_SHARD_LIST:-}" ]; then
       local raw_spec idx total

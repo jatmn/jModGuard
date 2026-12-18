@@ -105,3 +105,20 @@ These are the groups CI selects for the Pullfrog workflow and helper. They
 include `scripts/pullfrog-command-check.test.mjs` and
 `scripts/dependabot-config-test.sh`; the full suite is not needed for a
 Pullfrog-only change.
+
+## Reviewing test cost
+
+Set **Review PRs → Custom instructions** in Pullfrog to the following text.
+[Pullfrog review instructions](https://pullfrog.com/docs/instructions) control
+which feedback the review requests. Keep the repository rules in AGENTS.md.
+
+> In addition to behavioral defects, review test cost using the Test cost and
+> review section of AGENTS.md. Flag avoidable test rewrites, duplicated setup,
+> expensive waits and lost coverage. Cite a changed line and a concrete fix.
+> Check the PR's Test cost explanation against the actual changes. Distinguish
+> measured regressions from suspected cost. A large diff alone is insufficient.
+
+For other reviewers, use the same prompt if they require custom instructions.
+[CodeRabbit code guidelines](https://docs.coderabbit.ai/knowledge-base/code-guidelines)
+normally detect the root AGENTS.md. Verify it appears under Code guidelines in
+the review details, especially when using centralized configuration.

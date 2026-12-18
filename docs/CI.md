@@ -181,6 +181,33 @@ there; any other unfixable advisory is handled by pinning or dropping that
 package. Preflight fails on the expiry date while the ignore remains. Scheduled
 runs still fail closed on every other advisory.
 
+### Test cost
+
+Run `node scripts/check-test-flakes.mjs cost` from the repo root to inspect a change.
+For a repository baseline, run `node scripts/check-test-flakes.mjs cost --inventory`
+on a clean checkout and record the commit. The inventory includes local edits
+and nonignored new files. It reports test and fixture lines per 100 product lines.
+The 30% goal applies across the repository. Preserve distinct regression checks.
+
+The PR plan
+checks the merge checkout against its base parent before validation reuse, even
+on description edits. Locally the checker uses the same base as the flake checks.
+It estimates nonblank Rust and Web UI lines, including test helpers and inline
+Rust test sections recognized by the timeout scanner. It excludes general tooling.
+Moves count as removal and addition. Computed or macro-generated tests can be missed.
+
+- At 100 test additions plus deletions, CI warns even on a net reduction.
+- At 30 or more net new test lines exceeding 30% of net product growth, CI
+  warns and requires a nonempty line beginning with `Test cost:` in the PR
+  description. This also covers test-only additions. CI checks presence and
+  reviewers assess the reason. Explain the distinct failure and why cheaper
+  coverage cannot reach it. For example, `Test cost: the existing in-memory
+  fixture cannot reproduce recovery after a process restart.` Keep it on one line.
+- Frontend CI reports the slowest passing Node test per file or shard when it
+  takes at least 10 seconds. Nextest retains its 60-second SLOW signal.
+  Compare like-for-like timings before attributing a slowdown. A timing
+  warning alone never fails CI. Existing timeout, sleep and retry checks apply.
+
 ### Test flake checks
 
 The Dylint lane builds the repo-owned `test_flake` lint from the checkout.

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import slowTests from "./ci-slow-tests.mjs";
 import { timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
@@ -61,6 +62,8 @@ function fixture(t) {
     git("init", "-q");
     write(allowlist, entry);
     write("src/service.rs", sample("1_000"));
+    write("scripts/frontend-state-tests/01-split.mjs", frontendBudgets(1000, 1000));
+    write("scripts/frontend-state-tests/01-cases.mjs", "old();\n".repeat(50));
     write("src/test.rs", compilerSource);
     write("scripts/frontend-budget-test.mjs", frontendBudgets(1000, 1000));
     git("add", ".");
@@ -72,11 +75,13 @@ function fixture(t) {
 test("the contracts gate rejects a budget increase, runner retries, and allowlist growth", (t) => {
     const { write, run } = fixture(t);
     write("src/service.rs", sample("1_001"));
+    write("scripts/frontend-state-tests/01-split.mjs", frontendBudgets(1000, 1001));
     write(".config/nextest.toml", "[profile.default]\nretries = { backoff = \"fixed\", count = 2 }\n");
     write(allowlist, entry.replace("\t2\t", "\t3\t"));
     const result = run("contracts");
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /timeout increased/);
+    assert.match(result.stderr, /service\.rs:.*timeout increased/);
+    assert.match(result.stderr, /01-split\.mjs:.*timeout increased/);
     assert.match(result.stderr, /nextest retries mask test failures/);
     assert.match(result.stderr, /exception must shrink/);
 });
@@ -307,4 +312,38 @@ test("JMODGUARD_REQUIRE_DESCENDANT=1 accepts an ancestor base and falls back for
         },
     });
     assert.equal(unrelated.status, 0, unrelated.stderr);
+});
+
+test("test cost distinguishes churn, inline tests, production growth and PR justification", t => {
+    const { cwd, write, run } = fixture(t);
+    const file = "scripts/frontend-state-tests/01-cases.mjs";
+    const env = { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(cwd, "event.json") };
+    write(file, "newCase();\n".repeat(50));
+    const inventory = run("cost", { env }, "--inventory");
+    assert.equal(inventory.status, 0, inventory.stderr);
+    assert.match(inventory.stdout, /Tests and fixtures: 69, product: 3 nonblank lines/);
+    const rewrite = run("cost", { env });
+    assert.equal(rewrite.status, 0, rewrite.stderr);
+    assert.match(rewrite.stdout, /::warning.*net 0, churn 100/);
+    write("src/another.rs", "fn f() {}\n".repeat(100) + "#[cfg(test)]\nmod cases {\n" + "    case!();\n".repeat(27) + "}\n");
+    write("event.json", JSON.stringify({ pull_request: { body: "" } }));
+    const boundary = run("cost", { env });
+    assert.equal(boundary.status, 0, "exactly 30% is allowed");
+    assert.match(boundary.stdout, /net 30, churn 130.*product net 100/);
+    write("tests/extra.rs", "case!();\n");
+    const over = run("cost", { env });
+    assert.equal(over.status, 1, over.stdout + over.stderr);
+    assert.match(over.stderr, /Test cost:/);
+    write("event.json", JSON.stringify({ pull_request: { body: "Test cost: exercise restart recovery" } }));
+    assert.equal(run("cost", { env }).status, 0);
+});
+
+test("only the slowest qualifying frontend result is annotated", async () => {
+    const pass = ms => ({ type: "test:pass", data: { name: "case", details: { duration_ms: ms } } });
+    const warnings = [];
+    for await (const line of slowTests([pass(9999)])) warnings.push(line);
+    assert.equal(warnings.length, 0);
+    for await (const line of slowTests([pass(11000), pass(10000)])) warnings.push(line);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /::warning.*11000 ms/);
 });

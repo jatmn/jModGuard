@@ -673,7 +673,7 @@ bad_scope_rc=0
 JMODGUARD_FRONTEND_MODE=state JMODGUARD_FRONTEND_STATE_SHARD_LIST=3/4,4/4 \
   run_fixture_preflight 26 'frontend state slice' --only frontend
 for shard_idx in 3 4; do
-  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/4 node --test --test-timeout=60000 scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
+  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/4 node --test --test-timeout=60000 --test-reporter=tap --test-reporter-destination=stdout --test-reporter=./scripts/ci-slow-tests.mjs --test-reporter-destination=stderr scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
     || fail "frontend state slice missing shard ${shard_idx}/4"
 done
 if grep -Eq 'JMODGUARD_TEST_SHARD=(1|2)/4 ' "$fixture/preflight.log"; then
