@@ -1513,7 +1513,9 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   assert.equal(h.app.isDirty(), false);
   h.app.navigate('dashboard');
   assert.equal(confirmations, 0);
-  const guide = () => h.nodes.get('.setup-guidance');
+  const guide = () => h.document.querySelector('.getting-started, .setup-guidance');
+  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
+  assert.equal(guide().querySelectorAll('.setup-link').length, 1, 'the dashboard links only to the pending change');
   assert.match(guide().textContent, /pending log channel change/i);
   await fire(guide().querySelector('button'), 'click');
   assert.equal(h.app.state.tab, 'logchannels');

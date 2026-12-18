@@ -266,11 +266,11 @@ body { background: var(--bg); }
 .setup-guidance { flex-wrap: wrap; overflow-wrap: anywhere; }
 .setup-guidance .mantine-Button-label { white-space: normal; }
 .getting-started { border-left: 4px solid var(--card-accent) !important; }
-.setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
+.setup-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .5rem; }
 .setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; padding: .5rem .625rem; border-color: var(--control-border); border-radius: .5rem; text-align: left; font-weight: inherit; }
 .setup-link:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--input-border); }
 .setup-link .mantine-Button-inner, .setup-link .mantine-Button-label { width: 100%; align-items: flex-start; justify-content: flex-start; white-space: normal; overflow: visible; }
-.setup-link .mantine-Button-label { gap: .5rem; }
+.setup-link .mantine-Button-label { gap: .5rem; overflow-wrap: anywhere; }
 .setup-link .mantine-Button-label > span:nth-child(2) { flex: 1; min-width: 0; }
 .setup-link strong, .setup-link span span { display: block; }
 .setup-link span span { color: var(--muted); font-size: .8125rem; margin-top: .125rem; line-height: 1.4; }

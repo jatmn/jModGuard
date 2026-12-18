@@ -42,7 +42,6 @@ import {
   MOD_ACTION_LABELS,
   quickRuleState,
   runningNetShape,
-  setupComplete,
   toTrendPoints,
 } from "./workspace-model.js";
 
@@ -135,6 +134,7 @@ const h = React.createElement;
  *   editRule: (record: RuleConfigRowWire) => void,
  *   getConfig: () => GuildConfigCompat | null | undefined,
  *   getGuildId: () => string,
+ *   getSetupSteps: () => readonly import("./workspace-model.js").SetupStep[],
  *   isBotOwner: () => boolean,
  *   isPreview: () => boolean,
  *   memberDirectoryBadge: (directory: { coverage?: string | null } | null | undefined, guildId: string, importingLabel?: string) => MemberDirectoryBadge | null,
@@ -159,13 +159,6 @@ const SHIELD_MODES = [
   ["on", "Live"],
 ];
 
-/** @type {readonly (readonly [string, string, string, keyof typeof NAV_ICONS])[]} */
-const SETUP_LINK_SPECS = [
-  ["01", "Tune automod", "Review rules and test them in dry-run.", "rules"],
-  ["02", "Configure commands", "Choose commands and moderator permissions.", "commands"],
-  ["03", "Route your logs", "Connect event reports to Discord channels.", "logchannels"],
-];
-
 /**
  * Bind Command Center dashboard and guild Analytics tabs to workspace runtime
  * helpers.
@@ -181,6 +174,7 @@ export function createDashboardTabs(deps) {
     editRule,
     getConfig,
     getGuildId,
+    getSetupSteps,
     isBotOwner,
     isPreview,
     memberDirectoryBadge,
@@ -547,7 +541,7 @@ export function createDashboardTabs(deps) {
     /** @param {keyof GuildStatsResponseWire} key */
     const count = (key) =>
       result.loading ? "Loading…" : result.data?.[key] == null ? "Unavailable" : String(result.data[key]);
-    const setupLinks = SETUP_LINK_SPECS.filter(([, , , tab]) => tabAllowed(tab));
+    const setupLinks = getSetupSteps();
     return h(
       "div",
       { className: "contents" },
@@ -557,7 +551,7 @@ export function createDashboardTabs(deps) {
         tabAllowed("rules") && h(ActionButton, { variant: "filled", size: "sm", onClick: () => navigate("rules") }, "Review protection"),
         h(ActionButton, { variant: "outline", size: "sm", onClick: () => navigate("events") }, "View audit log"),
       ),
-      setupLinks.length > 0 && !setupComplete(cfg) &&
+      setupLinks.length > 0 &&
         h(
           SentinelCard,
           { component: "section", className: "getting-started" },
@@ -568,17 +562,17 @@ export function createDashboardTabs(deps) {
             h(
               "div",
               { className: "setup-links" },
-              ...setupLinks.map(([number, title, description, tab]) =>
+              ...setupLinks.map(({ tab, label, help }, index) =>
                 h(
                   ActionButton,
                   { key: tab, className: "setup-link", onClick: () => navigate(tab) },
-                  h("span", { className: "setup-number" }, number),
-                  h("span", {}, h("strong", {}, title), h("span", {}, description)),
+                  h("span", { className: "setup-number" }, String(index + 1).padStart(2, "0")),
+                  h("span", {}, h("strong", {}, label), h("span", {}, help)),
                   h(Icon, { name: NAV_ICONS[tab].icon, intent: NAV_ICONS[tab].intent }),
                 ),
               ),
             ),
-            canEditSettings() && h(
+            setupLinks.some(({ tab }) => tab !== "server-enrollment") && h(
               "p",
               { className: "setup-note" },
               "Save in each editor. The bot picks up changes within a few seconds." +

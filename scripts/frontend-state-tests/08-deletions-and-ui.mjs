@@ -667,7 +667,13 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
     { id: '987654321098765433', name: 'Very Long Beta Guild Name That Should Truncate Cleanly', icon: null, enrollment_status: 'pending', access: 'manage', can_ban_members: true, can_delete_cases: true },
   ];
   const setupRail = (sharedStorage) => {
-    const h = harness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e-rail' } : {}), sharedStorage);
+    const h = harness(async (url) => {
+      if (url === '/api/server-enrollments') return response({
+        managed_servers: [{ ...makeGuilds()[1], status: 'pending' }],
+        requests: [{ guild_id: makeGuilds()[1].id, status: 'pending' }],
+      });
+      return response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e-rail' } : {});
+    }, sharedStorage);
     h.app.state.me = { user: { id: '123456789012345678', username: 'owner' }, is_bot_owner: true, owner_preview: false, can_request_server_enrollment: true };
     h.app.state.guilds = makeGuilds();
     h.app.state.guildId = h.app.state.guilds[0].id;
@@ -723,10 +729,16 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   await settle();
   assert.equal(h.app.state.guildId, '987654321098765433');
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
-  const pending = h.nodes.get('.setup-guidance button');
+  const pending = h.nodes.get('.getting-started button');
   assert.match(pending.textContent, /Enrollment pending.*Your servers/);
+  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
   await fire(pending, 'click');
+  await settle();
   assert.equal(h.app.state.tab, 'server-enrollment');
+  const notices = h.document.querySelectorAll('.getting-started, .setup-guidance');
+  assert.equal(notices.length, 1, 'Your servers only shows the enrollment notice for a manager');
+  assert.equal(notices[0].getAttribute('aria-label'), 'Server enrollment');
+  assert.match(notices[0].textContent, /Awaiting approval/);
   await fire(fleetBtn(), 'click');
   await settle();
   assert.equal(h.app.state.tab, 'servers');

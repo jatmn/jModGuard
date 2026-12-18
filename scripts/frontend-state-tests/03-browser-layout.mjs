@@ -853,8 +853,8 @@ const densityProbe = `(async () => {
     stats: rect(document.querySelector('[data-testid="dashboard-stats"]')), header: rect(document.querySelector('.page-header')),
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
     lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
-    gettingStarted: Boolean(document.querySelector('.getting-started')),
-    setupActions: [...document.querySelectorAll('.setup-guidance button')].map(button => {
+    setupSections: document.querySelectorAll('.getting-started, .setup-guidance').length,
+    setupActions: [...document.querySelectorAll('.getting-started button')].map(button => {
       const label = button.querySelector('.mantine-Button-label');
       return { height: rect(button).height, fits: label.scrollWidth <= label.clientWidth };
     }),
@@ -905,7 +905,7 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       const expectedLeft = m.workspace.left + (m.workspace.width - expectedWidth) / 2;
       assert.ok(Math.abs(m.content.left - expectedLeft) < 1, `${name}: workspace content is centered`);
       assert.equal(m.theme, theme, name);
-      assert.ok(m.gettingStarted, `${name}: incomplete setup shows Getting started`);
+      assert.equal(m.setupSections, 1, `${name}: incomplete setup has exactly one checklist`);
       assert.equal(m.setupActions.length, 3, name);
       assert.ok(m.setupActions.every(a => a.height >= 24 && a.fits), `${name}: guidance actions fit`);
       assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page overflow (${m.pageOverflow}px)`);

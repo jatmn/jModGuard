@@ -16,6 +16,7 @@ import {
  * @typedef {MeGuildAccess | "deletions" | "bot-servers" | "enrollment" | "approver" | "system-logs" | "owner"} WorkspaceTabAccess
  * @typedef {readonly [string, string, WorkspaceTabAccess]} WorkspaceNavItem
  * @typedef {readonly [string, readonly WorkspaceNavItem[]]} WorkspaceNavGroup
+ * @typedef {{ tab: "server-enrollment" | "rules" | "commands" | "logchannels", label: string, help: string }} SetupStep
  * @typedef {{
  *   readonly id: string,
  *   readonly label: string,
@@ -173,11 +174,6 @@ export function setupProgress(cfg) {
     (entry) => Boolean(entry?.effective) && String(entry?.effective) !== "0",
   );
   return { rules: enabled(cfg?.rules), commands: enabled(cfg?.commands), logchannels: routed };
-}
-
-/** @param {Parameters<typeof setupProgress>[0]} cfg */
-export function setupComplete(cfg) {
-  return Object.values(setupProgress(cfg)).every(Boolean);
 }
 
 /**

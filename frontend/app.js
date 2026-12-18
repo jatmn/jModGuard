@@ -1024,6 +1024,7 @@ const {
   editRule,
   getConfig: () => state.config,
   getGuildId: currentGuildId,
+  getSetupSteps,
   isBotOwner,
   isPreview,
   memberDirectoryBadge,
@@ -1780,33 +1781,47 @@ function trackDraft(event) {
     markDirty();
 }
 
-function SetupGuidance() {
+function getSetupSteps() {
   const guild = selectedGuild();
   const cfg = state.config;
-  if (!guild || !cfg || state.configRead.activity === "loading" || state.configRead.error || isPreview()) return null;
+  if (!guild || !cfg || state.configRead.activity === "loading" || state.configRead.error || isPreview()) return [];
 
-  /** @type {[string, string][]} */
+  /** @type {import("./workspace-model.js").SetupStep[]} */
   const steps = [];
   const status = guild.enrollment_status;
   if (canManageServer() && status && status !== "set_up" && Object.hasOwn(MANAGED_SERVER_STATUS, status)) {
-    steps.push(["server-enrollment", `${MANAGED_SERVER_STATUS[status]} · Your servers`]);
+    steps.push({
+      tab: "server-enrollment",
+      label: `${MANAGED_SERVER_STATUS[status]} · Your servers`,
+      help: "Check approval and enrollment for this server.",
+    });
   }
   if (canEditSettings()) {
     const progress = setupProgress(cfg);
-    if (!progress.rules) steps.push(["rules", "Enable an automod rule"]);
-    if (!progress.commands) steps.push(["commands", "Enable a command"]);
+    if (!progress.rules) steps.push({ tab: "rules", label: "Enable an automod rule", help: "Review rules and test them in dry-run." });
+    if (!progress.commands) steps.push({ tab: "commands", label: "Enable a command", help: "Choose commands and moderator permissions." });
     const pending = cfg.log_channels?.find(row => row.pending_action)?.pending_action;
     if (pending) {
-      steps.push(["logchannels", botActionPhase(pending) === "active" ? "Review pending log channel change" : "Review log channel result"]);
-    } else if (!progress.logchannels) steps.push(["logchannels", "Route a log channel"]);
+      steps.push({
+        tab: "logchannels",
+        label: botActionPhase(pending) === "active" ? "Review pending log channel change" : "Review log channel result",
+        help: "Check whether the bot applied the change.",
+      });
+    } else if (!progress.logchannels) {
+      steps.push({ tab: "logchannels", label: "Route a log channel", help: "Connect event reports to Discord channels." });
+    }
   }
-  const allowed = steps.filter(([tab]) => tabAllowed(tab));
-  if (!allowed.length) return null;
+  return steps.filter(({ tab }) => tabAllowed(tab));
+}
+
+function SetupGuidance() {
+  const steps = getSetupSteps();
+  if (!steps.length) return null;
   return h(
     "section",
     { className: "alert alert-warning setup-guidance", "aria-label": "Server setup" },
     h("strong", null, "Server setup"),
-    ...allowed.map(([tab, label]) => tab === state.tab
+    ...steps.map(({ tab, label }) => tab === state.tab
       ? h("span", { key: tab }, label)
       : h(ActionButton, { key: tab, size: "sm", variant: "default", onClick: () => navigate(tab) }, label)),
   );
@@ -1815,7 +1830,6 @@ function SetupGuidance() {
 function Content() {
   /** @type {Record<string, React.ComponentType>} */
   const components = {
-    dashboard: tabDashboard,
     analytics: tabAnalytics,
     rules: tabRules,
     badwords: tabBadwords,
@@ -1876,6 +1890,8 @@ function Content() {
         ),
       { role: "status" },
     );
+  // The dashboard presents these same steps in its Getting started card.
+  if (tab === "dashboard") return h(tabDashboard);
   const TabComponent = components[tab];
   return TabComponent ? h(React.Fragment, null, h(SetupGuidance), h(TabComponent)) : null;
 }

@@ -3117,7 +3117,7 @@ test('a due owner refresh cannot repopulate the cache while sign-out is pending'
 });
 
 // #608: every Dashboard Overview tile and Getting started link shows one decorative icon from the
-// shared map, in the color of the page or action it summarizes, with its label unchanged.
+// shared map, in the color of the page or action it summarizes.
 // [label, DASHBOARD_ICONS key, icon, color, sidebar item with the same meaning]
 const DASHBOARD_TILES = [
   ['Rules enabled', 'rules-enabled', 'shield', 'success', 'rules'],
@@ -3134,9 +3134,9 @@ const DASHBOARD_TILES = [
 ];
 
 const SETUP_LINKS = [
-  ['01', 'Tune automod', 'Review rules and test them in dry-run.', 'rules', 'shield', 'success'],
-  ['02', 'Configure commands', 'Choose commands and moderator permissions.', 'commands', 'terminal', 'info'],
-  ['03', 'Route your logs', 'Connect event reports to Discord channels.', 'logchannels', 'hash', 'neutral'],
+  ['01', 'Enable an automod rule', 'Review rules and test them in dry-run.', 'rules', 'shield', 'success'],
+  ['02', 'Enable a command', 'Choose commands and moderator permissions.', 'commands', 'terminal', 'info'],
+  ['03', 'Route a log channel', 'Connect event reports to Discord channels.', 'logchannels', 'hash', 'neutral'],
 ];
 
 function assertDecorativeIcon(icon, name, intent, where) {
@@ -3192,7 +3192,7 @@ test('every Dashboard tile and setup link shows a colored SVG icon from the shar
 
   // Incomplete setup: Getting started with three links. Each link still opens its page.
   const h = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
-  h.app.state.config = { ...configuredDashboard(), rules: [] };
+  h.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
   h.app.state.tab = 'dashboard';
   h.app.renderTab();
   await settle();
@@ -3203,7 +3203,7 @@ test('every Dashboard tile and setup link shows a colored SVG icon from the shar
   assert.equal(header.querySelectorAll('svg').length, 0, 'page header actions stay text, like other page toolbars');
   for (const [index, [, , , tab]] of SETUP_LINKS.entries()) {
     const fresh = harness(async () => response({ events: 0, warns: 0, bans: 0, cases: 0 }));
-    fresh.app.state.config = { ...configuredDashboard(), rules: [] };
+    fresh.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
     fresh.app.state.tab = 'dashboard';
     fresh.app.renderTab();
     await settle();
@@ -3238,7 +3238,7 @@ test('Dashboard tiles stay visible while setup links follow workspace access', a
   views['read-only role'].app.state.guilds[0].access = 'dashboard';
   const icons = {};
   for (const [name, h] of Object.entries(views)) {
-    h.app.state.config = { ...configuredDashboard(), commands: [] };
+    h.app.state.config = { ...configuredDashboard(), rules: [], commands: [], log_channels: [] };
     h.app.state.tab = 'dashboard';
     h.app.renderTab();
     await settle();

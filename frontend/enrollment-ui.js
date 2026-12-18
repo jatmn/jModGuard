@@ -29,6 +29,7 @@ import {
 import { actionReconcileDelays } from "./workspace-model.js";
 
 const h = React.createElement;
+const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot", finish: "Finish enrollment" };
 
 /**
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
@@ -50,6 +51,7 @@ const h = React.createElement;
 
 /**
  * @typedef {{
+ *   id?: string,
  *   type?: "button" | "submit" | "reset",
  *   variant?: string,
  *   color?: string,
@@ -841,12 +843,13 @@ export function createEnrollmentTabs(deps) {
     const actions = [];
     if (canRequest) {
       actions.push(h(ActionButton, {
-        key: "request", variant: "filled", size: "sm", onClick: () => requestEnrollment(guild.id),
-      }, "Request enrollment"));
+        key: "request", id: `enrollment-request-${guild.id}`, variant: "filled", size: "sm", onClick: () => requestEnrollment(guild.id),
+      }, ENROLLMENT_ACTIONS.request));
     }
     if (canInstall && request) {
       actions.push(h(ActionButton, {
         key: "install",
+        id: `enrollment-install-${guild.id}`,
         variant: "filled",
         size: "sm",
         onClick: async () => {
@@ -854,11 +857,12 @@ export function createEnrollmentTabs(deps) {
           const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", { request_id: request.request_id });
           window.location.assign(install_url);
         },
-      }, "Invite bot"));
+      }, ENROLLMENT_ACTIONS.install));
     }
     if (canFinish && request) {
       actions.push(h(ActionButton, {
         key: "finish",
+        id: `enrollment-finish-${guild.id}`,
         variant: "filled",
         size: "sm",
         onClick: async () => {
@@ -866,7 +870,7 @@ export function createEnrollmentTabs(deps) {
           await refresh();
           toast("Server enrolled.", "success");
         },
-      }, "Finish enrollment"));
+      }, ENROLLMENT_ACTIONS.finish));
     }
     if (canRemove) {
       actions.push(h(ActionButton, {
@@ -934,6 +938,7 @@ export function createEnrollmentTabs(deps) {
     const selected = !result.loading && !result.error && !result.refreshError
       ? entries.find(entry => entry.guild.id === getGuildId() && entry.status !== "set_up")
       : null;
+    const nextAction = selected?.canInstall ? "install" : selected?.canFinish ? "finish" : selected?.canRequest ? "request" : null;
 
     /**
      * @typedef {{
@@ -997,17 +1002,16 @@ export function createEnrollmentTabs(deps) {
         "section",
         { className: "alert alert-warning setup-guidance", "aria-label": "Server enrollment" },
         h("strong", null, selected.guild.name),
-        h("span", null, selected.canInstall ? "Invite bot" : selected.canFinish ? "Finish enrollment"
-          : selected.canRequest ? `${MANAGED_SERVER_STATUS[selected.status]}. Request enrollment`
-          : selected.detail || MANAGED_SERVER_STATUS[selected.status]),
+        h("span", null, selected.detail || MANAGED_SERVER_STATUS[selected.status]),
         h(ActionButton, {
           size: "sm",
           variant: "default",
           onClick: () => {
             if (!visible.includes(selected)) flushSync(() => setQuery(""));
-            document.getElementById(`enrollment-${selected.guild.id}`)?.focus();
+            const id = nextAction ? `enrollment-${nextAction}-${selected.guild.id}` : `enrollment-${selected.guild.id}`;
+            document.getElementById(id)?.focus();
           },
-        }, "Show server"),
+        }, nextAction ? `Go to “${ENROLLMENT_ACTIONS[nextAction]}”` : "Show server"),
       ),
       notices.length > 0 && h(
         "div",
