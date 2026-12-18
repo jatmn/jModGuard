@@ -105,15 +105,19 @@ measurement instead of turning unknown space into zero usage.
 
 The API keeps up to 60 timestamped allocation readings per database in its
 overview cache. **Trend** uses these readings across visits until the API
-restarts or the store leaves the catalog. Readings can be unevenly spaced.
+restarts or the store leaves the catalog. The line plots readings by time and
+scales to the observed allocation range. If the guild catalog is unavailable
+at startup, successful core measurements still build a trend. A previously
+loaded fleet stays visible with stale labels during a catalog outage.
 Only successful overview probes add points. Cache hits, failed probes and
 on-demand breakdowns add none. A breakdown retains the allocation and age
 of its own sample while the overview refreshes.
 
 Capture and cleanup health come from bounded latest-value records written by
 the bot and read by the API. **Details** shows available capture and cleanup
-status, retention, the oldest retained snapshot and snapshot counts. The API
-also reports the capture epoch, heartbeat age and local write restrictions.
+status, heartbeat age at the last check, retention, the oldest retained snapshot
+and snapshot counts. The API also reports the capture epoch and local write
+restrictions.
 An old or absent heartbeat cannot confirm healthy capture. The latest
 primary sample is display evidence, not write-admission authority. Provider
 reported bytes and external Bunny Storage evidence file bytes remain separate

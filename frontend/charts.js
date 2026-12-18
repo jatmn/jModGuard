@@ -414,7 +414,7 @@ function useChartCursor(points) {
 }
 
 /** @param {{ values: readonly number[], className?: string }} props */
-export function Sparkline({ values, className }) {
+function Sparkline({ values, className }) {
   const width = 72;
   const height = 18;
   const max = Math.max(1, ...values);

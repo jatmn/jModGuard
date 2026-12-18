@@ -132,6 +132,7 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   });
   const guildFacts = usageFacts(guild);
   assert.equal(guildFacts.Capture, 'Active');
+  assert.equal(guildFacts['Bot heartbeat age at check'], '4 s');
   assert.equal(guildFacts.Cleanup, 'Ran recently');
   assert.equal(guildFacts['Retained snapshots'], '12');
   assert.equal(guildFacts['Lost / expired / evicted'], '0 / 5 / 0');
@@ -199,10 +200,31 @@ test('Database Usage keeps the selected breakdown through two polls and charts e
   assert.match(usageFacts(core).Breakdown, /0\.48 MB.*4 min ago/);
   for (const [card, expected] of [[core, '0.89 MB to 1.30 MB'], [guild, '3.07 MB to 2.87 MB']]) {
     const trend = card.querySelector('.du-metric:last-child');
-    assert.equal(trend.querySelectorAll('svg rect').length, 2);
+    assert.equal(trend.querySelector('svg polyline').getAttribute('points').split(' ').length, 2);
     assert.ok(trend.textContent.includes(expected));
     assert.match(trend.textContent, /1 min/);
   }
+});
+
+test('Database Usage plots small changes by measurement time and keeps constant allocation flat', async () => {
+  const history = bytes => bytes.map((allocated_bytes, i) => ({ sampled_at: USAGE_NOW + [-600, -540, 0][i], allocated_bytes }));
+  const core = usageDatabase({ allocation_history: history([998996000, 999000096, 999004192]) });
+  const guild = usageDatabase({ id: 'a'.repeat(32), kind: 'guild', allocation_history: history([123, 123, 123]) });
+  guild.capture_status = 'stale';
+  guild.capture.heartbeat_age_ms = 420000;
+  const h = ownerHarness(async () => response(usageOverview([core, guild])));
+  h.app.navigate('usage');
+  await settle();
+  const [growing, flat] = usageCards(h);
+  const points = card => card.querySelector('.du-metric:last-child polyline').getAttribute('points')
+    .split(' ').map(point => point.split(',').map(Number));
+  const [[x0, y0], [x1, y1], [x2, y2]] = points(growing);
+  assert.equal((x1 - x0) / (x2 - x0), 0.1);
+  assert.ok(y0 > y1 && y1 > y2, 'both page-size increases are visible');
+  assert.match(textOf(growing), /999\.00 MB, up 8\.2 KB over 10 min/);
+  assert.equal(new Set(points(flat).map(([, y]) => y)).size, 1);
+  assert.equal(usageFacts(flat).Capture, 'Last update is out of date');
+  assert.equal(usageFacts(flat)['Bot heartbeat age at check'], '7 min');
 });
 
 test('Database Usage health badges and next threshold follow each operating state', async () => {

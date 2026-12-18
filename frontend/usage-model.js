@@ -3,6 +3,7 @@
  * Unknown measurements stay unknown and never render as measured zeros.
  */
 import { formatExact } from "./format-numbers.js";
+import { formatDuration } from "./resource-format.js";
 
 export const MB = 1000000;
 
@@ -23,7 +24,7 @@ export const USAGE_HELP = [
   "Allocated size includes free pages the database can reuse.",
   "Unknown sizes never count as free space.",
   "Estimated categories are labeled as estimates.",
-  "Trend shows up to 60 readings since the API started. Each bar is one measurement.",
+  "Trend shows up to 60 readings since the API started. The line follows measurement times and scales to the observed sizes.",
 ];
 
 /** @typedef {import("./api-types.d.ts").DatabaseUsageStatus} DatabaseUsageStatus */
@@ -209,6 +210,7 @@ export function usageFacts(database, health, limits, nowMs = Date.now(), breakdo
     const capture = database.capture || {};
     fact("Capture", CAPTURE_STATES.get(database.capture_status ?? ""));
     fact("Capture reason", CAPTURE_REASONS.get(capture.reason ?? ""));
+    fact("Bot heartbeat age at check", formatDuration(capture.heartbeat_age_ms));
     fact("Cleanup", CLEANUP_STATES.get(database.cleanup_status ?? ""));
     fact("Retention maximum", capture.configured_retention_hours == null ? null : `${capture.configured_retention_hours} hours`);
     fact("Oldest snapshot", usageAgeMs(capture.oldest_available_snapshot_at_ms, nowMs));

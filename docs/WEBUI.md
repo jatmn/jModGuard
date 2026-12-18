@@ -490,10 +490,12 @@ Growth stopped, Writes paused, Stale or Unknown), allocated size, share of the 1
 limit and distance to the next threshold, a 0–1,000 MB bar with the 700/800/900/1,000 MB
 marks, used against reusable pages, each guild store's snapshot footprint against its
 budget, and one freshness chip. **Trend** shows the last 60 successful overview
-measurements for that database since the API started. Each bar represents one
-reading. The chart appears after two readings and shows the time between the
-first and last. Open **Details** for remaining space, capture and cleanup status,
-and **Show current breakdown**. Refreshes keep the drawer and its breakdown open.
+measurements for that database since the API started. After two readings, the
+line follows the elapsed time between measurements and scales to the lowest
+and highest recorded sizes. The capacity bar above shows the full limit.
+Open **Details** for remaining space, capture and cleanup status, the age of
+the bot heartbeat at the last check, and **Show current breakdown**. Refreshes
+keep the drawer and its breakdown open.
 The breakdown shows its own sample age because its figures can be older than
 the current totals. An unknown allocation is
 drawn as an empty dashed bar, never as free capacity; a failed refresh keeps the last

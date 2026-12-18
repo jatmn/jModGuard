@@ -723,27 +723,28 @@ pub async fn overview(
             return Ok(Json(value.clone()));
         }
     }
-    let mut databases = match records(&app, false, None).await {
-        Ok(rows) => rows,
+    let (mut databases, catalog_status) = match records(&app, false, None).await {
+        Ok(rows) => (rows, "available"),
         Err(()) => {
             let mut cache = app.usage_cache.state.lock().await;
-            let fallback = cache.overview.as_ref().map(|sample| {
+            // Preserve a prior fleet as stale. A core-only fallback from a
+            // cold start can still be measured without the guild catalog.
+            if let Some(sample) = cache.overview.as_ref().filter(|sample| {
+                sample.value.catalog_status == "available"
+                    || sample
+                        .value
+                        .databases
+                        .iter()
+                        .any(|row| row.kind == DatabaseKind::Guild)
+            }) {
                 let mut value = sample.value.clone();
                 value.databases = value.databases.into_iter().map(stale).collect();
                 value.catalog_status = "unavailable";
-                value
-            });
-            if let Some(value) = fallback {
                 cache.overview = Some(UsageSnapshot::new(value.clone()));
                 return Ok(Json(value));
             }
             drop(cache);
-            let core = probe_core(&app, false).await;
-            return Ok(Json(UsageOverviewResponse {
-                databases: vec![core],
-                catalog_status: "unavailable",
-                generated_at: chrono::Utc::now().timestamp(),
-            }));
+            (vec![probe_core(&app, false).await], "unavailable")
         }
     };
     let mut cache = app.usage_cache.state.lock().await;
@@ -754,7 +755,7 @@ pub async fn overview(
     merge_overview_samples(&mut databases, prior);
     let response = UsageOverviewResponse {
         databases,
-        catalog_status: "available",
+        catalog_status,
         generated_at: chrono::Utc::now().timestamp(),
     };
     cache.overview = Some(UsageSnapshot::new(response.clone()));
@@ -1076,6 +1077,65 @@ mod tests {
         assert_eq!(core[0].id, "core");
         assert_eq!(core[0].availability, "available");
         assert!(records(&app, false, None).await.is_err());
+        drop(app);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        jmodguard::tenant::remove_sidecars(&path);
+    }
+
+    #[tokio::test]
+    async fn cold_catalog_outage_retains_real_core_overview_samples() {
+        let (app, path) = fixture();
+        app.db
+            .with_conn(|conn| {
+                conn.execute_batch_bounded("DROP TABLE guild_store_catalog", 64_000_000)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let session = signed_in(&app, 99).await;
+        let mut headers = HeaderMap::new();
+        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let read = || overview(State(app.clone()), session.clone(), headers.clone());
+        let initial = read().await.unwrap().0;
+        assert_eq!(initial.catalog_status, "unavailable");
+        assert_eq!(initial.databases.len(), 1);
+        let core = &initial.databases[0];
+        assert_eq!(core.id, "core");
+        assert_eq!(core.allocation_history.len(), 1);
+        assert_eq!(
+            core.allocation_history[0].allocated_bytes,
+            core.usage.as_ref().unwrap().allocated_bytes
+        );
+        assert_eq!(
+            read().await.unwrap().0.databases[0]
+                .allocation_history
+                .len(),
+            1
+        );
+        // Simulate the previous poll without waiting for a minute of wall time.
+        let previous = initial.generated_at - 60;
+        {
+            let mut cache = app.usage_cache.state.lock().await;
+            let sample = cache.overview.as_mut().unwrap();
+            sample.cached_at = None;
+            sample.value.databases[0].allocation_history[0].sampled_at = previous;
+        }
+        let next = read().await.unwrap().0;
+        assert_eq!(next.catalog_status, "unavailable");
+        let core = &next.databases[0];
+        assert!(!core.stale);
+        assert_eq!(core.allocation_history.len(), 2);
+        assert_eq!(core.allocation_history[0].sampled_at, previous);
+        assert_eq!(
+            core.allocation_history[1].sampled_at,
+            core.usage.as_ref().unwrap().sampled_at
+        );
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

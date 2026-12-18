@@ -15,7 +15,6 @@ import {
   ResourceChart,
   ResourceRangeSelector,
   ShareBar,
-  Sparkline,
   sumSeries,
 } from "./charts.js";
 import {
@@ -195,12 +194,30 @@ function usageIdentity({ id, kind, policy }) {
 function usageTrend({ allocation_history: history = [] }) {
   const first = history[0];
   const last = history.at(-1);
-  if (!first || !last || history.length < 2) {
+  if (!first || !last || last.sampled_at <= first.sampled_at) {
     return usageMetric("Trend", h("span", { className: "du-trend-empty" }), first ? "Waiting for the next measurement" : "No usage history available");
   }
-  const span = formatDuration((last.sampled_at - first.sampled_at) * 1000);
-  return usageMetric("Trend", h(Sparkline, { values: history.map((point) => point.allocated_bytes) }),
-    `${usageMB(first.allocated_bytes)} to ${usageMB(last.allocated_bytes)} over ${span}`);
+  const elapsed = last.sampled_at - first.sampled_at;
+  const sizes = history.map((point) => point.allocated_bytes);
+  const low = Math.min(...sizes);
+  const high = Math.max(...sizes);
+  // The capacity gauge shows absolute size. Scale the trend to actual changes.
+  const points = history.map(({ sampled_at, allocated_bytes }) => {
+    const x = 100 * (sampled_at - first.sampled_at) / elapsed;
+    const y = high === low ? 10 : 18 - 16 * (allocated_bytes - low) / (high - low);
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  }).join(" ");
+  const scale = `${history.length} readings, low ${formatExact(low)} bytes, high ${formatExact(high)} bytes`;
+  const plot = h("svg", { className: "chart-plot", height: 20, viewBox: "0 0 100 20", preserveAspectRatio: "none", role: "img", "aria-label": scale },
+    h("title", null, scale),
+    h("polyline", { points, fill: "none", stroke: "currentColor", strokeWidth: 1.5, vectorEffect: "non-scaling-stroke" }));
+  const start = usageMB(first.allocated_bytes);
+  const end = usageMB(last.allocated_bytes);
+  const change = last.allocated_bytes - first.allocated_bytes;
+  const summary = start === end && change !== 0
+    ? `${start}, ${change > 0 ? "up" : "down"} ${formatBytes(Math.abs(change))}`
+    : `${start} to ${end}`;
+  return usageMetric("Trend", plot, `${summary} over ${formatDuration(elapsed * 1000)}`);
 }
 
 /**
