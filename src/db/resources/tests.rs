@@ -131,6 +131,38 @@ async fn writer_keeps_each_minute_once_and_merges_it_into_its_hour() {
 }
 
 #[tokio::test]
+async fn history_keeps_valid_minutes_in_order_around_incompatible_rows() {
+    let f = Fixture::new("mixed_history");
+    let first = minute(HOUR, 10, 1);
+    let last = minute(HOUR + 180, 20, 2);
+    f.db.with_conn_sync(|conn| {
+        for (start, data) in [
+            (HOUR, rollup_json(&first)?),
+            (HOUR + 60, "{}".to_owned()),
+            (
+                HOUR + 120,
+                rollup_json(&Rollup::empty(HOUR + 120, HOUR_SECS))?,
+            ),
+            (HOUR + 180, rollup_json(&last)?),
+        ] {
+            conn.execute_rows(
+                "INSERT INTO resource_rollups (process, span_secs, start_secs, data) \
+                 VALUES ('api', ?1, ?2, ?3)",
+                params![MINUTE_SECS, start, data],
+                1,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let records = resource_records(&f.db, MINUTE_SECS, HOUR, HOUR + HOUR_SECS)
+        .await
+        .unwrap();
+    assert_eq!(records.api, [first, last]);
+}
+
+#[tokio::test]
 async fn an_ended_hour_ranks_labels_on_all_its_minutes() {
     let f = Fixture::new("hour_rank");
     let with_paths = |start: i64, paths: Vec<(String, u64)>| {
