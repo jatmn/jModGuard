@@ -16,6 +16,7 @@ import {
  * @typedef {MeGuildAccess | "deletions" | "bot-servers" | "enrollment" | "approver" | "system-logs" | "owner"} WorkspaceTabAccess
  * @typedef {readonly [string, string, WorkspaceTabAccess]} WorkspaceNavItem
  * @typedef {readonly [string, readonly WorkspaceNavItem[]]} WorkspaceNavGroup
+ * @typedef {{ tab: "server-enrollment" | "rules" | "commands" | "logchannels", label: string }} SetupStep
  * @typedef {{
  *   readonly id: string,
  *   readonly label: string,
@@ -153,6 +154,24 @@ export function workspaceStatusFor({ activity, edits }, { preview, access, canEd
   if (activity === "busy") return "Working…";
   if (edits === "dirty") return "Unsaved changes";
   return "Changes saved with each action";
+}
+
+// One enabled automod rule, one enabled command and one routed log channel: one
+// per setup step. Missing collections count as incomplete, so the guide stays.
+/**
+ * @param {{
+ *   readonly rules?: readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[],
+ *   readonly commands?: readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[],
+ *   readonly log_channels?: readonly ({ readonly effective?: string | number | null } | null | undefined)[],
+ * } | null | undefined} cfg
+ */
+export function setupProgress(cfg) {
+  /** @param {readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[] | undefined} records */
+  const enabled = (records) => (records ?? []).some((record) => Boolean(record?.effective?.enabled));
+  const routed = (cfg?.log_channels ?? []).some(
+    (entry) => Boolean(entry?.effective) && String(entry?.effective) !== "0",
+  );
+  return { rules: enabled(cfg?.rules), commands: enabled(cfg?.commands), logchannels: routed };
 }
 
 /**

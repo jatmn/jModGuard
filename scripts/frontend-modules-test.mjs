@@ -103,6 +103,7 @@ import {
   isGuildTab,
   quickRuleState,
   runningNetShape,
+  setupProgress,
   tabAccess,
   toTrendPoints,
   workspaceNavigation,
@@ -1158,6 +1159,24 @@ test("workspace-model covers navigation hubs, rule quick-switch, analytics, and 
   assert.equal(
     workspaceStatusFor({ activity: "idle", edits: "dirty" }, { preview: false, access: "settings", canEditSettings: true, canBanMembers: false }),
     "Unsaved changes",
+  );
+
+  assert.deepEqual(setupProgress(null), { rules: false, commands: false, logchannels: false });
+  assert.deepEqual(
+    setupProgress({
+      rules: [{ effective: { enabled: true } }],
+      commands: [{ effective: { enabled: true } }],
+      log_channels: [{ effective: "0" }],
+    }),
+    { rules: true, commands: true, logchannels: false },
+  );
+  assert.deepEqual(
+    setupProgress({
+      rules: [{ effective: { enabled: true } }],
+      commands: [{ effective: { enabled: true } }],
+      log_channels: [{ effective: "123456789012345678" }],
+    }),
+    { rules: true, commands: true, logchannels: true },
   );
 
   assert.equal(quickRuleState({ rule_id: "badwords", effective: { enabled: false, dry_run: false } }), "off");

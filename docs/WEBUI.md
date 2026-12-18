@@ -368,8 +368,9 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 
 ## Workspace and saved changes
 
-Use the server icons to switch servers. **Expand server rail** shows names and
-setup status and keeps the rail open across pages and reloads. When you turn
+Use the server icons to switch servers. A green dot means enrollment is complete.
+**Expand server rail** shows names, labels pending enrollments and keeps the
+rail open across pages and reloads. When you turn
 off **Keep open**, the rail stays open in this browser tab until you change
 workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
@@ -392,6 +393,15 @@ Use **Configuration** for automod rules, spam lists, commands, templates, log
 channels and settings. **Records** includes the Audit Log, Bans, Members,
 Bot actions, Cases and Deletions. Navigation shows only the pages you can
 access. On small screens the navigation bar and tables scroll horizontally.
+
+The **Server setup** bar links to the steps still needed for the selected
+server. If a log channel change is pending, open **Log Channels** to check
+its result.
+
+On **Your servers**, use **Go to** to focus the selected server’s request,
+invitation or finish button. The jump clears a search that hides the server.
+Activate the button there to continue. While you wait for approval, **Show
+server** takes you to the entry.
 
 Rule badges distinguish enforcement state from global defaults and server overrides.
 Every automod rule editor uses one layout ([#621](https://github.com/jatmn/jModGuard/issues/621)):

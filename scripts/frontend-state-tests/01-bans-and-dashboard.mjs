@@ -739,6 +739,77 @@ test('Bot actions names ban requests and explains their results', async () => {
   }
 });
 
+test('server setup links only missing steps, protects drafts and clears after a saved command', async () => {
+  const command = commandFixture('help', { kind: 'help' }, { enabled: false });
+  const config = () => ({ ...configuredDashboard(), enrollment_id: 'membership', commands: [builtinRecord({ ...command })] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/commands/help') && options.method === 'PUT') command.enabled = JSON.parse(options.body).enabled;
+    return response(url.endsWith('/config') ? config() : {});
+  }, new Map(), new Map(), null);
+  h.app.state.guilds[0].enrollment_status = 'set_up';
+  h.app.state.config = config();
+  h.app.navigate('analytics');
+  const guide = () => h.document.querySelector('#content .setup-guidance');
+  assert.equal(h.document.querySelectorAll('.setup-guidance').length, 1);
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable a command']);
+  h.app.markDirty();
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
+  assert.equal(h.app.state.tab, 'analytics');
+  assert.ok(h.app.isDirty());
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-accept]'), 'click');
+  assert.equal(h.app.state.tab, 'commands');
+  assert.ok(guide().classList.contains('setup-guidance'));
+  assert.match(guide().textContent, /Enable a command/);
+  await fire(h.nodes.get('input[aria-label="Enable /help"]'), 'change', { target: { checked: true } });
+  assert.equal(command.enabled, true);
+  assert.equal(guide(), null);
+});
+
+test('setup guidance follows the selected server and respects view permissions', async () => {
+  const next = Promise.withResolvers();
+  const h = harness(async url => url.endsWith('/config') ? next.promise : response({}));
+  h.app.state.config = { ...configuredDashboard(), rules: [], log_channels: [{ effective: '0' }] };
+  h.app.navigate('analytics');
+  const guide = () => h.document.querySelector('#content .setup-guidance');
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable an automod rule', 'Route a log channel']);
+  await fire(h.document.querySelectorAll('.sf-rail-guilds button')[1], 'click');
+  assert.equal(guide(), null, 'no stale guide during a server switch');
+  next.resolve(response(configuredDashboard()));
+  await settle();
+  assert.equal(guide(), null, 'complete server');
+  h.app.state.config = { ...configuredDashboard(), commands: [] };
+  h.app.state.guilds[1].access = 'dashboard';
+  h.app.renderTab();
+  assert.equal(guide(), null, 'dashboard only');
+  h.app.state.guilds[1].access = 'manage';
+  h.app.state.me.preview = { profile: 'manage' };
+  h.app.renderTab();
+  assert.equal(guide(), null, 'preview');
+});
+
+test('Command Center lists only the missing setup steps', async () => {
+  const cases = [
+    ['configured server', configuredDashboard(), []],
+    ['zero rules', { ...configuredDashboard(), rules: [] }, ['Enable an automod rule']],
+    ['only disabled rules', { ...configuredDashboard(), rules: [{ rule_id: 'x', effective: { enabled: false, dry_run: false } }] }, ['Enable an automod rule']],
+    ['no enabled command', { ...configuredDashboard(), commands: [{ name: 'ban', effective: { enabled: false } }] }, ['Enable a command']],
+    ['only cleared log channels', { ...configuredDashboard(), log_channels: [{ event: 'message_delete', effective: '0' }, { event: 'member_join', effective: null }] }, ['Route a log channel']],
+    ['missing collections', { settings: { prefix: '!', bot_name: '' } }, ['Enable an automod rule', 'Enable a command', 'Route a log channel']],
+    ['partial records', { ...configuredDashboard(), rules: [{ rule_id: 'x' }], commands: [{ name: 'ban', effective: null }] }, ['Enable an automod rule', 'Enable a command']],
+  ];
+  for (const [name, config, steps] of cases) {
+    const h = harness(async () => response(analyticsSummary()));
+    h.app.state.config = config;
+    h.app.navigate('analytics');
+    await settle();
+    const guide = h.document.querySelector('.setup-guidance');
+    assert.equal(Boolean(guide), steps.length > 0, name);
+    assert.deepEqual([...h.document.querySelectorAll('.setup-guidance button')].map(button => button.textContent), steps, name);
+  }
+});
+
 test('Command Center opens on launch and restores both legacy destinations for the selected server', async () => {
   for (const [source, tab] of [
     ['default'], ['saved'], ['saved', 'dashboard'], ['saved', 'analytics'],
@@ -773,6 +844,7 @@ test('Command Center waits for the selected server configuration', async () => {
   h.app.renderTab();
   await settle();
   assert.match(textOf(h.nodes.get('#content')), /Loading your workspace/);
+  assert.equal(h.document.querySelector('.setup-guidance'), null, 'no setup guide while loading');
   assert.equal(h.document.querySelector('#content .an-kpis'), null);
 });
 

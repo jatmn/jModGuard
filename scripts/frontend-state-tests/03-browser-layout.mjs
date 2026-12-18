@@ -450,6 +450,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
     const longName = buttons[1].querySelector('.sf-srv-name');
     const appearance = rail.querySelector('select[aria-label="Appearance"]');
+    const account = rail.querySelector('#logout-btn');
     const tops = buttons.map(b => Math.round(b.getBoundingClientRect().top));
     return JSON.stringify({
       expanded: rail.classList.contains('sf-rail-expanded'),
@@ -471,7 +472,10 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       guildsScrollHeight: guildsEl.scrollHeight,
       firstName: buttons[0].querySelector('.sf-srv-name')?.textContent ?? null,
       firstStatus: buttons[0].querySelector('.sf-srv-status')?.textContent ?? null,
+      readyDot: buttons[0].querySelector('.sf-srv-dot')?.getBoundingClientRect().width,
       secondStatus: buttons[1].querySelector('.sf-srv-status')?.textContent ?? null,
+      signOutColor: getComputedStyle(account.querySelector('.sf-srv-status')).color,
+      accountColor: getComputedStyle(account).color,
       longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
       themeWidth: appearance.getBoundingClientRect().width,
       pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
@@ -503,8 +507,10 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     assert.ok(height < desktopCollapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
   }
   assert.equal(desktopExpanded.firstName, 'Operations Command');
-  assert.equal(desktopExpanded.firstStatus, 'Set up');
+  assert.equal(desktopExpanded.firstStatus, null);
+  assert.ok(desktopExpanded.readyDot > 0);
   assert.equal(desktopExpanded.secondStatus, 'Pending');
+  assert.equal(desktopExpanded.signOutColor, desktopExpanded.accountColor, 'Sign out keeps the account color');
   assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
   assert.ok(desktopExpanded.themeWidth >= 24 && desktopExpanded.themeWidth <= 48, 'theme switcher stays compact when expanded');
   assert.equal(desktopExpanded.stored, 'true');
@@ -865,6 +871,11 @@ const densityProbe = `(async () => {
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     workspace: rect(document.querySelector('.workspace')), content: rect(document.querySelector('#content')),
     kpis: rect(document.querySelector('.an-kpis')), header: rect(document.querySelector('.page-header')),
+    setupSections: document.querySelectorAll('.setup-guidance').length,
+    setupActions: [...document.querySelectorAll('.setup-guidance button')].map(button => {
+      const label = button.querySelector('.mantine-Button-label');
+      return { height: rect(button).height, fits: label.scrollWidth <= label.clientWidth };
+    }),
     tabs: Math.min(...[...document.querySelectorAll('#hub-nav button, #tabs button')].map(button => rect(button).height)) };
   const probes = document.createElement('div');
   probes.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden';
@@ -911,6 +922,9 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       const expectedLeft = m.workspace.left + (m.workspace.width - expectedWidth) / 2;
       assert.ok(Math.abs(m.content.left - expectedLeft) < 1, `${name}: workspace content is centered`);
       assert.equal(m.theme, theme, name);
+      assert.equal(m.setupSections, 1, `${name}: incomplete setup has exactly one checklist`);
+      assert.equal(m.setupActions.length, 3, name);
+      assert.ok(m.setupActions.every(a => a.height >= 24 && a.fits), `${name}: guidance actions fit`);
       assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page overflow (${m.pageOverflow}px)`);
       assert.equal(m.rootFont, 16 * ROOT_UI_SCALE, `${name}: root font scale`);
       assert.ok(Math.abs(m.bodyFont - 16 * ROOT_UI_SCALE * 0.875) <= 0.05, `${name}: body text (${m.bodyFont}px)`);
