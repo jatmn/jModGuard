@@ -251,6 +251,21 @@ const workspaceNavigationLayoutProbe = `(async () => {
     return { top, bottom };
   };
   const initial = { rail: box('.sidebar'), header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), content: box('#content') };
+  if (innerWidth <= 720) {
+    const footer = [...document.querySelectorAll('.sf-rail-bottom :is(a, button, select)')];
+    const footerInView = () => footer.length > 0 && footer.every(control => {
+      const { left, right, width } = control.getBoundingClientRect();
+      return width >= 24 && left >= 0 && right <= document.documentElement.clientWidth + 0.5;
+    });
+    initial.footerVisible = footerInView();
+    const servers = document.querySelector('.sf-rail-guilds');
+    servers.scrollLeft = servers.scrollWidth;
+    await frame();
+    const last = servers.lastElementChild.getBoundingClientRect();
+    const strip = servers.getBoundingClientRect();
+    initial.lastServerVisible = servers.scrollLeft > 0 && last.left >= strip.left - 0.5 && last.right <= strip.right + 0.5;
+    initial.footerAfterScroll = footerInView();
+  }
   scrollTo(0, 1200);
   await frame();
   const sidebar = document.querySelector('.sidebar');
@@ -363,6 +378,9 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
       assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
       assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
       assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
+      assert.equal(layout.initial.footerVisible, true, `${name}: rail actions fit without scrolling sideways`);
+      assert.equal(layout.initial.lastServerVisible, true, `${name}: the server strip reaches its last icon`);
+      assert.equal(layout.initial.footerAfterScroll, true, `${name}: server scrolling leaves the rail actions visible`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);

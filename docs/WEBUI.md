@@ -381,7 +381,9 @@ Other browser tabs return to icons as soon as you unpin the rail.
 At the end of the rail, use the sun icon to change **Appearance** or select your
 account card to **Sign out**. Bot owners also have **Administration** and, for
 servers they manage, a profile picker and **View as…**. In a preview, use
-**Exit preview** there. Open **Fleet & Access** from the top navigation.
+**Exit preview** there. On narrow screens, you can scroll the server icons
+sideways while the rail controls stay in view. Open **Fleet & Access** from
+the top navigation.
 
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
@@ -809,7 +811,7 @@ its accessible label and hover tooltip, its confirmation dialog, and the shared 
 state. Form-footer buttons such as **Save** keep their text. Navigation and Administration
 icons appear beside their labels, including a purple bar chart for Analytics and teal people
 for Members. Sidebar icons sit on small tiles to stay readable on the highlighted item and
-keep their labels for screen readers when collapsed. The sidebar uses the same icon set for
+keep their labels for screen readers when collapsed. The server rail uses the same icon set for
 **Administration** (crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow,
 gray) and **Sign out** (door with arrow, gray).
 

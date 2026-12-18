@@ -1132,7 +1132,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sf-ribbon { padding-inline: .75rem; }
   .sf-sub-bar { padding-inline: .75rem; }
   .sf-shield-row { flex-wrap: wrap; }
-  .sidebar:not(.sf-rail-expanded) { padding: min(.5rem, 8px) .75rem; }
+  .sidebar:not(.sf-rail-expanded) { flex-wrap: wrap; padding: min(.5rem, 8px) .75rem; }
+  /* Scroll just the server icons. Keep account and owner actions in view. */
+  .sidebar:not(.sf-rail-expanded) .sf-rail-guilds { flex: 1 1 min(9rem, 40%); overflow-x: auto; padding: 4px; }
+  .sidebar:not(.sf-rail-expanded) .sf-rail-bottom { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .sidebar:not(.sf-rail-expanded) .sf-srv-btn { width: min(2.75rem, 48px); height: min(2.75rem, 48px); }
   .sidebar:not(.sf-rail-expanded) .sf-srv-btn .server-icon { width: min(2rem, 34px); height: min(2rem, 34px); }
   .sidebar:not(.sf-rail-expanded) .sf-rail-toggle,
