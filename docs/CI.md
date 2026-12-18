@@ -235,8 +235,9 @@ discarding distinct tests.
 
 The separate `test-cost.yml` workflow uses `pull_request_target` with read
 access to contents and write access to PR comments. It runs only the trusted
-default-branch checkout. It fetches the merge ref as Git objects, verifies both
-parents and reads the blobs without checking out or executing proposed code.
+default-branch checkout. It verifies GitHub's merge commit and
+PR head, then compares that merge with its first parent even if the PR metadata
+names an older base. It never checks out or executes proposed code.
 Keep PR text, paths and file contents out of the comment. No new secrets or
 test runs are required.
 

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import slowTests from "./ci-slow-tests.mjs";
-import { report, updateComment } from "./check-test-flakes-comment.mjs";
+import { matchesMerge, report, updateComment } from "./check-test-flakes-comment.mjs";
 import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
@@ -137,6 +137,10 @@ test("a verified GitHub merge checkout uses its main parent even with a stale ev
         JMODGUARD_DIFF_BASE: base,
         JMODGUARD_DIFF_HEAD: feature,
     };
+    const pr = { state: "open", mergeable: true, merge_commit_sha: env.GITHUB_SHA, base: { ref: "main", sha: base }, head: { sha: feature } };
+    assert.ok(matchesMerge(pr, env.GITHUB_SHA, feature));
+    assert.ok(!matchesMerge(pr, base, feature));
+    assert.ok(!matchesMerge(pr, env.GITHUB_SHA, base));
     const inherited = run("contracts", { env });
     assert.equal(inherited.status, 0, inherited.stderr);
     const ordinary = run("contracts", { env: { ...env, GITHUB_REF: "refs/heads/feature" } });

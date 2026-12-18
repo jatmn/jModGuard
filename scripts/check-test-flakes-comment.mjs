@@ -80,6 +80,13 @@ export function updateComment(api, number, body) {
     if (body) api(path, "-X", "POST", "-f", "body=" + body);
 }
 
+// GitHub can retain the opening base SHA after regenerating the merge against newer main.
+// Match the exact GitHub merge and its PR parent, then measure against its first parent.
+export function matchesMerge(pr, merge, head) {
+    return pr.state === "open" && pr.base.ref === "main" && pr.mergeable === true &&
+        pr.merge_commit_sha === merge && pr.head.sha === head;
+}
+
 async function main() {
     const { number } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
     const run = (cmd, ...args) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trim();
@@ -101,14 +108,14 @@ async function main() {
             if (attempt === 4) throw error;
             continue;
         }
-        const [base, head] = run("git", "rev-parse", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
-        if (base !== pr.base.sha || head !== pr.head.sha) continue;
-        const diff = testCost(base, "FETCH_HEAD");
+        const [merge, base, head] = run("git", "rev-parse", "FETCH_HEAD", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
+        if (!matchesMerge(pr, merge, head)) continue;
+        const diff = testCost(base, merge);
         const measured = diff.churn || diff.productAdded || diff.productRemoved || explained(pr.body);
         const before = measured && testCost(null, base);
-        const after = measured && testCost(null, "FETCH_HEAD");
+        const after = measured && testCost(null, merge);
         const live = current();
-        if (live.state !== "open" || live.base.ref !== "main" || live.head.sha !== head || live.base.sha !== base) return;
+        if (!matchesMerge(live, merge, head)) return;
         return updateComment(api, number, measured ? report(diff, before, after, live) : null);
     }
     throw new Error("GitHub has no current merge ref for this PR");
