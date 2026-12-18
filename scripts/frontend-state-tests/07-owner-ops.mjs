@@ -107,7 +107,7 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   assert.equal(pages.getAttribute('aria-label'), 'Pages: 98 in use and 20 reusable of 118.');
   assert.deepEqual([...pages.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width)), [83.05, 16.95]);
   assert.match(textOf(core.querySelector('.du-metrics')), /98 used20 reusable of 118 × 4,096 B/);
-  assert.match(textOf(core.querySelector('.du-metrics')), /No usage history recorded yet/, 'room is left for a trend');
+  assert.match(textOf(core.querySelector('.du-metrics')), /No usage history available/, 'an older response has no series');
 
   assert.equal(guild.querySelector('.du-title').textContent, 'Shared guild database');
   assert.deepEqual(usageFigures(guild), ['9.63 MB allocated', '0.96% of 1,000 MB', '690.37 MB to pressure (700 MB)']);
@@ -117,34 +117,24 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   assert.equal(parseFloat(snapshots.querySelector('.du-share-part').style.width), 0.1);
   assert.match(textOf(guild.querySelector('.du-metrics')), /0\.40 MB of 400 MB budget \(0\.10%; conservative logical estimate\)/);
 
-  // Diagnostics are collapsed into Details; unknown values share one muted line.
   for (const card of [core, guild, unknown]) {
     const details = card.querySelectorAll('details');
     assert.equal(details.length, 1);
     assert.equal(details[0].open, false);
     assert.equal(details[0].querySelector('summary').textContent, 'Details');
-    assert.equal(card.querySelectorAll('.du-unknown').length, 1);
-    assert.ok(details[0].contains(card.querySelector('.du-facts')) && details[0].contains(card.querySelector('.du-unknown')));
+    assert.ok(details[0].contains(card.querySelector('.du-facts')));
+    assert.doesNotMatch(textOf(details[0]), /Not measured or unknown|guard|sqlite_|Measurement source|Measurement capability|Probe status/);
   }
-  const facts = usageFacts(core);
-  assert.equal(facts['Database ID'], 'core');
-  assert.equal(facts['Operating state'], 'Measured allocation below pressure threshold; cross-process guard unknown');
-  assert.equal(facts['Application thresholds'], 'pressure 700 MB · capture pause 800 MB · growth stop 900 MB · hard limit 1,000 MB');
-  assert.equal(facts['Headroom to hard limit'], '999.52 MB');
-  assert.equal(facts.Pages, '118 × 4,096 bytes');
-  assert.equal(facts['Reusable free pages'], '20');
-  assert.equal(facts['Measurement source'], 'sqlite_primary_pragma');
-  assert.equal(facts['API growth guard'], 'no local pause observed');
-  assert.equal(facts['API startup'], 'normal');
-  assert.equal(facts.Cleanup, 'recent');
-  assert.equal(textOf(core.querySelector('.du-unknown')),
-    'Not measured or unknown: Provider reported bytes, Bot growth guard, Capture, External evidence file bytes, Breakdown.');
-  for (const label of ['Provider reported bytes', 'Bot growth guard', 'Capture', 'External evidence file bytes'])
-    assert.equal(facts[label], undefined, `${label} is not a row of its own`);
+  assert.deepEqual(usageFacts(core), {
+    'Operating state': 'Allocation is below the cleanup threshold',
+    'Headroom to hard limit': '999.52 MB',
+    'Reusable pages': '0.08 MB',
+  });
   const guildFacts = usageFacts(guild);
-  assert.equal(guildFacts['Retained / lost / expired / evicted'], '12 / 0 / 5 / 0');
-  assert.equal(guildFacts['Bot heartbeat age'], '4 seconds');
-  assert.equal(guildFacts['Capture epoch / counters reset'], '3 / unknown');
+  assert.equal(guildFacts.Capture, 'Active');
+  assert.equal(guildFacts.Cleanup, 'Ran recently');
+  assert.equal(guildFacts['Retained snapshots'], '12');
+  assert.equal(guildFacts['Lost / expired / evicted'], '0 / 5 / 0');
 
   // An unknown measurement is never drawn or described as free capacity.
   assert.equal(unknown.querySelector('.du-title').textContent, 'Guild database · 900000000000000001');
@@ -158,8 +148,61 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   assert.deepEqual([...unknown.querySelectorAll('.du-share')].map(bar => bar.classList.contains('du-share-unknown')), [true, true]);
   assert.doesNotMatch(textOf(unknown), /to pressure|MB allocated/);
   assert.equal(usageFacts(unknown)['Headroom to hard limit'], undefined);
-  assert.equal(usageFacts(unknown)['Probe status'], 'timeout');
-  assert.match(textOf(unknown.querySelector('.du-unknown')), /Headroom to hard limit, Pages, Reusable free pages/);
+  assert.equal(usageFacts(unknown).Measurement, 'Timed out');
+});
+
+test('Database Usage keeps the selected breakdown through two polls and charts each database separately', async () => {
+  let polls = 0, detailReads = 0;
+  const h = ownerHarness(async (url) => {
+    if (url === '/api/database-usage/core') {
+      detailReads++;
+      const detail = usageDatabase();
+      Object.assign(detail.usage, {
+        breakdown_quality: 'measured', category_sampled_at: detail.usage.sampled_at,
+        categories: { index_bytes: 40960 },
+      });
+      return response(detail);
+    }
+    assert.equal(url, '/api/database-usage');
+    const databases = [usageDatabase({ pages: 118 + polls * 100 }), usageDatabase({ id: 'a'.repeat(32), kind: 'guild', pages: 800 - polls * 50 })];
+    for (const db of databases) {
+      const sampled = USAGE_NOW - 120 + polls * 60;
+      db.usage.sampled_at = db.measurement.sampled_at = db.measurement.last_success_at = sampled;
+      db.allocation_history = [
+        { sampled_at: sampled - 60, allocated_bytes: db.usage.allocated_bytes + (db.kind === 'core' ? -100 : 50) * 4096 },
+        { sampled_at: sampled, allocated_bytes: db.usage.allocated_bytes },
+      ];
+    }
+    polls++;
+    return response(usageOverview(databases));
+  });
+  h.app.navigate('usage');
+  await settle();
+  const [core, guild] = usageCards(h);
+  for (const card of [core, guild]) await fire(card.querySelector('summary'), 'click');
+  await fire(core.querySelector('details button'), 'click');
+  assert.match(usageFacts(core).Indexes, /^0\.04 MB/);
+  for (let minute = 1; minute <= 2; minute++) {
+    const [id, timer] = [...h.timers].find(([, timer]) => timer.delay === 60000);
+    h.timers.delete(id);
+    h.advanceTime(60000);
+    timer.fn();
+    await settle();
+    const [current, shared] = usageCards(h);
+    assert.ok(current.querySelector('details').open && shared.querySelector('details').open);
+    assert.match(usageFacts(current).Indexes, /^0\.04 MB \(8\.47%/, 'category percentages use their own measurement');
+    assert.equal(usageFacts(shared).Indexes, undefined);
+  }
+  assert.equal(polls, 3);
+  assert.equal(detailReads, 1);
+  assert.equal(usageFigures(core)[0], '1.30 MB allocated');
+  assert.match(usageFacts(core).Breakdown, /0\.48 MB.*4 min ago/);
+  for (const [card, expected] of [[core, '0.89 MB to 1.30 MB'], [guild, '3.07 MB to 2.87 MB']]) {
+    const trend = card.querySelector('.du-metric:last-child');
+    assert.equal(trend.querySelectorAll('svg rect').length, 2);
+    assert.ok(trend.textContent.includes(expected));
+    assert.match(trend.textContent, /1 min/);
+  }
 });
 
 test('Database Usage health badges and next threshold follow each operating state', async () => {
@@ -216,8 +259,9 @@ test('Database Usage keeps the last figures, marked stale, when a refresh fails,
   assert.match(h.nodes.get('#usage-status').textContent, /Usage refresh failed: usage unavailable\. The figures below are from the last successful response\./);
 });
 
-test('Database Usage Details lists disjoint physical categories and unknown guard status', async () => {
+test('Database Usage Details lists physical categories with a plain capture reason', async () => {
   const database = usageDatabase({ id: 'a'.repeat(32), kind: 'guild' });
+  database.capture.reason = 'content_access';
   database.usage = { allocated_bytes: 10000000, breakdown_quality: 'measured', category_sampled_at: USAGE_NOW - 30, snapshot_count: 7,
     categories: { snapshot_data_bytes: 1000000, moderation_evidence_data_bytes: 2000000, configuration_data_bytes: 1000000,
       operational_data_bytes: 2000000, index_bytes: 1000000, reusable_bytes: 1000000, system_unattributed_bytes: 2000000 } };
@@ -226,14 +270,12 @@ test('Database Usage Details lists disjoint physical categories and unknown guar
   await settle();
   const [card] = usageCards(h);
   const facts = usageFacts(card);
-  assert.equal(facts['Category basis'], 'Measured allocated pages; categories are disjoint');
-  assert.equal(facts['Snapshot table'], '1.00 MB (10.00% of allocated; 0.10% of 1,000 MB limit)');
+  assert.equal(facts.Breakdown, '10.00 MB measured just now');
+  assert.equal(facts['Snapshot table'], '1.00 MB (10.00% of allocated, 0.10% of limit)');
   for (const label of ['Moderation and evidence tables', 'Configuration tables', 'Operational tables', 'Indexes', 'Reusable pages', 'System / unattributed'])
-    assert.match(facts[label], /MB \(\d+\.\d{2}% of allocated; /, label);
-  assert.equal(facts['Category sample'], 'just now');
+    assert.match(facts[label], /MB \(\d+\.\d{2}% of allocated, /, label);
+  assert.equal(facts['Capture reason'], 'Message content unavailable');
   assert.equal(facts['Retained snapshots'], '7');
-  assert.match(textOf(card.querySelector('.du-unknown')), /Bot growth guard/);
-  assert.match(textOf(card.querySelector('.du-unknown')), /External evidence file bytes/);
 });
 
 test('a late breakdown response never replaces a newer aggregate usage sample', async () => {
@@ -284,18 +326,27 @@ test('a breakdown read from a previous visit cannot replace the current visit\'s
 });
 
 test('a breakdown read clears its own card\'s stale flag, and a later failed aggregate keeps that breakdown stale', async () => {
-  let fail = false;
+  let fail = false, stale = false;
   let detail = 2000000;
   const h = ownerHarness(async (url) => {
-    if (url === '/api/database-usage/core') return response(usageDatabase({ usage: { allocated_bytes: detail } }));
+    if (url === '/api/database-usage/core') {
+      const sample = usageDatabase();
+      sample.measurement.sampled_at = USAGE_NOW;
+      Object.assign(sample.usage, { sampled_at: USAGE_NOW, allocated_bytes: detail, breakdown_quality: 'measured', categories: { index_bytes: 200000 } });
+      return response(sample);
+    }
     if (fail) throw new Error('offline');
-    return response(usageOverview([usageDatabase({ usage: { allocated_bytes: 1000000 } })]));
+    return response(usageOverview([usageDatabase({ status: stale ? 'stale' : 'normal', stale, usage: { allocated_bytes: 1000000 } })]));
   });
   h.app.navigate('usage');
   await settle();
   const breakdown = () => findNode(usageCards(h)[0], n => n.localName === 'button' && n.textContent === 'Show current breakdown');
   await fire(breakdown(), 'click');
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');
+  stale = true;
+  await fire(h.nodes.get('#refresh-usage'), 'click');
+  assert.equal(usageCards(h)[0].querySelector('.du-health').textContent, 'Stale', 'a stale overview cannot present a newer detail as current');
+  assert.match(usageFacts(usageCards(h)[0]).Indexes, /^0\.20 MB/);
   fail = true;
   await fire(h.nodes.get('#refresh-usage'), 'click');
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');

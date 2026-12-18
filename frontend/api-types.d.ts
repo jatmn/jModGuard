@@ -545,6 +545,7 @@ export interface DatabaseUsageRecordWire {
   readonly headroom_bytes: number | null;
   readonly percent_of_limit: number | null;
   readonly usage: DatabaseUsageDetails | null;
+  readonly allocation_history?: readonly { readonly sampled_at: number; readonly allocated_bytes: number }[];
   readonly capture_status: string;
   readonly cleanup_status: string;
   readonly capture: DatabaseUsageCaptureSummary;

@@ -15,6 +15,7 @@ import {
   ResourceChart,
   ResourceRangeSelector,
   ShareBar,
+  Sparkline,
   sumSeries,
 } from "./charts.js";
 import {
@@ -185,6 +186,23 @@ const h = React.createElement;
 // Pure threshold/fact math lives in ./usage-model.js.
 // ---------------------------------------------------------------------------
 
+/** @param {DatabaseUsageRecordWire} database */
+function usageIdentity({ id, kind, policy }) {
+  return `${kind}:${id}:${policy?.kind ?? ""}:${policy?.kind === "dedicated" ? policy.guild_id : ""}`;
+}
+
+/** @param {DatabaseUsageRecordWire} overview */
+function usageTrend({ allocation_history: history = [] }) {
+  const first = history[0];
+  const last = history.at(-1);
+  if (!first || !last || history.length < 2) {
+    return usageMetric("Trend", h("span", { className: "du-trend-empty" }), first ? "Waiting for the next measurement" : "No usage history available");
+  }
+  const span = formatDuration((last.sampled_at - first.sampled_at) * 1000);
+  return usageMetric("Trend", h(Sparkline, { values: history.map((point) => point.allocated_bytes) }),
+    `${usageMB(first.allocated_bytes)} to ${usageMB(last.allocated_bytes)} over ${span}`);
+}
+
 /**
  * @param {{
  *   database: DatabaseUsageRecordWire,
@@ -195,12 +213,8 @@ const h = React.createElement;
  * }} props
  */
 export function UsageCard({ database: initial, stale, revision, apiRead, ActionButton }) {
-  /** @type {[{ database: DatabaseUsageRecordWire, revision: number, source: DatabaseUsageRecordWire } | null, React.Dispatch<React.SetStateAction<{ database: DatabaseUsageRecordWire, revision: number, source: DatabaseUsageRecordWire } | null>>]} */
   const [detail, setDetail] = useState(/** @type {{ database: DatabaseUsageRecordWire, revision: number, source: DatabaseUsageRecordWire } | null} */ (null));
-  /** @type {[{ kind: "idle" | "loading" } | { kind: "failed", message: string }, React.Dispatch<React.SetStateAction<{ kind: "idle" | "loading" } | { kind: "failed", message: string }>>]} */
-  const [detailRead, setDetailRead] = useState(/** @type {{ kind: "idle" | "loading" } | { kind: "failed", message: string }} */ ({ kind: "idle" }));
-  const currentRevision = useRef(revision);
-  currentRevision.current = revision;
+  const [detailRead, setDetailRead] = useState(/** @type {"idle" | "loading" | "failed"} */ ("idle"));
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -208,11 +222,15 @@ export function UsageCard({ database: initial, stale, revision, apiRead, ActionB
       mounted.current = false;
     };
   }, []);
-  // A detail read replaces only the aggregate sample it was requested from.
-  const database = detail?.source === initial ? detail.database : initial;
-  const oldSample = stale && detail?.revision !== revision;
+  // Detail is cached for five minutes. Keep its categories across polls, but
+  // only use it for the headline when it is at least as new as the overview.
+  const detailAt = detail?.database.measurement.sampled_at ?? 0;
+  const overviewAt = initial.measurement.sampled_at ?? 0;
+  const useDetail = detail && !detail.database.stale && (detailAt > overviewAt || (detailAt === overviewAt && detail.source === initial));
+  const database = useDetail ? detail.database : initial;
+  const oldSample = (stale || initial.stale) && (!useDetail || detail.revision !== revision);
   /** @type {UsageHealthEntry} */
-  const health = USAGE_HEALTH[database.status] || { label: "Unknown", tone: "neutral", state: "Unknown" };
+  const health = USAGE_HEALTH[oldSample ? "stale" : database.status] || { label: "Unknown", tone: "neutral", state: "Unknown" };
   const limits = usageLimits(database);
   const usage = database.usage;
   const allocated = usage?.allocated_bytes ?? null;
@@ -273,20 +291,21 @@ export function UsageCard({ database: initial, stale, revision, apiRead, ActionB
         ? `Footprint unknown · ${thresholdMB(limits.snapshots)} budget`
         : `${usageMB(estimate)} of ${thresholdMB(limits.snapshots)} budget (${((estimate * 100) / limits.snapshots).toFixed(2)}%; conservative logical estimate)`,
     );
-  const facts = usageFacts(database, health, limits, now);
+  const facts = usageFacts(database, health, limits, now, detail?.database);
   const showBreakdown = async () => {
-    const asked = revision;
-    const source = initial;
-    setDetailRead({ kind: "loading" });
+    setDetailRead("loading");
     try {
       /** @type {DatabaseUsageRecordWire} */
       const updated = await apiRead(`/api/database-usage/${encodeURIComponent(database.id)}`);
       if (!mounted.current) return;
-      if (asked === currentRevision.current) setDetail({ database: updated, revision: asked, source });
-      setDetailRead({ kind: "idle" });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (mounted.current) setDetailRead(asked === currentRevision.current ? { kind: "failed", message } : { kind: "idle" });
+      if (usageIdentity(updated) !== usageIdentity(initial) || !updated.usage) {
+        setDetailRead("failed");
+        return;
+      }
+      setDetail({ database: updated, revision, source: initial });
+      setDetailRead("idle");
+    } catch {
+      if (mounted.current) setDetailRead("failed");
     }
   };
   return h(
@@ -310,19 +329,18 @@ export function UsageCard({ database: initial, stale, revision, apiRead, ActionB
         { className: "du-metrics" },
         pageMetric,
         snapshotMetric,
-        usageMetric("Trend", h("span", { className: "du-trend-empty" }), "No usage history recorded yet"),
+        usageTrend(initial),
       ),
       h(
         "details",
         { className: "du-details" },
         h("summary", null, "Details"),
-        h("dl", { className: "du-facts" }, ...facts.known.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, value)))),
-        facts.unknown.length > 0 && h("p", { className: "du-unknown" }, `Not measured or unknown: ${facts.unknown.join(", ")}.`),
+        h("dl", { className: "du-facts" }, ...facts.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, value)))),
         h(
           "div",
           { className: "du-detail-actions" },
-          h(ActionButton, { size: "sm", disabled: detailRead.kind === "loading", onClick: () => { showBreakdown(); } }, "Show current breakdown"),
-          detailRead.kind === "failed" && h("span", { className: "err", role: "status" }, `Breakdown unavailable: ${detailRead.message}`),
+          h(ActionButton, { size: "sm", disabled: detailRead === "loading", onClick: () => { showBreakdown(); } }, "Show current breakdown"),
+          detailRead === "failed" && h("span", { className: "err", role: "status" }, "Could not refresh the breakdown."),
         ),
       ),
     ),
@@ -409,7 +427,7 @@ function DatabaseUsage({ apiRead, ActionButton }) {
     h(
       "div",
       { id: "usage-cards", className: "du-grid" },
-      databases.map((database) => h(UsageCard, { key: database.id, database, stale: view.freshness === "stale", revision: view.revision, apiRead, ActionButton })),
+      databases.map((database) => h(UsageCard, { key: usageIdentity(database), database, stale: view.freshness === "stale", revision: view.revision, apiRead, ActionButton })),
     ),
   );
 }

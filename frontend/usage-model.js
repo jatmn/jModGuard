@@ -23,7 +23,7 @@ export const USAGE_HELP = [
   "Allocated size includes free pages the database can reuse.",
   "Unknown sizes never count as free space.",
   "Estimated categories are labeled as estimates.",
-  "Details lists every diagnostic value.",
+  "Trend shows up to 60 readings since the API started. Each bar is one measurement.",
 ];
 
 /** @typedef {import("./api-types.d.ts").DatabaseUsageStatus} DatabaseUsageStatus */
@@ -34,11 +34,11 @@ export const USAGE_HELP = [
 // One badge per operating state the API reports; `state` is the full explanation.
 /** @type {Record<DatabaseUsageStatus, UsageHealthEntry>} */
 export const USAGE_HEALTH = {
-  normal: { label: "OK", tone: "success", state: "Measured allocation below pressure threshold; cross-process guard unknown" },
-  pressure: { label: "Pressure", tone: "warning", state: "Pressure: cleanup accelerates at 700 MB" },
-  capture_paused: { label: "Capture paused", tone: "warning", state: "Capture pause threshold reached at 800 MB" },
-  growth_stopped: { label: "Growth stopped", tone: "error", state: "Application growth stop threshold reached at 900 MB" },
-  application_paused: { label: "Writes paused", tone: "error", state: "API process growth guard paused writes" },
+  normal: { label: "OK", tone: "success", state: "Allocation is below the cleanup threshold" },
+  pressure: { label: "Pressure", tone: "warning", state: "Cleanup speeds up at 700 MB" },
+  capture_paused: { label: "Capture paused", tone: "warning", state: "Snapshot capture pauses at 800 MB" },
+  growth_stopped: { label: "Growth stopped", tone: "error", state: "Database growth stops at 900 MB" },
+  application_paused: { label: "Writes paused", tone: "error", state: "The API has paused writes" },
   stale: { label: "Stale", tone: "neutral", state: "Stale measurement" },
   unavailable: { label: "Unknown", tone: "neutral", state: "Measurement unavailable" },
 };
@@ -158,88 +158,85 @@ export function usageTitle(database) {
     : "Shared guild database";
 }
 
-// Every diagnostic value, for Details. Unknown values are listed by name only,
-// on one line, so they never read as measured zeros or free capacity.
+const CAPTURE_STATES = new Map([
+  ["active", "Active"], ["capturing", "Active"], ["paused", "Paused"],
+  ["disabled", "Disabled"], ["stale", "Last update is out of date"],
+]);
+
+const CLEANUP_STATES = new Map([
+  ["recent", "Ran recently"], ["failed", "Failed"], ["stale", "Last update is out of date"],
+]);
+
+const CAPTURE_REASONS = new Map([
+  ["capacity", "Storage pressure"],
+  ["content_access", "Message content unavailable"],
+  ["schema", "Database update required"],
+  ["scope", "Database access restricted"],
+  ["queue_overflow", "Capture queue full"],
+  ["database", "Database unavailable"],
+  ["gateway_gap", "Discord connection interrupted"],
+  ["disabled", "Capture disabled"],
+  ["cleanup", "Cleanup"],
+  ["cleanup_failed", "Cleanup failed"],
+  ["measurement_failed", "Could not measure usage"],
+  ["startup_deferred", "Startup maintenance deferred"],
+]);
+
 /**
  * @param {UsageDatabaseRecord} database
  * @param {{ state?: string | null }} health
  * @param {UsageLimitsSummary} limits
  * @param {number} [nowMs]
- * @returns {{ known: [string, string][], unknown: string[] }}
+ * @param {UsageDatabaseRecord} [breakdown] Independently cached category sample.
+ * @returns {[string, string][]}
  */
-export function usageFacts(database, health, limits, nowMs = Date.now()) {
+export function usageFacts(database, health, limits, nowMs = Date.now(), breakdown = database) {
   /** @type {[string, string][]} */
-  const known = [];
-  /** @type {string[]} */
-  const unknown = [];
+  const facts = [];
   /**
    * @param {string} label
-   * @param {unknown} value
+   * @param {string | null | undefined} value
    */
   const fact = (label, value) => {
-    if (value == null || value === "" || value === "unknown" || value === "unavailable") unknown.push(label);
-    else known.push([label, String(value)]);
+    if (value) facts.push([label, value]);
   };
-  const usage = database.usage;
-  const measurement = database.measurement || {};
-  const admission = database.application_admission || {};
-  /**
-   * @param {number | null | undefined} value
-   * @param {number | null | undefined} total
-   */
-  const physicalPart = (value, total) =>
-    value == null || !total
-      ? null
-      : `${usageMB(value)} (${((value * 100) / total).toFixed(2)}% of allocated; ${((value * 100) / limits.limit).toFixed(2)}% of ${thresholdMB(limits.limit)} limit)`;
-  fact("Database ID", database.id);
-  fact("Role", database.role);
-  fact("Availability", database.availability);
   fact("Operating state", health.state);
-  fact("Application thresholds", limits.marks.map((mark) => `${mark.name} ${thresholdMB(mark.bytes)}`).join(" · "));
   fact("Headroom to hard limit", usageMB(database.headroom_bytes));
-  fact("Pages", usage?.page_count != null && usage?.page_size != null ? `${formatExact(usage.page_count)} × ${formatExact(usage.page_size)} bytes` : null);
-  fact("Reusable free pages", usage?.freelist_count == null ? null : formatExact(usage.freelist_count));
-  fact("Measurement source", measurement.source);
-  fact("Measurement capability", measurement.capability);
-  if (measurement.error_code) fact("Probe status", measurement.error_code);
-  fact("Provider reported bytes", usageMB(database.provider_usage?.bytes));
-  fact("API growth guard", admission.api_process_growth_paused == null ? null : admission.api_process_growth_paused ? "paused" : "no local pause observed");
-  fact("API startup", admission.api_startup_deferred == null ? null : admission.api_startup_deferred ? "deferred maintenance" : "normal");
-  fact("Bot growth guard", admission.bot_cross_process_guard);
-  fact("Capture", database.capture_status);
+  const error = database.measurement?.error_code;
+  if (error) fact("Measurement", error === "timeout" ? "Timed out" : "Could not refresh usage");
+  if (database.application_admission?.api_startup_deferred) fact("Maintenance", "Deferred until restart");
   if (database.kind === "guild") {
     const capture = database.capture || {};
-    const counts = [capture.retained_count, capture.lost_count, capture.expired_count, capture.evicted_count];
-    fact("Capture reason", capture.reason);
-    fact("Bot heartbeat age", capture.heartbeat_age_ms == null ? null : `${Math.floor(capture.heartbeat_age_ms / 1000)} seconds`);
+    fact("Capture", CAPTURE_STATES.get(database.capture_status ?? ""));
+    fact("Capture reason", CAPTURE_REASONS.get(capture.reason ?? ""));
+    fact("Cleanup", CLEANUP_STATES.get(database.cleanup_status ?? ""));
     fact("Retention maximum", capture.configured_retention_hours == null ? null : `${capture.configured_retention_hours} hours`);
-    fact("Oldest retained observation", usageAgeMs(capture.oldest_available_snapshot_at_ms, nowMs));
-    fact(
-      "Capture epoch / counters reset",
-      capture.epoch == null && capture.counters_reset_at_ms == null
-        ? null
-        : `${capture.epoch ?? "unknown"} / ${usageAgeMs(capture.counters_reset_at_ms, nowMs) ?? "unknown"}`,
-    );
-    fact("Retained / lost / expired / evicted", counts.every((count) => count == null) ? null : counts.map((count) => count ?? "unknown").join(" / "));
-    fact("Verified effective snapshot allowance", usageMB(database.policy_limits?.effective_snapshot_allowance_bytes));
+    fact("Oldest snapshot", usageAgeMs(capture.oldest_available_snapshot_at_ms, nowMs));
+    const retained = database.usage?.snapshot_count ?? capture.retained_count;
+    if (retained != null) fact("Retained snapshots", formatExact(retained));
+    const counts = [capture.lost_count, capture.expired_count, capture.evicted_count];
+    if (counts.every((count) => count != null)) fact("Lost / expired / evicted", counts.map(formatExact).join(" / "));
+    fact("Counters reset", usageAgeMs(capture.counters_reset_at_ms, nowMs));
   }
-  fact("Cleanup", database.cleanup_status);
-  if (usage?.breakdown_error_code) fact("Breakdown status", usage.breakdown_error_code);
-  if (usage?.breakdown_quality === "measured") {
-    fact("Category basis", "Measured allocated pages; categories are disjoint");
-    for (const [label, key] of USAGE_CATEGORIES) fact(label, physicalPart(usage.categories?.[key], usage.allocated_bytes));
-    fact("Category sample", usageAge(usage.category_sampled_at, nowMs));
-  } else if (usage?.breakdown_quality === "estimated") {
-    fact("Category basis", "Physical category allocation unavailable; snapshot value is encoded payload estimate");
-    fact("Snapshot payload estimate", usageMB(usage.snapshot_logical_bytes));
-    fact("Reusable pages", usageMB(usage.reusable_bytes));
-    fact("Indexes and other allocation", null);
-  } else if (usage) {
-    fact("Category basis", "Physical category allocation unavailable");
-    fact("Reusable pages", usageMB(usage.reusable_bytes));
+  // Never divide older category sizes by the refreshed overview allocation.
+  const usage = breakdown.usage;
+  if (usage?.breakdown_quality === "measured" || usage?.breakdown_quality === "estimated") {
+    const age = usageAge(usage.category_sampled_at ?? usage.sampled_at, nowMs);
+    const size = usageMB(usage.allocated_bytes);
+    if (size) fact("Breakdown", `${size}${age ? ` measured ${age}` : ""}${breakdown.stale ? " (stale)" : ""}`);
+    if (usage.breakdown_quality === "measured") {
+      for (const [label, key] of USAGE_CATEGORIES) {
+        const value = usage.categories?.[key];
+        if (value == null || !usage.allocated_bytes) continue;
+        fact(label, `${usageMB(value)} (${((value * 100) / usage.allocated_bytes).toFixed(2)}% of allocated, ${((value * 100) / limits.limit).toFixed(2)}% of limit)`);
+      }
+    } else {
+      fact("Snapshot payload estimate", usageMB(usage.snapshot_logical_bytes));
+      fact("Reusable pages", usageMB(usage.reusable_bytes));
+    }
+  } else {
+    if (usage?.breakdown_error_code) fact("Breakdown", "Category sizes unavailable");
+    fact("Reusable pages", usageMB(usage?.reusable_bytes));
   }
-  if (usage?.snapshot_count != null) fact("Retained snapshots", formatExact(usage.snapshot_count));
-  fact("External evidence file bytes", usageMB(database.external_evidence_storage?.bytes));
-  if (!usage || (usage.breakdown_quality === "unavailable" && usage.snapshot_count == null)) fact("Breakdown", null);
-  return { known, unknown };
+  return facts;
 }
