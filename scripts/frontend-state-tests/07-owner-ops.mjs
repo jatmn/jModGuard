@@ -1881,7 +1881,8 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   assert.equal(resourceTileValue(h, 'Guilds'), '3');
   assert.equal(resourceTileValue(h, 'Capture queue'), '2 · 2.0 KB');
   assert.equal(resourceTileValue(h, 'Requests/min'), '4.00');
-  assert.equal(resourceTileValue(h, 'p95 latency'), '100 ms');
+  assert.equal(resourceTileValue(h, 'p50 latency'), '<= 25 ms');
+  assert.equal(resourceTileValue(h, 'p95 latency'), '<= 100 ms');
   assert.equal(resourceTileValue(h, 'Active sessions'), '1');
   assert.equal(resourceTileValue(h, 'OAuth 429s'), '1');
   const ranks = (label, section = page) => [...section.querySelector(`ol[aria-label="${label}"]`).querySelectorAll('li')]
@@ -1915,6 +1916,39 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   assert.equal(cpuChart.querySelectorAll('polyline.br-tone-avg').length, 1, 'the two samples before the gap');
   assert.equal(cpuChart.querySelectorAll('circle.br-tone-avg').length, 1, 'the lone sample after the gap');
   assert.equal(page.querySelector('.br-chart svg').getAttribute('aria-label').includes('CPU'), true);
+});
+
+test('Bot Resources shows idle API samples, gaps and latency upper bounds separately', async () => {
+  const idle = { minutes: 240, rates: {}, p95_ms: null };
+  const active = p95_ms => ({ minutes: 240, rates: { api_requests: 1 / 240 }, p95_ms });
+  const history = resourceHistory({
+    points: [active(2500), idle, idle, { minutes: 0 }, active(1000)], minutes: 960,
+    totals: { api_requests: 2 }, per_minute: { api_requests: 2 / 960 },
+    p50_ms: 1000, p95_ms: 2500, latency_requests: 2,
+  });
+  const month = resourceSnapshot({ range: '30d', from_secs: RESOURCE_TO - 30 * 86400, span_secs: 3600, bucket_secs: 14400, api: { history } });
+  const h = ownerHarness(async url => response(url.endsWith('range=30d') ? month : resourceSnapshot()));
+  h.app.navigate('resources');
+  await settle();
+  await fire(h.nodes.get('#content').querySelector('[aria-label="Last 30 days"]'), 'click');
+  const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-api-activity"]');
+  assert.match(textOf(panel), /Idle periods show zero requests and no latency/);
+  for (const [label, value] of [['p50 latency', '<= 1,000 ms'], ['p95 latency', '<= 2,500 ms']]) {
+    assert.equal(resourceTileValue(h, label), value);
+    const tile = panel.querySelector(`[aria-label^="${label}"]`);
+    assert.ok(tile.getAttribute('aria-label').endsWith(value));
+    assert.equal(tile.querySelector('.an-kpi-value').title, value);
+  }
+  const [requests, latency] = panel.querySelectorAll('svg');
+  assert.equal(resourceTileValue(h, 'Requests/min'), '<0.01');
+  assert.match(requests.getAttribute('aria-label'), /latest <0\.01, peak <0\.01/);
+  assert.equal(requests.querySelector('.an-gridline text').textContent, '0.0046', 'the scale stays numeric above a sparse peak');
+  assert.equal(requests.querySelector('polyline').getAttribute('points').split(' ').length, 3, 'idle samples form a line');
+  assert.equal(requests.querySelectorAll('circle').length, 1, 'the gap isolates the active sample');
+  assert.equal(latency.querySelectorAll('polyline').length, 0);
+  assert.equal(latency.querySelectorAll('circle').length, 2, 'only active samples have latency');
+  assert.ok(metricLabels(panel).includes('p95 latency (upper bound)'));
+  assert.match(latency.getAttribute('aria-label'), /upper bound.*latest <= 1,000 ms, peak <= 2,500 ms/);
 });
 
 test('Bot Resources distinguishes history preparation failure and labels reused history stale', async () => {

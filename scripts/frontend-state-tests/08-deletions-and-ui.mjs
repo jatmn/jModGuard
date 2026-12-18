@@ -6,6 +6,7 @@ import {
   fixtureClockEpoch,
   harness,
   launchFirefox,
+  openTooltip,
   response,
   serveBuiltApp,
   settle,
@@ -641,9 +642,10 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
-  const fleetBtn = h.document.querySelector('[data-rail-fleet]');
-  assert.ok(fleetBtn);
-  await fire(fleetBtn, 'click');
+  const fleetHub = () => h.document.querySelector('#hub-nav [data-hub="fleet"]');
+  assert.equal(h.document.querySelector('[data-rail-fleet]'), null);
+  assert.equal(fleetHub().textContent, 'Fleet & Access');
+  await fire(fleetHub(), 'click');
   assert.equal(h.app.state.tab, 'servers');
 
   // Clicking the already-selected server from Fleet returns to its workspace.
@@ -652,7 +654,7 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   assert.equal(h.app.state.tab, 'dashboard', 'clicking already-selected server from Fleet opens Command Center');
 
   // Clicking a different server from Fleet switches guild and opens Command Center.
-  await fire(h.document.querySelector('[data-rail-fleet]'), 'click');
+  await fire(fleetHub(), 'click');
   assert.equal(h.app.state.tab, 'servers');
   await fire(railButtons()[0], 'click');
   await settle();
@@ -660,7 +662,7 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
 });
 
-test('expandable server rail shows enlarged icons, names, status, fleet label, persists state, and survives blocked storage', async () => {
+test('expandable server rail shows enlarged icons, names, status, account controls, persists state, and survives blocked storage', async () => {
   const storage = new Map();
   const makeGuilds = () => [
     { id: '987654321098765432', name: 'Alpha Community', icon: 'hash1', enrollment_status: 'set_up', access: 'manage', can_ban_members: true, can_delete_cases: true },
@@ -687,7 +689,7 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   const rail = () => h.document.querySelector('#server-rail');
   const toggle = () => h.document.querySelector('[data-rail-toggle]');
   const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
-  const fleetBtn = () => h.document.querySelector('[data-rail-fleet]');
+  const account = () => rail().querySelector('button#logout-btn');
 
   // Default collapsed state: enlarged 32px rail icons vs 20px ServerPicker icon, icon-only rows with accessible names.
   assert.equal(rail().classList.contains('sf-rail-expanded'), false);
@@ -704,9 +706,19 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
   assert.ok(railButtons()[0].querySelector('.sf-srv-dot:not(.sf-srv-dot-pending)'));
   assert.equal(railButtons()[1].getAttribute('aria-label'), 'Very Long Beta Guild Name That Should Truncate Cleanly — Pending');
-  assert.equal(fleetBtn().getAttribute('aria-label'), 'Fleet and server access');
+  assert.equal(h.document.querySelector('.workspace-header :is(#owner-tools, select, #user-chip, #logout-btn)'), null);
+  assert.match(account().getAttribute('aria-label'), /Sign out.*owner/);
+  assert.match(account().title, /Sign out.*owner/);
+  const appearance = rail().querySelector('select[aria-label="Appearance"]');
+  assert.ok(appearance.closest('.theme-picker').querySelector('svg[aria-hidden="true"]'));
+  assert.match((await openTooltip(appearance)).textContent, /Appearance.*theme/);
+  assert.deepEqual([...appearance.options].map(option => option.text), ['System', 'Light', 'Dark']);
+  appearance.value = 'dark';
+  await fire(appearance, 'change');
+  assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(storage.get('jmodguard.theme'), 'dark');
 
-  // Expanded cards announce enrollment without a second line for configured servers.
+  // Expand rail: shows brand name, full server names with tooltip title, accessible enrollment status, and the account card.
   await fire(toggle(), 'click');
   await settle();
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
@@ -721,10 +733,12 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(railButtons()[1].querySelector('.sf-srv-name').getAttribute('title'), 'Very Long Beta Guild Name That Should Truncate Cleanly');
   assert.equal(railButtons()[1].querySelector('.sf-srv-status').textContent, 'Pending');
   assert.ok(railButtons()[1].querySelector('.sf-srv-dot-pending'));
-  assert.equal(fleetBtn().querySelector('.sf-srv-name').textContent, 'Fleet & Access');
+  assert.equal(account().querySelector('#user-chip').textContent, 'owner');
+  assert.match(account().textContent, /Sign out/);
+  assert.doesNotMatch(rail().textContent, /Fleet & Access/);
   assert.equal(storage.get('jmodguard.railExpanded'), 'true');
 
-  // Selection and Fleet shortcut keep working while expanded and leave expanded state intact.
+  // Selection and the Fleet hub keep working while expanded and leave expanded state intact.
   await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.guildId, '987654321098765433');
@@ -739,7 +753,7 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(notices.length, 1, 'Your servers only shows the enrollment notice for a manager');
   assert.equal(notices[0].getAttribute('aria-label'), 'Server enrollment');
   assert.match(notices[0].textContent, /Awaiting approval/);
-  await fire(fleetBtn(), 'click');
+  await fire(h.document.querySelector('#hub-nav [data-hub="fleet"]'), 'click');
   await settle();
   assert.equal(h.app.state.tab, 'servers');
   assert.equal(h.nodes.get('.setup-guidance'), null);

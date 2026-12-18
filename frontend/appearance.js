@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { MantineProvider, NativeSelect, Notifications } from "../tools/webui/mantine.js";
+import { Icon } from "./icons.js";
+import { MantineProvider, NativeSelect, Notifications, Tooltip } from "../tools/webui/mantine.js";
 
 /** @type {import("@mantine/core").MantineColorSchemeManager} */
 const colorSchemeManager = {
@@ -378,17 +379,25 @@ export function useAppearance() {
   return { preference, setPreference, scheme };
 }
 
-/** @param {{ preference: AppearancePreference, setPreference: (value: AppearancePreference) => void }} props */
-export function Appearance({ preference, setPreference }) {
-  return React.createElement("label", { className: "theme-picker" }, "Appearance ",
-    React.createElement(NativeSelect, {
-      size: "sm", "aria-label": "Appearance", value: preference,
-      onChange: event => {
-        const value = event.target.value;
-        if (!isAppearancePreference(value)) return;
-        setPreference(value);
-        try { window.localStorage.setItem("jmodguard.theme", value); } catch (_) {}
-      },
-    }, ...["system", "light", "dark"].map(value =>
-      React.createElement("option", { key: value, value }, value.slice(0, 1).toUpperCase() + value.slice(1)))));
+/** @param {{ preference: AppearancePreference, setPreference: (value: AppearancePreference) => void, compact?: boolean }} props */
+export function Appearance({ preference, setPreference, compact = false }) {
+  const picker = React.createElement(NativeSelect, {
+    size: "sm", "aria-label": "Appearance", value: preference,
+    ...(compact && {
+      className: "sf-icon-select",
+      withAria: false, // Let the tooltip supply aria-describedby instead of the field wrapper.
+      rightSection: React.createElement(Icon, { name: "sun", intent: "warning", className: "nav-icon" }),
+    }),
+    onChange: event => {
+      const value = event.target.value;
+      if (!isAppearancePreference(value)) return;
+      setPreference(value);
+      try { window.localStorage.setItem("jmodguard.theme", value); } catch (_) {}
+    },
+  }, ...["system", "light", "dark"].map(value =>
+    React.createElement("option", { key: value, value }, value.slice(0, 1).toUpperCase() + value.slice(1))));
+  return React.createElement("label", { className: "theme-picker" }, !compact && "Appearance ",
+    compact ? React.createElement(Tooltip, {
+      label: `Appearance — choose the System, Light or Dark theme (currently ${preference})`,
+    }, picker) : picker);
 }

@@ -3269,13 +3269,13 @@ test("the sidebar's own buttons show their colored SVG icons beside unchanged la
   };
   const owner = ownerHarness(async () => response({ servers: [] }));
   owner.app.navigate('dashboard');
-  const tools = owner.document.querySelector('#owner-tools');
+  const tools = owner.document.querySelector('#server-rail #owner-tools');
   assertSidebarIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
   assertSidebarIcon(findNode(tools, n => n.localName === 'button' && n.textContent === 'View as…'), 'view-as', 'View as…');
-  assertSidebarIcon(owner.document.querySelector('.sidebar-footer #logout-btn'), 'sign-out', 'Sign out');
+  assertSidebarIcon(owner.document.querySelector('#server-rail #logout-btn'), 'sign-out', 'Sign out');
 
   const preview = harness();
   preview.app.state.me.preview = true;
   preview.app.navigate('dashboard');
-  assertSidebarIcon(findNode(preview.document.querySelector('#owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
+  assertSidebarIcon(findNode(preview.document.querySelector('#server-rail #owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
 });

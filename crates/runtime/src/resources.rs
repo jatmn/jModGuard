@@ -92,12 +92,16 @@ pub fn peek_labelled(family: &str, label: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Records one request's latency in the current minute's histogram.
-pub fn observe_latency_ms(ms: u64) {
-    let slot = LATENCY_BOUNDS_MS
+fn latency_slot(ms: u64) -> usize {
+    LATENCY_BOUNDS_MS
         .iter()
         .position(|bound| ms <= *bound)
-        .unwrap_or(LATENCY_BOUNDS_MS.len());
+        .unwrap_or(LATENCY_BOUNDS_MS.len())
+}
+
+/// Records one request's latency in the current minute's histogram.
+pub fn observe_latency_ms(ms: u64) {
+    let slot = latency_slot(ms);
     let mut activity = activity();
     activity.latency[slot] = activity.latency[slot].saturating_add(1);
 }
@@ -853,6 +857,20 @@ mod tests {
             None,
             "past the last bound"
         );
+    }
+
+    #[test]
+    fn latency_quantiles_distinguish_each_bound_from_the_next_millisecond() {
+        for (slot, bound) in LATENCY_BOUNDS_MS.into_iter().enumerate() {
+            let mut buckets = [0; LATENCY_SLOTS];
+            buckets[latency_slot(bound)] += 1;
+            buckets[latency_slot(bound + 1)] += 1;
+            assert_eq!(latency_quantile_ms(&buckets, 0.5), Some(bound));
+            assert_eq!(
+                latency_quantile_ms(&buckets, 0.95),
+                LATENCY_BOUNDS_MS.get(slot + 1).copied()
+            );
+        }
     }
 
     #[test]

@@ -379,6 +379,13 @@ workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
 **Collapse server rail** returns to icons immediately.
 
+At the end of the rail, use the sun icon to change **Appearance** or select your
+account card to **Sign out**. Bot owners also have **Administration** and, for
+servers they manage, a profile picker and **View as…**. In a preview, use
+**Exit preview** there. On narrow screens, you can scroll the server icons
+sideways while the rail controls stay in view. Open **Fleet & Access** from
+the top navigation.
+
 On the Dashboard, **Getting started** links to the steps still needed for the
 selected server. Other server pages show the same steps in the **Server setup**
 bar. If a log channel change is pending, open **Log Channels** to check its result.
@@ -589,6 +596,28 @@ show **Stale** when the sample age, including time since the response, exceeds
 the longer reported freshness window (normally 2 minutes and 5 seconds).
 Fresh cards show **Ready** or **Not ready**. Missing samples show **Unavailable**
 and leave gaps in charts. History reads are cached for 20 seconds. See [Bot Resources rollups](DATABASE-BASELINE.md#bot-resources-rollups).
+
+**Reading API activity.** Health and readiness checks are excluded. A saved
+interval with no counted requests contributes zero requests per minute and
+has no latency point. If requests resume after a restart, the latency chart
+can show just a short trace at the end even while the bot has handled Gateway
+events throughout the range. A gap in the request line means the interval has
+no saved samples. Rates use only the minutes recorded. Positive API rates below
+0.01 requests per minute display as `<0.01`.
+
+The bot collects completed API minutes over the private read link, requesting
+minutes newer than its last successful save. Each new minute and its hourly
+totals commit together. Restarts and deploys using the same database preserve
+minute rows for 48 hours and hour rows for 31 days. The API keeps only the last
+30 completed minutes in memory for retries. A restart of the API loses the
+open minute and any completed minutes the bot has yet to collect. A longer
+collection outage can also leave gaps.
+
+The p50 and p95 tiles and p95 chart show inclusive upper bounds on recorded
+time to response headers. For example, 501 ms falls in the `<= 1,000 ms` bucket
+and 1,001 ms in the `<= 2,500 ms` bucket. A percentile above 30,000 ms has no
+finite bound and is unavailable. New samples round up to whole milliseconds.
+Older samples truncated fractional milliseconds before bucketing.
 
 The retired general message/member activity archive and chat-retention controls remain
 removed. Saved Members selections reopen the bounded directory described above.
@@ -811,12 +840,12 @@ Each meaning has one icon and one fixed color, the same on every page and in bot
 
 Row and record actions on report pages are compact 24px icon buttons. Each keeps its name as
 its accessible label and hover tooltip, its confirmation dialog, and the shared busy/disabled
-state; form-footer buttons such as **Save** keep their text. Every sidebar item and Administration
-page control shows its icon beside its label (for example a bar chart in purple for Analytics and
-teal people for Members); in the sidebar the icon sits on a small tile so it stays readable on
-the highlighted current item. The sidebar's own buttons use the same set: **Administration**
-(crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow, gray) and **Sign out**
-(door with arrow, gray).
+state. Form-footer buttons such as **Save** keep their text. Navigation and Administration
+icons appear beside their labels, including a purple bar chart for Analytics and teal people
+for Members. Sidebar icons sit on small tiles to stay readable on the highlighted item and
+keep their labels for screen readers when collapsed. The server rail uses the same icon set for
+**Administration** (crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow,
+gray) and **Sign out** (door with arrow, gray).
 
 Each Dashboard Overview tile shows a small icon before its label, in the icon and color of the
 page or action it counts, so a tile matches its sidebar item:
