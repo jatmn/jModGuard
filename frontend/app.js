@@ -584,7 +584,7 @@ function OwnerTools({ expanded }) {
 
 /** @param {string} guildId */
 async function switchGuild(guildId) {
-  if (guildId === state.guildId && state.tab === "analytics") return;
+  if (guildId === state.guildId && isGuildTab(state.tab)) return;
   if (restoringWorkspaceHistory || ui.getSnapshot().activity === "busy") return;
   if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
   const previousGuild = state.guildId, previousTab = state.tab;

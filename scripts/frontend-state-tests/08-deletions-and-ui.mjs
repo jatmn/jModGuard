@@ -528,6 +528,8 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
   assert.equal(railButtons().length, 2, 'rail lists each server');
   h.app.navigate('rules');
+  await fire(railButtons()[0], 'click');
+  assert.equal(h.app.state.tab, 'rules', 'reselecting the active server keeps its current page');
   await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
@@ -543,6 +545,11 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.tab, 'analytics', 'clicking already-selected server from Fleet opens Command Center');
+
+  await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
+  assert.equal(h.app.state.tab, 'resources');
+  await fire(railButtons()[1], 'click');
+  assert.equal(h.app.state.tab, 'analytics', 'returning from an owner page opens Command Center');
 
   // Clicking a different server from Fleet switches guild and opens Command Center.
   await fire(fleetHub(), 'click');

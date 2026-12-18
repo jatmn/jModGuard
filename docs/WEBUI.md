@@ -383,11 +383,14 @@ servers they manage, a profile picker and **View as…**. In a preview, use
 sideways while the rail controls stay in view. Open **Fleet & Access** from
 the top navigation.
 
-**Command Center** is the default page. Selecting an enrolled server opens
-its Command Center if you have dashboard access. Bookmarks and saved sections
-for either `dashboard` or `analytics` open the same view. Bot owners can also
-open **Platform analytics**, **Bot Resources** and **Database Usage** from
-the Command Center tabs.
+**Command Center** is the default page. Switching to an enrolled server opens
+its Command Center if you have dashboard access. On a server page, clicking
+the active server again keeps your page and unsaved edits. From **Fleet &
+Access** or an owner page, clicking that server returns to its Command Center.
+
+Bookmarks and saved sections for either `dashboard` or `analytics` open the
+same view. Bot owners can also open **Platform analytics**, **Bot Resources**
+and **Database Usage** from the Command Center tabs.
 
 Use **Configuration** for automod rules, spam lists, commands, templates, log
 channels and settings. **Records** includes the Audit Log, Bans, Members,
