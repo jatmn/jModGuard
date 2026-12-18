@@ -41,6 +41,7 @@ export const ICON_PATHS = {
   "chevron-left": ["M15 6l-6 6l6 6"],
   "chevron-right": ["M9 6l6 6l-6 6"],
   pin: ["M6 3h12", "M8 3v7l-4 4v1h16v-1l-4-4V3", "M12 15v7"],
+  sun: ["M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0", "M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5"],
   // Navigation.
   "layout-grid": ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h6v6h-6z"],
   "bar-chart": ["M4 4v16h16", "M9 16v-5", "M13 16V8", "M17 16v-3"],

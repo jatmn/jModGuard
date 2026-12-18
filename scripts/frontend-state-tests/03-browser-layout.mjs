@@ -251,6 +251,21 @@ const workspaceNavigationLayoutProbe = `(async () => {
     return { top, bottom };
   };
   const initial = { rail: box('.sidebar'), header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), content: box('#content') };
+  if (innerWidth <= 720) {
+    const footer = [...document.querySelectorAll('.sf-rail-bottom :is(a, button, select)')];
+    const footerInView = () => footer.length > 0 && footer.every(control => {
+      const { left, right, width } = control.getBoundingClientRect();
+      return width >= 24 && left >= 0 && right <= document.documentElement.clientWidth + 0.5;
+    });
+    initial.footerVisible = footerInView();
+    const servers = document.querySelector('.sf-rail-guilds');
+    servers.scrollLeft = servers.scrollWidth;
+    await frame();
+    const last = servers.lastElementChild.getBoundingClientRect();
+    const strip = servers.getBoundingClientRect();
+    initial.lastServerVisible = servers.scrollLeft > 0 && last.left >= strip.left - 0.5 && last.right <= strip.right + 0.5;
+    initial.footerAfterScroll = footerInView();
+  }
   scrollTo(0, 1200);
   await frame();
   const sidebar = document.querySelector('.sidebar');
@@ -262,7 +277,7 @@ const workspaceNavigationLayoutProbe = `(async () => {
     railGuildRows: new Set(railGuildTops).size };
   sidebar.scrollTop = sidebar.scrollHeight;
   await frame();
-  result.reachedFleet = box('[data-rail-fleet]');
+  result.account = box('#server-rail #logout-btn');
   if (!preview && innerHeight >= 480) {
     const picker = await element('#guild-select');
     picker.click();
@@ -325,11 +340,11 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
 
-  for (const [width, height, previewMode, shortScreen] of [
-    [1280, 713, false, false], [1280, 480, false, false], [1280, 713, true, false], [1280, 480, true, false],
-    [1280, 300, false, true], [1280, 300, true, true], [700, 713, false, false],
-    [390, 713, false, false], [390, 713, true, false],
-    [390, 480, false, false], [390, 480, true, false],
+  for (const [width, height, previewMode] of [
+    [1280, 713, false], [1280, 480, false], [1280, 713, true], [1280, 480, true],
+    [1280, 300, false], [1280, 300, true], [700, 713, false],
+    [390, 713, false], [390, 713, true],
+    [390, 480, false], [390, 480, true],
   ]) {
     preview = previewMode;
     const name = `${width}x${height}${previewMode ? ' preview' : ''}`;
@@ -363,14 +378,15 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
       assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
       assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
       assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
+      assert.equal(layout.initial.footerVisible, true, `${name}: rail actions fit without scrolling sideways`);
+      assert.equal(layout.initial.lastServerVisible, true, `${name}: the server strip reaches its last icon`);
+      assert.equal(layout.initial.footerAfterScroll, true, `${name}: server scrolling leaves the rail actions visible`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);
     const railTop = layout.ribbon.bottom;
     within(layout.sidebar, railTop - 1, layout.viewport, `${name}: server rail below ribbon and inside viewport`);
-    if (!previewMode && !shortScreen) {
-      within(layout.reachedFleet, railTop - 1, layout.viewport, `${name}: fleet rail shortcut reachable`);
-    }
+    within(layout.account, railTop - 1, layout.viewport, `${name}: sign out reachable at end of rail`);
   }
 });
 
@@ -429,7 +445,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     const headerRect = document.querySelector('.sf-hub-bar').getBoundingClientRect();
     const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
     const longName = buttons[1].querySelector('.sf-srv-name');
-    const fleetBtn = document.querySelector('[data-rail-fleet]');
+    const appearance = rail.querySelector('select[aria-label="Appearance"]');
     const tops = buttons.map(b => Math.round(b.getBoundingClientRect().top));
     return JSON.stringify({
       expanded: rail.classList.contains('sf-rail-expanded'),
@@ -453,7 +469,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       firstStatus: buttons[0].querySelector('.sf-srv-status')?.textContent ?? null,
       secondStatus: buttons[1].querySelector('.sf-srv-status')?.textContent ?? null,
       longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
-      fleetLabel: fleetBtn?.querySelector('.sf-srv-name')?.textContent ?? null,
+      themeWidth: appearance.getBoundingClientRect().width,
       pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
       stored: localStorage.getItem('jmodguard.railExpanded'),
     });
@@ -486,7 +502,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopExpanded.firstStatus, 'Set up');
   assert.equal(desktopExpanded.secondStatus, 'Pending');
   assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
-  assert.equal(desktopExpanded.fleetLabel, 'Fleet & Access');
+  assert.ok(desktopExpanded.themeWidth >= 24 && desktopExpanded.themeWidth <= 48, 'theme switcher stays compact when expanded');
   assert.equal(desktopExpanded.stored, 'true');
   assert.equal(desktopExpanded.pageOverflowX, false);
 

@@ -71,9 +71,6 @@ body { background: var(--bg); }
 .server-picker { position: relative; width: 14rem; max-width: 100%; margin: 0; padding: 0; }
 #tabs { font-size: var(--ui-font-size-sm); }
 #tabs button { min-height: var(--target-min); padding-block: .25rem; }
-.sidebar-footer { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-size: .75rem; }
-.sidebar-user { display: flex; align-items: center; gap: .5rem; }
-#user-chip { overflow-wrap: anywhere; color: var(--text); font-weight: 600; }
 .workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; min-width: 0; }
 .workspace-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem .875rem; min-height: 3rem; padding-block: .375rem; padding-inline: 1.25rem; border-bottom: 1px solid var(--shell-border); background: var(--panel); }
 .workspace-title { display: flex; align-items: center; gap: .5rem; min-width: 0; flex: 0 1 auto; }
@@ -185,11 +182,9 @@ body { background: var(--bg); }
 .legal-links a { color: var(--accent); text-decoration: underline; display: inline-block; min-height: var(--target-min); }
 .workspace-footer .legal-links a { display: inline-flex; align-items: center; }
 .theme-picker { display: flex; align-items: center; gap: .375rem; color: var(--muted); font-size: .75rem; padding: 0; }
-.sidebar-footer .theme-picker { width: auto; padding: 0; }
 .theme-picker .mantine-NativeSelect-root { flex: 0 1 auto; min-width: 0; }
 .welcome-view > .theme-picker { position: absolute; top: 1.25rem; right: 1.25rem; padding: 0; }
 .preview-banner { position: sticky; top: 0; z-index: 50; }
-.owner-tools { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem; margin: 0; }
 /* Desktop: pin the server rail to the viewport below the sticky telemetry ribbon (and preview banner). */
 @media (min-width: 721px) {
   .sidebar { position: sticky; top: var(--sf-ribbon-bottom, 0px); height: calc(100dvh - var(--sf-ribbon-bottom, 0px)); align-self: flex-start; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
@@ -935,6 +930,17 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-rail-expanded .sf-rail-guilds { align-items: stretch; gap: .25rem; }
 .sf-rail-bottom { display: flex; flex-direction: column; align-items: center; gap: .375rem; margin-top: auto; padding-top: .5rem; border-top: 1px solid var(--side-border); width: 100%; }
 .sf-rail-expanded .sf-rail-bottom { align-items: stretch; }
+.sf-rail-bottom :is(button, select, a) { scroll-margin: 1.25rem; }
+/* Keep Sign out in view on keyboard focus even when the account name wraps. */
+.sf-rail-expanded #logout-btn { scroll-margin-block: 4rem; }
+.owner-tools { display: flex; flex-direction: inherit; align-items: inherit; gap: inherit; min-width: 0; }
+.sf-rail-expanded .owner-tools select { padding-inline-start: .25rem; }
+.sf-rail-bottom .theme-picker { align-self: center; }
+#user-chip { overflow-wrap: anywhere; font-size: var(--ui-font-size-sm); font-weight: 600; }
+/* Keep the native select and focus ring. Only cover its closed value with the icon. */
+.sf-icon-select { width: 2.375rem; flex: none; }
+.sf-icon-select .mantine-Input-input { height: 2.375rem; padding: 0; }
+.sf-icon-select .mantine-Input-section { inset: 1px; width: auto; background: var(--input); border-radius: var(--radius-field); }
 .sf-srv-btn {
   position: relative;
   display: inline-flex;
@@ -1011,7 +1017,6 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-hub-pill-active:hover:not(:disabled) { background: var(--selected); }
 [data-theme="dark"] .sf-hub-pill-active:hover:not(:disabled),
 [data-theme="dark"] .sf-sub-tabs .menu-active:hover:not(:disabled) { background: var(--selected); border-color: var(--selected-border); }
-.sf-utility { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .625rem; }
 
 .sf-sub-bar {
   position: sticky;
@@ -1127,7 +1132,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sf-ribbon { padding-inline: .75rem; }
   .sf-sub-bar { padding-inline: .75rem; }
   .sf-shield-row { flex-wrap: wrap; }
-  .sidebar:not(.sf-rail-expanded) { padding: min(.5rem, 8px) .75rem; }
+  .sidebar:not(.sf-rail-expanded) { flex-wrap: wrap; padding: min(.5rem, 8px) .75rem; }
+  /* Scroll just the server icons. Keep account and owner actions in view. */
+  .sidebar:not(.sf-rail-expanded) .sf-rail-guilds { flex: 1 1 min(9rem, 40%); overflow-x: auto; padding: 4px; }
+  .sidebar:not(.sf-rail-expanded) .sf-rail-bottom { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .sidebar:not(.sf-rail-expanded) .sf-srv-btn { width: min(2.75rem, 48px); height: min(2.75rem, 48px); }
   .sidebar:not(.sf-rail-expanded) .sf-srv-btn .server-icon { width: min(2rem, 34px); height: min(2rem, 34px); }
   .sidebar:not(.sf-rail-expanded) .sf-rail-toggle,
@@ -1162,14 +1170,12 @@ svg.icon-neutral { color: var(--icon-neutral); }
 
 /* Keep room for the page when sticky controls would wrap on short phones. */
 @media (max-width: 720px) and (max-height: 36rem) {
-  :is(.sf-ribbon, .sf-hub-pills, .sf-utility) {
+  :is(.sf-ribbon, .sf-hub-pills) {
     max-width: 100%;
     flex-wrap: nowrap;
     overflow-x: auto;
   }
-  :is(.sf-ribbon, .sf-hub-pills, .sf-utility) > * { flex-shrink: 0; }
-  .sf-utility :is(.owner-tools, .sidebar-footer) { flex-wrap: nowrap; }
-  .sf-utility :is(#user-chip, #logout-btn) { white-space: nowrap; }
+  :is(.sf-ribbon, .sf-hub-pills) > * { flex-shrink: 0; }
 }
 
 /* Sentinel Fleet Configuration Workbench (PR 2): master-detail split, Global vs. Server diff */
