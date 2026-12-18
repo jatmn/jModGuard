@@ -507,36 +507,13 @@ uses that response until the page is reopened.
 
 **Bot Resources** is the system status view for the bot and API processes over a
 1-hour, 24-hour, 7-day or 30-day range (`GET` or `POST /api/owner/resources?range=`,
-owner only; others get 401 or 403). Each process has a card with CPU as a share of its
-cgroup quota (with the quota and schedulable CPUs), cgroup memory in MiB against
-`memory.max` with its source and the range peak, disk (the temporary and file-log
-directories it writes; the container's root filesystem is not measured because its
-totals belong to the host; database size is on Database Usage), and process facts
-(version, commit, uptime, last restart, restarts in the range, pod, region, ready).
-The memory panel estimates capacity and headroom from fresh, usable local readings
-in disjoint cgroups. Each reading covers the whole cgroup, including any other
-processes in it, and subtracts inactive file cache when available. The panel
-rounds up to 64 MiB blocks with a one-block minimum. The paired-period peak
-estimate uses only minutes (hours for 7-day and 30-day ranges) with memory
-readings for both cgroups. It takes the highest sum of their separate maxima
-in any paired period. Those maxima can occur at different times, so their sum
-bounds the sampled combined memory within that period. The panel counts paired
-readings against completed minutes or hours with at least one completed minute
-in the chart window. It reports when there are no paired readings. Gaps can hide
-higher peaks.
-
-The estimates exclude the variable system overhead that Bunny bills. Bunny's
-pricing docs leave open whether hourly billing uses average or peak memory and
-whether blocks round per container or per pod. See
-[Bunny Magic Containers pricing](https://bunny.net/docs/magic-containers/pricing#ram-usage).
-
-For shared, overlapping, or unverified memory scopes, the panel shows one
-available reading. Private mounts can hide the ancestry needed to verify
-separation. Operators can independently verify separation and enable a default-off
-declaration, which the panel labels when used. Optional hourly and 30-day USD
-estimates use the scope comparison for each metric and exclude host overhead and
-egress.
-See [hosting estimate configuration](CONFIGURATION.md#hosting-estimates).
+owner only, others get 401 or 403). The bot and API cards show CPU as a percentage of one core, matching
+`!status`. Usage can exceed 100%. Each CPU chart scales to its own range, with
+the CPU limit and schedulable CPUs listed separately. The cards show memory
+in MiB against its limit, whether the reading includes page cache, and the
+range peak. Disk usage includes measured temporary and log directories.
+Database size is on **Database Usage**. Process details include version, commit,
+uptime, last restart, restarts in the range, pod and region.
 
 When configured, **Bunny cost estimates** shows accrued and projected USD by
 service for the UTC billing month, with up to 12 past months of stored
@@ -579,13 +556,14 @@ every 5 seconds (one statement, about 720 an hour) and its update-control reads.
 separately before comparing the core total with the provider's primary-forwarded queries.
 Each logical Discord request counts once, including direct bot log deliveries. Internal
 rate-limit retries share the original request count.
-The database client does not report rows read. Hosting estimates use local readings.
+The database client does not report rows read.
 The API's values are
 live (5-second samples); the bot saves its status and both processes' history once a
-minute (the API's minutes reach it over the private read link). A value older than two
-sample intervals is marked **Stale**, one that could not be read says **Unavailable**,
-and a missing sample is a gap in a chart, never 0. History reads are cached for 20
-seconds. See [Bot Resources rollups](DATABASE-BASELINE.md#bot-resources-rollups).
+minute (the API's minutes reach it over the private read link). Both cards
+show **Stale** when the sample age, including time since the response, exceeds
+the longer reported freshness window (normally 2 minutes and 5 seconds).
+Fresh cards show **Ready** or **Not ready**. Missing samples show **Unavailable**
+and leave gaps in charts. History reads are cached for 20 seconds. See [Bot Resources rollups](DATABASE-BASELINE.md#bot-resources-rollups).
 
 The retired general message/member activity archive and chat-retention controls remain
 removed. Saved Members selections reopen the bounded directory described above.

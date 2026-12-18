@@ -189,8 +189,6 @@ import {
   formatMemoryMiB,
   formatRate,
   formatResourcePercent,
-  hostingCost,
-  memoryBlocks,
   memoryLimitBytes,
   resourceFreshness,
 } from "../frontend/resource-format.js";
@@ -289,7 +287,7 @@ test("snowflake parses raw IDs, mentions, channel URLs, and comma-separated list
   assert.throws(() => splitIds("111, nope"), /Enter Discord IDs/);
 });
 
-test("resource-format computes scaling, freshness, memory blocks, and cost boundaries", () => {
+test("resource-format computes scaling, freshness and memory units", () => {
   assert.equal(formatBytes(null), null);
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(2_500_000), "2.5 MB");
@@ -323,10 +321,6 @@ test("resource-format computes scaling, freshness, memory blocks, and cost bound
 
   assert.equal(formatMemoryMiB(1024), "<0.01 MiB");
   assert.equal(formatMemoryMiB(2 * 1024 * 1024), "2 MiB");
-  assert.deepEqual(memoryBlocks(100 * 1024 * 1024, 128), { count: 1, capacity: 128, headroom: "28 MiB" });
-  assert.equal(hostingCost(null, 720), null);
-  assert.equal(hostingCost(0.000000001, 1), "<$0.00000001");
-  assert.equal(hostingCost(0.01, 720), "$7.20");
 });
 
 test("deletions-model generates requester summaries without leaking private identifiers", () => {

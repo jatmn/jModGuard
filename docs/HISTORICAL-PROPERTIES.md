@@ -14,7 +14,7 @@ The ban-delivery model compares each prefix of generated audit delivery and unba
 
 ## Reproducing the checks
 
-Use `cargo nextest run --locked --workspace` for the default Rust workspace tests. Run `node --test --test-name-pattern='Bot Resources rounds combined memory' scripts/frontend-state-test.mjs` for the memory display property. The browser chart tests also require the repository's Firefox fixture.
+Use `cargo nextest run --locked --workspace` for the default Rust workspace tests. To reproduce the retired memory estimate panel’s property, run `node --test --test-name-pattern='Bot Resources rounds combined memory' scripts/frontend-state-test.mjs` on `v0.2.6`. The browser chart tests also require the repository's Firefox fixture.
 
 Run the two solver models with `z3 tests/models/case-pagination.smt2` and `z3 tests/models/read-templates-and-deadlines.smt2`. Unsatisfiable negations establish the modeled invariants. The pagination model assumes a fixed snapshot, unique IDs ranked by SQLite binary order, and a positive page limit. Its counterexample is a redacted subject key of zero rejected by the old cursor validator. The read-template model assumes a deterministic parser predicate and exact full-string cache hits. The deadline model uses integer times on one monotonic clock. Resetting a budget of two ticks after spending one admits one more tick at the original expiry.
 
