@@ -660,6 +660,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
 test('wrapped navigation keeps content and server details accessible at enlarged text', { timeout: 90000 }, async t => {
   let preview = false;
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
+  guilds[0].name = 'Community'.repeat(9);
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => preview, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
@@ -699,10 +700,13 @@ test('wrapped navigation keeps content and server details accessible at enlarged
           if (${checkHeader}) {
             await frame();
             const header = document.querySelector('.workspace-header');
-            const details = [header.querySelector('#workspace-name'), header.querySelector('.badge')];
+            const name = header.querySelector('#workspace-name');
+            const details = [name, header.querySelector('.badge')];
             if (!${preview}) details.push(header.querySelector('.server-enrollment-marker svg'));
             return JSON.stringify({
               numericFont, viewportWidth: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+              name: name.textContent, nameWidth: name.clientWidth, nameHeight: name.clientHeight,
+              textWidth: name.scrollWidth, textHeight: name.scrollHeight, fontSize: parseFloat(getComputedStyle(name).fontSize),
               details: details.map(node => node.getBoundingClientRect().toJSON()),
             });
           }
@@ -720,6 +724,9 @@ test('wrapped navigation keeps content and server details accessible at enlarged
       const layout = JSON.parse(result.value);
       assert.equal(layout.numericFont, 24 * ROOT_UI_SCALE);
       if (checkHeader) {
+        assert.equal(layout.name, guilds[0].name);
+        assert.ok(layout.nameHeight > 2 * layout.fontSize, 'the long server name wraps across lines');
+        assert.ok(layout.textWidth <= layout.nameWidth + 1 && layout.textHeight <= layout.nameHeight + 1, JSON.stringify(layout));
         assert.ok(layout.scrollWidth <= layout.viewportWidth + 0.5, JSON.stringify(layout));
         for (const box of layout.details) {
           assert.ok(box.width > 0 && box.height > 0 && box.left >= -0.5 && box.right <= layout.viewportWidth + 0.5,

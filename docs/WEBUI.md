@@ -153,11 +153,14 @@ trapping and restoration, Escape, and outside dismissal. Workspace editors
 use explicit native label associations and native browser input and select
 behavior within Mantine components.
 
-The workspace header shows the selected server's name and marks servers
-that are set up or pending enrollment. To switch servers, click a server in
-the rail or tab to it and press Enter or Space. The dashboard checks for
-unsaved changes before switching. Rule editor member search displays matches in a short list of
-buttons, and role and channel pickers use native selects.
+The workspace header shows the selected server's name. A check mark means
+the server is set up. A clock means enrollment is pending. To switch servers,
+click the server's icon in the rail. With a keyboard, press **Tab** until the
+server has focus, then press **Enter** or **Space**. The dashboard prompts
+before discarding unsaved changes.
+
+Rule editor member search displays matches in a short list of buttons,
+and role and channel pickers use native selects.
 
 Both themes share one root-scaled desktop scale (`html { font-size: 106.25%; }`,
 scaling proportionally with browser default font size and zoom) with ~15px
