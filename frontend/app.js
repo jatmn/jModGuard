@@ -499,7 +499,9 @@ function FieldTextarea(props) {
 function FieldSelect(props) {
   return h(NativeSelect, /** @type {import("@mantine/core").NativeSelectProps} */ ({ id: useContext(FieldId), ...useDraftControl(props) }));
 }
-function OwnerTools() {
+/** @param {{ expanded: boolean }} props */
+function OwnerTools({ expanded }) {
+  const labelClass = expanded ? "sf-srv-name" : "sr-only";
   const profile = useRef(/** @type {HTMLSelectElement | null} */ (null));
   if (isPreview())
     return h(
@@ -508,7 +510,9 @@ function OwnerTools() {
       h(
         ActionButton,
         {
-          size: "sm",
+          component: UnstyledButton,
+          className: "sf-srv-btn",
+          title: "Exit preview",
           onClick: async () => {
             try {
               await api("/api/preview", "DELETE");
@@ -518,18 +522,25 @@ function OwnerTools() {
           },
         },
         h(Icon, { name: NAV_ICONS["exit-preview"].icon, intent: NAV_ICONS["exit-preview"].intent, className: "nav-icon" }),
-        "Exit preview",
+        h("span", { className: labelClass }, "Exit preview"),
       ),
     );
   if (!isBotOwner()) return null;
   return h(
     "div",
     { id: "owner-tools", className: "owner-tools" },
-    h(Button, { component: "a", size: "sm", variant: "default", href: "/administration/index.html" }, h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }), "Administration"),
+    h(
+      "a",
+      { className: "sf-srv-btn", href: "/administration/index.html", title: "Administration" },
+      h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }),
+      h("span", { className: labelClass }, "Administration"),
+    ),
     canManageServer() && h(
       ActionButton,
       {
-        size: "sm",
+        component: UnstyledButton,
+        className: "sf-srv-btn",
+        title: "View as…",
         onClick: async () => {
           const profileEl = profile.current;
           if (!profileEl) return;
@@ -547,11 +558,21 @@ function OwnerTools() {
         },
       },
       h(Icon, { name: NAV_ICONS["view-as"].icon, intent: NAV_ICONS["view-as"].intent, className: "nav-icon" }),
-      "View as…",
+      h("span", { className: labelClass }, "View as…"),
     ),
     canManageServer() && h(
       FieldSelect,
-      { ref: profile, "aria-label": "Preview profile" },
+      {
+        ref: profile,
+        "aria-label": "Preview profile",
+        title: "Choose a preview profile for View as…",
+        size: "sm",
+        rightSectionWidth: "1rem",
+        ...(!expanded && {
+          className: "sf-icon-select",
+          rightSection: h(Icon, { name: "users", intent: "members", className: "nav-icon" }),
+        }),
+      },
       h("option", { value: "administrator" }, "Administrator"),
       h("option", { value: "moderator" }, "Moderator (read-only)"),
       h("option", { value: "settings" }, "Settings"),
@@ -1409,7 +1430,9 @@ function Workspace({ appearance }) {
     ? currentHubId
     : hubs[0]?.id ?? "command";
   const activeHub = hubs.find((hub) => hub.id === activeHubId);
-  const fleetHub = hubs.find((hub) => hub.id === "fleet");
+  const user = display.me?.user;
+  const account = user?.global_name ? `${user.username} (${user.global_name})` : user?.username;
+  const signOutLabel = account ? `Sign out — ${account}` : "Sign out";
   const roleBadge = workspaceRoleBadge();
   const showSubBar = (activeHub?.items.length ?? 0) > 1;
   const preview = isPreview();
@@ -1437,7 +1460,7 @@ function Workspace({ appearance }) {
               {
                 id: "server-rail",
                 className: `sidebar sf-rail${railExpanded ? " sf-rail-expanded" : ""}`,
-                "aria-label": "Servers and fleet",
+                "aria-label": "Servers and account",
                 "data-rail-expanded": railExpanded ? "true" : "false",
               },
               h(
@@ -1522,32 +1545,27 @@ function Workspace({ appearance }) {
                   );
                 }),
               ),
-              fleetHub && h(
+              h(
                 "div",
                 { className: "sf-rail-bottom" },
+                h(OwnerTools, { expanded: railExpanded }),
+                h(Appearance, { ...appearance, compact: true }),
                 h(
                   ActionButton,
                   {
                     component: UnstyledButton,
-                    className: `sf-srv-btn${activeHubId === "fleet" ? " sf-srv-active" : ""}`,
-                    "data-rail-fleet": "true",
-                    "aria-label": railExpanded ? undefined : "Fleet and server access",
-                    "aria-current": activeHubId === "fleet" ? "true" : undefined,
-                    title: "Fleet and server access",
-                    onClick: () => {
-                      const firstFleet = fleetHub.items[0]?.[0];
-                      if (firstFleet) navigate(firstFleet);
-                    },
+                    id: "logout-btn",
+                    className: "sf-srv-btn",
+                    "aria-label": railExpanded ? undefined : signOutLabel,
+                    title: signOutLabel,
+                    onClick: logout,
                   },
+                  h(Icon, { name: NAV_ICONS["sign-out"].icon, intent: NAV_ICONS["sign-out"].intent, className: "nav-icon" }),
                   h(
                     "span",
-                    { className: "sf-srv-icon" },
-                    h(Icon, { name: NAV_ICONS.administration.icon, intent: NAV_ICONS.administration.intent, className: "nav-icon" }),
-                  ),
-                  railExpanded && h(
-                    "span",
-                    { className: "sf-srv-meta" },
-                    h("span", { className: "sf-srv-name" }, "Fleet & Access"),
+                    { className: railExpanded ? "sf-srv-meta" : "sr-only" },
+                    h("span", { id: "user-chip" }, account),
+                    h("span", { className: "sf-srv-status" }, "Sign out"),
                   ),
                 ),
               ),
@@ -1600,31 +1618,6 @@ function Workspace({ appearance }) {
                       hub.label,
                     );
                   }),
-                ),
-                h(
-                  "div",
-                  { className: "sf-utility" },
-                  h(OwnerTools),
-                  h(
-                    "div",
-                    { className: "sidebar-footer" },
-                    h(Appearance, appearance),
-                    h(
-                      "div",
-                      { className: "sidebar-user" },
-                      h(
-                        "span",
-                        { id: "user-chip" },
-                        `${display.me?.user.username} (${display.me?.user.global_name || ""})`.trim(),
-                      ),
-                      h(
-                        ActionButton,
-                        { id: "logout-btn", variant: "subtle", size: "sm", onClick: logout },
-                        h(Icon, { name: NAV_ICONS["sign-out"].icon, intent: NAV_ICONS["sign-out"].intent, className: "nav-icon" }),
-                        "Sign out",
-                      ),
-                    ),
-                  ),
                 ),
               ),
               showSubBar && activeHub && h(

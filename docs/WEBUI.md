@@ -378,6 +378,11 @@ workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
 **Collapse server rail** returns to icons immediately.
 
+At the end of the rail, use the sun icon to change **Appearance** or select your
+account card to **Sign out**. Bot owners also have **Administration** and, for
+servers they manage, a profile picker and **View as…**. In a preview, use
+**Exit preview** there. Open **Fleet & Access** from the top navigation.
+
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
 Members, Bot actions, Audit Log, Deletions), **Automod** (Automod Rules, Badwords, Known spam,
@@ -801,12 +806,12 @@ Each meaning has one icon and one fixed color, the same on every page and in bot
 
 Row and record actions on report pages are compact 24px icon buttons. Each keeps its name as
 its accessible label and hover tooltip, its confirmation dialog, and the shared busy/disabled
-state; form-footer buttons such as **Save** keep their text. Every sidebar item and Administration
-page control shows its icon beside its label (for example a bar chart in purple for Analytics and
-teal people for Members); in the sidebar the icon sits on a small tile so it stays readable on
-the highlighted current item. The sidebar's own buttons use the same set: **Administration**
-(crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow, gray) and **Sign out**
-(door with arrow, gray).
+state. Form-footer buttons such as **Save** keep their text. Navigation and Administration
+icons appear beside their labels, including a purple bar chart for Analytics and teal people
+for Members. Sidebar icons sit on small tiles to stay readable on the highlighted item and
+keep their labels for screen readers when collapsed. The sidebar uses the same icon set for
+**Administration** (crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow,
+gray) and **Sign out** (door with arrow, gray).
 
 Each Dashboard Overview tile shows a small icon before its label, in the icon and color of the
 page or action it counts, so a tile matches its sidebar item:

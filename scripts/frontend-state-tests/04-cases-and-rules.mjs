@@ -677,15 +677,22 @@ test('expired preview clears the bearer and leaves the preview tab', async () =>
 });
 
 test('View as hands the preview bearer through a URL fragment', async () => {
-  const h = harness(async () => ({
-    ok: true,
-    headers: { get: () => null },
-    text: async () => JSON.stringify({ token: 'new-preview-token' }),
-  }));
+  const requests = [];
+  const h = harness(async (url, options) => {
+    if (url === '/api/preview') requests.push([options.method, JSON.parse(options.body)]);
+    return response({ token: 'new-preview-token' });
+  });
   h.app.state.me.is_bot_owner = true;
-  h.app.bindOwnerTools();
-  const button = findNode(h.nodes.get('#owner-tools'), n => n.textContent === 'View as…');
+  h.app.navigate('dashboard');
+  const tools = h.nodes.get('#server-rail #owner-tools');
+  const profile = tools.querySelector('select[aria-label="Preview profile"]');
+  assert.deepEqual([...profile.options].map(option => option.value), ['administrator', 'moderator', 'settings', 'member']);
+  profile.value = 'moderator';
+  await fire(profile, 'change');
+  await fire(h.nodes.get('[data-rail-toggle]'), 'click');
+  const button = findNode(tools, n => n.textContent === 'View as…');
   await fire(button, 'click');
+  assert.deepEqual(requests, [['POST', { guild_id: h.app.state.guildId, profile: 'moderator' }]]);
   assert.equal(h.opened[0][0], '/#preview=new-preview-token');
   assert.equal(h.opened[0][1], '_blank');
   assert.equal(h.opened[0][2], 'noopener');
