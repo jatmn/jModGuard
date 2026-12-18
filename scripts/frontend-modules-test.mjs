@@ -373,7 +373,7 @@ test("format-numbers formats exact, compact counts, and period deltas", () => {
   });
 });
 
-test("usage-model formats limits, ages, titles, and keeps unknown facts separate", () => {
+test("usage-model formats limits, ages, titles, and omits unmeasured facts", () => {
   const nowMs = 1_740_000_000_000;
   assert.equal(usageMB(null), null);
   assert.equal(usageMB(12_500_000), "12.50 MB");
@@ -398,12 +398,12 @@ test("usage-model formats limits, ages, titles, and keeps unknown facts separate
   const limits = usageLimits(db);
   assert.equal(limits.limit, 1_000_000_000);
   const facts = usageFacts(db, USAGE_HEALTH.normal, limits, nowMs);
-  const knownMap = Object.fromEntries(facts.known);
-  assert.equal(knownMap["Database ID"], "core");
-  assert.equal(knownMap["Probe status"], "timeout");
+  const knownMap = Object.fromEntries(facts);
+  assert.equal(knownMap["Measurement source"], undefined);
+  assert.equal(knownMap.Measurement, "Timed out");
   assert.equal(knownMap["Snapshot payload estimate"], "5.00 MB");
-  assert.ok(facts.unknown.includes("Headroom to hard limit"));
-  assert.ok(facts.unknown.includes("Indexes and other allocation"));
+  assert.equal(knownMap["Headroom to hard limit"], undefined);
+  assert.equal(knownMap.Indexes, undefined);
 });
 
 test("platform-model computes member status, row coverage, shares, and rankings", () => {

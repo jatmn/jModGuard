@@ -21,6 +21,7 @@ use tower_sessions::Session;
 
 const OVERVIEW_TTL: Duration = Duration::from_secs(60);
 const DETAIL_TTL: Duration = Duration::from_secs(300);
+const MAX_ALLOCATION_SAMPLES: usize = 60;
 
 pub struct UsageCache {
     pub state: tokio::sync::Mutex<CacheState>,
@@ -231,6 +232,12 @@ pub struct UsageCaptureWire {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct AllocationSample {
+    sampled_at: i64,
+    allocated_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UsageRecord {
     pub id: String,
     pub kind: DatabaseKind,
@@ -250,6 +257,8 @@ pub struct UsageRecord {
     pub headroom_bytes: Option<u64>,
     pub percent_of_limit: Option<f64>,
     pub usage: Option<DatabaseUsage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allocation_history: Vec<AllocationSample>,
     pub capture_status: String,
     pub cleanup_status: &'static str,
     pub capture: UsageCaptureWire,
@@ -420,6 +429,7 @@ pub(super) fn measured_at(
         headroom_bytes: allocated.map(|n| DATABASE_LIMIT_BYTES.saturating_sub(n)),
         percent_of_limit: allocated_percent,
         usage,
+        allocation_history: Vec::new(),
         capture_status,
         cleanup_status,
         capture,
@@ -652,14 +662,34 @@ fn stale(mut prior: UsageRecord) -> UsageRecord {
     prior
 }
 
-fn preserve_failed_samples(current: &mut [UsageRecord], prior: &UsageOverviewResponse) {
+// Only new overview probes contribute points. Cached replies and failed probes
+// reuse the original readings without inventing another measurement time.
+pub(super) fn merge_overview_samples(current: &mut [UsageRecord], prior: &[UsageRecord]) {
+    let prior: HashMap<_, _> = prior.iter().map(|row| (&row.id, row)).collect();
     for record in current {
-        if record.usage.is_none()
-            && let Some(previous) = prior.databases.iter().find(|row| row.id == record.id)
-            && previous.usage.is_some()
-        {
-            *record = stale(previous.clone());
+        let previous = prior
+            .get(&record.id)
+            .copied()
+            .filter(|row| row.kind == record.kind && row.policy == record.policy);
+        let Some(usage) = &record.usage else {
+            if let Some(previous) = previous.filter(|row| row.usage.is_some()) {
+                *record = stale(previous.clone());
+            }
+            continue;
+        };
+        if let Some(previous) = previous {
+            let history = &previous.allocation_history;
+            // Replace equal timestamps and discard future points after clock rollback.
+            let end = history.partition_point(|sample| sample.sampled_at < usage.sampled_at);
+            let start = end.saturating_sub(MAX_ALLOCATION_SAMPLES - 1);
+            record
+                .allocation_history
+                .extend_from_slice(&history[start..end]);
         }
+        record.allocation_history.push(AllocationSample {
+            sampled_at: usage.sampled_at,
+            allocated_bytes: usage.allocated_bytes,
+        });
     }
 }
 
@@ -693,36 +723,39 @@ pub async fn overview(
             return Ok(Json(value.clone()));
         }
     }
-    let mut databases = match records(&app, false, None).await {
-        Ok(rows) => rows,
+    let (mut databases, catalog_status) = match records(&app, false, None).await {
+        Ok(rows) => (rows, "available"),
         Err(()) => {
             let mut cache = app.usage_cache.state.lock().await;
-            let fallback = cache.overview.as_ref().map(|sample| {
+            // Preserve a prior fleet as stale. A core-only fallback from a
+            // cold start can still be measured without the guild catalog.
+            if let Some(sample) = cache.overview.as_ref().filter(|sample| {
+                sample.value.catalog_status == "available"
+                    || sample
+                        .value
+                        .databases
+                        .iter()
+                        .any(|row| row.kind == DatabaseKind::Guild)
+            }) {
                 let mut value = sample.value.clone();
                 value.databases = value.databases.into_iter().map(stale).collect();
                 value.catalog_status = "unavailable";
-                value
-            });
-            if let Some(value) = fallback {
                 cache.overview = Some(UsageSnapshot::new(value.clone()));
                 return Ok(Json(value));
             }
             drop(cache);
-            let core = probe_core(&app, false).await;
-            return Ok(Json(UsageOverviewResponse {
-                databases: vec![core],
-                catalog_status: "unavailable",
-                generated_at: chrono::Utc::now().timestamp(),
-            }));
+            (vec![probe_core(&app, false).await], "unavailable")
         }
     };
     let mut cache = app.usage_cache.state.lock().await;
-    if let Some(previous) = &cache.overview {
-        preserve_failed_samples(&mut databases, &previous.value);
-    }
+    let prior = cache
+        .overview
+        .as_ref()
+        .map_or(&[][..], |snapshot| snapshot.value.databases.as_slice());
+    merge_overview_samples(&mut databases, prior);
     let response = UsageOverviewResponse {
         databases,
-        catalog_status: "available",
+        catalog_status,
         generated_at: chrono::Utc::now().timestamp(),
     };
     cache.overview = Some(UsageSnapshot::new(response.clone()));
@@ -867,19 +900,19 @@ mod tests {
 
     #[test]
     fn failed_probe_keeps_previous_measurement_but_marks_it_stale() {
-        let old = UsageOverviewResponse {
-            databases: vec![
-                sample_record("core", Some(8192)),
-                sample_record("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(4096)),
-            ],
-            catalog_status: "available",
-            generated_at: 1,
-        };
+        let mut old = vec![
+            sample_record("core", Some(8192)),
+            sample_record("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(4096)),
+        ];
+        merge_overview_samples(&mut old, &[]);
         let mut current = vec![
             sample_record("core", None),
             sample_record("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", None),
         ];
-        preserve_failed_samples(&mut current, &old);
+        merge_overview_samples(&mut current, &old);
+        assert_eq!(current[0].allocation_history.len(), 1);
+        assert_eq!(current[0].allocation_history[0].sampled_at, 1);
+        assert!(current[1].allocation_history.is_empty());
         assert_eq!(current[0].usage.as_ref().unwrap().allocated_bytes, 8192);
         assert_eq!(current[0].status, UsageHealthStatus::Stale);
         assert_eq!(current[0].capture_status, "stale");
@@ -889,6 +922,40 @@ mod tests {
             Some("latest_probe_failed")
         );
         assert_eq!(current[1].status, UsageHealthStatus::Unavailable);
+    }
+
+    #[test]
+    fn overview_history_is_bounded_and_follows_each_database_across_reordering() {
+        let mut prior = vec![];
+        for time in 1..=MAX_ALLOCATION_SAMPLES + 1 {
+            let mut current = vec![
+                sample_record("core", Some(8192)),
+                sample_record("shared", Some(4096)),
+            ];
+            if time % 2 == 0 {
+                current.reverse();
+            }
+            for row in &mut current {
+                row.usage.as_mut().unwrap().sampled_at = time as i64;
+            }
+            merge_overview_samples(&mut current, &prior);
+            prior = current;
+        }
+        for row in &prior {
+            assert_eq!(row.allocation_history.len(), MAX_ALLOCATION_SAMPLES);
+            assert_eq!(row.allocation_history[0].sampled_at, 2);
+            assert!(row.allocation_history.iter().all(|sample| {
+                sample.allocated_bytes == row.usage.as_ref().unwrap().allocated_bytes
+            }));
+        }
+
+        let mut changed = sample_record("shared", Some(12288));
+        changed.policy = Some(StorePolicyWire::Dedicated {
+            guild_id: "42".into(),
+        });
+        changed.usage.as_mut().unwrap().sampled_at = 100;
+        merge_overview_samples(std::slice::from_mut(&mut changed), &prior);
+        assert_eq!(changed.allocation_history.len(), 1);
     }
 
     fn fixture() -> (Arc<ApiState>, std::path::PathBuf) {
@@ -1018,6 +1085,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_catalog_outage_retains_real_core_overview_samples() {
+        let (app, path) = fixture();
+        app.db
+            .with_conn(|conn| {
+                conn.execute_batch_bounded("DROP TABLE guild_store_catalog", 64_000_000)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let session = signed_in(&app, 99).await;
+        let mut headers = HeaderMap::new();
+        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let read = || overview(State(app.clone()), session.clone(), headers.clone());
+        let initial = read().await.unwrap().0;
+        assert_eq!(initial.catalog_status, "unavailable");
+        assert_eq!(initial.databases.len(), 1);
+        let core = &initial.databases[0];
+        assert_eq!(core.id, "core");
+        assert_eq!(core.allocation_history.len(), 1);
+        assert_eq!(
+            core.allocation_history[0].allocated_bytes,
+            core.usage.as_ref().unwrap().allocated_bytes
+        );
+        assert_eq!(
+            read().await.unwrap().0.databases[0]
+                .allocation_history
+                .len(),
+            1
+        );
+        // Simulate the previous poll without waiting for a minute of wall time.
+        let previous = initial.generated_at - 60;
+        {
+            let mut cache = app.usage_cache.state.lock().await;
+            let sample = cache.overview.as_mut().unwrap();
+            sample.cached_at = None;
+            sample.value.databases[0].allocation_history[0].sampled_at = previous;
+        }
+        let next = read().await.unwrap().0;
+        assert_eq!(next.catalog_status, "unavailable");
+        let core = &next.databases[0];
+        assert!(!core.stale);
+        assert_eq!(core.allocation_history.len(), 2);
+        assert_eq!(core.allocation_history[0].sampled_at, previous);
+        assert_eq!(
+            core.allocation_history[1].sampled_at,
+            core.usage.as_ref().unwrap().sampled_at
+        );
+        drop(app);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        jmodguard::tenant::remove_sidecars(&path);
+    }
+
+    #[tokio::test]
     async fn selected_guild_detail_returns_only_its_catalog_entry() {
         use jmodguard::db::guild_stores::{StoreId, register_store};
         let (app, path) = fixture();
@@ -1055,6 +1181,37 @@ mod tests {
     #[tokio::test]
     async fn cached_overview_stays_available_when_probe_slots_are_busy() {
         let (app, path) = fixture();
+        let session = signed_in(&app, 99).await;
+        let mut headers = HeaderMap::new();
+        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let mut databases = vec![sample_record("core", Some(4096))];
+        merge_overview_samples(&mut databases, &[]);
+        app.usage_cache.state.lock().await.overview =
+            Some(UsageSnapshot::expired(UsageOverviewResponse {
+                databases,
+                catalog_status: "available",
+                generated_at: 1,
+            }));
+        let fresh = overview(State(app.clone()), session.clone(), headers.clone())
+            .await
+            .unwrap();
+        let core = &fresh.0.databases[0];
+        let history = &core.allocation_history;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].allocated_bytes, 4096);
+        assert_eq!(
+            history[1].sampled_at,
+            core.usage.as_ref().unwrap().sampled_at
+        );
+        assert_eq!(
+            history[1].allocated_bytes,
+            core.usage.as_ref().unwrap().allocated_bytes
+        );
+
         let _one = app
             .usage_cache
             .probes
@@ -1069,19 +1226,6 @@ mod tests {
             .acquire_owned()
             .await
             .unwrap();
-        app.usage_cache.state.lock().await.overview =
-            Some(UsageSnapshot::new(UsageOverviewResponse {
-                databases: vec![sample_record("core", Some(4096))],
-                catalog_status: "available",
-                generated_at: 1,
-            }));
-        let session = signed_in(&app, 99).await;
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
         let response = tokio::time::timeout(
             Duration::from_millis(200),
             overview(State(app.clone()), session, headers),
@@ -1090,6 +1234,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(response.0.databases[0].id, "core");
+        assert_eq!(response.0.databases[0].allocation_history.len(), 2);
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

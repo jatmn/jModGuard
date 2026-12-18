@@ -3362,6 +3362,12 @@
           "usage": null
         },
         {
+          "allocation_history": [
+            {
+              "allocated_bytes": 120000000,
+              "sampled_at": 1740000005
+            }
+          ],
           "application_admission": {
             "api_process_growth_paused": false,
             "api_reason": null,

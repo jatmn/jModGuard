@@ -1118,6 +1118,12 @@ async fn build_live_contract_fixtures() -> Value {
         now_ms,
     );
 
+    let mut overview_databases = vec![
+        sample_unavailable_core.clone(),
+        sample_measured_guild.clone(),
+    ];
+    usage::merge_overview_samples(&mut overview_databases, &[]);
+
     let sample_platform_analytics = PlatformAnalytics {
         window_days: 30,
         series: vec![AnalyticsPoint {
@@ -2488,7 +2494,7 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_measured_guild": sample_measured_guild,
             "sample_unavailable_core": sample_unavailable_core,
             "sample_overview": UsageOverviewResponse {
-                databases: vec![sample_unavailable_core.clone(), sample_measured_guild.clone()],
+                databases: overview_databases,
                 catalog_status: "complete",
                 generated_at: now_ms,
             },

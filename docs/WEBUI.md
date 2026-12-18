@@ -489,9 +489,15 @@ each guild store): a health badge from its operating state (OK, Pressure, Captur
 Growth stopped, Writes paused, Stale or Unknown), allocated size, share of the 1,000 MB
 limit and distance to the next threshold, a 0–1,000 MB bar with the 700/800/900/1,000 MB
 marks, used against reusable pages, each guild store's snapshot footprint against its
-budget, and one freshness chip. A trend slot stays empty because
-usage history is not recorded. **Details** lists every diagnostic value, names unknown
-values on one muted line, and offers **Show current breakdown**. An unknown allocation is
+budget, and one freshness chip. **Trend** shows the last 60 successful overview
+measurements for that database since the API started. After two readings, the
+line follows the elapsed time between measurements and scales to the lowest
+and highest recorded sizes. The capacity bar above shows the full limit.
+Open **Details** for remaining space, capture and cleanup status, the age of
+the bot heartbeat at the last check, and **Show current breakdown**. Refreshes
+keep the drawer and its breakdown open.
+The breakdown shows its own sample age because its figures can be older than
+the current totals. An unknown allocation is
 drawn as an empty dashed bar, never as free capacity; a failed refresh keeps the last
 figures marked stale. See [database capacity](DATABASE-CAPACITY.md). Platform analytics
 is the fleet view for a 7, 30 or 90-day range: fleet totals with the change from the

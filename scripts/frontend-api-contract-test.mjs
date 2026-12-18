@@ -1124,8 +1124,8 @@ test("database usage wire contract matches frontend usage-model helpers and api-
     guildLimits,
     now_ms,
   );
-  assert.ok(guildFacts.known.some(([k, v]) => k === "Snapshot table" && v.startsWith("40.00 MB")));
-  assert.ok(guildFacts.unknown.includes("Bot growth guard"));
+  assert.ok(guildFacts.some(([k, v]) => k === "Snapshot table" && v.startsWith("40.00 MB")));
+  assert.ok(!guildFacts.some(([k]) => k === "Bot growth guard"));
 
   const coreLimits = usageLimits(sample_unavailable_core);
   assert.equal(usageTitle(sample_unavailable_core), "Core database");
@@ -1135,8 +1135,12 @@ test("database usage wire contract matches frontend usage-model helpers and api-
     coreLimits,
     now_ms,
   );
-  assert.ok(coreFacts.known.some(([k, v]) => k === "Probe status" && v === "timeout"));
-  assert.ok(coreFacts.unknown.includes("Breakdown"));
+  assert.ok(coreFacts.some(([k, v]) => k === "Measurement" && v === "Timed out"));
+  assert.ok(!coreFacts.some(([k]) => k === "Breakdown"));
+  assert.deepEqual(sample_overview.databases[1]?.allocation_history, [{
+    sampled_at: sample_measured_guild.usage.sampled_at,
+    allocated_bytes: sample_measured_guild.usage.allocated_bytes,
+  }]);
 
   assert.equal(sample_overview.catalog_status, "complete");
   assert.equal(sample_overview.generated_at, now_ms);
