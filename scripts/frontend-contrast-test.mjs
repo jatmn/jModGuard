@@ -235,17 +235,11 @@ test("dark shield and rule selections keep a visible edge inside the segmented c
   }
 });
 
-test("dark server and command selections stay visible when keyboard focus moves", () => {
+test("dark command selection stays visible when keyboard focus moves", () => {
   const dark = tokens(':root[data-theme="dark"]');
   const selectedRow = resolveCssColor(declaration(rule(".sf-cmd-row-selected td"), "background"), dark);
-  for (const [selector, fill] of [
-    ['.server-picker-list [aria-selected="true"]', dark["--selected"]],
-    [".sf-cmd-row-selected td:first-child", selectedRow],
-  ]) {
-    assert.equal(declaration(rule(`[data-theme="dark"] ${selector}`), "box-shadow"), "inset 3px 0 var(--accent)");
-    assert.ok(contrast(dark["--accent"], fill) >= 3, selector);
-  }
-  assert.equal(declaration(rule(".server-picker-list [role=option].menu-focus"), "outline"), "2px solid var(--accent)");
+  assert.equal(declaration(rule('[data-theme="dark"] .sf-cmd-row-selected td:first-child'), "box-shadow"), "inset 3px 0 var(--accent)");
+  assert.ok(contrast(dark["--accent"], selectedRow) >= 3);
 });
 
 test("dark mode structural surfaces form clearly separated layers", () => {
@@ -366,7 +360,6 @@ test("component borders use the contrast-tested theme colors", () => {
   assert.equal(declaration(rule(".mantine-Switch-root", controls), "--switch-color"), "var(--accent)");
   assert.equal(declaration(rule(".mantine-Switch-input:disabled", controls), "opacity"), "0");
   assert.equal(declaration(rule(".mantine-Switch-input:disabled + .mantine-Switch-track", controls), "opacity"), ".65");
-  assert.equal(declaration(rule(".server-picker-trigger"), "border"), "1px solid var(--input-border)");
   const logHoverIdx = css.indexOf(".sf-log-nav-btn:hover:where(:not(:disabled))");
   const logActiveIdx = css.indexOf(".sf-log-nav-btn.sf-log-nav-active");
   assert.ok(logHoverIdx >= 0 && logActiveIdx > logHoverIdx, "active Log Channels nav rule must follow equal-specificity hover rule");
@@ -810,7 +803,7 @@ test("global UI scale uses percentage root sizing and rem typography without har
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
-  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".mantine-Input-input", ".mantine-Checkbox-input", ".server-picker-trigger", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", ".table-scroll", "a", "summary"])
+  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".mantine-Input-input", ".mantine-Checkbox-input", ".sf-srv-btn", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", ".table-scroll", "a", "summary"])
     assert.ok(focus[1].split(/,\s*/).includes(control), `focus ring must cover ${control}`);
   assert.match(focus[2], /outline:\s*2px solid var\(--accent\)/);
   assert.match(focus[2], /outline-offset:\s*2px/);
@@ -836,7 +829,6 @@ test("the smallest interactive controls keep 24px targets", () => {
   assert.equal(declaration(rule(".mantine-Checkbox-input", controls), "width"), "var(--checkbox-size, var(--target-min))");
   assert.equal(declaration(rule(".mantine-Checkbox-input", controls), "height"), "var(--checkbox-size, var(--target-min))");
   assert.equal(declaration(rule(".mantine-Switch-track", controls), "min-height"), "var(--switch-height, var(--target-min))");
-  assert.equal(declaration(rule(".server-picker-trigger"), "min-height"), "var(--compact-height)");
   assert.match(rule(".tooltip-trigger"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".mantine-ActionIcon-root, .tooltip-trigger"), /min-width:\s*var\(--target-min\)/);
   assert.match(rule("#tabs button"), /min-height:\s*var\(--target-min\)/);
@@ -845,7 +837,7 @@ test("the smallest interactive controls keep 24px targets", () => {
   for (const [, selectors, body] of (css + controls).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     // Only rules whose subject (the last compound selector) is the control itself.
     const subjects = selectors.split(",").map((part) => part.trim().split(/\s+|>/).filter(Boolean).at(-1) ?? "");
-    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|mantine-Input-input|mantine-Checkbox-input|mantine-Switch-track|server-picker-trigger|tooltip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
+    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|mantine-Input-input|mantine-Checkbox-input|mantine-Switch-track|tooltip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
     for (const [, property, value] of body.matchAll(/(?:^|;)\s*((?:min-)?(?:height|width)):\s*([\d.]+(?:px|rem))/g))
       assert.ok(px(value) >= 24, `${selectors.trim()} ${property}: ${value}`);
   }
@@ -1259,14 +1251,13 @@ test("pre-paint scripts sync both theme attributes and theme-color derives from 
   }
 });
 
-test("server rail enlarges icons in rem units while preserving compact picker icons and toggle contrast", () => {
+test("server rail enlarges icons in rem units while preserving toggle contrast", () => {
   const railIcon = rule(".sf-srv-btn .server-icon");
   const railIconW = declaration(railIcon, "width");
   const railIconH = declaration(railIcon, "height");
   assert.match(railIconW, /rem$/, "rail server icon width uses rem");
   assert.match(railIconH, /rem$/, "rail server icon height uses rem");
   assert.ok(px(railIconW) > 24 && px(railIconH) > 24, `rail server icon enlarged above 24px (got ${railIconW} x ${railIconH})`);
-  assert.equal(declaration(rule(".server-icon"), "width"), "1.25rem", "header server picker icon stays compact (1.25rem)");
 
   const railBtn = rule(".sf-srv-btn");
   assert.match(declaration(railBtn, "width"), /rem$/, "rail server button width uses rem");

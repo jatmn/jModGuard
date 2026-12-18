@@ -283,21 +283,6 @@ const workspaceNavigationLayoutProbe = `(async () => {
   await frame();
   result.account = box('#server-rail #logout-btn');
   if (!preview && innerHeight >= 480) {
-    const picker = await element('#guild-select');
-    picker.click();
-    const list = await element('#guild-select-list');
-    await frame();
-    const listRect = list.getBoundingClientRect();
-    result.picker = box('#guild-select-list');
-    result.pickerOnTop = list.contains(document.elementFromPoint(listRect.left + 10, listRect.top + 10));
-    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
-    await frame();
-    const last = list.lastElementChild.querySelector('[role="option"]').getBoundingClientRect();
-    result.pickerLastVisible = last.top >= listRect.top - 0.5 && last.bottom <= listRect.bottom + 0.5;
-    result.pickerPageScroll = scrollY;
-    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await frame();
-
     const add = await element('.automod-rules .page-header-actions button');
     add.click();
     const dialog = await element('[role="dialog"]');
@@ -370,10 +355,6 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
       assert.ok(layout.inspector && layout.inspector.top >= layout.subBar.bottom, `${name}: inspector starts below the tabs`);
     }
     if (!previewMode && height >= 480) {
-      within(layout.picker, layout.ribbon.bottom, layout.viewport, `${name}: picker opens within the viewport`);
-      assert.equal(layout.pickerOnTop, true, `${name}: picker options are pointer-accessible`);
-      assert.equal(layout.pickerLastVisible, true, `${name}: the keyboard can scroll to the last option`);
-      assert.equal(layout.pickerPageScroll, layout.scrollY, `${name}: navigating the picker leaves the page where it was`);
       assert.equal(layout.dialogLabel, 'Configuration editor');
       assert.equal(layout.dialogOnTop, true, `${name}: dialog blocks interaction with the navigation`);
     }
@@ -430,7 +411,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   const waitReady = `(async () => {
     const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     for (let i = 0; i < 200; i++) {
-      if (document.querySelector('[data-rail-toggle]') && document.querySelector('#guild-select')) break;
+      if (document.querySelector('[data-rail-toggle]') && document.querySelector('.sf-rail-guilds .sf-srv-btn:enabled')) break;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     await frame();
@@ -444,7 +425,6 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     const guildsEl = document.querySelector('.sf-rail-guilds');
     const buttons = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
     const iconRect = buttons[0].querySelector('.server-icon').getBoundingClientRect();
-    const pickerIconRect = document.querySelector('#guild-select .server-icon').getBoundingClientRect();
     const railRect = rail.getBoundingClientRect();
     const headerRect = document.querySelector('.sf-hub-bar').getBoundingClientRect();
     const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
@@ -465,7 +445,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       ribbonBottom: ribbonRect.bottom,
       railIconWidth: iconRect.width,
       railIconHeight: iconRect.height,
-      pickerIconWidth: pickerIconRect.width,
+      currentName: document.querySelector('#workspace-name').textContent,
+      currentStatus: document.querySelector('.workspace-header .server-enrollment-marker')?.textContent,
       guildDir: getComputedStyle(guildsEl).flexDirection,
       guildRows: new Set(tops).size,
       guildsHeight: guildsEl.getBoundingClientRect().height,
@@ -483,6 +464,32 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     });
   })()`;
 
+  const checkSwitching = async () => {
+    await evalJson(`(() => { document.querySelector('.sf-rail-guilds .sf-srv-btn').focus(); return JSON.stringify(true); })()`);
+    await pressKey('\uE004'); // Tab to the second server.
+    await pressKey('\uE007');
+    await evalJson(waitReady);
+    const second = await evalJson(measureRail);
+    assert.equal(second.currentName, guilds[1].name);
+    assert.equal(second.currentStatus, 'Enrollment pending');
+    assert.equal(second.pageOverflowX, false);
+
+    const { x, y } = await evalJson(`(() => {
+      const first = document.querySelector('.sf-rail-guilds .sf-srv-btn');
+      const { left, top, width, height } = first.getBoundingClientRect();
+      return JSON.stringify({ x: Math.round(left + width / 2), y: Math.round(top + height / 2) });
+    })()`);
+    await browser.send('input.performActions', { context: browser.context, actions: [{
+      type: 'pointer', id: 'mouse', actions: [
+        { type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 },
+      ],
+    }] });
+    await evalJson(waitReady);
+    const first = await evalJson(measureRail);
+    assert.equal(first.currentName, guilds[0].name);
+    assert.equal(first.currentStatus, 'Set up');
+  };
+
   // Desktop: collapsed enlarged icons, keyboard Enter expand, truncation, persistence across reload, sticky scroll.
   await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 800 } });
   await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
@@ -491,9 +498,9 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopCollapsed.expanded, false);
   assert.equal(desktopCollapsed.ariaExpanded, 'false');
   assert.ok(desktopCollapsed.railIconWidth >= 32 * ROOT_UI_SCALE - 1 && desktopCollapsed.railIconHeight >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
-  assert.ok(desktopCollapsed.pickerIconWidth <= 20 * ROOT_UI_SCALE + 1, `picker icon stays compact (got ${desktopCollapsed.pickerIconWidth})`);
   assert.equal(desktopCollapsed.firstName, null);
   assert.equal(desktopCollapsed.pageOverflowX, false);
+  await checkSwitching();
 
   await evalJson(`(() => { document.querySelector('[data-rail-toggle]').focus(); return JSON.stringify({ focused: document.activeElement?.matches('[data-rail-toggle]') }); })()`);
   await pressKey('\uE007');
@@ -598,6 +605,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.ok(mobileCollapsed.railBottom <= mobileCollapsed.headerTop + 0.5);
   assert.equal(mobileCollapsed.stored, 'false');
   assert.equal(mobileCollapsed.pageOverflowX, false);
+  await checkSwitching();
 
   // Enlarged browser default font (32px) at 721x800: expanding the rail stacks above the workspace without horizontal overflow or an oversized sticky hub header.
   const largeBrowser = await launchFirefox(32);
@@ -659,9 +667,10 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   }
 });
 
-test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
+test('wrapped navigation keeps content and server details accessible at enlarged text', { timeout: 90000 }, async t => {
   let preview = false;
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
+  guilds[0].name = 'Community'.repeat(9);
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => preview, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
@@ -672,10 +681,11 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
   }), { defaultFontSize: 24 });
   if (!session) return;
   const { server, browser } = session;
-  for (const [width, height, checkPicker, previewMode = false] of [
+  for (const [width, height, checkHeader, previewMode = false] of [
     [320, 640, false], [360, 640, true], [844, 390, false], [780, 275, true], [720, 275, true, true],
   ]) {
     preview = previewMode;
+    guilds[0].enrollment_status = preview ? undefined : 'set_up';
     await t.test(`${width}×${height}${preview ? ' preview' : ''}`, async () => {
       await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
       await browser.send('browsingContext.navigate', { context: browser.context,
@@ -697,32 +707,17 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
           const content = await find('#content');
           content.style.minHeight = '3000px';
           await find('.sf-sub-bar');
-          if (${checkPicker}) {
-            const trigger = await find('#guild-select');
-            trigger.click();
-            const list = await find('#guild-select-list');
+          if (${checkHeader}) {
             await frame();
-            const reachable = option => {
-              const rect = option.getBoundingClientRect();
-              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-              return option.contains(hit);
-            };
-            const first = list.firstElementChild.querySelector('[role="option"]');
-            const last = list.lastElementChild.querySelector('[role="option"]');
-            const firstOnOpen = reachable(first);
-            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
-            await frame();
-            const bounds = list.getBoundingClientRect();
-            const lastBounds = last.getBoundingClientRect();
-            const fullOption = lastBounds.top >= bounds.top - 0.5 && lastBounds.bottom <= bounds.bottom + 0.5;
-            const lastAfterEnd = reachable(last);
-            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
-            await frame();
+            const header = document.querySelector('.workspace-header');
+            const name = header.querySelector('#workspace-name');
+            const details = [name, header.querySelector('.badge')];
+            if (!${preview}) details.push(header.querySelector('.server-enrollment-marker svg'));
             return JSON.stringify({
-              numericFont, dropdown: bounds.toJSON(), viewport: innerHeight, viewportWidth: innerWidth,
-              scrollWidth: document.documentElement.scrollWidth, fullOption,
-              firstOnOpen, lastAfterEnd, firstAfterHome: reachable(first),
-              above: list.hasAttribute('data-picker-above'),
+              numericFont, viewportWidth: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+              name: name.textContent, nameWidth: name.clientWidth, nameHeight: name.clientHeight,
+              textWidth: name.scrollWidth, textHeight: name.scrollHeight, fontSize: parseFloat(getComputedStyle(name).fontSize),
+              details: details.map(node => node.getBoundingClientRect().toJSON()),
             });
           }
           const add = await find('.automod-rules .page-header-actions button');
@@ -738,14 +733,15 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
       assert.equal(type, 'success', exceptionDetails?.text);
       const layout = JSON.parse(result.value);
       assert.equal(layout.numericFont, 24 * ROOT_UI_SCALE);
-      if (checkPicker) {
-        if (previewMode) assert.equal(layout.above, true, 'the preview picker opens above the trigger');
-        assert.ok(layout.fullOption && layout.dropdown.bottom <= layout.viewport + 0.5, JSON.stringify(layout));
-        assert.ok(layout.dropdown.left >= -0.5 && layout.dropdown.right <= layout.viewportWidth + 0.5,
-          `open picker stays within viewport inline edges: ${JSON.stringify(layout)}`);
-        assert.ok(layout.scrollWidth <= layout.viewportWidth + 0.5,
-          `open picker causes no horizontal page overflow: ${JSON.stringify(layout)}`);
-        assert.ok(layout.firstOnOpen && layout.lastAfterEnd && layout.firstAfterHome, JSON.stringify(layout));
+      if (checkHeader) {
+        assert.equal(layout.name, guilds[0].name);
+        assert.ok(layout.nameHeight > 2 * layout.fontSize, 'the long server name wraps across lines');
+        assert.ok(layout.textWidth <= layout.nameWidth + 1 && layout.textHeight <= layout.nameHeight + 1, JSON.stringify(layout));
+        assert.ok(layout.scrollWidth <= layout.viewportWidth + 0.5, JSON.stringify(layout));
+        for (const box of layout.details) {
+          assert.ok(box.width > 0 && box.height > 0 && box.left >= -0.5 && box.right <= layout.viewportWidth + 0.5,
+            JSON.stringify(layout));
+        }
       } else {
         assert.ok(layout.reachable, JSON.stringify(layout));
       }
@@ -799,62 +795,6 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
     } finally {
       await dialogBrowser.close();
     }
-  });
-  await t.test('wheel chaining preserves the open picker scroll position', async () => {
-    preview = false;
-    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 700 } });
-    await browser.send('browsingContext.navigate', { context: browser.context,
-      url: `http://127.0.0.1:${server.address().port}/?stress=wheel`, wait: 'complete' });
-    const evaluate = async expression => {
-      const evaluation = await browser.send('script.evaluate', {
-        target: { context: browser.context }, awaitPromise: true, expression,
-      });
-      assert.equal(evaluation.type, 'success', evaluation.exceptionDetails?.text);
-      return JSON.parse(evaluation.result.value);
-    };
-    const pickerState = (condition) => evaluate(`(async () => {
-      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-      for (let i = 0; i < 180; i++) {
-        const list = document.querySelector('#guild-select-list');
-        if (list && !list.hidden && (${condition})) {
-          await frame();
-          const { top, left, width, height } = list.getBoundingClientRect();
-          return JSON.stringify({ top, left, width, height, page: scrollY, scroll: list.scrollTop,
-            end: list.scrollHeight - list.clientHeight, active: list.getAttribute('aria-activedescendant') });
-        }
-        await frame();
-      }
-      throw new Error('picker scroll condition not reached');
-    })()`);
-    await evaluate(`(async () => {
-      for (let i = 0; i < 180; i++) {
-        const button = document.querySelector('#guild-select');
-        if (button && document.querySelector('.sf-sub-bar')) {
-          document.querySelector('#content').style.minHeight = '3000px';
-          scrollTo(0, 600);
-          button.click();
-          return JSON.stringify(true);
-        }
-        await new Promise(resolve => requestAnimationFrame(resolve));
-      }
-      throw new Error('picker trigger not ready');
-    })()`);
-    const start = await pickerState('scrollY >= 590');
-    const wheel = deltaY => browser.send('input.performActions', { context: browser.context, actions: [{
-      type: 'wheel', id: 'server-picker-wheel',
-      actions: [{ type: 'scroll', x: Math.round(start.left + start.width / 2),
-        y: Math.round(start.top + start.height / 2), deltaX: 0, deltaY }],
-    }] });
-    assert.ok(start.end > 0, 'the list must overflow');
-    await wheel(Math.ceil(start.end));
-    const end = await pickerState('list.scrollTop >= list.scrollHeight - list.clientHeight - 1');
-    assert.equal(end.page, start.page, 'the first wheel gesture scrolls the list');
-    await wheel(200);
-    const chained = await pickerState(`scrollY > ${end.page}`);
-    assert.equal(chained.top, end.top, 'the sticky picker stays in place when the page scrolls');
-    assert.equal(chained.height, end.height, 'chaining does not resize the picker');
-    assert.equal(chained.active, end.active, 'wheel gestures do not change the keyboard-active option');
-    assert.equal(chained.scroll, end.scroll, 'document scrolling preserves the user’s position in the list');
   });
 });
 
@@ -948,56 +888,6 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       assert.ok(m.kpis.bottom <= m.viewport, `${name}: KPI strip ends at ${m.kpis.bottom}px of ${m.viewport}px`);
     }
     await browser.send('script.removePreloadScript', { script: preload });
-  }
-});
-
-// Opens the sidebar server switcher and measures the rendered list, rows and names (#589).
-const switcherProbe = `(async () => {
-  const wait = () => new Promise(resolve => setTimeout(resolve, 50));
-  const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#guild-select:enabled'); i++) await wait();
-  const trigger = document.querySelector('#guild-select');
-  trigger.click();
-  await frame();
-  const list = document.getElementById(trigger.getAttribute('aria-controls'));
-  const size = element => ({ client: element.clientWidth, scroll: element.scrollWidth, width: element.getBoundingClientRect().width });
-  const name = element => ({ ...size(element), textOverflow: getComputedStyle(element).textOverflow, text: element.textContent });
-  const options = [...list.querySelectorAll('[role=option]')];
-  return JSON.stringify({ expanded: trigger.getAttribute('aria-expanded'), list: size(list),
-    options: options.map(size), names: options.map(option => name(option.querySelector('.server-picker-name'))),
-    icons: options.map(option => size(option.querySelector('.server-icon'))),
-    trigger: name(trigger.querySelector('.server-picker-name')) });
-})()`;
-
-test('open server switcher keeps long names inside the list with an ellipsis', { timeout: 180000 }, async t => {
-  const longName = 'Charlie has a very long server name that cannot fit in the sidebar';
-  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, [
-    { id: '200000000000000002', name: longName, icon: null, manage: true, access: 'manage' },
-    { id: '200000000000000003', name: 'Bravo', icon: null, manage: true, access: 'manage' },
-  ]));
-  if (!session) return;
-  const { server, browser } = session;
-  for (const [width, height] of [[1280, 800], [390, 800]]) {
-    const name = `${width}x${height}`;
-    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-    await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-    const { result } = await browser.send('script.evaluate', { expression: switcherProbe, target: { context: browser.context }, awaitPromise: true });
-    const m = JSON.parse(result.value);
-    assert.equal(m.expanded, 'true', `${name}: the switcher opens`);
-    assert.equal(m.options.length, 2, name);
-    assert.ok(m.list.scroll <= m.list.client + 1, `${name}: list scrolls horizontally ${JSON.stringify(m.list)}`);
-    for (const [index, option] of m.options.entries()) {
-      assert.ok(option.scroll <= option.client + 1, `${name}: option ${index} overflows ${JSON.stringify(option)}`);
-      assert.ok(option.width <= m.list.client + 1, `${name}: option ${index} wider than the list ${JSON.stringify(option)}`);
-      assert.ok(m.icons[index].width >= 19.5, `${name}: option ${index} icon shrank ${JSON.stringify(m.icons[index])}`);
-    }
-    // The long name is visibly truncated with an ellipsis, open and closed; the short one is not.
-    for (const [label, element] of [['open option', m.names[0]], ['closed control', m.trigger]]) {
-      assert.equal(element.text, longName, `${name}: ${label}`);
-      assert.equal(element.textOverflow, 'ellipsis', `${name}: ${label}`);
-      assert.ok(element.scroll > element.client, `${name}: ${label} is not truncated ${JSON.stringify(element)}`);
-    }
-    assert.ok(m.names[1].scroll <= m.names[1].client + 1, `${name}: short name ${JSON.stringify(m.names[1])}`);
   }
 });
 

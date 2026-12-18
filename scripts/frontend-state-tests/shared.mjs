@@ -229,7 +229,6 @@ export async function chooseOption(select, label) {
   await fire(select, 'change');
 }
 
-// Sidebar server switcher (#589): a listbox with server icons replaces the native select.
 export const switcherGuilds = [
   { id: '111111111111111111', name: 'Alpha', icon: 'a1b2c3', manage: true, access: 'manage' },
   { id: '222222222222222222', name: 'Bravo', icon: null, manage: true, access: 'manage' },
@@ -245,11 +244,8 @@ export async function switcherHarness(guilds, confirm = () => true, read) {
     return read?.(url, options) ?? response({});
   }, new Map(), new Map(), confirm);
   await h.app.init(); await settle();
-  const trigger = () => h.document.querySelector('#guild-select');
-  const list = () => h.document.getElementById(trigger().getAttribute('aria-controls'));
-  const options = () => [...h.document.querySelectorAll('#guild-select-list [role=option]')];
-  const key = (element, name) => fire(element, 'keydown', { key: name });
-  return { h, calls, trigger, list, options, key };
+  const railButtons = () => h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn');
+  return { h, calls, railButtons };
 }
 
 export const iconUrl = guild => `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png`;

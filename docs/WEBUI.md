@@ -153,14 +153,14 @@ trapping and restoration, Escape, and outside dismissal. Workspace editors
 use explicit native label associations and native browser input and select
 behavior within Mantine components.
 
-The **Your server** switcher in the top workspace hub header (alongside the left server rail) uses a first-party listbox to display a 1.25rem (~21px)
-Discord CDN icon or letter avatar for each server. Long names truncate with
-the full name available as a tooltip. Arrow keys, Home and End move the active
-option. Enter or Space selects it. Escape returns focus to the trigger. Tab or
-an outside click closes the list. Opening it makes no API or Discord request.
-Selecting another server checks for unsaved changes and reloads its
-configuration. Rule editor member search displays matches in a short list of
-buttons, and role and channel pickers use native selects.
+The workspace header shows the selected server's name. A check mark means
+the server is set up. A clock means enrollment is pending. To switch servers,
+click the server's icon in the rail. With a keyboard, press **Tab** until the
+server has focus, then press **Enter** or **Space**. The dashboard prompts
+before discarding unsaved changes.
+
+Rule editor member search displays matches in a short list of buttons,
+and role and channel pickers use native selects.
 
 Both themes share one root-scaled desktop scale (`html { font-size: 106.25%; }`,
 scaling proportionally with browser default font size and zoom) with ~15px
