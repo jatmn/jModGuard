@@ -172,10 +172,10 @@ visible focus ring. On narrow or touch screens, default fields grow to `2.5rem`
 (~42.5px at default browser text size).
 Workspace tabs open with a single header line instead of hero cards; status
 panels for loading, server discovery and configuration errors keep a compact
-hero. The Dashboard
-hides Getting started once the loaded configuration has at least one enabled
-automod rule, one enabled command and one routed log channel (one per setup
-step); missing collections count as incomplete. Its stat explainer is an info
+hero. The Dashboard shows **Getting started** only when there are setup steps
+or pending changes for you to review. A server needs one enabled automod rule,
+one enabled command and one routed log channel. Missing collections count as
+incomplete. The Dashboard's stat explainer is an info
 tooltip: a focusable button described by the tooltip text, shown on hover or
 focus, kept open while the pointer moves onto its text, and dismissed
 with Escape wherever focus is. `scripts/frontend-contrast-test.mjs` guards
@@ -371,8 +371,9 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 
 ## Workspace and saved changes
 
-Use the server icons to switch servers. **Expand server rail** shows names and
-setup status and keeps the rail open across pages and reloads. When you turn
+Use the server icons to switch servers. A green dot means enrollment is complete.
+**Expand server rail** shows names, labels pending enrollments and keeps the
+rail open across pages and reloads. When you turn
 off **Keep open**, the rail stays open in this browser tab until you change
 workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
@@ -384,6 +385,15 @@ servers they manage, a profile picker and **View as…**. In a preview, use
 **Exit preview** there. On narrow screens, you can scroll the server icons
 sideways while the rail controls stay in view. Open **Fleet & Access** from
 the top navigation.
+
+On the Dashboard, **Getting started** links to the steps still needed for the
+selected server. Other server pages show the same steps in the **Server setup**
+bar. If a log channel change is pending, open **Log Channels** to check its result.
+
+On **Your servers**, use **Go to** to focus the selected server’s request,
+invitation or finish button. The jump clears a search that hides the server.
+Activate the button there to continue. While you wait for approval, **Show
+server** takes you to the entry.
 
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
@@ -854,10 +864,10 @@ page or action it counts, so a tile matches its sidebar item:
 | Bot nickname | robot | blue |
 | Badword patterns | speech bubble with x (as Badwords) | amber |
 
-The **Getting started** links show the sidebar icon of the page they open, where a text arrow
-used to be: **Tune automod** a green shield, **Configure commands** a blue terminal prompt and
-**Route your logs** a gray #. Tile and link labels are unchanged, the icons are hidden from
-screen readers, and they use the same 16px size as other inline icons. The header actions
+The **Getting started** links show the icon of the page they open. Look for a green
+shield for automod rules, a blue terminal prompt for commands, a gray # for log
+channels and a blue server for enrollment. The icons use the same 16px size as
+other inline icons and are hidden from screen readers. The header actions
 **Review protection** and **View audit log** stay text, like other page toolbars.
 
 Icon colors are their own `--icon-*` palette in `frontend/style.css`, separate from the theme's

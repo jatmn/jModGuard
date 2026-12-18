@@ -16,6 +16,7 @@ import {
  * @typedef {MeGuildAccess | "deletions" | "bot-servers" | "enrollment" | "approver" | "system-logs" | "owner"} WorkspaceTabAccess
  * @typedef {readonly [string, string, WorkspaceTabAccess]} WorkspaceNavItem
  * @typedef {readonly [string, readonly WorkspaceNavItem[]]} WorkspaceNavGroup
+ * @typedef {{ tab: "server-enrollment" | "rules" | "commands" | "logchannels", label: string, help: string }} SetupStep
  * @typedef {{
  *   readonly id: string,
  *   readonly label: string,
@@ -166,13 +167,13 @@ export function workspaceStatusFor({ activity, edits }, { preview, access, canEd
  *   readonly log_channels?: readonly ({ readonly effective?: string | number | null } | null | undefined)[],
  * } | null | undefined} cfg
  */
-export function setupComplete(cfg) {
+export function setupProgress(cfg) {
   /** @param {readonly ({ readonly effective?: { readonly enabled?: boolean } | null } | null | undefined)[] | undefined} records */
   const enabled = (records) => (records ?? []).some((record) => Boolean(record?.effective?.enabled));
   const routed = (cfg?.log_channels ?? []).some(
     (entry) => Boolean(entry?.effective) && String(entry?.effective) !== "0",
   );
-  return enabled(cfg?.rules) && enabled(cfg?.commands) && routed;
+  return { rules: enabled(cfg?.rules), commands: enabled(cfg?.commands), logchannels: routed };
 }
 
 /**

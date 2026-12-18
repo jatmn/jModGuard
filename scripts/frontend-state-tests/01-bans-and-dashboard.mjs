@@ -775,27 +775,75 @@ test('dashboard does not show zero moderation counts when stats are unavailable'
   }
 });
 
+test('server setup links only missing steps, protects drafts and clears after a saved command', async () => {
+  const command = commandFixture('help', { kind: 'help' }, { enabled: false });
+  const config = () => ({ ...configuredDashboard(), enrollment_id: 'membership', commands: [builtinRecord({ ...command })] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/commands/help') && options.method === 'PUT') command.enabled = JSON.parse(options.body).enabled;
+    return response(url.endsWith('/config') ? config() : {});
+  }, new Map(), new Map(), null);
+  h.app.state.guilds[0].enrollment_status = 'set_up';
+  h.app.state.config = config();
+  h.app.navigate('dashboard');
+  const guide = () => h.document.querySelector('#content :is(.getting-started, .setup-guidance)');
+  assert.equal(h.document.querySelectorAll('.getting-started, .setup-guidance').length, 1);
+  assert.deepEqual([...guide().querySelectorAll('.setup-link strong')].map(b => b.textContent), ['Enable a command']);
+  h.app.markDirty();
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
+  assert.equal(h.app.state.tab, 'dashboard');
+  assert.ok(h.app.isDirty());
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-accept]'), 'click');
+  assert.equal(h.app.state.tab, 'commands');
+  assert.ok(guide().classList.contains('setup-guidance'));
+  assert.match(guide().textContent, /Enable a command/);
+  await fire(h.nodes.get('input[aria-label="Enable /help"]'), 'change', { target: { checked: true } });
+  assert.equal(command.enabled, true);
+  assert.equal(guide(), null);
+});
+
+test('setup guidance follows the selected server and respects view permissions', async () => {
+  const next = Promise.withResolvers();
+  const h = harness(async url => url.endsWith('/config') ? next.promise : response({}));
+  h.app.state.config = { ...configuredDashboard(), rules: [], log_channels: [{ effective: '0' }] };
+  h.app.navigate('dashboard');
+  const guide = () => h.document.querySelector('#content :is(.getting-started, .setup-guidance)');
+  assert.deepEqual([...guide().querySelectorAll('.setup-link strong')].map(b => b.textContent), ['Enable an automod rule', 'Route a log channel']);
+  await fire(h.document.querySelectorAll('.sf-rail-guilds button')[1], 'click');
+  assert.equal(guide(), null, 'no stale guide during a server switch');
+  next.resolve(response(configuredDashboard()));
+  await settle();
+  assert.equal(guide(), null, 'complete server');
+  h.app.state.config = { ...configuredDashboard(), commands: [] };
+  h.app.state.guilds[1].access = 'dashboard';
+  h.app.renderTab();
+  assert.equal(guide(), null, 'dashboard only');
+  h.app.state.guilds[1].access = 'manage';
+  h.app.state.me.preview = { profile: 'manage' };
+  h.app.renderTab();
+  assert.equal(guide(), null, 'preview');
+});
+
 const gettingStarted = (root) => findNode(root, n => String(n.className).split(/\s+/).includes('getting-started'));
 
 test('dashboard hides Getting started only once every setup step has data', async () => {
   const cases = [
-    ['configured server', configuredDashboard(), false],
-    ['zero rules', { ...configuredDashboard(), rules: [] }, true],
-    ['only disabled rules', { ...configuredDashboard(), rules: [{ rule_id: 'x', effective: { enabled: false, dry_run: false } }] }, true],
-    ['no enabled command', { ...configuredDashboard(), commands: [{ name: 'ban', effective: { enabled: false } }] }, true],
-    ['only cleared log channels', { ...configuredDashboard(), log_channels: [{ event: 'message_delete', effective: '0' }, { event: 'member_join', effective: null }] }, true],
-    ['missing collections', { settings: { prefix: '!', bot_name: '' } }, true],
-    ['partial records', { ...configuredDashboard(), rules: [{ rule_id: 'x' }], commands: [{ name: 'ban', effective: null }] }, true],
+    ['configured server', configuredDashboard(), []],
+    ['zero rules', { ...configuredDashboard(), rules: [] }, ['Enable an automod rule']],
+    ['only disabled rules', { ...configuredDashboard(), rules: [{ rule_id: 'x', effective: { enabled: false, dry_run: false } }] }, ['Enable an automod rule']],
+    ['no enabled command', { ...configuredDashboard(), commands: [{ name: 'ban', effective: { enabled: false } }] }, ['Enable a command']],
+    ['only cleared log channels', { ...configuredDashboard(), log_channels: [{ event: 'message_delete', effective: '0' }, { event: 'member_join', effective: null }] }, ['Route a log channel']],
+    ['missing collections', { settings: { prefix: '!', bot_name: '' } }, ['Enable an automod rule', 'Enable a command', 'Route a log channel']],
+    ['partial records', { ...configuredDashboard(), rules: [{ rule_id: 'x' }], commands: [{ name: 'ban', effective: null }] }, ['Enable an automod rule', 'Enable a command']],
   ];
-  for (const [name, config, shown] of cases) {
+  for (const [name, config, steps] of cases) {
     const { app } = harness(async () => response({ events: 1, warns: 0, bans: 0, cases: 0 }));
     app.state.config = config;
     const dashboard = app.tabDashboard();
     await settle();
-    assert.equal(Boolean(gettingStarted(dashboard)), shown, name);
-    if (shown) {
-      assert.match(textOf(gettingStarted(dashboard)), /Tune automod[\s\S]*Configure commands[\s\S]*Route your logs/, name);
-    }
+    assert.equal(Boolean(gettingStarted(dashboard)), steps.length > 0, name);
+    assert.deepEqual([...dashboard.querySelectorAll('.setup-link strong')].map(link => link.textContent), steps, name);
     // The stat grid renders even when collections are missing.
     assert.ok(Boolean(findNode(dashboard, n => String(n.className).split(/\s+/).includes('dashboard-stats'))), name);
   }
@@ -819,7 +867,7 @@ test('dashboard setup state comes from configuration, not the stats read or its 
   h.app.renderTab();
   await settle();
   assert.match(textOf(h.nodes.get('#content')), /Loading your workspace/);
-  assert.equal(Boolean(h.document.querySelector('#content .getting-started')), false, 'no setup guide while loading');
+  assert.equal(h.document.querySelector('.getting-started, .setup-guidance'), null, 'no setup guide while loading');
 });
 
 test('dashboard shows the configured and measured stats in one compact grid', async () => {

@@ -103,7 +103,7 @@ import {
   isGuildTab,
   quickRuleState,
   runningNetShape,
-  setupComplete,
+  setupProgress,
   tabAccess,
   toTrendPoints,
   workspaceNavigation,
@@ -1161,22 +1161,22 @@ test("workspace-model covers navigation hubs, setup state, rule quick-switch, an
     "Unsaved changes",
   );
 
-  assert.equal(setupComplete(null), false);
-  assert.equal(
-    setupComplete({
+  assert.deepEqual(setupProgress(null), { rules: false, commands: false, logchannels: false });
+  assert.deepEqual(
+    setupProgress({
       rules: [{ effective: { enabled: true } }],
       commands: [{ effective: { enabled: true } }],
       log_channels: [{ effective: "0" }],
     }),
-    false,
+    { rules: true, commands: true, logchannels: false },
   );
-  assert.equal(
-    setupComplete({
+  assert.deepEqual(
+    setupProgress({
       rules: [{ effective: { enabled: true } }],
       commands: [{ effective: { enabled: true } }],
       log_channels: [{ effective: "123456789012345678" }],
     }),
-    true,
+    { rules: true, commands: true, logchannels: true },
   );
 
   assert.equal(quickRuleState({ rule_id: "badwords", effective: { enabled: false, dry_run: false } }), "off");

@@ -1043,6 +1043,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   const enrollmentActions = [];
   const inviteVisits = [];
   let botJoined = false;
+  let finished = false;
   const removals = [];
   const confirmations = [];
   let confirmed = false;
@@ -1056,6 +1057,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
         { ...pending, enrolled: false, enrollment_status: 'pending' },
         { ...notInvited, enrolled: false, enrollment_status: 'bot_not_invited' },
         { ...notEnrolled, enrolled: false, enrollment_status: 'not_enrolled' },
+        { ...approved, enrolled: false, enrollment_status: 'pending' },
         ...(removed ? [{ ...active, enrolled: false, enrollment_status: 'not_enrolled' }] : []),
       ],
     });
@@ -1069,7 +1071,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
         { ...pending, status: 'pending', can_request: false },
         { ...notInvited, status: 'bot_not_invited', can_request: true },
         { ...notEnrolled, status: 'not_enrolled', can_request: true },
-        { ...approved, status: 'pending', can_request: false },
+        { ...approved, status: finished ? 'set_up' : 'pending', can_request: false },
       ],
       requests: [
         { guild_id: pending.id, request_id: 'pending-request', status: 'pending' },
@@ -1078,6 +1080,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
     });
     if (url === '/api/server-enrollments/50/install' || url === '/api/server-enrollments/50/finish') {
       enrollmentActions.push([url, JSON.parse(options.body)]);
+      finished = url.endsWith('/finish');
       return response(url.endsWith('/install') ? { install_url: inviteUrl } : { changed: true });
     }
     if (url === `/api/server-enrollments/${id}`) {
@@ -1104,20 +1107,44 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   const row = guild => [...content.querySelectorAll('li')].find(item => item.textContent.includes(guild.name));
   const buttonIn = (parent, label) => [...parent.querySelectorAll('button')].find(button => button.textContent === label);
   const remove = () => buttonIn(row(active), 'Remove from system');
+  const guide = () => content.querySelector('.setup-guidance');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
+  assert.match(guide().textContent, /Pending community.*Awaiting approval/);
+  assert.equal(guide().querySelector('button').textContent, 'Show server');
   assert.match(row(pending).textContent, /Awaiting approval/);
   assert.match(row(notInvited).textContent, /Bot not invited.*Request enrollment/);
   assert.match(row(notEnrolled).textContent, /Not enrolled.*Request enrollment/);
   assert.equal(row(active).querySelector('img').getAttribute('src'), iconUrl(active));
   assert.equal(buttonIn(row(pending), 'Invite bot'), undefined);
   assert.equal(buttonIn(row(approved), 'Finish enrollment'), undefined);
+  const select = guild => fire([...h.document.querySelectorAll('.sf-rail-guilds button')]
+    .find(button => button.getAttribute('aria-label').startsWith(guild.name)), 'click');
+  await select(notEnrolled);
+  assert.match(guide().textContent, /Unenrolled community.*Go to “Request enrollment”/);
+  const search = content.querySelector('input[type="search"]');
+  search.value = pending.name;
+  await fire(search, 'input');
+  assert.equal(row(notEnrolled), undefined);
+  await fire(guide().querySelector('button'), 'click');
+  assert.ok(row(notEnrolled));
+  assert.equal(h.document.activeElement, buttonIn(row(notEnrolled), 'Request enrollment'));
+  await select(approved);
+  assert.match(guide().textContent, /Approved community.*Go to “Invite bot”/);
+  await fire(guide().querySelector('button'), 'click');
+  assert.equal(h.document.activeElement, buttonIn(row(approved), 'Invite bot'));
+  assert.deepEqual(enrollmentActions, [], 'jumping to the action does not invite the bot');
   await fire(buttonIn(row(approved), 'Invite bot'), 'click');
   assert.deepEqual(inviteVisits, [inviteUrl]);
   botJoined = true;
   await fire(buttonIn(content, 'Refresh'), 'click');
-  assert.equal(h.nodes.get('#guild-select-value').textContent, pending.name);
+  assert.equal(h.nodes.get('#guild-select-value').textContent, approved.name);
+  assert.match(guide().textContent, /Approved community.*Go to “Finish enrollment”/);
+  await fire(guide().querySelector('button'), 'click');
+  assert.equal(h.document.activeElement, buttonIn(row(approved), 'Finish enrollment'));
+  assert.equal(finished, false);
   assert.equal(buttonIn(row(approved), 'Invite bot'), undefined);
   await fire(buttonIn(row(approved), 'Finish enrollment'), 'click');
+  assert.equal(guide(), null, 'the updated enrollment row supersedes a still-pending profile');
   assert.deepEqual(enrollmentActions, [
     ['/api/server-enrollments/50/install', { request_id: 'install-request' }],
     ['/api/server-enrollments/50/finish', { request_id: 'install-request' }],
