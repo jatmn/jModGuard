@@ -11,7 +11,7 @@ jModGuard is a Discord moderation bot for server admins and mod teams, designed 
 
 ![jModGuard WebUI showing moderation activity and membership trends for an example Discord server](docs/screenshots/webui-analytics.png)
 
-*Sample activity from a fictional server in Analytics, now called Command Center.*
+*Command Center shows 30 days of moderation activity and membership trends for Maple Workshop, a fictional server.*
 
 ## Highlights
 

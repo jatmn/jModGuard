@@ -25,6 +25,7 @@ const ENROLLMENT_SCOPED_GET_SURFACES = new Set([
   "members",
   "member-sync",
   "bans",
+  // Direct stats reads still require the loaded enrollment even though Command Center uses analytics.
   "stats",
   "analytics",
   "cases",
