@@ -1433,7 +1433,11 @@ publish_component_build() {
     "$@"
   }
   if [[ "$component" == "webui" ]]; then
-    if [[ -f "$context/tools/webui/package-lock.json" ]]; then
+    if [[ -f "$context/tools/webui/bun.lock" ]]; then
+      run_selected_source_build bun install --cwd "$context/tools/webui" --frozen-lockfile --ignore-scripts
+      run_selected_source_build bun run --cwd "$context/tools/webui" build
+    elif [[ -f "$context/tools/webui/package-lock.json" ]]; then
+      # Older selected revisions still declare the npm build contract.
       run_selected_source_build npm ci --ignore-scripts --prefix "$context/tools/webui"
       run_selected_source_build npm run build --prefix "$context/tools/webui"
     fi

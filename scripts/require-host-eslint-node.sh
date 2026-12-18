@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ESLint 10 (tools/eslint) requires a supported Node.js engine. Fail closed with a
-# clear message before npm ci or eslint run on underpowered agents.
+# clear message before running Bun's lint, check and build commands.
 set -euo pipefail
 
 fail() {
@@ -11,8 +11,8 @@ fail() {
 if ! command -v node >/dev/null 2>&1; then
   fail "missing node; install Node.js ^20.19.0, ^22.13.0, or >=24 for host ESLint"
 fi
-if ! command -v npm >/dev/null 2>&1; then
-  fail "missing npm; install npm alongside Node for: npm ci --ignore-scripts --prefix tools/eslint"
+if [[ "$(bun --version)" != "1.5.0" ]]; then
+  fail "install Bun 1.5.0 alongside Node.js for the WebUI and host checks"
 fi
 
 if ! node -e '

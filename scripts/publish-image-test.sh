@@ -579,15 +579,18 @@ mock_publish_helpers() {
   }
   # The browser bundle itself is tested by package-webui-test.mjs. Here prove
   # publication installs/builds in the selected source worktree before packaging.
-  npm() {
-    printf 'npm %s\n' "$*" >>"$TRACE_FILE"
-    if [[ "$1" == run && "$2" == build ]]; then
+  bun() {
+    printf 'bun %s\n' "$*" >>"$TRACE_FILE"
+    [[ "$2" == --cwd && "$3" == */tools/webui ]] || fail 'Bun must build the selected source'
+    if [[ "$1" == run && "$4" == build ]]; then
       signing_secrets_in_environ && fail 'signing secrets must not remain in the process environment during WebUI build'
       [[ -z "$_JMG_SIGNING_KEY_FILE" || ! -f "$_JMG_SIGNING_KEY_FILE" ]] \
         || fail 'signing key file must not exist during WebUI build'
-      local context="${4%/tools/webui}"
+      local context="${3%/tools/webui}"
       mkdir -p "$context/dist"
       cp -R "$root/dist/frontend" "$context/dist/frontend"
+    elif [[ "$1" != install || "$4" != --frozen-lockfile || "$5" != --ignore-scripts ]]; then
+      fail "unexpected bun invocation: $*"
     fi
   }
 
@@ -607,7 +610,7 @@ mock_publish_helpers() {
             cp "$root/crates/updater/src/main.rs" "$4/crates/updater/src/"
             cp "$root/Dockerfile.webui" "$4/"
             mkdir -p "$4/tools/webui"
-            cp "$root/tools/webui/package-lock.json" "$4/tools/webui/"
+            cp "$root/tools/webui/bun.lock" "$4/tools/webui/"
           elif [[ "$SOURCE_LAYOUT" == legacy ]]; then
             printf 'FROM scratch\nCOPY role /usr/local/bin/jmodguard-bot\n' >"$4/Dockerfile.bot"
             printf 'FROM scratch\nCOPY role /usr/local/bin/jmodguard-api\n' >"$4/Dockerfile.api"
@@ -1213,7 +1216,7 @@ Dockerfile.webui|webui
 scripts/bootstrap-container.sh|bot api
 frontend/style.css|webui
 scripts/package-webui.mjs|webui
-tools/webui/package-lock.json|webui
+tools/webui/bun.lock|webui
 tools/webui/build.mjs|webui
 scripts/publish-image.sh|bot api webui
 scripts/select-checks.sh|

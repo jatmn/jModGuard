@@ -99,8 +99,8 @@ The files for a first manual upload are `dist/frontend/index.html`, `dist/fronte
 `dist/frontend/style.css`, `dist/frontend/webui-runtime.js`,
 `dist/frontend/administration/index.html`, and `dist/frontend/administration.js`. How to get them and where they
 go is also summarized in [WEBUI.md](WEBUI.md#getting-and-hosting-the-files).
-Run `npm ci --ignore-scripts --prefix tools/webui` and
-`npm run build --prefix tools/webui` first. The generated JavaScript and
+Run `bun install --cwd tools/webui --frozen-lockfile --ignore-scripts` and
+`bun run --cwd tools/webui build` first. The generated JavaScript and
 `style.css` include the locked UI dependencies. No external module/CDN override
 is needed. Do not upload unbuilt source files.
 

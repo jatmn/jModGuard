@@ -1,6 +1,6 @@
 # Manual dependency and base-image pins
 
-Automated weekly Dependabot updates cover ordinary Cargo workspace and `tools/eslint` npm packages (`.github/dependabot.yml`). The entries below are held manually and have explicit revisit triggers:
+Automated weekly Dependabot updates cover ordinary Cargo workspace and `tools/eslint` Bun packages (`.github/dependabot.yml`). The entries below are held manually and have explicit revisit triggers:
 
 ## Container base images
 

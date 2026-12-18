@@ -636,7 +636,7 @@ export async function seedTheme(browser, theme) {
 export async function withBuiltFirefox(t, startServer, { defaultFontSize } = {}) {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
     : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))
-      ? 'dist/frontend is not built (npm run build --prefix tools/webui)'
+      ? 'dist/frontend is not built (bun run --cwd tools/webui build)'
       : null;
   if (missing) {
     assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);

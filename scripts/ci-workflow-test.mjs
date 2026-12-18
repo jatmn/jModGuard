@@ -18,6 +18,17 @@ for (const name of ["plan", "checks", "ci", "reuse-pr-ci", "release", "prepare-p
   assert.ok(jobs.has(name), "missing job: " + name);
 }
 const publishBuild = jobs.get("publish-build");
+// The frontend state shards also build the bundle before starting Node.
+for (const [job, guard] of [[jobs.get("checks"), "matrix.need_bun"], [publishBuild, "matrix.component == 'webui'"]]) {
+  const setup = job.match(/^      - uses: oven-sh\/setup-bun@[a-f0-9]{40}[^\n]*\n([\s\S]*?)(?=^      - )/m)?.[1];
+  assert.ok(setup, "missing pinned Bun setup");
+  assert.equal(setup.match(/^        if: (.+)$/m)?.[1], guard);
+  const version = setup.match(/^          bun-version: "([0-9.]+)"$/m)?.[1];
+  for (const tool of ["webui", "eslint"]) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, "tools", tool, "package.json"), "utf8"));
+    assert.equal(pkg.packageManager, `bun@${version}`);
+  }
+}
 const publishPromote = jobs.get("publish-promote");
 assert.equal(jobs.has("publish-sign"), false, "promotion must not stay in the per-component sign matrix");
 assert.doesNotMatch(combined, /^  (?:pull_request_target|workflow_run):/m);

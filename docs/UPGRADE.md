@@ -79,8 +79,8 @@ git fetch --tags
 git checkout vX.Y.Z   # or your chosen tag
 
 cargo build --release --locked -p jmodguard-bot
-npm ci --ignore-scripts --prefix tools/webui
-npm run build --prefix tools/webui
+bun install --cwd tools/webui --frozen-lockfile --ignore-scripts
+bun run --cwd tools/webui build
 cargo build --release --locked -p jmodguard-api
 ```
 

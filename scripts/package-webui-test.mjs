@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -86,9 +87,14 @@ test("both entries share React DOM without pulling workspace features into Admin
 // Inspect emitted contributions, not just named imports in the source adapter.
 test("WebUI ships Mantine components without the retired UI libraries", () => {
   const { js, css } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
-  const lock = JSON.parse(fs.readFileSync(path.join(repo, "tools/webui/package-lock.json"), "utf8"));
+  // Keep the Node suite's isolation and timeout contract. Parse Bun's JSONC
+  // lock with the package manager and check nested resolutions as well.
+  const locked = JSON.parse(execFileSync("bun", [
+    "-e", 'console.log(JSON.stringify(Object.keys(Bun.JSONC.parse(await Bun.file("bun.lock").text()).packages)))',
+  ], { cwd: path.join(repo, "tools/webui"), encoding: "utf8" }));
   const retired = /node_modules\/(?:daisyui|@headlessui\/react|@tanstack)(?:\/|$)/;
-  for (const name of [...Object.keys(lock.packages), ...Object.keys(css.inputs)]) assert.doesNotMatch(name, retired);
+  for (const name of locked) assert.doesNotMatch(name, /(?:^|\/)(?:daisyui|@headlessui\/react|@tanstack)(?:\/|$)/);
+  for (const name of Object.keys(css.inputs)) assert.doesNotMatch(name, retired);
   for (const input of Object.keys(js.inputs)) assert.doesNotMatch(input, retired);
   const emitted = new Set();
   for (const output of Object.values(js.outputs)) {

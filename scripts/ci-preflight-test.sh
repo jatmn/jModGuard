@@ -276,16 +276,11 @@ echo 'ci-preflight test: missing setsid rejected before frontend setup'
 
 # Run the real preflight and session runner. The node stub runs the checked-in
 # workflow contract script from the repository root, plus the flake checker body
-# in a minimal ESLint fixture without npm package installation.
+# in a minimal ESLint fixture without bun package installation.
 frontend_root="$fixture/frontend"
-mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint" "$frontend_root/tools/eslint/node_modules/.bin"
-printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/eslint"
-cat >"$frontend_root/tools/eslint/node_modules/.bin/tsc" <<'SH'
-#!/bin/bash
-set -euo pipefail
-printf '%s\n' "$*" >>"$CI_PREFLIGHT_TEST_TSC_LOG"
-SH
-chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint" "$frontend_root/tools/eslint/node_modules/.bin/tsc"
+mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint" "$frontend_root/tools/webui"
+printf '{}\n' >"$frontend_root/tools/webui/bun.lock"
+printf '{}\n' >"$frontend_root/tools/eslint/bun.lock"
 printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.json"
 printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.node.json"
 git init -q "$frontend_root"
@@ -325,9 +320,18 @@ for helper in ci-ensure-cargo-tool.sh ci-run-timed-cargo-test.sh ci-cargo-log.sh
   ln -s "$root/scripts/$helper" "$frontend_root/scripts/$helper"
 done
 printf 'exit 0\n' >"$frontend_root/tools/eslint-web-selftest.sh"
-cat >"$fixture/bin/npm" <<'SH'
+cat >"$fixture/bin/bun" <<'SH'
 #!/bin/bash
-exit 0
+set -euo pipefail
+case "$1" in
+  --version) echo 1.5.0 ;;
+  check) shift; printf '%s\n' "$*" >>"$CI_PREFLIGHT_TEST_CHECK_LOG" ;;
+  install) [[ "$2" == --cwd && "$4" == --frozen-lockfile && "$5" == --ignore-scripts ]] ;;
+  audit) [[ "$2" == --cwd && "$4" == --audit-level=high ]] ;;
+  run) [[ "$*" == "run --cwd tools/webui build" ]] ;;
+  lint) exit 0 ;;
+  *) exit 1 ;;
+esac
 SH
 cat >"$fixture/bin/node" <<'SH'
 #!/bin/bash
@@ -355,7 +359,7 @@ case "$1" in
   *) exec "$CI_PREFLIGHT_TEST_REAL_NODE" "$@" ;;
 esac
 SH
-chmod +x "$fixture/bin/npm" "$fixture/bin/node"
+chmod +x "$fixture/bin/bun" "$fixture/bin/node"
 
 # Compare all observed invocations with the files routed through the helper.
 # A direct node --test call will still be recorded and fail the comparison.
@@ -385,14 +389,14 @@ run_fixture_preflight() {
   local major="$1" label="$2"
   shift 2
   local node_log="$fixture/node-argv"
-  local tsc_log="$fixture/tsc-argv"
+  local check_log="$fixture/check-argv"
   : >"$node_log"
-  : >"$tsc_log"
+  : >"$check_log"
   if ! (
     cd "$frontend_root"
     # The hosted event's revisions are for the checkout, not this repository.
     PATH="$fixture/bin:$PATH" CI_PREFLIGHT_TEST_NODE_MAJOR="$major" CI_PREFLIGHT_TEST_NODE_LOG="$node_log" \
-      CI_PREFLIGHT_TEST_TSC_LOG="$tsc_log" \
+      CI_PREFLIGHT_TEST_CHECK_LOG="$check_log" \
       JMODGUARD_FRONTEND_STATE_SHARDS="${JMODGUARD_FRONTEND_STATE_SHARDS:-1}" \
       NODE_OPTIONS="--require=\"$fixture/node-noisy-preload.cjs\" --require=\"$CI_PREFLIGHT_TEST_NODE_PROBE\"" \
       JMODGUARD_DIFF_BASE="$fixture_base" JMODGUARD_DIFF_HEAD="$fixture_base" JMODGUARD_REQUIRE_DESCENDANT=0 \
@@ -444,8 +448,8 @@ check_node_timeout_flag() {
   run_fixture_preflight "$major" "$label" --only frontend
   if ! diff -u <(printf '%s\n' \
     "--noEmit -p $frontend_root/tools/eslint/tsconfig.json" \
-    "--noEmit -p $frontend_root/tools/eslint/tsconfig.node.json") "$fixture/tsc-argv"; then
-    fail "$label: frontend preflight did not invoke tsc with expected arguments"
+    "--noEmit -p $frontend_root/tools/eslint/tsconfig.node.json") "$fixture/check-argv"; then
+    fail "$label: frontend preflight did not invoke bun check with expected arguments"
   fi
   check_node_invocations "$label" "$expected_timeout" "${frontend_test_files[@]}" "$spaced_file"
 }
@@ -551,31 +555,32 @@ if grep -Fxq 'cargo update --workspace --locked' "$cargo_log"; then
   fail 'non-supply-chain --only lanes must not duplicate cargo update --workspace --locked'
 fi
 
-# api-no-default and bot-test do not embed the WebUI and must skip npm setup.
-no_npm_bin="$fixture/no-npm-bin"
-mkdir -p "$no_npm_bin"
-cat >"$no_npm_bin/npm" <<'SH'
+# api-no-default and bot-test do not embed the WebUI and must skip bun setup.
+no_bun_bin="$fixture/no-bun-bin"
+mkdir -p "$no_bun_bin"
+cat >"$no_bun_bin/bun" <<'SH'
 #!/bin/bash
-echo 'ci-preflight test: unexpected npm invocation' >&2
+if [ "$1" = --version ]; then echo 1.5.0; exit 0; fi
+echo 'ci-preflight test: unexpected bun invocation' >&2
 exit 9
 SH
-chmod +x "$no_npm_bin/npm"
+chmod +x "$no_bun_bin/bun"
 : >"$cargo_log"
 if ! (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only api-no-default --only bot-test
-) >"$fixture/no-npm.log" 2>&1; then
-  cat "$fixture/no-npm.log" >&2
-  fail 'api-no-default and bot-test must not require tools/webui npm build'
+) >"$fixture/no-bun.log" 2>&1; then
+  cat "$fixture/no-bun.log" >&2
+  fail 'api-no-default and bot-test must not require tools/webui bun build'
 fi
 grep -Eq '^cargo nextest run .* -p jmodguard-api --no-default-features --lib$' "$cargo_log" \
-  || fail 'no-npm run must execute api-no-default tests'
+  || fail 'no-bun run must execute api-no-default tests'
 grep -Fxq 'cargo build --locked -p jmodguard-api --no-default-features' "$cargo_log" \
-  || fail 'no-npm run must execute the no-default-features API binary build'
+  || fail 'no-bun run must execute the no-default-features API binary build'
 grep -Eq '^cargo nextest run .* -p jmodguard-bot$' "$cargo_log" \
-  || fail 'no-npm run must execute bot-test'
+  || fail 'no-bun run must execute bot-test'
 
 # supply-chain owns the single CI workspace lockfile verification and must propagate failures.
 supply_chain_rc=0
@@ -593,22 +598,22 @@ for dylint_stub in dylint-test.sh dylint.sh ci-dylint-libs.sh; do
 done
 if ! (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-bot \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-bot \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only dylint
 ) >"$fixture/dylint-bot.log" 2>&1; then
   cat "$fixture/dylint-bot.log" >&2
-  fail 'bot-only dylint scope must not require tools/webui npm build'
+  fail 'bot-only dylint scope must not require tools/webui bun build'
 fi
 int_dylint_rc=0
 (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-integration-tests \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-integration-tests \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only dylint
 ) >"$fixture/dylint-int.log" 2>&1 || int_dylint_rc=$?
 [ "$int_dylint_rc" -eq 9 ] \
-  || fail "integration-tests dylint scope must invoke tools/webui npm build (expected stub exit 9, got $int_dylint_rc)"
+  || fail "integration-tests dylint scope must invoke tools/webui bun build (expected stub exit 9, got $int_dylint_rc)"
 
 preflight_rc=0
 run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
@@ -618,7 +623,7 @@ run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
 : >"$cargo_log"
 if ! (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
     JMODGUARD_RUST_TEST_SCOPE=lib JMODGUARD_NEXTEST_PARTITION=hash:1/2 JMODGUARD_SKIP_DOCTESTS=1 \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only core
@@ -635,7 +640,7 @@ fi
 : >"$cargo_log"
 if ! (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
     JMODGUARD_RUST_TEST_SCOPE=tests-and-doc \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only core
@@ -651,7 +656,7 @@ grep -Fq -- '--doc' "$cargo_log" \
 bad_part_rc=0
 (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
     JMODGUARD_NEXTEST_PARTITION=hash:3/2 \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only bot-test
@@ -661,15 +666,15 @@ bad_part_rc=0
 bad_scope_rc=0
 (
   cd "$frontend_root"
-  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+  PATH="$no_bun_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
     JMODGUARD_RUST_TEST_SCOPE=unknown \
     CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
     /bin/bash "$root/scripts/ci-preflight.sh" --only core
 ) >/dev/null 2>&1 || bad_scope_rc=$?
 [ "$bad_scope_rc" -eq 2 ] || fail "invalid JMODGUARD_RUST_TEST_SCOPE must exit 2, got $bad_scope_rc"
 
-# Verify JMODGUARD_FRONTEND_MODE=state with JMODGUARD_FRONTEND_STATE_SHARD_LIST runs only listed shards and skips eslint/tsc.
-: >"$fixture/tsc-argv"
+# Verify JMODGUARD_FRONTEND_MODE=state with JMODGUARD_FRONTEND_STATE_SHARD_LIST runs only listed shards and skips lint/type checks.
+: >"$fixture/check-argv"
 JMODGUARD_FRONTEND_MODE=state JMODGUARD_FRONTEND_STATE_SHARD_LIST=3/4,4/4 \
   run_fixture_preflight 26 'frontend state slice' --only frontend
 for shard_idx in 3 4; do
@@ -679,11 +684,11 @@ done
 if grep -Eq 'JMODGUARD_TEST_SHARD=(1|2)/4 ' "$fixture/preflight.log"; then
   fail 'frontend state slice 3/4,4/4 must not run shards 1/4 or 2/4'
 fi
-if grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" || [ -s "$fixture/tsc-argv" ]; then
-  fail 'JMODGUARD_FRONTEND_MODE=state must skip eslint, tsc, and non-state frontend suites'
+if grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" || [ -s "$fixture/check-argv" ]; then
+  fail 'JMODGUARD_FRONTEND_MODE=state must skip lint, type checks, and non-state frontend suites'
 fi
 
-# Verify JMODGUARD_FRONTEND_MODE=lint runs eslint, tsc, and fast suites while skipping frontend-state-test.mjs.
+# Verify JMODGUARD_FRONTEND_MODE=lint runs lint, type checks, and fast suites while skipping frontend-state-test.mjs.
 JMODGUARD_FRONTEND_MODE=lint run_fixture_preflight 26 'frontend lint mode' --only frontend
 grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" \
   || fail 'JMODGUARD_FRONTEND_MODE=lint must run fast frontend suites'
