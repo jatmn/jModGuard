@@ -751,8 +751,9 @@ function PlatformAnalytics({ useApiRead, ActionButton, memberDirectoryBadge }) {
 function diskRows(disks) {
   /** @type {Record<string, string>} */
   const labels = { tmp: "Temporary files", logs: "Log files" };
-  return (disks ?? []).filter((disk) => disk.bytes != null).map((disk) => {
+  return (disks ?? []).filter((disk) => disk.bytes != null || disk.reason === "unreadable").map((disk) => {
     const label = labels[disk.kind] || disk.kind;
+    if (disk.bytes == null) return [label, null];
     const limit = disk.limit_bytes != null ? ` of ${formatBytes(disk.limit_bytes)}` : "";
     return [label, `${formatBytes(disk.bytes)}${limit}${disk.path ? ` in ${disk.path}` : ""}${disk.complete ? "" : " (at least; too many files to count)"}`];
   });

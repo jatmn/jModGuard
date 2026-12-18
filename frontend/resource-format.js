@@ -5,7 +5,7 @@ import { formatExact } from "./format-numbers.js";
 
 export const RESOURCES_HELP = [
   "CPU usage matches !status. One fully used CPU is 100%, so usage can exceed 100%.",
-  "Both cards use the longer sampling interval to decide when readings are stale.",
+  "Both cards use the longer freshness window, normally 2 min 5 s. Sample age includes time since the last refresh.",
   "The API is sampled every 5 seconds; the bot saves its status and both processes' history once a minute.",
   "1h and 24h use minute rollups kept 48 hours; 7d and 30d use hourly rollups kept 31 days.",
   "Activity counts cover this application. The database client does not report rows read.",

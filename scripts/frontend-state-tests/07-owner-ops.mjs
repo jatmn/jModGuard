@@ -2105,7 +2105,7 @@ test('Bot Resources keeps individual readings and hides local estimates even wit
     cgroup_relation: { memory: 'unverified', cpu: 'unverified' },
     bot: { current: resourceCurrent({
       memory: { program_bytes: 50 * 2 ** 20, source: 'CgroupUsage' },
-      disk: [{ kind: 'tmp', bytes: null }, { kind: 'logs', bytes: 0, complete: true }],
+      disk: [{ kind: 'tmp', bytes: null, reason: 'unreadable' }, { kind: 'logs', bytes: 0, complete: true }],
     }) },
     api: { current: resourceCurrent({ memory: { program_bytes: 60 * 2 ** 20 } }) },
   });
@@ -2118,7 +2118,7 @@ test('Bot Resources keeps individual readings and hides local estimates even wit
   assert.equal(resourceMetricValue(bot, 'Memory'), '50 MiB');
   assert.equal(resourceMetricValue(api, 'Memory'), '60 MiB');
   assert.match(textOf(bot), /Includes page cache/);
-  assert.doesNotMatch(textOf(bot), /Temporary files/);
+  assert.match(textOf(bot), /Unavailable: Temporary files\./);
   assert.equal(resourceFact(bot, 'Log files'), '0 B');
   const tip = await openTooltip(page.querySelector('.page-header .tooltip-trigger'));
   assert.doesNotMatch(tip.textContent, /cgroup|hosting_estimate/i);
