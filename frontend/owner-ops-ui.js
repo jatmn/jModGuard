@@ -967,13 +967,14 @@ function breakdownRows(history, family) {
  * @param {number} to
  */
 function rateChart(points, title, name, from, to) {
-  const format = name === "api_requests" ? formatRequestRate : formatRate;
+  const apiRequests = name === "api_requests";
   return renderResourceChart({
     points,
     label: title,
     from,
     to,
-    format: (value) => format(value) ?? "—",
+    format: (value) => apiRequests && value > 0 && value < 0.01 ? value.toPrecision(2) : formatRate(value) ?? "—",
+    formatSample: apiRequests ? (value) => formatRequestRate(value) ?? "—" : undefined,
     series: [{ key: name, label: title, tone: "br-tone-avg", value: (p) => (p.minutes ? p.rates?.[name] ?? 0 : null) }],
   });
 }

@@ -1820,6 +1820,7 @@ test('Bot Resources shows idle API samples, gaps and latency upper bounds separa
   const [requests, latency] = panel.querySelectorAll('svg');
   assert.equal(resourceTileValue(h, 'Requests/min'), '<0.01');
   assert.match(requests.getAttribute('aria-label'), /latest <0\.01, peak <0\.01/);
+  assert.equal(requests.querySelector('.an-gridline text').textContent, '0.0046', 'the scale stays numeric above a sparse peak');
   assert.equal(requests.querySelector('polyline').getAttribute('points').split(' ').length, 3, 'idle samples form a line');
   assert.equal(requests.querySelectorAll('circle').length, 1, 'the gap isolates the active sample');
   assert.equal(latency.querySelectorAll('polyline').length, 0);
