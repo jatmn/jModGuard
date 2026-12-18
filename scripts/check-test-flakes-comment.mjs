@@ -5,6 +5,21 @@ import { pathToFileURL } from "node:url";
 import { explained, testAllowance, testCost, testCostFix, testCostVerdict } from "./check-test-flakes.mjs";
 
 const marker = "<!-- jmodguard-test-cost -->";
+const refresh = "- [ ] 🔄 **Re-run test cost**";
+
+// GitHub lets editors of a comment toggle its checkboxes. Only accept that one edit.
+export function reportNumber(event) {
+    if (!event.issue) return event.number;
+    const { issue, comment, changes } = event;
+    if (event.action !== "edited" || !issue.pull_request || issue.state !== "open" ||
+        comment?.user?.login !== "github-actions[bot]") return;
+    const normalize = body => body?.replaceAll("\r\n", "\n").trimEnd();
+    const before = normalize(changes?.body?.from);
+    const after = normalize(comment.body);
+    if (!before?.startsWith(marker) || !before.endsWith("\n" + refresh)) return;
+    if (after?.replace(/^- \[[xX]\] /m, "- [ ] ") === before && after !== before) return issue.number;
+}
+
 function percent(numerator, denominator) {
     if (denominator <= 0) return "n/a";
     const value = 100 * numerator / denominator;
@@ -96,12 +111,10 @@ function* botEntries(api, path, prefix) {
 export function updateComment(api, number, body) {
     const path = `issues/${number}/comments`;
     const [existing] = botEntries(api, path, marker);
-    if (existing) {
-        const next = body ?? marker + "\nℹ️ No Rust or Web UI line changes remain.";
-        if (existing.body !== next) api(`issues/comments/${existing.id}`, "-X", "PATCH", "-f", "body=" + next);
-    } else if (body) {
-        api(path, "-X", "POST", "-f", "body=" + body);
-    }
+    if (!existing && !body) return;
+    const next = (body ?? marker + "\nℹ️ No Rust or Web UI line changes remain.") + "\n\n" + refresh;
+    if (existing?.body === next) return;
+    api(existing ? `issues/comments/${existing.id}` : path, "-X", existing ? "PATCH" : "POST", "-f", "body=" + next);
 }
 
 const reviewMarker = "<!-- jmodguard-test-cost-review -->";
@@ -132,7 +145,9 @@ export function matchesMerge(pr, merge, head) {
 }
 
 async function main() {
-    const { number } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+    const number = reportNumber(event);
+    if (!Number.isSafeInteger(number) || number <= 0) return;
     const run = (cmd, ...args) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trim();
     const api = (path, ...args) => JSON.parse(run("gh", "api", `repos/${process.env.GITHUB_REPOSITORY}/${path}`, ...args));
     const current = () => api(`pulls/${number}`);
@@ -155,12 +170,12 @@ async function main() {
         const [merge, base, head] = run("git", "rev-parse", "FETCH_HEAD", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
         if (!matchesMerge(pr, merge, head)) continue;
         const diff = testCost(base, merge);
-        const measured = testCostVerdict(diff, pr.body) !== "NO_CHANGES" || explained(pr.body);
-        const before = measured && testCost(null, base);
-        const after = measured && testCost(null, merge);
+        const showReport = Boolean(event.issue) || testCostVerdict(diff, pr.body) !== "NO_CHANGES" || explained(pr.body);
+        const before = showReport && testCost(null, base);
+        const after = showReport && testCost(null, merge);
         const live = current();
         if (!matchesMerge(live, merge, head) || explained(live.body) !== explained(pr.body)) return;
-        updateComment(api, number, measured ? report(diff, before, after, live) : null);
+        updateComment(api, number, showReport ? report(diff, before, after, live) : null);
         return syncReview(api, number, live, diff);
     }
     throw new Error("GitHub has no current merge ref for this PR");

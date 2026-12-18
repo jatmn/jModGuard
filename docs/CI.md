@@ -217,6 +217,12 @@ changes and clears the previous report if those changes are reverted. A nonempty
 The comment uses the default branch's checker. The PR plan remains the merge gate,
 including on PRs that change the checker itself.
 
+To refresh the report manually, tick **🔄 Re-run test cost** at the bottom of
+the bot comment. Anyone who can edit that comment can use the checkbox.
+The workflow checks the latest merge and description, updates the same comment,
+resets the checkbox and reconciles the test cost review. It leaves the CI suite
+alone. If a refresh fails before the reset, uncheck it and tick it again.
+
 For automation, read the latest `github-actions[bot]` comment beginning with
 `<!-- jmodguard-test-cost -->`. Its second line contains
 `<!-- test-cost state=CHANGES_REQUESTED head=FULL_SHA -->` for a blocker.
@@ -254,8 +260,10 @@ since [#1378](https://github.com/jatmn/jModGuard/issues/1378) uses its initial
 `ede9f5f` snapshot and includes production changes. Neither measure authorizes
 discarding distinct tests.
 
-The separate `test-cost.yml` workflow uses `pull_request_target` with read
-access to contents and write access to PR comments and reviews. It runs only the trusted
+The separate `test-cost.yml` workflow uses `pull_request_target` and
+`issue_comment` edits with read access to contents and write access to PR
+comments and reviews. A manual request must change only the unchecked control
+on the GitHub Actions report for an open PR. Both paths run only the trusted
 default-branch checkout. It verifies GitHub's merge commit and
 PR head, then compares that merge with its first parent even if the PR metadata
 names an older base. It never checks out or executes proposed code.

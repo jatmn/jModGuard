@@ -4,10 +4,8 @@ on:
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
-
-# Serialize writes. A queued run reads the current PR before posting.
-concurrency:
-  group: test-cost-${{ github.event.number }}
+  issue_comment:
+    types: [edited]
 
 permissions:
   contents: read
@@ -17,7 +15,17 @@ jobs:
   report:
     if: >-
       github.repository == 'jatmn/jModGuard' &&
-      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true')
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.comment.user.id == 41898282 &&
+        startsWith(github.event.comment.body, '<!-- jmodguard-test-cost -->') &&
+        contains(github.event.comment.body, '- [x]') &&
+        contains(github.event.changes.body.from, '- [ ]')))
+    # Filter unrelated edits before queuing work. Both triggers update the same PR.
+    concurrency:
+      group: test-cost-${{ github.event.number || github.event.issue.number }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

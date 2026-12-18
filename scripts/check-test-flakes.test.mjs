@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import slowTests from "./ci-slow-tests.mjs";
-import { matchesMerge, report, syncReview, updateComment } from "./check-test-flakes-comment.mjs";
+import { matchesMerge, report, reportNumber, syncReview, updateComment } from "./check-test-flakes-comment.mjs";
 import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
@@ -401,7 +401,16 @@ test("one test cost comment survives edits and a reverted diff", () => {
     };
     for (const body of [null, marker, marker, marker + " changed", null, null]) updateComment(api, 42, body);
     assert.deepEqual(writes, [["POST", "issues/42/comments"], ["PATCH", "issues/comments/7"], ["PATCH", "issues/comments/7"]]);
-    assert.match(comments[100].body, /No Rust or Web UI/);
+    const comment = comments[100], from = comment.body;
+    assert.match(from, /No Rust or Web UI[\s\S]*- \[ \] 🔄 \*\*Re-run test cost\*\*$/);
+    const click = { action: "edited", issue: { number: 42, pull_request: {}, state: "open" }, comment, changes: { body: { from } } };
+    comment.body = from.replace("[ ]", "[x]").replaceAll("\n", "\r\n");
+    assert.equal(reportNumber(click), 42);
+    assert.equal(reportNumber({ ...click, comment: { ...comment, user: { login: "author" } } }), undefined);
+    assert.equal(reportNumber({ ...click, comment: { ...comment, body: comment.body + " changed" } }), undefined);
+    updateComment(api, 42, null);
+    assert.equal(comments[100].body, from);
+    assert.equal(reportNumber({ ...click, comment: comments[100], changes: { body: { from: comment.body } } }), undefined);
 });
 
 test("only the slowest qualifying frontend result is annotated", async () => {

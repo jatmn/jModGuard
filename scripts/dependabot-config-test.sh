@@ -88,6 +88,10 @@ if [ -d "$root/.github/workflows" ]; then
 fi
 report=".github/workflows/test-cost.yml"
 require_line "$report" '  pull_request_target:'
+require_line "$report" '  issue_comment:'
+require_line "$report" '    types: [edited]'
+require_contains "$report" 'github.event.comment.user.id == 41898282'
+require_line "$report" '      group: test-cost-${{ github.event.number || github.event.issue.number }}'
 require_line "$report" '    branches: [main]'
 require_line "$report" '  pull-requests: write'
 require_line "$report" '          persist-credentials: false'
