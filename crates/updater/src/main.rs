@@ -476,8 +476,7 @@ async fn launch_mode_checked(
     before_spawn: impl std::future::Future<Output = Result<()>>,
 ) -> Result<Running> {
     let ready_file = ready_path();
-    let bytes = tokio::fs::read(path).await?;
-    let hash = sha256_hex(&bytes);
+    let hash = file_sha256(path).await?;
     before_spawn.await?;
     let child = Command::new(path)
         .env("JMODGUARD_READY_FILE", &ready_file)
@@ -3561,7 +3560,7 @@ async fn main() -> Result<()> {
     if role == "bot" && baked_controller {
         control.baked_compatibility("api", &base_sha, true).await?;
     }
-    let hash = sha256_hex(&tokio::fs::read(std::env::current_exe()?).await?);
+    let hash = file_sha256(&std::env::current_exe()?).await?;
     // Capability is checked before the application starts. The API queues the
     // receipts and serves immediately; the bot still waits until they are saved.
     // A rejected handoff must not leave Administration treating this binary as active.

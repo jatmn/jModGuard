@@ -306,12 +306,15 @@ pub async fn resource_records(
         )?;
         tx.finish_read()?;
         let parse = |text: &str| -> Vec<Rollup> {
-            let mut rows: Vec<Rollup> = serde_json::from_str::<Vec<serde_json::Value>>(text)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| serde_json::from_value(value).ok())
-                .filter(|rollup: &Rollup| rollup.span_secs == span_secs)
-                .collect();
+            // Borrow the individual rows so a full history window never needs
+            // an intermediate JSON tree. Skip incompatible rollups independently.
+            let mut rows: Vec<Rollup> =
+                serde_json::from_str::<Vec<&serde_json::value::RawValue>>(text)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|value| serde_json::from_str(value.get()).ok())
+                    .filter(|rollup: &Rollup| rollup.span_secs == span_secs)
+                    .collect();
             rows.sort_by_key(|rollup| rollup.start_secs);
             rows
         };
