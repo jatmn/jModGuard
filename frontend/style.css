@@ -837,6 +837,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .br-metrics { grid-template-columns: minmax(0, 1fr); }
 .br-metric { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
 .br-kpi { min-width: 0; }
+.br-api-kpis { grid-template-columns: repeat(auto-fit, minmax(min(9.5rem, 100%), 1fr)); }
 .br-value { font-size: .9375rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .br-unavailable { color: var(--muted); font-weight: 500; }
 .br-section { border-top: 1px solid var(--shell-border); padding-top: .5rem; font-size: .75rem; display: flex; flex-direction: column; gap: .375rem; }

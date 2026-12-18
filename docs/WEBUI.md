@@ -587,6 +587,28 @@ the longer reported freshness window (normally 2 minutes and 5 seconds).
 Fresh cards show **Ready** or **Not ready**. Missing samples show **Unavailable**
 and leave gaps in charts. History reads are cached for 20 seconds. See [Bot Resources rollups](DATABASE-BASELINE.md#bot-resources-rollups).
 
+**Reading API activity.** Health and readiness checks are excluded. A saved
+interval with no counted requests contributes zero requests per minute and
+has no latency point. If requests resume after a restart, the latency chart
+can show just a short trace at the end even while the bot has handled Gateway
+events throughout the range. A gap in the request line means the interval has
+no saved samples. Rates use only the minutes recorded. Positive API rates below
+0.01 requests per minute display as `<0.01`.
+
+The bot collects completed API minutes over the private read link, requesting
+minutes newer than its last successful save. Each new minute and its hourly
+totals commit together. Restarts and deploys using the same database preserve
+minute rows for 48 hours and hour rows for 31 days. The API keeps only the last
+30 completed minutes in memory for retries. A restart of the API loses the
+open minute and any completed minutes the bot has yet to collect. A longer
+collection outage can also leave gaps.
+
+The p50 and p95 tiles and p95 chart show inclusive upper bounds on recorded
+time to response headers. For example, 501 ms falls in the `<= 1,000 ms` bucket
+and 1,001 ms in the `<= 2,500 ms` bucket. A percentile above 30,000 ms has no
+finite bound and is unavailable. New samples round up to whole milliseconds.
+Older samples truncated fractional milliseconds before bucketing.
+
 The retired general message/member activity archive and chat-retention controls remain
 removed. Saved Members selections reopen the bounded directory described above.
 Publish matching API/frontend versions; older pages submitting
