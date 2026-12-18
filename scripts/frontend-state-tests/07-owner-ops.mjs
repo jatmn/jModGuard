@@ -1744,7 +1744,7 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
   assert.equal(owner.h.nodes.get('#guild-select'), null);
 });
 
-test('Bot Resources shows both processes against their limits with activity and cost drivers', async () => {
+test('Bot Resources shows both processes on the status CPU basis with activity and cost drivers', async () => {
   const calls = [];
   const h = ownerHarness(async (url, options) => { calls.push([url, options.method]); return response(resourceSnapshot()); });
   h.app.navigate('resources');
@@ -1757,16 +1757,16 @@ test('Bot Resources shows both processes against their limits with activity and 
   assert.equal(bot.querySelector('.du-title').textContent, 'Bot');
   assert.equal(api.querySelector('.du-title').textContent, 'API');
   assert.equal(bot.querySelector('.du-health').textContent, 'Ready');
-  assert.equal(resourceMetricValue(bot, 'CPU'), '25.0% of 0.50 CPU limit');
+  assert.equal(resourceMetricValue(bot, 'CPU'), '12.5% of one CPU');
   assert.match(textOf(bot.querySelector('.br-metric')), /2 schedulable CPUs/);
   assert.equal(resourceMetricValue(api, 'Memory'), '244.14 MiB of 488.28 MiB (50.0%)');
-  assert.match(textOf(api), /Source: cgroup stat/);
+  assert.match(textOf(api), /Excludes reclaimable cache/);
   assert.match(textOf(api), /peak 286\.1 MiB in last 24 hours/);
   assert.equal(resourceFact(bot, 'Commit'), '0123456789ab');
   assert.equal(resourceFact(bot, 'Pod'), 'pod-7');
   assert.equal(resourceFact(bot, 'Uptime'), '3 h 0 min');
   assert.equal(resourceFact(bot, 'Restarts in last 24 hours'), '1');
-  assert.equal(resourceFact(bot, 'Container filesystem'), 'Not measured: its totals are the host\'s disk');
+  assert.doesNotMatch(textOf(bot), /Container filesystem|Not measured/);
   assert.equal(resourceFact(bot, 'Temporary files'), '4.1 KB of 64.0 MB in /tmp');
   assert.ok(findNode(bot, n => n.localName === 'button' && n.textContent === 'Database Usage'), 'links to Database Usage for database size');
   assert.equal(resourceTileValue(h, 'Gateway/min'), '12.0');
@@ -1787,7 +1787,7 @@ test('Bot Resources shows both processes against their limits with activity and 
   assert.deepEqual(costs['Database round trips'], ['20.0', '20.0']);
   assert.deepEqual(costs['API response bytes'], ['—', '200.0 KB/min']);
   assert.match(costs['Database rows read'][0], /^Unavailable/);
-  assert.match(textOf(page), /Hosting cost estimate is off/);
+  assert.doesNotMatch(textOf(page), /Local memory block estimate|Hosting cost estimate|cgroup/i);
   // A bucket without samples breaks the line; it is not drawn at zero.
   const cpuChart = bot.querySelector('.br-metric svg');
   assert.equal(cpuChart.querySelectorAll('polyline.br-tone-avg').length, 1, 'the two samples before the gap');
@@ -1833,6 +1833,7 @@ test('Bot Resources says Unavailable for unread values and never shows them as z
   assert.equal(resourceMetricValue(api, 'CPU'), 'Unavailable');
   assert.equal(resourceMetricValue(api, 'Memory'), 'Unavailable');
   assert.match(textOf(api), /peak unavailable/);
+  assert.doesNotMatch(textOf(api), /Container filesystem|Temporary files/);
   assert.match(textOf(api), /Unavailable: Commit, Restarts in last 24 hours, Pod, Region\./);
   assert.match(h.nodes.get('#resources-status').textContent, /History is unavailable/);
   for (const label of ['Gateway/min', 'Discord 429s', 'Shard latency', 'Guilds', 'Requests/min', 'p95 latency', 'Active sessions', '5xx']) {
@@ -1884,7 +1885,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.match(textOf(panel), /Storage\$0.01<\$0.01 \(partial\).*last successful figures shown/);
   assert.doesNotMatch(textOf(panel), /\bCDN\b/);
   assert.match(textOf(panel), /2026-10\$3.25\$3.25 \(partial\)\$0.00Not available/);
-  assert.ok(h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]'));
+  assert.equal(h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]'), null);
 
   snapshot.provider.magic_containers.month_to_date_usd = null;
   snapshot.provider.magic_breakdown.egress = null;
@@ -2098,96 +2099,33 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
   assert.match(textOf(unpricedHistory.querySelector('tbody')), /2026-10\$1.25.*Not available/);
 });
 
-test('Bot Resources rounds combined memory up from bytes, including zero and block boundaries', async () => {
-  const mib = 2 ** 20;
-  const cases = [
-    [0, 0, 1, '64', '64'],
-    [40 * mib, 24 * mib, 1, '64', '0'],
-    [40 * mib, 24 * mib + 1, 2, '128', '63.99'],
-    [50 * mib, 60 * mib, 2, '128', '18'],
-    [1024 ** 4, 1, 16385, '1,048,640', '63.99'],
-  ];
-  // On each side of an exact block, the displayed capacity depends only on
-  // the combined byte count, regardless of which process owns the last byte.
-  for (const boundary of [1, 2, 7, 16]) {
-    for (const delta of [-1, 0, 1]) {
-      const total = boundary * 64 * mib + delta;
-      const blocks = boundary + Number(delta > 0);
-      const headroom = delta < 0 ? '<0.01' : delta > 0 ? '63.99' : '0';
-      for (const bot of [0, Math.floor(total / 2), total]) {
-        cases.push([bot, total - bot, blocks, (blocks * 64).toLocaleString('en-US'), headroom]);
-      }
-    }
-  }
-  for (const [botBytes, apiBytes, blocks, capacity, headroom] of cases) {
-    const snapshot = resourceSnapshot({
-      bot: { current: resourceCurrent({ memory: { program_bytes: botBytes } }) },
-      api: { current: resourceCurrent({ memory: { program_bytes: apiBytes } }) },
-    });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    assert.ok(panel);
-    assert.ok(textOf(panel).includes(`${blocks.toLocaleString('en-US')} block${blocks === 1 ? '' : 's'} (${capacity} MiB)`));
-    assert.ok(textOf(panel).includes(`${headroom} MiB headroom to the next block in this estimate`));
-    if (botBytes === 50 * mib) {
-      assert.equal(panel.querySelector('h3').textContent, 'Local memory block estimate');
-      assert.match(textOf(panel), /These estimates exclude Bunny’s billed system overhead/);
-      assert.match(textOf(panel), /whether hourly billing uses average or peak memory/);
-      assert.match(textOf(panel), /whether blocks round per container or per pod/);
-      assert.match(textOf(panel), /Combined cgroup memory110 MiB/);
-      assert.match(textOf(panel), /Bot cgroup memory50 MiB/);
-      assert.match(textOf(panel), /API cgroup memory60 MiB/);
-      const [bot, api] = resourceCards(h);
-      assert.equal(resourceMetricValue(bot, 'Memory'), '50 MiB');
-      assert.equal(resourceMetricValue(api, 'Memory'), '60 MiB');
-    }
-  }
-});
-
-test('Bot Resources rounds the paired-period memory peak and shows its coverage', async () => {
-  const mib = 2 ** 20;
-  const responseTime = RESOURCE_NOW_MS + 150_000;
-  for (const [range, span, windowHours, peak, expected, coverage, hasGap = false] of [
-    ['24h', 60, 24, { peak_bytes: 128 * mib, periods: 1432, total_periods: 1432 }, '128 MiB · 2 blocks (128 MiB)', '1,432 of 1,432 minutes'],
-    ['24h', 60, 24, { peak_bytes: 128 * mib + 1, periods: 1431, total_periods: 1432 }, '128 MiB · 3 blocks (192 MiB)', '1,431 of 1,432 minutes', true],
-    ['7d', 3600, 168, { peak_bytes: 0, periods: 168, total_periods: 168 }, '0 MiB · 1 block (64 MiB)', '168 of 168 hours'],
-    ['24h', 60, 24, { peak_bytes: 128 * mib, periods: 1432 }, '128 MiB · 2 blocks (128 MiB)', 'Unavailable'],
-    ['24h', 60, 24, undefined, 'Unavailable', 'Unavailable'],
-  ]) {
-    const bucket = span === 3600 ? 3600 : 600;
-    const to = Math.floor(responseTime / 1000 / bucket) * bucket + bucket;
-    const snapshot = resourceSnapshot({
-      range,
-      generated_at_ms: responseTime,
-      combined_memory_peak: peak,
-      span_secs: span,
-      from_secs: to - windowHours * 3600,
-      to_secs: to,
-      bucket_secs: bucket,
-      bot: { current: resourceCurrent({ memory: { program_bytes: 50 * mib } }) },
-      api: { current: resourceCurrent({ memory: { program_bytes: 60 * mib } }) },
-    });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    if (range === '7d') {
-      await fire(h.nodes.get('[aria-label="Last 7 days"]'), 'click');
-      await settle();
-    }
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    assert.equal(resourceFact(panel, 'Paired-period peak estimate'), expected);
-    assert.equal(resourceFact(panel, 'Paired memory coverage'), coverage);
-    assert.equal(textOf(panel).includes('can hide higher peaks'), hasGap);
-  }
-});
-
-test('Bot Resources keeps complete paired coverage visible when history goes stale', async () => {
-  let snapshot = resourceSnapshot({
-    generated_at_ms: RESOURCE_NOW_MS + 150_000,
-    combined_memory_peak: { peak_bytes: 128 * 2 ** 20, periods: 1432, total_periods: 1432 },
+test('Bot Resources keeps individual readings and hides local estimates even with rates configured', async () => {
+  const snapshot = resourceSnapshot({
+    memory_billing: { block_mib: 64, rates: { memory_usd_per_block_hour: 0.001, cpu_usd_per_core_hour: 0.02 } },
+    cgroup_relation: { memory: 'unverified', cpu: 'unverified' },
+    bot: { current: resourceCurrent({
+      memory: { program_bytes: 50 * 2 ** 20, source: 'CgroupUsage' },
+      disk: [{ kind: 'tmp', bytes: null, reason: 'unreadable' }, { kind: 'logs', bytes: 0, complete: true }],
+    }) },
+    api: { current: resourceCurrent({ memory: { program_bytes: 60 * 2 ** 20 } }) },
   });
+  const h = ownerHarness(async () => response(snapshot));
+  h.app.navigate('resources');
+  await settle();
+  const page = h.nodes.get('#content');
+  assert.doesNotMatch(textOf(page), /Local memory block estimate|Hosting cost estimate|cgroup|hosting_estimate/i);
+  const [bot, api] = resourceCards(h);
+  assert.equal(resourceMetricValue(bot, 'Memory'), '50 MiB');
+  assert.equal(resourceMetricValue(api, 'Memory'), '60 MiB');
+  assert.match(textOf(bot), /Includes page cache/);
+  assert.match(textOf(bot), /Unavailable: Temporary files\./);
+  assert.equal(resourceFact(bot, 'Log files'), '0 B');
+  const tip = await openTooltip(page.querySelector('.page-header .tooltip-trigger'));
+  assert.doesNotMatch(tip.textContent, /cgroup|hosting_estimate/i);
+});
+
+test('Bot Resources marks retained history stale after a failed refresh', async () => {
+  let snapshot = resourceSnapshot();
   const h = ownerHarness(async () => response(snapshot));
   h.app.navigate('resources');
   await settle();
@@ -2195,178 +2133,41 @@ test('Bot Resources keeps complete paired coverage visible when history goes sta
 
   snapshot = { ...snapshot, generated_at_ms: RESOURCE_NOW_MS + 180_000, history_status: 'stale' };
   await fire(h.nodes.get('#refresh-resources'), 'click');
-  const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-  assert.equal(resourceFact(panel, 'Paired memory coverage'), '1,432 of 1,432 minutes');
-  assert.doesNotMatch(textOf(panel), /can hide higher peaks/);
   assert.match(h.nodes.get('#resources-status').textContent, /History could not be refreshed; trends are from the last successful read \(stale\)/);
-});
-
-test('Bot Resources displays sparse or empty paired coverage with an unpaired spike', async () => {
-  const mib = 2 ** 20;
-  const [pairedBucket, spikeBucket] = resourcePoints([100, 200]);
-  for (const periods of [1, 0]) {
-    const snapshot = resourceSnapshot({
-      generated_at_ms: RESOURCE_NOW_MS + 150_000,
-      combined_memory_peak: { peak_bytes: periods ? 110 * mib : null, periods, total_periods: 1432 },
-      bot: {
-        current: resourceCurrent({ memory: { program_bytes: 40 * mib } }),
-        history: resourceHistory({
-          points: [{ ...pairedBucket, minutes: 1, memory_max_bytes: 50 * mib }, { ...spikeBucket, minutes: 1, memory_max_bytes: 160 * mib }],
-          memory_peak_bytes: 160 * mib,
-        }),
-      },
-      api: {
-        current: resourceCurrent({ memory: { program_bytes: 20 * mib } }),
-        history: resourceHistory({
-          points: periods ? [{ ...pairedBucket, minutes: 1, memory_max_bytes: 60 * mib }] : [{ t: pairedBucket.t, minutes: 0 }],
-          memory_peak_bytes: periods ? 60 * mib : null,
-        }),
-      },
-    });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    const [bot] = resourceCards(h);
-    assert.match(textOf(bot), /peak 160 MiB in last 24 hours/);
-    assert.equal(resourceFact(panel, 'Paired-period peak estimate'), periods ? '110 MiB · 2 blocks (128 MiB)' : 'No paired memory readings');
-    assert.equal(resourceFact(panel, 'Paired memory coverage'), `${periods} of 1,432 minutes`);
-    assert.equal(resourceFact(panel, 'Peak combined memory in 24h'), undefined);
-    assert.match(resourceFact(panel, 'Estimated blocks'), /^1 block \(64 MiB\)/);
-    if (periods) {
-      assert.match(textOf(panel), /covers only minutes with readings for both cgroups/);
-      assert.match(textOf(panel), /sum of their separate maxima is an upper bound on sampled combined memory in each minute because the cgroups can peak at different times/);
-      assert.match(textOf(panel), /Periods without both readings can hide higher peaks/);
-    }
-  }
-});
-
-test('Bot Resources estimates memory and CPU run rates from fresh samples at configured prices', async () => {
-  const snapshot = resourceSnapshot({
-    memory_billing: { block_mib: 64, rates: { memory_usd_per_block_hour: 0.0003125, cpu_usd_per_core_hour: 0.02 } },
-    bot: { current: resourceCurrent({ memory: { program_bytes: 50 * 2 ** 20 }, cpu_tenths: 125 }) },
-    api: { current: resourceCurrent({ memory: { program_bytes: 60 * 2 ** 20 }, cpu_tenths: 375 }) },
-  });
-  const check = async (memory, cpu) => {
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    assert.match(textOf(panel), /Hosting cost estimate \(USD\)/);
-    assert.match(textOf(panel), /Excludes host system overhead and egress/);
-    const rows = [...panel.querySelectorAll('tbody tr')].map(row => [...row.querySelectorAll('td')].map(cell => cell.textContent));
-    assert.deepEqual(rows, [memory, cpu]);
-    return textOf(panel);
-  };
-  const roundingNote = /rounds fresh cgroup readings up in 64 MiB blocks/;
-  const fresh = await check(['$0.000625', '$0.45'], ['$0.01', '$7.20']);
-  assert.match(fresh, roundingNote);
-  snapshot.memory_billing.rates = { memory_usd_per_block_hour: 0.001, cpu_usd_per_core_hour: 0 };
-  snapshot.processes.bot.current.memory.program_bytes = 0;
-  snapshot.processes.api.current.memory.program_bytes = 0;
-  await check(['$0.001', '$0.72'], ['$0', '$0.00']);
-  snapshot.processes.bot.current.stale = true;
-  const stale = await check(['Unavailable', 'Unavailable'], ['Unavailable', 'Unavailable']);
-  assert.match(stale, /Combined cgroup memoryUnavailable/);
-  assert.match(stale, /Estimated blocksUnavailable/);
-  assert.match(stale, /Both cgroups need fresh, usable memory readings/);
-  assert.doesNotMatch(stale, roundingNote);
-  snapshot.processes.bot.current.stale = false;
-  snapshot.processes.bot.current.cpu_tenths = null;
-  await check(['$0.001', '$0.72'], ['Unavailable', 'Unavailable']);
-});
-
-test('Bot Resources shows one reading and suppresses combined estimates for unproven cgroup separation', async () => {
-  const mib = 2 ** 20;
-  const rates = { memory_usd_per_block_hour: 0.0003125, cpu_usd_per_core_hour: 0.02 };
-  for (const [relation, expectedLabel, reason] of [
-    ['shared', 'Shared cgroup memory', /share a cgroup/],
-    ['overlapping', 'API cgroup memory', /cgroups overlap/],
-    ['unverified', 'API cgroup memory', /no common visible ancestor/],
-    ['unknown', 'API cgroup memory', /could not be verified as separate/],
-    [undefined, 'API cgroup memory', /could not be verified as separate/],
-  ]) {
-    const snapshot = resourceSnapshot({
-      cgroup_relation: relation && { memory: relation, cpu: relation },
-      memory_billing: { block_mib: 64, rates },
-      bot: { current: resourceCurrent({ memory: { program_bytes: 50 * mib }, age_ms: 4000 }) },
-      api: { current: resourceCurrent({ memory: { program_bytes: 60 * mib } }) },
-    });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    assert.deepEqual([...panel.querySelectorAll('dt')].map(textOf), [expectedLabel]);
-    assert.deepEqual([...panel.querySelectorAll('dd')].map(textOf), ['60 MiB']);
-    assert.match(textOf(panel), reason);
-    assert.equal(textOf(panel).includes('web.hosting_estimate.assume_disjoint_cgroups'), relation === 'unverified');
-    assert.match(textOf(panel), /Combined CPU cost is unavailable/);
-    assert.doesNotMatch(textOf(panel), /headroom|\$[\d.]/);
-    assert.equal(panel.querySelector('table'), null);
-  }
-});
-
-test('Bot Resources shows estimated blocks and costs with an operator separation declaration', async () => {
-  const mib = 2 ** 20;
-  const rates = { memory_usd_per_block_hour: 0.0003125, cpu_usd_per_core_hour: 0.02 };
-  const snapshot = resourceSnapshot({
-    cgroup_relation: { memory: 'operator_declared_disjoint', cpu: 'operator_declared_disjoint' },
-    memory_billing: { block_mib: 64, rates },
-    bot: { current: resourceCurrent({ memory: { program_bytes: 50 * mib }, cpu_tenths: 125 }) },
-    api: { current: resourceCurrent({ memory: { program_bytes: 60 * mib }, cpu_tenths: 375 }) },
-  });
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
-  const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-  assert.match(textOf(panel), /Combined cgroup memory110 MiB/);
-  assert.match(textOf(panel), /2 blocks \(128 MiB\).*18 MiB headroom/);
-  assert.match(textOf(panel), /operator’s cgroup separation declaration for memory and CPU/);
-  assert.deepEqual([...panel.querySelectorAll('tbody td')].map(textOf), ['$0.000625', '$0.45', '$0.01', '$7.20']);
-});
-
-test('Bot Resources measures disjoint CPU and memory cgroups independently', async () => {
-  const rates = { memory_usd_per_block_hour: 0.0003125, cpu_usd_per_core_hour: 0.02 };
-  for (const [cgroup_relation, label] of [
-    [{ memory: 'shared', cpu: 'disjoint' }, 'CPU time'],
-    [{ memory: 'overlapping', cpu: 'operator_declared_disjoint' }, 'CPU time'],
-    [{ memory: 'disjoint', cpu: 'unknown' }, 'Memory blocks'],
-  ]) {
-    const snapshot = resourceSnapshot({ cgroup_relation, memory_billing: { block_mib: 64, rates } });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
-    const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-    assert.deepEqual([...panel.querySelectorAll('tbody th')].map(textOf), [label]);
-    assert.equal(Boolean(panel.querySelector('dt')?.textContent === 'Combined cgroup memory'), label === 'Memory blocks');
-  }
 });
 
 test('Bot Resources marks an old status stale and re-reads on range change and Refresh', async () => {
   const calls = [];
-  const current = resourceCurrent({ interval_ms: 60000, stale_after_ms: 125000, age_ms: 300000 });
+  const current = resourceCurrent({ interval_ms: 60000, stale_after_ms: 125000, age_ms: 300000, cpu_tenths: 56,
+    info: { ...resourceCurrent().info, cpu_limit: { Millicores: 8000 } } });
   const h = ownerHarness(async (url) => {
     calls.push(url);
     const range = url.endsWith('7d') ? { range: '7d', from_secs: RESOURCE_TO - 7 * 86400 } : {};
     const sample = calls.length < 3 ? current : { ...current, info: { ...current.info, cpu_limit: { Millicores: 1000 } } };
-    const history = calls.length < 4 ? resourceHistory() : resourceHistory({ points: resourcePoints([100, 200, null, 0]) });
+    const history = calls.length < 4 ? resourceHistory() : resourceHistory({ points: resourcePoints([10, 20, null, 0]) });
     return response(resourceSnapshot({ ...range, bot: { current: sample, history } }));
   });
   h.app.navigate('resources');
   await settle();
   const [bot, api] = resourceCards(h);
   assert.equal(bot.querySelector('.du-health').textContent, 'Stale');
-  assert.match(bot.querySelector('.du-stale').textContent, /^Stale: older than 2 min/);
+  assert.match(bot.querySelector('.du-stale').textContent, /^Stale: older than 2 min 5 s/);
   assert.equal(bot.getAttribute('data-freshness'), 'stale');
   assert.equal(api.querySelector('.du-health').textContent, 'Ready');
   const cpuPlot = () => resourceCards(h)[0].querySelector('.br-metric svg');
   const originalLabel = cpuPlot().getAttribute('aria-label');
-  assert.match(originalLabel, /Average latest 60\.0%/);
+  assert.equal(resourceMetricValue(bot, 'CPU'), '5.6% of one CPU');
+  assert.match(textOf(bot.querySelector('.br-metric')), /8 CPU limit/);
+  assert.match(originalLabel, /Average latest 30\.0%/);
+  const topTick = () => cpuPlot().querySelector('.an-gridline text').textContent;
+  assert.equal(topTick(), '66.0%');
   await fire(h.nodes.get('#content').querySelector('[aria-label="Last 7 days"]'), 'click');
   assert.notEqual(cpuPlot().getAttribute('aria-label'), originalLabel, 'the range updates the plotted times');
   await fire(h.nodes.get('#refresh-resources'), 'click');
-  assert.match(cpuPlot().getAttribute('aria-label'), /Average latest 30\.0%/, 'the new quota updates the CPU scale');
+  assert.match(cpuPlot().getAttribute('aria-label'), /Average latest 30\.0%/, 'quota changes do not rescale history');
+  assert.equal(topTick(), '66.0%');
   await fire(h.nodes.get('#refresh-resources'), 'click');
+  assert.equal(topTick(), '4.40%', 'a quieter range uses a lower axis maximum');
   assert.match(cpuPlot().getAttribute('aria-label'), /Average latest 0%/, 'a measured zero is present');
   assert.equal(cpuPlot().querySelector('polyline.br-tone-avg').getAttribute('points').split(' ').length, 2, 'the unsampled bucket breaks the line');
   assert.ok(cpuPlot().querySelector('circle.br-tone-avg'), 'the zero after the gap is drawn');
@@ -2381,12 +2182,11 @@ async function runHarnessInterval(h, delay = 5000) {
   await settle();
 }
 
-test('Bot Resources updates freshness and billing without rerendering history on idle ticks', async () => {
+test('Bot Resources uses one freshness window without rerendering history on idle ticks', async () => {
   const snapshot = resourceSnapshot({
-    bot: { current: resourceCurrent({ age_ms: 2000, stale_after_ms: 15000, interval_ms: 5000 }) },
-    api: { current: resourceCurrent({ age_ms: 2000, stale_after_ms: 15000, interval_ms: 5000 }) },
-    generated_at_ms: RESOURCE_NOW_MS,
-    memory_billing: { block_mib: 64, rates: { memory_usd_per_block_hour: 0.001, cpu_usd_per_core_hour: 0.02 } },
+    bot: { current: resourceCurrent({ age_ms: 20000, stale_after_ms: 125000, interval_ms: 60000 }) },
+    api: { current: resourceCurrent({ age_ms: 20000, stale: true, stale_after_ms: 15000, interval_ms: 5000 }) },
+    generated_at_ms: RESOURCE_NOW_MS - 59000,
   });
   let reads = 0;
   const h = ownerHarness(async () => { ++reads; return response(snapshot); });
@@ -2401,17 +2201,17 @@ test('Bot Resources updates freshness and billing without rerendering history on
   h.app.navigate('resources');
   await settle();
   const [bot, api] = resourceCards(h);
-  const billing = h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]');
-  const costs = () => [...billing.querySelectorAll('tbody td')].map(textOf);
   const plot = bot.querySelector('.br-metric svg');
   const linePoints = () => plot.querySelector('polyline.br-tone-avg').getAttribute('points');
-  assert.equal(bot.getAttribute('data-freshness'), 'fresh');
-  assert.match(bot.querySelector('.du-chip').textContent, /Sampled 2 s ago/);
-  assert.deepEqual(costs(), ['$0.008', '$5.76', '$0.005', '$3.60']);
+  for (const card of [bot, api]) {
+    assert.equal(card.getAttribute('data-freshness'), 'fresh');
+    assert.equal(card.querySelector('.du-health').textContent, 'Ready');
+    assert.equal(card.querySelector('.du-chip').textContent, 'Sampled 1 min 19 s ago');
+  }
   const mountedRenders = renders();
   assert.equal(mountedRenders, 8);
   await runHarnessInterval(h);
-  assert.match(bot.querySelector('.du-chip').textContent, /Sampled 7 s ago/);
+  assert.match(bot.querySelector('.du-chip').textContent, /Sampled 1 min 24 s ago/);
   assert.equal(renders() - mountedRenders, 0, 'idle freshness tick renders zero history charts');
 
   const previousPoints = linePoints();
@@ -2422,11 +2222,19 @@ test('Bot Resources updates freshness and billing without rerendering history on
   assert.equal(renders() - mountedRenders, 1, 'the resized chart redraws');
   assert.notEqual(linePoints(), previousPoints);
 
-  h.advanceTime(10_000);
+  h.advanceTime(36_000);
   await runHarnessInterval(h);
-  assert.equal(bot.getAttribute('data-freshness'), 'stale');
-  assert.equal(api.getAttribute('data-freshness'), 'stale');
-  assert.deepEqual(costs(), Array(4).fill('Unavailable'));
+  for (const card of [bot, api]) {
+    assert.equal(card.querySelector('.du-chip').textContent, 'Sampled 2 min 5 s ago');
+    assert.equal(card.getAttribute('data-freshness'), 'fresh');
+  }
+  await runHarnessInterval(h);
+  for (const card of [bot, api]) {
+    assert.equal(card.getAttribute('data-freshness'), 'stale');
+    assert.equal(card.querySelector('.du-chip').textContent, 'Sampled 2 min 10 s ago');
+    assert.equal(card.querySelector('.du-health').textContent, 'Stale');
+    assert.doesNotMatch(textOf(card), /Ready/);
+  }
   assert.equal(renders() - mountedRenders, 1, 'the stale transition leaves history untouched');
   assert.equal(reads, 1, 'clock and layout changes make no requests');
 });

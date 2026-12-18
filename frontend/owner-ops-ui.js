@@ -41,21 +41,19 @@ import {
   sharePercentText,
 } from "./platform-model.js";
 import {
-  ESTIMATE_HOURS_30_DAYS,
   RESOURCES_HELP,
   RESOURCE_PROCESSES,
   UNAVAILABLE,
   cpuPercent,
-  cpuScale,
   formatBytes,
   formatDuration,
   formatInstant,
   formatMemoryMiB,
   formatRate,
   formatResourcePercent,
-  hostingCost,
-  memoryBlocks,
+  formatSampleAge,
   memoryLimitBytes,
+  resourceAgeMs,
   resourceFreshness,
 } from "./resource-format.js";
 import {
@@ -164,24 +162,7 @@ const h = React.createElement;
  *   generated_at_ms: number,
  *   from_secs: number,
  *   to_secs: number,
- *   span_secs?: number,
  *   history_status?: string,
- *   memory_billing?: {
- *     block_mib?: number,
- *     rates?: {
- *       memory_usd_per_block_hour: number,
- *       cpu_usd_per_core_hour: number,
- *     } | null,
- *   } | null,
- *   cgroup_relation?: {
- *     memory?: string,
- *     cpu?: string,
- *   } | null,
- *   combined_memory_peak?: {
- *     peak_bytes?: number | null,
- *     periods?: number | null,
- *     total_periods?: number | null,
- *   } | null,
  *   provider?: BunnyCostProviderWire | null,
  *   processes?: Partial<Record<"bot" | "api", ResourceProcessSnapshot>>,
  * }} OwnerResourcesSnapshot
@@ -760,133 +741,8 @@ function PlatformAnalytics({ useApiRead, ActionButton, memberDirectoryBadge }) {
 // ---------------------------------------------------------------------------
 // Bot Resources (#652): system status for the bot and API processes. One
 // owner-only read per range or Refresh. Values the processes could not read
-// say "Unavailable"; values older than about two sample intervals are marked
-// stale. Nothing is drawn as 0 unless it was measured as 0.
+// say "Unavailable". Nothing is drawn as 0 unless it was measured as 0.
 // ---------------------------------------------------------------------------
-
-/**
- * @param {{ snapshot: OwnerResourcesSnapshot, nowMs: number }} props
- */
-export function MemoryBillingPanel({ snapshot, nowMs }) {
-  const billing = snapshot.memory_billing;
-  const blockMib = billing?.block_mib ?? 0;
-  const rates = billing?.rates;
-  const memoryRelation = snapshot.cgroup_relation?.memory;
-  const cpuRelation = snapshot.cgroup_relation?.cpu;
-  const memoryDeclared = memoryRelation === "operator_declared_disjoint";
-  const cpuDeclared = cpuRelation === "operator_declared_disjoint";
-  const combineMemory = memoryRelation === "disjoint" || memoryDeclared;
-  const combineCpu = cpuRelation === "disjoint" || cpuDeclared;
-  const declaredMetrics = [memoryDeclared && "memory", rates && cpuDeclared && "CPU"].filter(Boolean);
-  const readings = RESOURCE_PROCESSES.map(([id]) => {
-    const current = snapshot.processes?.[id]?.current;
-    return current && resourceFreshness(current, snapshot.generated_at_ms, nowMs) === "fresh" && "info" in current
-      ? current
-      : null;
-  });
-  const byteCounts = readings.map((reading) => {
-    const bytes = reading?.memory?.program_bytes;
-    return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
-  });
-  const [botBytes, apiBytes] = byteCounts;
-  const total = combineMemory && botBytes != null && apiBytes != null && Number.isSafeInteger(botBytes + apiBytes)
-    ? botBytes + apiBytes : null;
-  const blocks = total != null && blockMib > 0 ? memoryBlocks(total, blockMib) : null;
-  const memoryHourly = blocks && rates ? blocks.count * rates.memory_usd_per_block_hour : null;
-  const cpuTenths = readings.map((reading) => reading?.cpu_tenths);
-  const cpuHourly = combineCpu && rates && cpuTenths.every((value) => typeof value === "number")
-    ? /** @type {number[]} */ (cpuTenths).reduce((sum, value) => sum + value, 0) / 1000 * rates.cpu_usd_per_core_hour
-    : null;
-  const blockText = blocks && `${formatExact(blocks.count)} block${blocks.count === 1 ? "" : "s"} (${formatExact(blocks.capacity)} MiB) · ${blocks.headroom} headroom to the next block in this estimate`;
-  const peakBytes = snapshot.combined_memory_peak?.peak_bytes;
-  const pairedPeriods = snapshot.combined_memory_peak?.periods;
-  const totalPeriods = snapshot.combined_memory_peak?.total_periods;
-  const peakPeriod = snapshot.span_secs === 3600 ? "hour" : "minute";
-  const coverage = typeof pairedPeriods === "number" && Number.isSafeInteger(pairedPeriods) && pairedPeriods >= 0
-    && typeof totalPeriods === "number" && Number.isSafeInteger(totalPeriods) && totalPeriods > 0 && pairedPeriods <= totalPeriods
-    ? `${formatExact(pairedPeriods)} of ${formatExact(totalPeriods)} ${peakPeriod}${totalPeriods === 1 ? "" : "s"}`
-    : null;
-  const peakBlocks = typeof pairedPeriods === "number" && pairedPeriods > 0
-    && typeof peakBytes === "number" && Number.isSafeInteger(peakBytes) && peakBytes >= 0 && blockMib > 0
-    ? memoryBlocks(peakBytes, blockMib) : null;
-  const peakText = pairedPeriods === 0 ? "No paired memory readings"
-    : peakBlocks && `${formatMemoryMiB(peakBytes)} · ${formatExact(peakBlocks.count)} block${peakBlocks.count === 1 ? "" : "s"} (${formatExact(peakBlocks.capacity)} MiB)`;
-  const botReading = readings[0];
-  const apiReading = readings[1];
-  const useApiMemory = apiBytes != null && (botBytes == null || ((apiReading?.age_ms ?? Infinity) <= (botReading?.age_ms ?? Infinity)));
-  /** @type {Array<[string, React.ReactNode]>} */
-  const memoryRows = combineMemory
-    ? [
-      ["Combined cgroup memory", formatMemoryMiB(total)],
-      ["Bot cgroup memory", formatMemoryMiB(botBytes)],
-      ["API cgroup memory", formatMemoryMiB(apiBytes)],
-      ["Estimated blocks", blockText],
-      ["Paired-period peak estimate", peakText],
-      ["Paired memory coverage", coverage],
-    ]
-    : [[
-      memoryRelation === "shared" ? "Shared cgroup memory" : useApiMemory ? "API cgroup memory" : botBytes != null ? "Bot cgroup memory" : "Cgroup memory",
-      formatMemoryMiB(useApiMemory ? apiBytes : botBytes),
-    ]];
-  /** @param {string | undefined} relation */
-  const overlapReason = (relation) => {
-    if (relation === "shared") return "the samples share a cgroup";
-    if (relation === "overlapping") return "the sampled cgroups overlap";
-    if (relation === "unverified") return "the sampled cgroups have no common visible ancestor";
-    return "the sampled cgroups could not be verified as separate";
-  };
-  let blockNote = "Estimated block size unavailable.";
-  if (blocks) {
-    blockNote = `The estimate rounds fresh cgroup readings up in ${blockMib} MiB blocks, with a one-block minimum.`;
-  } else if (!combineMemory) {
-    blockNote = `Combined memory and block estimates are unavailable because ${overlapReason(memoryRelation)}.`;
-  } else if (total == null) {
-    blockNote = "Combined block estimate unavailable. Both cgroups need fresh, usable memory readings.";
-  }
-  /**
-   * @param {string} label
-   * @param {number | null} hourly
-   */
-  const estimateRow = (label, hourly) => h(Table.Tr, null,
-    h(Table.Th, { scope: "row" }, label),
-    h(Table.Td, null, resourceValue(hostingCost(hourly, 1))),
-    h(Table.Td, null, resourceValue(hostingCost(hourly, ESTIMATE_HOURS_30_DAYS))),
-  );
-  return analyticsPanel("Local memory block estimate", "resources-memory-billing", h("div", { className: "sf-stack" },
-    h("dl", { className: "du-facts" },
-      ...memoryRows.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, resourceValue(value)))),
-    ),
-    h("p", { className: "an-note muted" }, blockNote),
-    combineMemory && peakBlocks && h("p", { className: "an-note muted" },
-      `This peak estimate covers only ${peakPeriod}s with readings for both cgroups. The sum of their separate maxima is an upper bound on sampled combined memory in each ${peakPeriod} because the cgroups can peak at different times.`,
-    ),
-    combineMemory && coverage && typeof pairedPeriods === "number" && typeof totalPeriods === "number" && pairedPeriods > 0 && pairedPeriods < totalPeriods && h("p", { className: "an-note muted" },
-      "Periods without both readings can hide higher peaks.",
-    ),
-    combineMemory && (blocks || peakBlocks) && h("p", { className: "an-note muted" },
-      "These estimates exclude Bunny’s billed system overhead. Bunny’s pricing docs leave open whether hourly billing uses average or peak memory and whether blocks round per container or per pod.",
-    ),
-    rates
-      ? h("div", null,
-        h("h4", { id: "resources-hosting-estimate", className: "du-metric-label" }, "Hosting cost estimate (USD)"),
-        (combineMemory || combineCpu) && h(Table, { "aria-labelledby": "resources-hosting-estimate" },
-          h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, { scope: "col" }, "Resource"), h(Table.Th, { scope: "col" }, "Hourly"), h(Table.Th, { scope: "col" }, "30 days"))),
-          h(Table.Tbody, null, combineMemory && estimateRow("Memory blocks", memoryHourly), combineCpu && estimateRow("CPU time", cpuHourly)),
-        ),
-        !combineCpu && h("p", { className: "an-note muted" }, `Combined CPU cost is unavailable because ${overlapReason(cpuRelation)}.`),
-        (combineMemory || combineCpu) && h("p", { className: "an-note muted" }, "Assumes current usage continues. Excludes host system overhead and egress."),
-      )
-      : h("p", { className: "an-note muted" }, billing ? "Hosting cost estimate is off." : "Hosting cost estimate configuration unavailable."),
-    declaredMetrics.length > 0 && h("p", { className: "an-note muted" },
-      `Using the operator’s cgroup separation declaration for ${declaredMetrics.join(" and ")}.`,
-    ),
-    (memoryRelation === "unverified" || (rates && cpuRelation === "unverified")) && h("p", { className: "an-note muted" },
-      "After independently verifying that the sampled scopes are disjoint, enable ",
-      h("code", null, "web.hosting_estimate.assume_disjoint_cgroups"),
-      " on the API.",
-    ),
-  ));
-}
 
 /**
  * @param {readonly ResourceDiskUse[] | null | undefined} disks
@@ -894,11 +750,9 @@ export function MemoryBillingPanel({ snapshot, nowMs }) {
  */
 function diskRows(disks) {
   /** @type {Record<string, string>} */
-  const labels = { container_root: "Container filesystem", tmp: "Temporary files", logs: "Log files" };
-  if (!disks?.length) return [["Container filesystem", null], ["Temporary files", null]];
-  return disks.map((disk) => {
+  const labels = { tmp: "Temporary files", logs: "Log files" };
+  return (disks ?? []).filter((disk) => disk.bytes != null || disk.reason === "unreadable").map((disk) => {
     const label = labels[disk.kind] || disk.kind;
-    if (disk.kind === "container_root") return [label, "Not measured: its totals are the host's disk"];
     if (disk.bytes == null) return [label, null];
     const limit = disk.limit_bytes != null ? ` of ${formatBytes(disk.limit_bytes)}` : "";
     return [label, `${formatBytes(disk.bytes)}${limit}${disk.path ? ` in ${disk.path}` : ""}${disk.complete ? "" : " (at least; too many files to count)"}`];
@@ -933,18 +787,19 @@ function renderResourceChart(props) {
  *   process: ResourceProcessSnapshot | null | undefined,
  *   generatedAtMs: number,
  *   nowMs: number,
+ *   sharedWindowMs: number,
  *   range: string,
  *   chartFrom: number,
  *   chartTo: number,
  *   navigate: OwnerOpsDeps["navigate"],
  * }} props
  */
-export function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFrom, chartTo, navigate }) {
+export function ResourceCard({ id, title, process, generatedAtMs, nowMs, sharedWindowMs, range, chartFrom, chartTo, navigate }) {
   const current = process?.current;
   const available = current && "info" in current ? current : null;
   const history = process?.history;
   const points = history?.points;
-  const freshness = resourceFreshness(current, generatedAtMs, nowMs);
+  const freshness = resourceFreshness(current, generatedAtMs, nowMs, sharedWindowMs);
   const info = available?.info;
   const badge =
     freshness === "unavailable"
@@ -954,30 +809,27 @@ export function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, 
       : info?.ready
       ? { label: "Ready", tone: "success" }
       : { label: "Not ready", tone: "warning" };
-  const scale = cpuScale(info?.cpu_limit);
-  const { divisor, max } = scale;
   const memoryLimit = memoryLimitBytes(available?.memory);
   const memory = available?.memory?.program_bytes ?? null;
-  const cpu = cpuPercent(available?.cpu_tenths, divisor);
-  const sampleAgeMs = available?.age_ms != null && generatedAtMs != null
-    ? available.age_ms + Math.max(0, nowMs - generatedAtMs)
-    : null;
-  const sampled = sampleAgeMs != null ? `Sampled ${formatDuration(sampleAgeMs)} ago` : "Not sampled";
+  const cpu = cpuPercent(available?.cpu_tenths);
+  const sampleAgeMs = resourceAgeMs(available?.age_ms, generatedAtMs, nowMs);
+  const sampled = sampleAgeMs != null ? `Sampled ${formatSampleAge(sampleAgeMs)} ago` : "Not sampled";
   const headingId = `resources-${id}`;
   const cores = info?.schedulable_cpus != null ? `${info.schedulable_cpus} schedulable CPU${info.schedulable_cpus === 1 ? "" : "s"}` : "schedulable CPUs unavailable";
-  const source = available?.memory?.source === "CgroupUsage" ? "cgroup usage (includes page cache)" : available?.memory ? "cgroup stat (excludes reclaimable cache)" : null;
+  const limit = info?.cpu_limit;
+  const quota = limit === "Unlimited" ? "No CPU limit" : limit ? `${limit.Millicores / 1000} CPU limit` : null;
+  const source = available?.memory?.source === "CgroupUsage" ? "Includes page cache" : available?.memory?.source === "CgroupStat" ? "Excludes reclaimable cache" : null;
   const cpuChart = React.useMemo(() => renderResourceChart({
     points: points ?? [],
     label: `${title} CPU`,
     from: chartFrom,
     to: chartTo,
-    max,
     format: formatResourcePercent,
     series: [
-      { key: "avg", label: "Average", tone: "br-tone-avg", value: (p) => cpuPercent(p.cpu_avg_tenths, divisor) },
-      { key: "max", label: "Peak", tone: "br-tone-max", value: (p) => cpuPercent(p.cpu_max_tenths, divisor) },
+      { key: "avg", label: "Average", tone: "br-tone-avg", value: (p) => cpuPercent(p.cpu_avg_tenths) },
+      { key: "max", label: "Peak", tone: "br-tone-max", value: (p) => cpuPercent(p.cpu_max_tenths) },
     ],
-  }), [points, title, chartFrom, chartTo, divisor, max]);
+  }), [points, title, chartFrom, chartTo]);
   const memoryChart = React.useMemo(() => renderResourceChart({
     points: points ?? [],
     label: `${title} memory`,
@@ -1003,21 +855,25 @@ export function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, 
         h(Badge, { component: "span", className: `badge${badge.tone !== "neutral" ? ` badge-${badge.tone}` : ""} du-health` }, badge.label),
         h("span", { className: "du-chip", title: formatInstant(available?.sampled_at_ms) ?? "Not sampled" }, sampled),
       ),
-      freshness === "stale" && h("p", { className: "du-stale" }, `Stale: older than ${formatDuration(available?.stale_after_ms) ?? "two sample intervals"}. These are not current values.`),
+      freshness === "stale" && h("p", { className: "du-stale" }, `Stale: older than ${formatSampleAge(sharedWindowMs)}. These are not current values.`),
       freshness === "unavailable" && h("p", { className: "du-stale" }, id === "bot" ? "The bot has not saved a status yet, or it could not be read." : "This process has not sampled itself yet."),
       h(
         "div",
         { className: "du-metrics br-metrics" },
         resourceMetric(
           "CPU",
-          cpu == null ? null : `${formatRate(cpu)}% ${scale.of}`,
-          [h("span", { key: "c" }, cores), history?.cpu_peak_tenths != null ? h("span", { key: "p" }, `peak ${formatResourcePercent(cpuPercent(history.cpu_peak_tenths, divisor))} in ${range}`) : null],
+          cpu == null ? null : `${cpu.toFixed(1)}% of one CPU`,
+          [
+            quota && h("span", { key: "q" }, quota),
+            h("span", { key: "c" }, cores),
+            history?.cpu_peak_tenths != null ? h("span", { key: "p" }, `peak ${formatResourcePercent(cpuPercent(history.cpu_peak_tenths))} in ${range}`) : null,
+          ],
           cpuChart,
         ),
         resourceMetric(
           "Memory",
           memory == null ? null : `${formatMemoryMiB(memory)}${memoryLimit ? ` of ${formatMemoryMiB(memoryLimit)} (${formatRate((memory * 100) / memoryLimit)}%)` : available?.memory?.limit === "Unlimited" ? " (no memory limit)" : ""}`,
-          [source ? h("span", { key: "s" }, `Source: ${source}`) : null, h("span", { key: "p" }, `peak ${formatMemoryMiB(history?.memory_peak_bytes) ?? "unavailable"} in ${range}`)],
+          [source ? h("span", { key: "s" }, source) : null, h("span", { key: "p" }, `peak ${formatMemoryMiB(history?.memory_peak_bytes) ?? "unavailable"} in ${range}`)],
           memoryChart,
         ),
       ),
@@ -1040,7 +896,6 @@ export function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, 
           [`Restarts in ${range}`, history?.restarts == null ? null : formatExact(history.restarts)],
           ["Pod", info?.pod],
           ["Region", info?.region],
-          ["Ready", info ? (info.ready ? "Ready" : "Not ready") : null],
         ]),
       ),
     ),
@@ -1337,6 +1192,10 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
   const snapshot = result.data;
   const bot = snapshot?.processes?.bot;
   const api = snapshot?.processes?.api;
+  const sharedWindowMs = Math.max(...RESOURCE_PROCESSES.map(([id]) => {
+    const current = snapshot?.processes?.[id]?.current;
+    return current && "stale_after_ms" in current ? current.stale_after_ms : 0;
+  }));
   const botHistory = bot?.history;
   const apiHistory = api?.history;
   const from = snapshot?.from_secs ?? 0;
@@ -1425,7 +1284,6 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
     ),
     note,
     !snapshot && !result.error && h("p", { className: "muted", role: "status", "aria-busy": "true" }, "Loading Bot Resources…"),
-    snapshot && h(MemoryBillingPanel, { snapshot, nowMs }),
     visibleProvider && h(BunnyCostPanel, { provider: visibleProvider }),
     (configuredProvider?.cdn?.configured_resources ?? 0) > 0 && configuredProvider && h(BunnyCdnPanel, { provider: configuredProvider }),
     snapshot &&
@@ -1433,7 +1291,7 @@ function BotResources({ useApiRead, ActionButton, navigate }) {
         "div",
         { id: "resources-cards", className: "du-grid" },
         ...RESOURCE_PROCESSES.map(([id, title]) =>
-          h(ResourceCard, { key: id, id, title, process: snapshot.processes?.[id], generatedAtMs: snapshot.generated_at_ms, nowMs, range: rangeLabel, chartFrom: from, chartTo: to, navigate }),
+          h(ResourceCard, { key: id, id, title, process: snapshot.processes?.[id], generatedAtMs: snapshot.generated_at_ms, nowMs, sharedWindowMs, range: rangeLabel, chartFrom: from, chartTo: to, navigate }),
         ),
       ),
     h(

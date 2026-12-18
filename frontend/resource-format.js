@@ -1,10 +1,11 @@
 /**
- * Pure Bot Resources formatting, scaling, freshness, and billing math (#652).
+ * Pure Bot Resources formatting, scaling and freshness (#652).
  */
 import { formatExact } from "./format-numbers.js";
 
 export const RESOURCES_HELP = [
-  "CPU and memory readings and limits come from the cgroups sampled by the bot and API.",
+  "CPU usage matches !status. One fully used CPU is 100%, so usage can exceed 100%.",
+  "Both cards use the longer freshness window, normally 2 min 5 s. Sample age includes time since the last refresh.",
   "The API is sampled every 5 seconds; the bot saves its status and both processes' history once a minute.",
   "1h and 24h use minute rollups kept 48 hours; 7d and 30d use hourly rollups kept 31 days.",
   "Activity counts cover this application. The database client does not report rows read.",
@@ -18,10 +19,8 @@ export const RESOURCE_PROCESSES = [
 
 export const UNAVAILABLE = "Unavailable";
 export const BYTES_PER_MIB = 2 ** 20;
-export const ESTIMATE_HOURS_30_DAYS = 30 * 24;
 
 const memoryMibFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-const hourlyCostFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
 
 /** @type {readonly (readonly [number, string])[]} */
 const BYTE_UNITS = [
@@ -98,10 +97,10 @@ export function cpuScale(limit) {
 
 /**
  * @param {number | null | undefined} tenths
- * @param {number} divisor
+ * @param {number} [divisor]
  * @returns {number | null}
  */
-export function cpuPercent(tenths, divisor) {
+export function cpuPercent(tenths, divisor = 1) {
   return tenths == null ? null : tenths / 10 / divisor;
 }
 
@@ -120,17 +119,40 @@ export function memoryLimitBytes(memory) {
 }
 
 /**
- * The snapshot is fresh only while the response itself is recent.
+ * @param {number | null | undefined} ageMs
+ * @param {number | null | undefined} generatedAtMs
+ * @param {number} nowMs
+ */
+export function resourceAgeMs(ageMs, generatedAtMs, nowMs) {
+  return ageMs == null ? null : ageMs + (generatedAtMs == null ? 0 : Math.max(0, nowMs - generatedAtMs));
+}
+
+/**
+ * Show seconds around the freshness boundary, including the five-second grace period.
+ * @param {number} ms
+ */
+export function formatSampleAge(ms) {
+  const seconds = Math.ceil(ms / 1000);
+  return seconds >= 60 && seconds < 3600 && seconds % 60
+    ? `${Math.floor(seconds / 60)} min ${seconds % 60} s`
+    : formatDuration(seconds * 1000);
+}
+
+/**
+ * The server's stale flag is based on each process's own interval. The
+ * side-by-side cards use the same window for both ages instead.
  *
  * @param {Partial<ResourceCurrentProcess> & { age_ms?: number | null, stale_after_ms?: number | null } | null | undefined} current
  * @param {number | null | undefined} generatedAtMs
  * @param {number} [nowMs]
+ * @param {number} [sharedWindowMs]
  * @returns {"unavailable" | "stale" | "fresh"}
  */
-export function resourceFreshness(current, generatedAtMs, nowMs = Date.now()) {
+export function resourceFreshness(current, generatedAtMs, nowMs = Date.now(), sharedWindowMs) {
   if (!current || current.availability !== "available") return "unavailable";
-  const drift = generatedAtMs ? Math.max(0, nowMs - generatedAtMs) : 0;
-  return current.stale || (current.age_ms ?? Infinity) + drift > (current.stale_after_ms ?? 0) ? "stale" : "fresh";
+  if (sharedWindowMs == null && current.stale) return "stale";
+  const ageMs = resourceAgeMs(current.age_ms, generatedAtMs, nowMs);
+  return ageMs == null || ageMs > (sharedWindowMs ?? current.stale_after_ms ?? 0) ? "stale" : "fresh";
 }
 
 /**
@@ -142,34 +164,4 @@ export function formatMemoryMiB(bytes) {
   const mib = bytes / BYTES_PER_MIB;
   if (mib > 0 && mib < 0.01) return "<0.01 MiB";
   return `${memoryMibFormat.format(mib)} MiB`;
-}
-
-/**
- * @param {number} bytes
- * @param {number} blockMib
- */
-export function memoryBlocks(bytes, blockMib) {
-  const blockBytes = blockMib * BYTES_PER_MIB;
-  const count = Math.max(1, Math.ceil(bytes / blockBytes));
-  const remaining = count * blockBytes - bytes;
-  const headroom = Math.floor((remaining / BYTES_PER_MIB) * 100) / 100;
-  return {
-    count,
-    capacity: count * blockMib,
-    headroom: remaining > 0 && headroom === 0 ? "<0.01 MiB" : `${memoryMibFormat.format(headroom)} MiB`,
-  };
-}
-
-/**
- * @param {number | null | undefined} hourly
- * @param {number} hours
- * @returns {string | null}
- */
-export function hostingCost(hourly, hours) {
-  if (hourly == null) return null;
-  const cost = hourly * hours;
-  if (!Number.isFinite(cost)) return null;
-  const minimum = hours === 1 ? 0.00000001 : 0.01;
-  const formatted = hours === 1 ? hourlyCostFormat.format(cost) : cost.toFixed(2);
-  return cost > 0 && cost < minimum ? `<$${minimum.toFixed(hours === 1 ? 8 : 2)}` : `$${formatted}`;
 }
