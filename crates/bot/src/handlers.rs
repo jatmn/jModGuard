@@ -546,15 +546,27 @@ pub(crate) async fn reconcile_received_gateway_ban_audit(
     }
 }
 
-// Pending entries survive transient SQL errors and duplicate audit deliveries.
-// Successful reconciliation (including an already persisted ID) is the only ack.
+#[cfg(test)]
 pub(crate) async fn reconcile_pending_gateway_ban_audits(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
     guild: u64,
     user: u64,
 ) {
-    for entry_id in app.pending_gateway_manual_ban_audit_entries(guild, user) {
+    let entries = app.pending_gateway_manual_ban_audit_entries(guild, user);
+    reconcile_gateway_ban_audits(app, enrollment, guild, user, entries).await;
+}
+
+// Pending entries survive transient SQL errors and duplicate audit deliveries.
+// Successful reconciliation (including an already persisted ID) is the only ack.
+pub(crate) async fn reconcile_gateway_ban_audits(
+    app: &BotState,
+    enrollment: Option<db::GuildEnrollment>,
+    guild: u64,
+    user: u64,
+    entries: Vec<i64>,
+) {
+    for entry_id in entries {
         match app
             .reconcile_gateway_manual_ban_audit_entry(enrollment.clone(), guild, user, entry_id)
             .await
@@ -2947,11 +2959,15 @@ mod tests {
             }
             super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55)
                 .await;
+            let mut observation = app.begin_gateway_ban_observation(10, 55).await;
+            observation.observed = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:00Z")
+                .unwrap()
+                .to_utc();
             let first = super::persist_gateway_ban_observation(
                 &app,
                 Some(enrollment.clone()),
                 55,
-                app.begin_gateway_ban_observation(10, 55).await,
+                observation,
                 false,
                 {
                     let app = std::sync::Arc::clone(&app);

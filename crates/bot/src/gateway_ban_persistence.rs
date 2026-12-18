@@ -943,6 +943,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_audits_stay_dormant_until_a_matching_observation_is_saved() {
+        let probe = Arc::new(db::StartupProbe::default());
+        let _guard = db::enter_startup_probe(Some(Arc::clone(&probe)));
+        let (dir, app, scope) = setup().await;
+        let at = 1_700_000_000_000;
+        // SQLite rounds this timestamp into the audit window. Chrono
+        // truncates, so only the later retained observation can match.
+        let mut original = ban(&scope, at);
+        original.observed_at = "2023-11-14T22:13:20.000900Z".into();
+        let original = db::save_gateway_ban_delivery(&app.db, original)
+            .await
+            .unwrap();
+        db::apply_gateway_ban_delivery(&app.db, original.id)
+            .await
+            .unwrap();
+        let db::GatewayBanPayload::Audit {
+            entry_id,
+            attribution,
+        } = audit(&scope, at + 1).payload
+        else {
+            unreachable!()
+        };
+        receive_audit(
+            Arc::clone(&app),
+            GatewayBanAuditObservation {
+                guild: 10,
+                user: 55,
+                entry_id,
+                attribution,
+                case_reason: None,
+                joined: None,
+                enrollment: Some(scope.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pending = db::pending_gateway_ban_deliveries(&app.db, 0)
+            .await
+            .unwrap();
+        assert_eq!(pending[0].case, db::GatewayCaseProgress::Pending);
+        assert_eq!(
+            pending[0].projection,
+            db::GatewayProjection::AwaitingObservation
+        );
+        app.tenant.activate(scope.clone()).await.unwrap();
+        let mut cursor = 0;
+        drain(&app, &mut cursor).await.unwrap();
+        assert!(
+            db::pending_gateway_ban_deliveries(&app.db, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // An ambiguous audit for a different subject also stays dormant.
+        for time in [at + 10_000, at + 11_000] {
+            let mut delivery = ban(&scope, time);
+            delivery.user_id = 66;
+            let delivery = db::save_gateway_ban_delivery(&app.db, delivery)
+                .await
+                .unwrap();
+            db::apply_gateway_ban_delivery(&app.db, delivery.id)
+                .await
+                .unwrap();
+        }
+        let mut ambiguous = audit(&scope, at + 10_000);
+        ambiguous.user_id = 66;
+        db::save_gateway_ban_delivery(&app.db, ambiguous)
+            .await
+            .unwrap();
+        let primary = || {
+            probe
+                .primary_labels()
+                .iter()
+                .map(|label| probe.primary_statements(label))
+                .sum::<u64>()
+        };
+        let before = primary();
+        let mut unrelated = app.begin_gateway_ban_observation(10, 55).await;
+        unrelated.enrollment = Some(scope.clone());
+        unrelated.finish().await;
+        assert_eq!(
+            primary(),
+            before,
+            "a later observation must not restart an old miss"
+        );
+        cursor = 0;
+        for _ in 0..4 {
+            drain(&app, &mut cursor).await.unwrap();
+        }
+        assert_eq!(
+            primary(),
+            before,
+            "quiet inbox recovery must not poll the primary for missing matches"
+        );
+
+        // A saved delivery can arrive late. Its original timestamp still makes
+        // this audit eligible even when the in-memory queue is empty.
+        app.clear_gateway_manual_ban_audit_entries(10, 55);
+        let late = db::save_gateway_ban_delivery(&app.db, ban(&scope, at + 200))
+            .await
+            .unwrap();
+        assert!(matches!(
+            db::apply_gateway_ban_delivery(&app.db, late.id)
+                .await
+                .unwrap(),
+            Some(db::GatewayBanWrite::Existing { .. })
+        ));
+        drain(&app, &mut cursor).await.unwrap();
+        assert!(
+            db::gateway_manual_ban_audit_entry_is_known(&app.db, Some(scope), 10, 55, entry_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db::pending_gateway_ban_deliveries(&app.db, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn durable_audits_outlive_cache_capacity_unban_and_restart() {
         let (dir, app, scope) = setup().await;
         let at = 1_700_000_000_000;

@@ -1813,6 +1813,157 @@ fn attribute_gateway_ban_audit_conn(
     Ok(())
 }
 
+// The live matcher and recovery scan use the same window and peer proof.
+// Supply a single-row audit(guild_id, user_id, enrollment_id, at_ms) CTE.
+// Even an already attributed neighbor counts against uniqueness. A saved
+// competing callback remains ambiguous until applied, or permanently if its
+// timestamp coincides with the observation coalesced into the same mirror.
+// Keep the original julianday neighbor window. For final eligibility SQLite
+// must truncate submillisecond fractions like Chrono instead of rounding up.
+pub(super) const GATEWAY_AUDIT_CANDIDATES: &str =
+    "SELECT v.id, v.data, v.created_at, v.guild_id,
+            CAST(ROUND((julianday(CASE WHEN v.created_at GLOB '*.[0-9][0-9][0-9][0-9]*'
+              THEN substr(v.created_at,1,23)||ltrim(substr(v.created_at,24),'0123456789')
+              ELSE v.created_at END)-2440587.5)*86400000) AS INTEGER)
+                BETWEEN a.at_ms AND a.at_ms+5000 AS original,
+            (SELECT count(*) FROM json_each(v.data,'$.gateway_observations') o
+             WHERE json_extract(o.value,'$.at_ms') BETWEEN a.at_ms AND a.at_ms+5000) AS retained,
+            json_extract(v.data,'$.observations_lost_through') >= a.at_ms AS lost
+     FROM audit a JOIN events v INDEXED BY idx_events_user ON v.guild_id=a.guild_id AND v.user_id=a.user_id
+     WHERE v.event_type='member_ban' AND json_valid(v.data)
+       AND json_extract(v.data,'$.ban_id') IS NOT NULL
+       AND (CAST(ROUND((julianday(v.created_at)-2440587.5)*86400000) AS INTEGER)
+                BETWEEN a.at_ms AND a.at_ms+5000 OR retained OR lost)
+       AND NOT EXISTS (
+         SELECT 1 FROM gateway_ban_deliveries b,
+              json_each(b.payload,'$.payload.Ban.overlapping_deliveries') peer
+         WHERE b.guild_id=a.guild_id AND b.user_id=a.user_id AND b.enrollment_id=a.enrollment_id
+           AND b.kind='ban' AND json_extract(peer.value,'$.observed_at_ms') BETWEEN a.at_ms AND a.at_ms+5000
+           AND (json_extract(peer.value,'$.observed_at_ms')=b.observed_at_ms
+             OR NOT EXISTS (SELECT 1 FROM gateway_ban_deliveries p
+               WHERE p.id=json_extract(peer.value,'$.id') AND p.guild_id=b.guild_id AND p.user_id=b.user_id
+                 AND p.enrollment_id=b.enrollment_id AND p.kind='ban' AND p.applied=1)))
+     LIMIT 2";
+
+enum GatewayAuditWork {
+    Unmatched,
+    Known,
+    Attribute,
+    Attach {
+        event_id: i64,
+        event: serde_json::Value,
+        selected: GatewayObservationMatch,
+    },
+}
+
+fn gateway_audit_work(
+    tx: &crate::db_compat::Transaction,
+    enrollment: &GuildEnrollment,
+    user_id: i64,
+    audit_entry_id: i64,
+    attribution: Option<&GatewayBanAuditAttribution>,
+) -> Result<GatewayAuditWork> {
+    let guild_id = enrollment.guild_id;
+    super::enrollments::verify_enrollment_conn(tx, enrollment)?;
+    super::guild_stores::refuse_fenced_write(tx, guild_id)?;
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gateway_ban_deliveries WHERE guild_id=?1 AND user_id=?2 AND kind='ban' AND applied=0 AND enrollment_id=?3)",
+        params![guild_id,user_id,enrollment.id.clone()], |row| Ok(row.get(0)?),
+    )?;
+    if pending {
+        return Ok(GatewayAuditWork::Unmatched);
+    }
+    if gateway_audit_entry_id_known_for_user(tx, guild_id, user_id, audit_entry_id)? {
+        // An exact ID can still need its actor, but a replay of a confirmed
+        // attribution must not take a lock or create a mutation receipt.
+        let needs_actor = attribution.is_some()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events e JOIN bans b
+               ON b.id=CAST(json_extract(e.data, '$.ban_id') AS INTEGER)
+               AND b.guild_id=e.guild_id AND b.user_id=e.user_id AND b.operation_id IS NULL
+             WHERE e.guild_id=?1 AND e.user_id=?2 AND e.event_type='member_ban'
+               AND e.actor_id IS NULL AND json_valid(e.data)
+               AND json_extract(e.data, '$.source')='discord'
+               AND CAST(json_extract(e.data, '$.audit_entry_id') AS TEXT)=CAST(?3 AS TEXT))",
+                params![guild_id, user_id, audit_entry_id],
+                |row| Ok(row.get::<bool>(0)?),
+            )?;
+        return Ok(if needs_actor {
+            GatewayAuditWork::Attribute
+        } else {
+            GatewayAuditWork::Known
+        });
+    }
+    let audit_at_ms = (audit_entry_id >> 22) + 1_420_070_400_000;
+    let pending = {
+        let mut statement = tx.prepare(&format!(
+            "WITH audit(guild_id,user_id,enrollment_id,at_ms) AS (VALUES(?1,?2,?3,?4))
+             {GATEWAY_AUDIT_CANDIDATES}"
+        ))?;
+        statement
+            .query_map(
+                params![guild_id, user_id, enrollment.id.as_str(), audit_at_ms],
+                |row| {
+                    Ok((
+                        row.get::<i64>(0)?,
+                        row.get::<String>(1)?,
+                        row.get::<String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>>>()?
+    };
+    let [(event_id, data, created_at)] = pending.as_slice() else {
+        return Ok(GatewayAuditWork::Unmatched);
+    };
+    let event: serde_json::Value = serde_json::from_str(data)?;
+    if event["observations_lost_through"]
+        .as_i64()
+        .is_some_and(|at| at >= audit_at_ms)
+    {
+        return Ok(GatewayAuditWork::Unmatched);
+    }
+    let original_at = chrono::DateTime::parse_from_rfc3339(created_at)?.timestamp_millis();
+    let original_matches = (0..=5000).contains(&(original_at - audit_at_ms));
+    let observations = event["gateway_observations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let matching: Vec<_> = observations
+        .iter()
+        .enumerate()
+        .filter(|(_, observation)| {
+            observation["at_ms"]
+                .as_i64()
+                .is_some_and(|at| (0..=5000).contains(&(at - audit_at_ms)))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let Some(selected) = GatewayObservationMatch::unique(original_matches, &matching) else {
+        return Ok(GatewayAuditWork::Unmatched);
+    };
+    let candidate = match selected {
+        GatewayObservationMatch::Original => &event,
+        GatewayObservationMatch::Retained(index) => &observations[index],
+    };
+    if candidate["audit_after_ms"]
+        .as_i64()
+        .is_some_and(|after| audit_at_ms <= after)
+    {
+        return Ok(GatewayAuditWork::Unmatched);
+    }
+    if matches!(selected, GatewayObservationMatch::Original)
+        && !member_ban_event_json_lacks_audit_entry_id(data)
+    {
+        return Ok(GatewayAuditWork::Unmatched);
+    }
+    Ok(GatewayAuditWork::Attach {
+        event_id: *event_id,
+        event,
+        selected,
+    })
+}
+
 /// Reconcile inside an existing DB worker after the bot has closed the audit's
 /// match window and checked its live observation fence.
 pub fn reconcile_gateway_manual_ban_audit_entry_conn(
@@ -1829,19 +1980,30 @@ pub fn reconcile_gateway_manual_ban_audit_entry_conn(
     if audit_entry_id <= 0 {
         return Ok(false);
     }
-    let mut tx = conn.transaction_primary_write()?;
-    super::enrollments::verify_enrollment_conn(&tx, enrollment)?;
-    super::guild_stores::refuse_fenced_write(&tx, enrollment.guild_id)?;
-    let pending: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM gateway_ban_deliveries WHERE guild_id=?1 AND user_id=?2 AND kind='ban' AND applied=0 AND enrollment_id=?3)",
-        params![guild_id,user_id,enrollment.id.clone()], |row| Ok(row.get(0)?),
-    )?;
-    if pending {
-        tx.finish_read()?;
-        return Ok(false);
+    // Use a fresh read without reserving the writer. Do not carry a decision
+    // or a stale event payload across the gap between the two transactions.
+    let inspect = |tx: &crate::db_compat::Transaction| {
+        gateway_audit_work(tx, enrollment, user_id, audit_entry_id, attribution)
+    };
+    let snapshot = conn.transaction_primary_snapshot()?;
+    let work = inspect(&snapshot)?;
+    snapshot.finish_read()?;
+    match work {
+        GatewayAuditWork::Unmatched => return Ok(false),
+        GatewayAuditWork::Known => return Ok(true),
+        GatewayAuditWork::Attribute | GatewayAuditWork::Attach { .. } => {}
     }
-    if gateway_audit_entry_id_known_for_user(&tx, guild_id, user_id, audit_entry_id)? {
-        if attribution.is_some() {
+    let mut tx = conn.transaction_primary_write()?;
+    let (event_id, mut event, selected) = match inspect(&tx)? {
+        GatewayAuditWork::Unmatched => {
+            tx.finish_read()?;
+            return Ok(false);
+        }
+        GatewayAuditWork::Known => {
+            tx.finish_read()?;
+            return Ok(true);
+        }
+        GatewayAuditWork::Attribute => {
             attribute_gateway_ban_audit_conn(
                 &mut tx,
                 guild_id,
@@ -1850,103 +2012,18 @@ pub fn reconcile_gateway_manual_ban_audit_entry_conn(
                 attribution,
             )?;
             tx.commit()?;
-        } else {
-            tx.finish_read()?;
+            return Ok(true);
         }
-        return Ok(true);
-    }
-    // A subject can have several id-less ban cycles. The snowflake gives the
-    // audit action's time, not its delivery time. Only reconcile one nearby
-    // gateway observation after that action; ambiguity (including an attributed neighbor)
-    // must leave the identity unresolved rather than select the oldest row.
-    let audit_at_ms = (audit_entry_id >> 22) + 1_420_070_400_000;
-    // A saved observation remembers known competing callbacks. After a crash,
-    // absence of a peer's inbox row cannot make this one a unique candidate.
-    // Same-millisecond peers stay ambiguous even after application: the mirror
-    // coalesces equal timestamps, not distinct received delivery identities.
-    let missing_peer: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM gateway_ban_deliveries d,
-             json_each(d.payload, '$.payload.Ban.overlapping_deliveries') peer
-         WHERE d.guild_id=?1 AND d.user_id=?2 AND d.enrollment_id=?3 AND d.kind='ban'
-           AND json_extract(peer.value, '$.observed_at_ms') BETWEEN ?4 AND ?4+5000
-           AND (json_extract(peer.value, '$.observed_at_ms')=d.observed_at_ms
-             OR NOT EXISTS(SELECT 1 FROM gateway_ban_deliveries p
-               WHERE p.id=json_extract(peer.value, '$.id') AND p.guild_id=d.guild_id AND p.user_id=d.user_id
-                 AND p.enrollment_id=d.enrollment_id AND p.kind='ban' AND p.applied=1)))",
-        params![guild_id, user_id, enrollment.id.clone(), audit_at_ms],
-        |row| Ok(row.get(0)?),
-    )?;
-    if missing_peer {
-        tx.finish_read()?;
-        return Ok(false);
-    }
-    let pending = {
-        let mut statement = tx.prepare(
-            "SELECT id, data, created_at FROM events
-             WHERE guild_id=?1 AND user_id=?2 AND event_type='member_ban'
-               AND json_valid(data)
-               AND json_extract(data, '$.ban_id') IS NOT NULL
-               AND (CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER)
-                   BETWEEN ?3 AND ?3 + 5000
-                 OR EXISTS (SELECT 1 FROM json_each(data, '$.gateway_observations') AS observation
-                    WHERE json_extract(observation.value, '$.at_ms') BETWEEN ?3 AND ?3 + 5000)
-                 OR json_extract(data, '$.observations_lost_through') >= ?3)
-             LIMIT 2",
-        )?;
-        statement
-            .query_map(params![guild_id, user_id, audit_at_ms], |row| {
-                Ok((
-                    row.get::<i64>(0)?,
-                    row.get::<String>(1)?,
-                    row.get::<String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>>>()?
+        GatewayAuditWork::Attach {
+            event_id,
+            event,
+            selected,
+        } => (event_id, event, selected),
     };
-    let [(event_id, data, created_at)] = pending.as_slice() else {
-        tx.finish_read()?;
-        return Ok(false);
-    };
-    let mut event: serde_json::Value = serde_json::from_str(data)?;
-    if event["observations_lost_through"]
-        .as_i64()
-        .is_some_and(|at| at >= audit_at_ms)
-    {
-        tx.finish_read()?;
-        return Ok(false);
-    }
-    let original_at = chrono::DateTime::parse_from_rfc3339(created_at)?.timestamp_millis();
-    let original_matches = (0..=5000).contains(&(original_at - audit_at_ms));
-    let mut observations = event["gateway_observations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let matching: Vec<_> = observations
-        .iter()
-        .enumerate()
-        .filter(|(_, observation)| {
-            observation["at_ms"]
-                .as_i64()
-                .is_some_and(|at| (0..=5000).contains(&(at - audit_at_ms)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let Some(selected) = GatewayObservationMatch::unique(original_matches, &matching) else {
-        tx.finish_read()?;
-        return Ok(false);
-    };
-    let candidate = match selected {
-        GatewayObservationMatch::Original => &event,
-        GatewayObservationMatch::Retained(index) => &observations[index],
-    };
-    if candidate["audit_after_ms"]
-        .as_i64()
-        .is_some_and(|after| audit_at_ms <= after)
-    {
-        tx.finish_read()?;
-        return Ok(false);
-    }
     if let GatewayObservationMatch::Retained(index) = selected {
+        let observations = event["gateway_observations"]
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid ban observations"))?;
         let at_ms = observations.remove(index)["at_ms"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("invalid ban observation"))?;
@@ -2003,12 +2080,7 @@ pub fn reconcile_gateway_manual_ban_audit_entry_conn(
             params![guild_id, user_id, new_event, at],
             |row| Ok(row.get::<i64>(0)?),
         )?;
-        event["gateway_observations"] = serde_json::json!(observations);
     } else {
-        if !member_ban_event_json_lacks_audit_entry_id(data) {
-            tx.finish_read()?;
-            return Ok(false);
-        }
         event["audit_entry_id"] = serde_json::json!(audit_entry_id);
         tx.ensure_mutation_receipt()?;
     }
