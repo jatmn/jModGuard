@@ -381,6 +381,9 @@ sed -E '/^[[:blank:]]*run_node_test[[:blank:]]+scripts\/frontend-state-test\.mjs
 
 contract_test_files=(scripts/check-test-flakes.test.mjs tools/agent-evals/run.test.mjs scripts/pullfrog-command-check.test.mjs)
 
+# Each fixture selects its own frontend mode and shards, independent of the outer run.
+unset JMODGUARD_FRONTEND_MODE JMODGUARD_FRONTEND_STATE_SHARDS JMODGUARD_FRONTEND_STATE_SHARD_LIST
+
 run_fixture_preflight() {
   local major="$1" label="$2"
   shift 2
