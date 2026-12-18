@@ -3446,6 +3446,8 @@ async fn late_ban_audit_matches_its_time_subject_guild_and_action_after_reopen()
 
 #[tokio::test]
 async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
+    let probe = Arc::new(StartupProbe::default());
+    let _guard = enter_startup_probe(Some(probe.clone()));
     let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     for at in ["2024-03-01T00:00:01Z", "2024-03-01T00:00:02Z"] {
@@ -3468,6 +3470,7 @@ async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
         .await
         .unwrap();
     }
+    let before = probe.immediate();
     for audit in [1_212_912_190_357_504_001, 1_212_912_689_479_680_001] {
         assert!(
             !reconcile_gateway_manual_ban_audit_entry(&f.db, Some(scope.clone()), 10, 55, audit)
@@ -3475,6 +3478,11 @@ async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
                 .unwrap()
         );
     }
+    assert_eq!(
+        probe.immediate() - before,
+        0,
+        "unmatched audits must not reserve the writer"
+    );
     let events = query_enrolled_events(&f.db, scope, Some("member_ban"), Some(55), 50)
         .await
         .unwrap();

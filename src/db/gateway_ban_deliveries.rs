@@ -53,6 +53,8 @@ impl GatewayBanDelivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayProjection {
     Pending,
+    /// Still unapplied. Only the independent case is ready for recovery.
+    AwaitingObservation,
     Applied,
 }
 
@@ -134,28 +136,84 @@ pub async fn save_gateway_ban_delivery(
     }).await
 }
 
+// Unmatched audits stay durable. Only a matching identity (for acknowledgement)
+// or an eligible observation can make projection useful. Case work remains
+// independent. This is a scheduling hint, never proof of a unique match.
+// Both event lookups must seek by user even before ANALYZE on a busy guild.
+fn pending_gateway_page() -> String {
+    let candidates = super::moderation::GATEWAY_AUDIT_CANDIDATES;
+    format!(
+        "SELECT d.rowid,d.payload,d.applied,d.case_saved,
+           (d.kind!='audit' OR EXISTS (
+             SELECT 1 FROM events v INDEXED BY idx_events_user
+             WHERE v.guild_id=d.guild_id AND v.user_id=d.user_id AND v.event_type='member_ban'
+               AND json_valid(v.data) AND CAST(json_extract(v.data,'$.audit_entry_id') AS TEXT)
+                 =CAST(json_extract(d.payload,'$.payload.Audit.entry_id') AS TEXT))
+           OR EXISTS (
+             WITH audit(guild_id,user_id,enrollment_id,at_ms) AS
+               (SELECT d.guild_id,d.user_id,d.enrollment_id,d.observed_at_ms)
+             SELECT 1 FROM ({candidates})
+             GROUP BY guild_id HAVING count(*)=1 AND original+retained=1 AND NOT COALESCE(lost,0)
+               AND ((original AND COALESCE(json_extract(data,'$.audit_after_ms'),0)<d.observed_at_ms
+                      AND CAST(COALESCE(json_extract(data,'$.audit_entry_id'),0) AS INTEGER)<=0)
+                 OR EXISTS (SELECT 1 FROM json_each(data,'$.gateway_observations') o
+                   WHERE json_extract(o.value,'$.at_ms') BETWEEN d.observed_at_ms AND d.observed_at_ms+5000
+                     AND COALESCE(json_extract(o.value,'$.audit_after_ms'),0)<d.observed_at_ms)))) AS ready
+         FROM gateway_ban_deliveries d
+         JOIN guild_enrollments e ON e.guild_id=d.guild_id AND e.id=d.enrollment_id AND e.active=1
+         WHERE d.rowid>?1 AND (d.applied=0 OR (d.applied=1 AND d.case_saved=0))
+           AND (d.case_saved=0 OR ready)
+         ORDER BY d.rowid LIMIT 32"
+    )
+}
+
 /// A bounded round-robin page; an unmatched old audit cannot starve newer work.
 pub async fn pending_gateway_ban_deliveries(
     db: &Db,
     after: i64,
 ) -> Result<Vec<PendingGatewayBanDelivery>> {
     db.with_conn(move |conn| {
+        // A lagging replica can delay a poll, never authorize replay.
+        let page = pending_gateway_page();
+        let due: bool =
+            conn.query_row_advisory(&format!("SELECT EXISTS({page})"), params![after], |row| {
+                Ok(row.get(0)?)
+            })?;
+        if !due {
+            return Ok(Vec::new());
+        }
         let tx = conn.transaction_primary_snapshot()?;
-        let rows = tx.prepare(
-            "SELECT d.rowid,d.payload,d.applied,d.case_saved FROM gateway_ban_deliveries d
-             JOIN guild_enrollments e ON e.guild_id=d.guild_id AND e.id=d.enrollment_id AND e.active=1
-             WHERE d.rowid>?1 AND (d.applied=0 OR d.case_saved=0) ORDER BY d.rowid LIMIT 32",
-        )?.query_map(params![after], |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?, row.get::<bool>(2)?, row.get::<bool>(3)?)))?
-          .collect::<Result<Vec<_>>>()?;
-        let rows = rows.into_iter().map(|(sequence,payload,applied,case_saved)| Ok(PendingGatewayBanDelivery {
-            sequence,
-            delivery: serde_json::from_str(&payload)?,
-            projection: GatewayProjection::from_applied(applied),
-            case: GatewayCaseProgress::from_saved(case_saved),
-        })).collect::<Result<_>>()?;
+        let rows = tx
+            .prepare(&page)?
+            .query_map(params![after], |row| {
+                Ok((
+                    row.get::<i64>(0)?,
+                    row.get::<String>(1)?,
+                    row.get::<bool>(2)?,
+                    row.get::<bool>(3)?,
+                    row.get::<bool>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let rows = rows
+            .into_iter()
+            .map(|(sequence, payload, applied, case_saved, ready)| {
+                Ok(PendingGatewayBanDelivery {
+                    sequence,
+                    delivery: serde_json::from_str(&payload)?,
+                    projection: if !applied && !ready {
+                        GatewayProjection::AwaitingObservation
+                    } else {
+                        GatewayProjection::from_applied(applied)
+                    },
+                    case: GatewayCaseProgress::from_saved(case_saved),
+                })
+            })
+            .collect::<Result<_>>()?;
         tx.finish_read()?;
         Ok(rows)
-    }).await
+    })
+    .await
 }
 
 pub async fn acknowledge_gateway_ban_case(db: &Db, delivery: GatewayBanDelivery) -> Result<()> {

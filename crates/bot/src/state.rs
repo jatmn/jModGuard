@@ -327,12 +327,21 @@ impl GatewayBanObservation {
         let app = self.app.upgrade()?;
         let enrollment = self.enrollment.clone()?;
         let (guild, user) = (self.guild, self.user);
+        let entries = app.gateway_manual_ban_audit_entries.lock().pending(
+            guild,
+            user,
+            Some(self.observed.timestamp_millis()),
+        );
+        if entries.is_empty() {
+            return None;
+        }
         Some(self.runtime.spawn(async move {
-            crate::handlers::reconcile_pending_gateway_ban_audits(
+            crate::handlers::reconcile_gateway_ban_audits(
                 &app,
                 Some(enrollment),
                 guild,
                 user,
+                entries,
             )
             .await;
         }))
@@ -398,6 +407,7 @@ impl AuditValidity {
 #[derive(Default)]
 struct AuditRetrySlot {
     active: AtomicBool,
+    unmatched: AtomicBool,
     #[cfg(test)]
     claimed: tokio::sync::Notify,
 }
@@ -495,12 +505,23 @@ impl GatewayManualBanAuditQueue {
         });
     }
 
-    fn pending(&mut self, guild: u64, user: u64) -> Vec<i64> {
+    fn pending(&mut self, guild: u64, user: u64, observation: Option<i64>) -> Vec<i64> {
         self.prune(tokio::time::Instant::now());
         self.entries
             .get(&(guild, user))
-            .map(|entries| entries.iter().map(|entry| entry.entry_id).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                // Overlapping deliveries can block the first pass. Only a
+                // completed miss can ignore unrelated observation releases.
+                !entry.retrying.unmatched.load(Ordering::Acquire)
+                    || observation.is_none_or(|observed| {
+                        let audit_at = (entry.entry_id >> 22) + 1_420_070_400_000;
+                        (0..=5_000).contains(&(observed - audit_at))
+                    })
+            })
+            .map(|entry| entry.entry_id)
+            .collect()
     }
 
     #[cfg(test)]
@@ -2143,7 +2164,7 @@ impl BotState {
                                     || gateway_ban_audit_blocked(&state, guild, user)
                                     || now_ms <= audit_at + 5_000
                                 {
-                                    return Ok(false);
+                                    return Ok(None);
                                 }
                             }
                             // The inclusive match window is closed. SQL serializes
@@ -2156,13 +2177,17 @@ impl BotState {
                                 entry_id,
                                 attribution.as_ref(),
                             )
+                            .map(Some)
                         }
                     })
                     .await;
                 match result {
-                    Ok(true) => return Ok(true),
-                    Ok(false) if retry.is_initial() => return Ok(false),
-                    Ok(false) => {}
+                    Ok(Some(matched)) => {
+                        retrying.unmatched.store(!matched, Ordering::Release);
+                        return Ok(matched);
+                    }
+                    Ok(None) if retry.is_initial() => return Ok(false),
+                    Ok(None) => {}
                     Err(error) => {
                         let transient = matches!(
                             db::startup_retry_kind(&error, self.db.is_remote()),
@@ -2228,7 +2253,7 @@ impl BotState {
     ) -> Vec<i64> {
         self.gateway_manual_ban_audit_entries
             .lock()
-            .pending(guild_id, user_id)
+            .pending(guild_id, user_id, None)
     }
 
     #[cfg(test)]
