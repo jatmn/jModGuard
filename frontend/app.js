@@ -19,7 +19,7 @@ import {
   saveFailureState,
 } from "./api-client.js";
 import { formatMemberDirectoryBadge } from "./members-model.js";
-import { GUILD_ACCESS_RANK } from "./enrollment-model.js";
+import { GUILD_ACCESS_RANK, MANAGED_SERVER_STATUS } from "./enrollment-model.js";
 import {
   WORKSPACE_FIELDS,
   WORKSPACE_HUBS,
@@ -30,6 +30,7 @@ import {
   hubForTab,
   isGuildTab,
   quickRuleState,
+  setupProgress,
   tabAccess,
   workspaceNavigation,
   workspaceRoleBadgeFor,
@@ -821,6 +822,7 @@ const {
   api,
   apiRequest,
   confirmAction,
+  getGuildId: currentGuildId,
   getMe: () => state.me,
   handleAuthLoss,
   handleEvent,
@@ -1483,21 +1485,17 @@ function Workspace({ appearance }) {
                 { className: "sf-rail-guilds", role: "group", "aria-label": "Switch server" },
                 ...display.guilds.map((guild) => {
                   const selected = guild.id === display.guildId && activeHubId !== "fleet";
-                  const statusText = guild.enrollment_status === "set_up"
-                    ? "Set up"
-                    : guild.enrollment_status === "pending"
-                      ? "Pending"
-                      : null;
-                  const collapsedLabel = statusText ? `${guild.name} — ${statusText}` : guild.name;
+                  const pending = guild.enrollment_status === "pending";
+                  const statusText = pending ? "Pending" : guild.enrollment_status === "set_up" ? "Set up" : null;
                   return h(
                     ActionButton,
                     {
                       component: UnstyledButton,
                       key: guild.id,
                       className: `sf-srv-btn${selected ? " sf-srv-active" : ""}`,
-                      "aria-label": railExpanded ? undefined : collapsedLabel,
+                      "aria-label": statusText ? `${guild.name} — ${statusText}` : guild.name,
                       "aria-current": selected ? "true" : undefined,
-                      title: statusText ? `${guild.name} (${statusText})` : guild.name,
+                      title: pending ? `${guild.name} (Pending)` : guild.name,
                       onClick: () => selectServerFromRail(guild.id),
                     },
                     h(
@@ -1505,7 +1503,7 @@ function Workspace({ appearance }) {
                       { className: "sf-srv-icon" },
                       h(ServerIcon, { guild, size: 32 }),
                       statusText && h("span", {
-                        className: `sf-srv-dot${guild.enrollment_status === "pending" ? " sf-srv-dot-pending" : ""}`,
+                        className: `sf-srv-dot${pending ? " sf-srv-dot-pending" : ""}`,
                         "aria-hidden": true,
                       }),
                     ),
@@ -1513,11 +1511,7 @@ function Workspace({ appearance }) {
                       "span",
                       { className: "sf-srv-meta" },
                       h("span", { className: "sf-srv-name", title: guild.name }, guild.name),
-                      statusText && h(
-                        "span",
-                        { className: `sf-srv-status${guild.enrollment_status === "pending" ? " sf-srv-status-pending" : " sf-srv-status-ready"}` },
-                        statusText,
-                      ),
+                      pending && h("span", { className: "sf-srv-status" }, statusText),
                     ),
                   );
                 }),
@@ -1785,6 +1779,39 @@ function trackDraft(event) {
   )
     markDirty();
 }
+
+function SetupGuidance() {
+  const guild = selectedGuild();
+  const cfg = state.config;
+  if (!guild || !cfg || state.configRead.activity === "loading" || state.configRead.error || isPreview()) return null;
+
+  /** @type {[string, string][]} */
+  const steps = [];
+  const status = guild.enrollment_status;
+  if (canManageServer() && status && status !== "set_up" && Object.hasOwn(MANAGED_SERVER_STATUS, status)) {
+    steps.push(["server-enrollment", `${MANAGED_SERVER_STATUS[status]} · Your servers`]);
+  }
+  if (canEditSettings()) {
+    const progress = setupProgress(cfg);
+    if (!progress.rules) steps.push(["rules", "Enable an automod rule"]);
+    if (!progress.commands) steps.push(["commands", "Enable a command"]);
+    const pending = cfg.log_channels?.find(row => row.pending_action)?.pending_action;
+    if (pending) {
+      steps.push(["logchannels", botActionPhase(pending) === "active" ? "Review pending log channel change" : "Review log channel result"]);
+    } else if (!progress.logchannels) steps.push(["logchannels", "Route a log channel"]);
+  }
+  const allowed = steps.filter(([tab]) => tabAllowed(tab));
+  if (!allowed.length) return null;
+  return h(
+    "section",
+    { className: "alert alert-warning setup-guidance", "aria-label": "Server setup" },
+    h("strong", null, "Server setup"),
+    ...allowed.map(([tab, label]) => tab === state.tab
+      ? h("span", { key: tab }, label)
+      : h(ActionButton, { key: tab, size: "sm", variant: "default", onClick: () => navigate(tab) }, label)),
+  );
+}
+
 function Content() {
   /** @type {Record<string, React.ComponentType>} */
   const components = {
@@ -1850,7 +1877,7 @@ function Content() {
       { role: "status" },
     );
   const TabComponent = components[tab];
-  return TabComponent ? h(TabComponent) : null;
+  return TabComponent ? h(React.Fragment, null, h(SetupGuidance), h(TabComponent)) : null;
 }
 function renderTab() {
   const pending = ui.getSnapshot().pendingDrafts;

@@ -668,7 +668,7 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   ];
   const setupRail = (sharedStorage) => {
     const h = harness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e-rail' } : {}), sharedStorage);
-    h.app.state.me = { user: { id: '123456789012345678', username: 'owner' }, is_bot_owner: true, owner_preview: false };
+    h.app.state.me = { user: { id: '123456789012345678', username: 'owner' }, is_bot_owner: true, owner_preview: false, can_request_server_enrollment: true };
     h.app.state.guilds = makeGuilds();
     h.app.state.guildId = h.app.state.guilds[0].id;
     h.app.state.config = configuredDashboard();
@@ -696,10 +696,11 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(h.document.querySelector('#guild-select img.server-icon').getAttribute('width'), '20');
   assert.equal(h.document.querySelectorAll('.sf-srv-name').length, 0, 'collapsed rail hides server name labels');
   assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
+  assert.ok(railButtons()[0].querySelector('.sf-srv-dot:not(.sf-srv-dot-pending)'));
   assert.equal(railButtons()[1].getAttribute('aria-label'), 'Very Long Beta Guild Name That Should Truncate Cleanly — Pending');
   assert.equal(fleetBtn().getAttribute('aria-label'), 'Fleet and server access');
 
-  // Expand rail: shows brand name, full server names with tooltip title, explicit enrollment status, and Fleet label.
+  // Expanded cards announce enrollment without a second line for configured servers.
   await fire(toggle(), 'click');
   await settle();
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
@@ -708,11 +709,12 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   assert.equal(toggle().getAttribute('aria-label'), 'Collapse server rail');
   assert.equal(h.document.querySelector('.sf-brand-name').textContent, 'jModGuard');
   assert.equal(railButtons()[0].querySelector('.sf-srv-name').textContent, 'Alpha Community');
-  assert.equal(railButtons()[0].querySelector('.sf-srv-status').textContent, 'Set up');
+  assert.equal(railButtons()[0].textContent, 'Alpha Community');
+  assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
   assert.equal(railButtons()[1].querySelector('.sf-srv-name').textContent, 'Very Long Beta Guild Name That Should Truncate Cleanly');
   assert.equal(railButtons()[1].querySelector('.sf-srv-name').getAttribute('title'), 'Very Long Beta Guild Name That Should Truncate Cleanly');
   assert.equal(railButtons()[1].querySelector('.sf-srv-status').textContent, 'Pending');
-  assert.equal(railButtons()[0].getAttribute('aria-label'), null, 'expanded server rows use visible text as accessible name');
+  assert.ok(railButtons()[1].querySelector('.sf-srv-dot-pending'));
   assert.equal(fleetBtn().querySelector('.sf-srv-name').textContent, 'Fleet & Access');
   assert.equal(storage.get('jmodguard.railExpanded'), 'true');
 
@@ -721,9 +723,14 @@ test('expandable server rail shows enlarged icons, names, status, fleet label, p
   await settle();
   assert.equal(h.app.state.guildId, '987654321098765433');
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+  const pending = h.nodes.get('.setup-guidance button');
+  assert.match(pending.textContent, /Enrollment pending.*Your servers/);
+  await fire(pending, 'click');
+  assert.equal(h.app.state.tab, 'server-enrollment');
   await fire(fleetBtn(), 'click');
   await settle();
   assert.equal(h.app.state.tab, 'servers');
+  assert.equal(h.nodes.get('.setup-guidance'), null);
   assert.equal(rail().classList.contains('sf-rail-expanded'), true);
 
   // Reloading restores the persisted expanded preference.

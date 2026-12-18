@@ -3,6 +3,7 @@
  * enrollment UI tabs.
  */
 import React, { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Badge, Button, NativeSelect, Table, TextInput } from "../tools/webui/mantine.js";
 import { apiErrorCode, apiErrorStatus, botActionPhase } from "./api-client.js";
 import {
@@ -113,6 +114,7 @@ const h = React.createElement;
  *   api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T>,
  *   apiRequest: <T = unknown>(path: string, method?: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>) => Promise<T>,
  *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
+ *   getGuildId: () => string,
  *   getMe: () => MeResponseWire | null,
  *   handleAuthLoss: (error: unknown) => boolean,
  *   handleEvent: (handler: (event: unknown) => unknown, event: unknown) => Promise<void>,
@@ -170,6 +172,7 @@ export function createEnrollmentTabs(deps) {
     api,
     apiRequest,
     confirmAction,
+    getGuildId,
     getMe,
     handleAuthLoss,
     handleEvent,
@@ -872,7 +875,7 @@ export function createEnrollmentTabs(deps) {
     }
     return h(
       "li",
-      { className: "sf-list-row sf-enrollment-row" },
+      { className: "sf-list-row sf-enrollment-row", id: `enrollment-${guild.id}`, tabIndex: -1 },
       h(
         "div",
         { className: "sf-enrollment-identity" },
@@ -926,6 +929,11 @@ export function createEnrollmentTabs(deps) {
     const visible = needle
       ? entries.filter((entry) => entry.searchName.includes(needle))
       : entries;
+    // This page also opens directly from the rail for servers without a workspace.
+    // The profile alone cannot distinguish awaiting approval from an approved request.
+    const selected = !result.loading && !result.error && !result.refreshError
+      ? entries.find(entry => entry.guild.id === getGuildId() && entry.status !== "set_up")
+      : null;
 
     /**
      * @typedef {{
@@ -984,6 +992,22 @@ export function createEnrollmentTabs(deps) {
         "Your servers",
         "Manage Discord servers where you have permission to enroll or remove jModGuard.",
         h(ActionButton, { size: "sm", onClick: refresh }, "Refresh"),
+      ),
+      selected && h(
+        "section",
+        { className: "alert alert-warning setup-guidance", "aria-label": "Server enrollment" },
+        h("strong", null, selected.guild.name),
+        h("span", null, selected.canInstall ? "Invite bot" : selected.canFinish ? "Finish enrollment"
+          : selected.canRequest ? `${MANAGED_SERVER_STATUS[selected.status]}. Request enrollment`
+          : selected.detail || MANAGED_SERVER_STATUS[selected.status]),
+        h(ActionButton, {
+          size: "sm",
+          variant: "default",
+          onClick: () => {
+            if (!visible.includes(selected)) flushSync(() => setQuery(""));
+            document.getElementById(`enrollment-${selected.guild.id}`)?.focus();
+          },
+        }, "Show server"),
       ),
       notices.length > 0 && h(
         "div",

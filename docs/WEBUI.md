@@ -371,12 +371,19 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 
 ## Workspace and saved changes
 
-Use the server icons to switch servers. **Expand server rail** shows names and
-setup status and keeps the rail open across pages and reloads. When you turn
+Use the server icons to switch servers. A green dot means enrollment is complete.
+**Expand server rail** shows names, labels pending enrollments and keeps the
+rail open across pages and reloads. When you turn
 off **Keep open**, the rail stays open in this browser tab until you change
 workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
 **Collapse server rail** returns to icons immediately.
+
+If you can edit settings, the **Server setup** bar links to any missing steps
+for the selected server. Enable an automod rule, enable a command and route a
+log channel. The bar also flags log channel changes awaiting confirmation.
+For a server awaiting enrollment, **Your servers** shows the next available
+action or approval status. **Show server** takes you to its entry.
 
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,

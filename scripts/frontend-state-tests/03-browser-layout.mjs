@@ -451,6 +451,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       guildsScrollHeight: guildsEl.scrollHeight,
       firstName: buttons[0].querySelector('.sf-srv-name')?.textContent ?? null,
       firstStatus: buttons[0].querySelector('.sf-srv-status')?.textContent ?? null,
+      readyDot: buttons[0].querySelector('.sf-srv-dot')?.getBoundingClientRect().width,
       secondStatus: buttons[1].querySelector('.sf-srv-status')?.textContent ?? null,
       longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
       fleetLabel: fleetBtn?.querySelector('.sf-srv-name')?.textContent ?? null,
@@ -483,7 +484,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     assert.ok(height < desktopCollapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
   }
   assert.equal(desktopExpanded.firstName, 'Operations Command');
-  assert.equal(desktopExpanded.firstStatus, 'Set up');
+  assert.equal(desktopExpanded.firstStatus, null);
+  assert.ok(desktopExpanded.readyDot > 0);
   assert.equal(desktopExpanded.secondStatus, 'Pending');
   assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
   assert.equal(desktopExpanded.fleetLabel, 'Fleet & Access');
@@ -852,6 +854,10 @@ const densityProbe = `(async () => {
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
     lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
     gettingStarted: Boolean(document.querySelector('.getting-started')),
+    setupActions: [...document.querySelectorAll('.setup-guidance button')].map(button => {
+      const label = button.querySelector('.mantine-Button-label');
+      return { height: rect(button).height, fits: label.scrollWidth <= label.clientWidth };
+    }),
     tabs: Math.min(...[...document.querySelectorAll('#hub-nav button, #tabs button')].map(button => rect(button).height)) };
   const probes = document.createElement('div');
   probes.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden';
@@ -900,6 +906,8 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       assert.ok(Math.abs(m.content.left - expectedLeft) < 1, `${name}: workspace content is centered`);
       assert.equal(m.theme, theme, name);
       assert.ok(m.gettingStarted, `${name}: incomplete setup shows Getting started`);
+      assert.equal(m.setupActions.length, 3, name);
+      assert.ok(m.setupActions.every(a => a.height >= 24 && a.fits), `${name}: guidance actions fit`);
       assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page overflow (${m.pageOverflow}px)`);
       assert.equal(m.rootFont, 16 * ROOT_UI_SCALE, `${name}: root font scale`);
       assert.ok(Math.abs(m.bodyFont - 16 * ROOT_UI_SCALE * 0.875) <= 0.05, `${name}: body text (${m.bodyFont}px)`);

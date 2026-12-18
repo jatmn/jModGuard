@@ -263,6 +263,8 @@ body { background: var(--bg); }
 .rule-list-card .scope-tag { color: var(--accent); }
 .override-tag { color: var(--muted); }
 
+.setup-guidance { flex-wrap: wrap; overflow-wrap: anywhere; }
+.setup-guidance .mantine-Button-label { white-space: normal; }
 .getting-started { border-left: 4px solid var(--card-accent) !important; }
 .setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
 .setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; padding: .5rem .625rem; border-color: var(--control-border); border-radius: .5rem; text-align: left; font-weight: inherit; }
@@ -977,9 +979,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-srv-dot-pending { background: var(--warn); }
 .sf-srv-meta { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; gap: .0625rem; line-height: 1.25; }
 .sf-srv-name { display: block; font-size: var(--ui-font-size-sm); font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sf-srv-status { display: block; font-size: .75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sf-srv-status-ready { color: var(--good); }
-.sf-srv-status-pending { color: var(--warn); }
+.sf-srv-status { display: block; color: var(--warn); font-size: .75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sf-srv-active .sf-srv-status { color: var(--accent-text); }
 @media (prefers-reduced-motion: reduce) {
   .sf-srv-btn, .sf-rail-toggle { transition: none; }

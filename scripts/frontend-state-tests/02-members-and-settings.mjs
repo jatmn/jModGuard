@@ -16,6 +16,7 @@ import {
   caseDialog,
   casesView,
   chooseOption,
+  configuredDashboard,
   flushMembers,
   iconAction,
   memberLabelled,
@@ -1485,6 +1486,7 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   let confirmations = 0;
   let appRef;
   const h = harness(async (url, options) => {
+    if (url.endsWith('/actions')) return response([{ id: 'log-job', state: 'succeeded' }]);
     if (options.method === 'PUT' && url.endsWith('/logchannels/member_join')) {
       return response({
         id: 'log-job', guild_id: appRef.state.guildId, actor_id: appRef.state.me.user.id,
@@ -1496,13 +1498,11 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   }, new Map(), new Map(), () => { confirmations += 1; return false; });
   appRef = h.app;
   h.app.state.config = {
+    ...configuredDashboard(),
     enrollment_id: 'membership',
-    rules: [], commands: [], badwords: [],
-    settings: { prefix: '!', bot_name: '' },
     log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
   };
-  h.app.state.tab = 'logchannels';
-  h.nodes.get('#content').append(h.app.tabLogChannels());
+  h.app.navigate('logchannels');
   const input = h.elements.find((node) => node.localName === 'input' && node.getAttribute("placeholder") === 'Channel ID, #mention or link');
   const set = h.elements.find((node) => node.localName === 'button' && node.textContent === 'Set');
   input.value = '222';
@@ -1513,9 +1513,17 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   assert.equal(h.app.isDirty(), false);
   h.app.navigate('dashboard');
   assert.equal(confirmations, 0);
-  h.app.navigate('logchannels');
+  const guide = () => h.nodes.get('.setup-guidance');
+  assert.match(guide().textContent, /pending log channel change/i);
+  await fire(guide().querySelector('button'), 'click');
+  assert.equal(h.app.state.tab, 'logchannels');
   assert.match(textOf(h.nodes.get('#content')), /queued/);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
+  const poll = [...h.timers.values()].find(timer => timer.delay === h.app.actionReconcileDelays[0]);
+  h.advanceTime(poll.delay);
+  await poll.fn();
+  await settle();
+  assert.equal(guide(), null);
 });
 
 test('log channel ignore editor saves user and channel IDs as strings', async () => {

@@ -775,6 +775,54 @@ test('dashboard does not show zero moderation counts when stats are unavailable'
   }
 });
 
+test('server setup links only missing steps, protects drafts and clears after a saved command', async () => {
+  const command = commandFixture('help', { kind: 'help' }, { enabled: false });
+  const config = () => ({ ...configuredDashboard(), enrollment_id: 'membership', commands: [builtinRecord({ ...command })] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/commands/help') && options.method === 'PUT') command.enabled = JSON.parse(options.body).enabled;
+    return response(url.endsWith('/config') ? config() : {});
+  }, new Map(), new Map(), null);
+  h.app.state.guilds[0].enrollment_status = 'set_up';
+  h.app.state.config = config();
+  h.app.navigate('dashboard');
+  const guide = () => h.nodes.get('.setup-guidance');
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable a command']);
+  h.app.markDirty();
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
+  assert.equal(h.app.state.tab, 'dashboard');
+  assert.ok(h.app.isDirty());
+  await fire(guide().querySelector('button'), 'click');
+  await fire(h.nodes.get('[data-confirm-accept]'), 'click');
+  assert.equal(h.app.state.tab, 'commands');
+  assert.match(guide().textContent, /Enable a command/);
+  await fire(h.nodes.get('input[aria-label="Enable /help"]'), 'change', { target: { checked: true } });
+  assert.equal(command.enabled, true);
+  assert.equal(guide(), null);
+});
+
+test('setup guidance follows the selected server and respects view permissions', async () => {
+  const next = Promise.withResolvers();
+  const h = harness(async url => url.endsWith('/config') ? next.promise : response({}));
+  h.app.state.config = { ...configuredDashboard(), rules: [], log_channels: [{ effective: '0' }] };
+  h.app.navigate('dashboard');
+  const guide = () => h.nodes.get('.setup-guidance');
+  assert.deepEqual([...guide().querySelectorAll('button')].map(b => b.textContent), ['Enable an automod rule', 'Route a log channel']);
+  await fire(h.document.querySelectorAll('.sf-rail-guilds button')[1], 'click');
+  assert.equal(guide(), null, 'no stale guide during a server switch');
+  next.resolve(response(configuredDashboard()));
+  await settle();
+  assert.equal(guide(), null, 'complete server');
+  h.app.state.config = { ...configuredDashboard(), commands: [] };
+  h.app.state.guilds[1].access = 'dashboard';
+  h.app.renderTab();
+  assert.equal(guide(), null, 'dashboard only');
+  h.app.state.guilds[1].access = 'manage';
+  h.app.state.me.preview = { profile: 'manage' };
+  h.app.renderTab();
+  assert.equal(guide(), null, 'preview');
+});
+
 const gettingStarted = (root) => findNode(root, n => String(n.className).split(/\s+/).includes('getting-started'));
 
 test('dashboard hides Getting started only once every setup step has data', async () => {
