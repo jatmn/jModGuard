@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import slowTests from "./ci-slow-tests.mjs";
-import { matchesMerge, report, updateComment } from "./check-test-flakes-comment.mjs";
+import { matchesMerge, report, syncReview, updateComment } from "./check-test-flakes-comment.mjs";
 import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
@@ -338,7 +338,7 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     write("tests/extra.rs", "case!();\n");
     const over = run("cost", { env });
     assert.equal(over.status, 1, over.stdout + over.stderr);
-    assert.match(over.stderr, /Test cost:/);
+    assert.match(over.stderr, /::error .*CHANGES_REQUESTED.*Test cost:/);
     write("event.json", JSON.stringify({ pull_request: { body: "Test cost: exercise restart recovery" } }));
     assert.equal(run("cost", { env }).status, 0);
 
@@ -351,9 +351,30 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     const diff = testCost("HEAD", tree);
     const before = testCost(null, "HEAD"), after = testCost(null, tree);
     const render = body => report(diff, before, after, { head: { sha: tree }, body });
-    assert.match(render(""), /Explanation required/);
-    assert.ok(render("").includes("| Tests and fixtures | 69 | +81 | −50 | +31 | 100 |"));
-    assert.match(render("Test cost: restart"), /Explanation present[\s\S]*31\.00%/);
+    const blocked = render("");
+    assert.ok(blocked.includes(`state=CHANGES_REQUESTED head=${tree}`));
+    assert.match(blocked, /🚫 CHANGES REQUESTED[\s\S]*Required change[\s\S]*Test cost:/);
+    assert.ok(blocked.includes("| 🧪 Tests and fixtures | 69 | +81 | −50 | **+31** | 100 |"));
+    assert.match(render("Test cost: restart"), /state=ADVISORY[\s\S]*Explanation provided[\s\S]*31\.00%/);
+
+    const bot = { login: "github-actions[bot]" }, state = "CHANGES_REQUESTED";
+    const reviews = [{ user: bot, state, id: 1, body: "Another workflow" }];
+    const writes = [];
+    const api = (path, _flag, verb, ...args) => {
+        if (!verb) return reviews;
+        writes.push([path, verb]);
+        if (verb !== "POST") return;
+        assert.ok(args.includes("event=REQUEST_CHANGES") && args.includes("commit_id=" + tree));
+        const body = args.at(-1).slice(5);
+        const review = { user: bot, state, id: 2, body, commit_id: tree };
+        reviews.push(review, { ...review, user: { login: "human" }, id: 3 });
+        return review;
+    };
+    const sync = body => syncReview(api, 42, { head: { sha: tree }, body }, diff);
+    sync("");
+    sync("");
+    sync("Test cost: restart");
+    assert.deepEqual(writes, [["pulls/42/reviews", "POST"], ["pulls/42/reviews/2/dismissals", "PUT"]]);
 });
 
 test("cleanup credits test reductions only up to the gap closed", () => {
@@ -362,11 +383,11 @@ test("cleanup credits test reductions only up to the gap closed", () => {
         added: 0, removed, growth: -removed, churn: removed, productAdded: Math.max(0, product),
         productRemoved: Math.max(0, -product), product,
     }, before, { added: 80 - removed, product: 100 + product }, { head: { sha: "abc" } });
-    assert.match(render(10, 0), /-10 percentage points .*50 → 40[\s\S]*10 lines \(20.00%\)/);
+    assert.match(render(10, 0), /50 → 40.*-10 percentage points[\s\S]*10 lines \(20.00%\)/);
     assert.match(render(10, -10), /closes 7 lines/);
     assert.match(render(60, 0), /closes 50 lines \(100.00%\)/);
-    assert.match(render(0, 0), /No measured Rust or Web UI changes/);
-    assert.match(render(0, 100), /no net test reduction[\s\S]*without test edits/);
+    assert.match(render(0, 0), /state=NO_CHANGES[\s\S]*No measured changes/);
+    assert.match(render(0, 100), /state=ADVISORY[\s\S]*without test edits/);
 });
 
 test("one test cost comment survives edits and a reverted diff", () => {

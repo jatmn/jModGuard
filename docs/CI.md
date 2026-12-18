@@ -217,6 +217,27 @@ changes and clears the previous report if those changes are reverted. A nonempty
 The comment uses the default branch's checker. The PR plan remains the merge gate,
 including on PRs that change the checker itself.
 
+For automation, read the latest `github-actions[bot]` comment beginning with
+`<!-- jmodguard-test-cost -->`. Its second line contains
+`<!-- test-cost state=CHANGES_REQUESTED head=FULL_SHA -->` for a blocker.
+Match the full PR head and refresh the comment on description edits even when
+the SHA stays the same. A missing or stale report cannot establish a pass.
+
+- 🚫 **CHANGES_REQUESTED** means the required explanation is missing. CI fails
+  and the bot requests changes on the PR. Consolidate equivalent tests or
+  explain the distinct risk and why a cheaper case cannot cover it.
+- 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup,
+  explained growth and production additions without test edits.
+- ✅ **PASS** means this policy has no finding. ℹ️ **NO_CHANGES** means the
+  PR has no measured changes. Neither establishes overall CI success.
+
+The bot keeps one active test cost request and dismisses only its own marked
+request when the violation clears, including on description edits. It never
+approves the PR. On PRs authored by GitHub Actions, the comment and CI carry
+the verdict because the bot cannot review itself. If GitHub denies review
+creation or dismissal, check the report workflow and have a maintainer
+resolve any stale request. Confirm required checks and open reviews separately.
+
 Read the **Added** ratio as added test lines per 100 added production lines.
 **Net** uses net changes and shows `n/a` without positive production growth.
 **Base** and **After merge** use independent inventories, so moving code into
@@ -234,7 +255,7 @@ since [#1378](https://github.com/jatmn/jModGuard/issues/1378) uses its initial
 discarding distinct tests.
 
 The separate `test-cost.yml` workflow uses `pull_request_target` with read
-access to contents and write access to PR comments. It runs only the trusted
+access to contents and write access to PR comments and reviews. It runs only the trusted
 default-branch checkout. It verifies GitHub's merge commit and
 PR head, then compares that merge with its first parent even if the PR metadata
 names an older base. It never checks out or executes proposed code.

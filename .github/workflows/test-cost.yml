@@ -3,7 +3,7 @@ name: Test cost report
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 # Serialize writes. A queued run reads the current PR before posting.
 concurrency:
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Update test cost comment
+      - name: Update test cost comment and review
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/check-test-flakes-comment.mjs

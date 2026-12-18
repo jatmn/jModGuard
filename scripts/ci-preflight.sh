@@ -562,6 +562,8 @@ fi
 # and a JS heap cap. The CLI default per-test timeout depends on the Node major.
 # shellcheck source=scripts/ci-frontend-node-timeout.sh
 source "$root/scripts/ci-frontend-node-timeout.sh"
+# Activate the secondary reporter only inside the frontend group.
+frontend_mode=""
 run_node_test() {
   local file=$1
   local node_major shards=1
@@ -570,7 +572,7 @@ run_node_test() {
     && [[ "$node_major" =~ ^[1-9][0-9]*$ ]] && (( node_major >= frontend_node_test_timeout_min_major )); then
     test_args+=(--test-timeout=60000)
   fi
-  if [ -n "${JMODGUARD_FRONTEND_MODE:-}" ]; then
+  if [ -n "$frontend_mode" ]; then
     test_args+=(--test-reporter=tap --test-reporter-destination=stdout
       --test-reporter=./scripts/ci-slow-tests.mjs --test-reporter-destination=stderr)
   fi

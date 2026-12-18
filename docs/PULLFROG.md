@@ -115,6 +115,9 @@ which feedback the review requests. Keep the repository rules in AGENTS.md.
 > In addition to behavioral defects, review test cost using the Test cost and
 > review section of AGENTS.md. Flag avoidable test rewrites, duplicated setup,
 > expensive waits and lost coverage. Cite a changed line and a concrete fix.
+> Treat a current test cost CHANGES_REQUESTED verdict as blocking. Verify the
+> fix on the latest head and description. Inspect advisory findings for concrete
+> defects before requesting changes.
 > Check the PR's Test cost explanation against the actual changes. Distinguish
 > measured regressions from suspected cost. A large diff alone is insufficient.
 

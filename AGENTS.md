@@ -28,5 +28,12 @@ compare the same case on base and head or describe the extra work as a risk.
 Treat size warnings as prompts to inspect the diff. Never request deletion solely
 to meet a ratio.
 
+When monitoring a PR, treat a **CHANGES REQUESTED** test cost report from
+`github-actions[bot]` for the current head as blocking. Check the latest report,
+open reviews and required CI after each edit. Preserve distinct assertions and
+consolidate duplication or supply the specific missing `Test cost:` reason.
+Wait for the request to clear and CI to pass before declaring the PR ready.
+Advisory findings require inspection and never authorize deleting coverage.
+
 Run `node scripts/check-test-flakes.mjs cost` for the change estimate. Follow
 [the PR rules](docs/CI.md#test-cost) and report distinct failures and timing evidence.

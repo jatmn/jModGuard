@@ -185,8 +185,18 @@ export function testCost(base, head) {
 
 export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
 
+export const testCostFix = "Add a `Test cost:` line to the PR description naming the distinct risk and why cheaper tests cannot cover it.";
+
+export function testCostVerdict({ over, warn, churn, growth, productAdded, productRemoved }, body) {
+    if (over && !explained(body)) return "CHANGES_REQUESTED";
+    if (!churn && !productAdded && !productRemoved) return "NO_CHANGES";
+    if (warn || growth < 0 || (productAdded && !churn)) return "ADVISORY";
+    return "PASS";
+}
+
 function checkCost(inventory) {
-    const { added, removed, growth, churn, product, touched, warn, over } = testCost(inventory ? null : baseRevision());
+    const diff = testCost(inventory ? null : baseRevision());
+    const { added, removed, growth, churn, product, touched, warn, over } = diff;
     if (inventory) {
         const ratio = product ? (100 * added / product).toFixed(1) + "%" : "n/a";
         console.log(`Tests and fixtures: ${added}, product: ${product} nonblank lines. Test/product: ${ratio} (target ~30%).`);
@@ -201,8 +211,8 @@ function checkCost(inventory) {
     console.log(`::warning title=Review test cost::${message} Check fixture reuse, unique failures and timing.`);
     if (over && process.env.GITHUB_EVENT_NAME === "pull_request") {
         const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-        if (!explained(pr.body)) {
-            console.error("::error::Add a Test cost: line to the PR description naming the distinct risk and why existing tests cannot cover it more cheaply.");
+        if (testCostVerdict(diff, pr.body) === "CHANGES_REQUESTED") {
+            console.error(`::error title=Test cost — CHANGES_REQUESTED::${message} ${testCostFix}`);
             process.exitCode = 1;
         }
     }
