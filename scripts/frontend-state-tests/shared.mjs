@@ -108,8 +108,8 @@ export function assertEnforcementScale(chart) {
 
 export const flushMembers = settle;
 
-export function memberView(h) {
-  h.app.state.config = { enrollment_id: 'membership' };
+export function memberView(h, enrollmentId = 'membership') {
+  h.app.state.config = { enrollment_id: enrollmentId };
   h.app.state.tab = 'members';
   return h.app.tabMembers();
 }

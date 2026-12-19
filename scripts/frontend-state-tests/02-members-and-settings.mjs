@@ -162,9 +162,7 @@ test('Members uses saved identity, keeps large IDs exact and labels partial impo
     if (url.endsWith('/member-sync')) return response({ status: 'running', phase: 'members', run_id: 'one', progress_revision: 2, processed: 42, total_estimate: 100, percent: 42, as_of: 1790000000000 });
     return response({ members: [{ user_id: '9007199254740993', display_name: 'Test Member 1', username: 'test-member-1', is_current: true, is_banned: false, ever_banned: false, joined_at_ms: null }], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.match(textOf(panel), /Test Member 1/);
   assert.match(textOf(panel), /9007199254740993/);
@@ -191,9 +189,7 @@ test('Members separates current ban reason from an unresolved Gateway action', a
     if (url.includes('/history')) return response({ entries: [{ kind: 'ban', occurred_at_ms: 1790000000000, source_kind: 'gateway_observation_unlinked', case_id: 'case-1' }], next_cursor: null });
     return response({ members: [{ user_id: '10002', display_name: 'Test Member 1', is_current: false, is_banned: true, ever_banned: true, current_ban_reason: 'Current rule' }], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.match(textOf(panel), /Current reason: Current rule/);
   fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history'), 'click');
@@ -212,9 +208,7 @@ test('Members renders a dated unresolved Discord audit entry, then its exact cas
       : { kind: 'ban', occurred_at_ms: 1790000000000, source_kind: 'discord_audit_unresolved', case_id: null, observation_id: '123456789012345678', moderator_id: '42', reason, outcome: 'succeeded' }], next_cursor: null });
     return response({ members: [{ user_id: '10002', display_name: 'Test Member 1', is_current: false, is_banned: false, ever_banned: true }], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const historyButton = findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history');
   fire(historyButton, 'click');
@@ -248,9 +242,7 @@ test('Members labels verified state changes with unknown event time and separate
     ], next_cursor: null });
     return response({ members: [{ user_id: '10002', display_name: 'Test Member 1', is_current: false, is_banned: false, ever_banned: true }], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history'), 'click');
   await settle();
@@ -276,9 +268,7 @@ test('Members keeps polling audit-only recovery while visible and stops when it 
     }
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  h.app.tabMembers();
+  memberView(h, 'member-enrollment');
   await settle();
   assert.equal(statusReads, 1);
   assert.equal([...h.timers.values()].filter(timer => timer.delay === 10000).length, 1);
@@ -312,9 +302,7 @@ test('Members follows a succeeded Resume receipt with a fresh primary status rea
     if (url.endsWith('/actions')) return response([action]);
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.equal(statusReads, 1);
   await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Resume'), 'click');
@@ -344,9 +332,7 @@ test('Members clears a Pause that lands after the import already completed', asy
     if (url.endsWith('/actions')) return response([{ ...action, outcome: 'member_sync_already_completed' }]);
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Pause'), 'click');
   await settle();
@@ -389,9 +375,7 @@ test('Members stops pending-control polling when the bot action fails', async ()
     if (url.endsWith('/actions')) return response([{ ...action, state: 'failed' }]);
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Resume'), 'click');
   await settle();
@@ -412,9 +396,7 @@ test('Members retains an acknowledged control and retries after a status refresh
     }
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Resume'), 'click');
   await settle();
@@ -434,9 +416,7 @@ test('Members retries its first failed visible status read and renders the recov
     }
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.match(textOf(panel), /Could not load import status. Retrying shortly while visible/);
   assert.equal([...h.timers.values()].filter(timer => timer.delay === 10000).length, 1);
@@ -506,9 +486,7 @@ test('Members accepts a later primary restore status but rejects an older in-fli
     }
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const refresh = findNode(panel, n => n.localName === 'button' && textOf(n) === 'Refresh');
   fire(refresh, 'click');
@@ -627,9 +605,7 @@ test('Members shows automatic reconcile progress, cooldown, and a blocked run wi
       /Member list may be out of date.*Resolve the reported error and select Retry/, 'Retry'],
   ]) {
     const h = harness(async (url) => response(url.endsWith('/member-sync') ? sync : { members: [] }));
-    h.app.state.tab = 'members';
-    h.app.state.config = { enrollment_id: 'member-enrollment' };
-    const panel = h.app.tabMembers();
+    const panel = memberView(h, 'member-enrollment');
     await settle();
     const notice = findNode(panel, n => n.id === 'member-coverage-notice');
     assert.match(textOf(notice), message);
@@ -648,9 +624,7 @@ test('Members shows stalled initial import and its saved reason and attempt', as
     const sync = { status: 'queued', coverage: 'stalled', run_kind: 'initial', run_id: 'seed', phase: 'members',
       started_at: asOf - 7200000, status_reason: 'Import stopped progressing', next_attempt_at: next, as_of: asOf };
     const h = harness(async (url) => response(url.endsWith('/member-sync') ? sync : { members: [] }));
-    h.app.state.tab = 'members';
-    h.app.state.config = { enrollment_id: 'member-enrollment' };
-    const panel = h.app.tabMembers();
+    const panel = memberView(h, 'member-enrollment');
     await settle();
     assert.match(textOf(memberImportStatus(panel)), /Stalled.*Import stopped progressing/);
     assert.match(textOf(memberImport(panel)), next ? /Next attempt: .+/ : /Next attempt: not scheduled/);
@@ -668,9 +642,7 @@ test('Members keeps a restore-interrupted control unconfirmed rather than claimi
       : { status: 'paused', phase: 'members', run_id: 'restored-run', progress_revision: 2, reconciliation_needed: true });
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Resume'), 'click');
   await settle();
@@ -690,9 +662,7 @@ test('Members replaces live progress with a one-line summary on completion and l
           total_estimate: 100, total_is_estimated: false, percent: 100 });
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.match(textOf(panel), /Preliminary member-stage estimate; later stages have unknown totals/);
   assert.match(textOf(panel), /10% of estimated member phase/);
@@ -711,9 +681,7 @@ test('Members keeps completed phases done while local case history finishes and 
         local_history_complete: false, total_estimate: 20, total_is_estimated: false,
         percent: null, as_of: 1790000000000 })
     : response({ members: [], next_cursor: null }));
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const copy = textOf(panel);
   const card = findNode(panel, n => n.getAttribute?.('aria-label') === 'Member import status');
@@ -737,9 +705,7 @@ test('Members shows an unknown ETA without calling an unconfirmed paced worker o
     ? response({ status: 'queued', phase: 'bans', run_id: 'initial-1', progress_revision: 9, processed: 80, total_estimate: 80, total_is_estimated: false,
         estimate_reason: 'worker_unconfirmed', phase_remaining_seconds: null, phase_finish_at: 1790999999999, as_of: 1790000000000 })
     : response({ members: [], next_cursor: null }));
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const copy = textOf(panel);
   assert.match(copy, /80 members counted/);
@@ -766,9 +732,7 @@ test('Members keeps controls unavailable until a real first job exists and after
     if (url.endsWith('/member-sync')) return response(statuses[reads++]);
     return response({ members: [], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const controls = () => ['Pause', 'Resume', 'Retry', 'Reconcile from Discord']
     .map(label => findNode(panel, n => n.localName === 'button' && textOf(n) === label)).filter(Boolean);
@@ -803,9 +767,7 @@ test('Members enables Retry when audit recovery pagination stalls after initial 
       audit_recovery_reason: 'pagination_stalled',
     })
     : response({ members: [], next_cursor: null }));
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const retry = findNode(panel, n => n.localName === 'button' && textOf(n) === 'Retry');
   assert.equal(retry.disabled, false);
@@ -824,9 +786,7 @@ test('Members omits Retry after initial complete when audit recovery is healthy'
       audit_recovery_status: 'complete',
     })
     : response({ members: [], next_cursor: null }));
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   assert.equal(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Retry'), null);
   assert.equal(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Reconcile from Discord').disabled, false);
@@ -848,9 +808,7 @@ test('Members lays out a finished import as one summary line with its history be
     if (url.includes('/history')) return response({ entries: [], next_cursor: null });
     return response({ members: [{ user_id: '10002', display_name: 'Test Member 1', is_current: true }], next_cursor: null });
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   const card = memberImport(panel);
   assert.equal(textOf(memberCoverage(panel)), 'Member list: up to date');
@@ -1135,9 +1093,7 @@ test('Members rejects a pending old search result before the debounce fires', as
   const h = harness((url, opts) => url.endsWith('/member-sync')
     ? Promise.resolve(response({ status: 'complete', phase: 'complete' }))
     : new Promise(resolve => pending.push({ url, opts, resolve })));
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   assert.equal(pending.length, 1);
   const search = memberLabelled(panel, 'Search');
   search.value = 'New Query';
@@ -1167,9 +1123,7 @@ test('Members filter, date, and sort changes discard old history and list respon
     if (listReads++ === 0) return Promise.resolve(response({ members: [{ user_id: '10002', display_name: 'Test Member 1' }] }));
     return new Promise(resolve => pending.push({ type: 'list', url, opts, resolve }));
   });
-  h.app.state.tab = 'members';
-  h.app.state.config = { enrollment_id: 'member-enrollment' };
-  const panel = h.app.tabMembers();
+  const panel = memberView(h, 'member-enrollment');
   await settle();
   fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history'), 'click');
   const history = pending.find(item => item.type === 'history');
