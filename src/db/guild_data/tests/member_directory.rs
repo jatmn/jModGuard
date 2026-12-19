@@ -4604,14 +4604,11 @@ async fn automatic_reconcile_keeps_failure_reason_and_scheduled_retry_visible() 
     assert_eq!(Some(resumed.run_id), failed.run_id);
 }
 
-#[tokio::test]
-async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
+async fn reconcile_with_newer_gap(
+    store: &GuildDataStore,
+    scope: &GuildDataScope,
+    operation_key: &str,
+) {
     store
         .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
         .await
@@ -4621,31 +4618,21 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
             scope.clone(),
             42,
             MemberSyncAction::Reconcile,
-            "first-reconcile".into(),
+            operation_key.into(),
             3_001,
         )
         .await
         .unwrap();
-    let claim = claim_sync(&store, &scope, 3_001).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            3_002,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 18_002).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Bans, None, true),
-            18_003,
-        )
-        .await
-        .unwrap();
+    for (phase, now) in [
+        (MemberSyncPhase::Members, 3_001),
+        (MemberSyncPhase::Bans, 18_002),
+    ] {
+        let claim = claim_sync(store, scope, now).await;
+        store
+            .commit_member_page(scope.clone(), claim, page(phase, None, true), now + 1)
+            .await
+            .unwrap();
+    }
     store
         .mark_member_reconciliation_needed(
             scope.clone(),
@@ -4663,7 +4650,7 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
     .enumerate()
     {
         let now = 33_004 + index as i64 * 15_001;
-        let claim = claim_sync(&store, &scope, now).await;
+        let claim = claim_sync(store, scope, now).await;
         store
             .commit_member_page(
                 scope.clone(),
@@ -4674,6 +4661,17 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run() {
+    let (_f, store, scope) = ready().await;
+    complete_for_checks(&store, &scope).await;
+    store
+        .backfill_member_case_index(scope.clone(), 42, 100)
+        .await
+        .unwrap();
+    reconcile_with_newer_gap(&store, &scope, "first-reconcile").await;
     let completed = store
         .member_sync_status(scope.clone(), 42, 63_007)
         .await
@@ -4729,68 +4727,7 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
 async fn delayed_case_backfill_finishes_run_but_cannot_clear_newer_gap() {
     let (_f, store, scope) = ready().await;
     complete_for_checks(&store, &scope).await;
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
-        .await
-        .unwrap();
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Reconcile,
-            "backfill-reconcile".into(),
-            3_001,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 3_001).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            3_002,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 18_002).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Bans, None, true),
-            18_003,
-        )
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("newer_gap"),
-            18_004,
-        )
-        .await
-        .unwrap();
-    for (index, phase) in [
-        MemberSyncPhase::Verify,
-        MemberSyncPhase::Audit,
-        MemberSyncPhase::Audit,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let now = 33_004 + index as i64 * 15_001;
-        let claim = claim_sync(&store, &scope, now).await;
-        store
-            .commit_member_page(
-                scope.clone(),
-                claim.clone(),
-                page(phase, claim.cursor.clone(), true),
-                now + 1,
-            )
-            .await
-            .unwrap();
-    }
+    reconcile_with_newer_gap(&store, &scope, "backfill-reconcile").await;
     assert_eq!(
         store
             .member_sync_status(scope.clone(), 42, 63_007)
