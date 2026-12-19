@@ -325,6 +325,18 @@ test("NativeSelect renders the first-party chevron icon with readable contrast i
   }
 });
 
+const retiredClassSources = [
+  ["app.js"],
+  ["administration.js"],
+  ["appearance.js", appearanceSource],
+  ["charts.js"],
+  ["list-controls.js"],
+  ["controls.css", controls],
+  ["style.css", css],
+  ["index.html"],
+  ["administration/index.html"],
+].map(([file, source]) => [file, source ?? readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8")]);
+
 test("page notices use soft status alerts and dead daisyUI modifiers are removed", () => {
   // .alert always paints a soft tinted surface; dead daisyUI modifiers stay unused.
   assert.match(rule(".alert", controls), /color-mix\(in oklab, var\(--status-tone\) 8%, var\(--panel\)\)/);
@@ -337,11 +349,7 @@ test("page notices use soft status alerts and dead daisyUI modifiers are removed
     assert.ok(notices.length > 0, `${page} has no alert class lists`);
   }
   const deadModifiers = /\b(?:alert-soft|badge-soft|badge-sm|badge-neutral|menu-sm|toggle-sm|toast-end|toast-bottom)\b/;
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     assert.doesNotMatch(source, deadModifiers, `${file} contains retired daisyUI modifier`);
   }
 });
@@ -370,11 +378,7 @@ test("component borders use the contrast-tested theme colors", () => {
 });
 
 test("daisy-era form control classes are removed from frontend sources", () => {
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     assert.doesNotMatch(source, /\b(?:input|select|textarea|toggle|checkbox)-(?:xs|sm|md|lg|xl|bordered|ghost|error)\b/, file);
     if (file.endsWith(".css")) {
       assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.(?:input|select|textarea|toggle|checkbox)(?=[^a-zA-Z0-9_-]|$)/, file);
@@ -393,21 +397,13 @@ test("daisy-era form control classes are removed from frontend sources", () => {
 });
 
 test("daisy-era .btn classes are removed from frontend sources", () => {
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.?btn(?:-|(?=[^a-zA-Z0-9_-]|$))/, file);
   }
 });
 
 test("daisy-era .table and .table-zebra classes are removed from frontend sources", () => {
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     assert.doesNotMatch(source, /\btable-(?:zebra|sm|xs|lg|md|xl|pin-rows|pin-cols)\b/, file);
     if (file.endsWith(".css")) {
       assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.table(?=[^a-zA-Z0-9_-]|$)/, file);
@@ -428,11 +424,7 @@ test("daisy-era .table and .table-zebra classes are removed from frontend source
 test("daisy-era card, hero, bg-base, rounded-box and text-warning classes are removed from frontend sources", () => {
   const retiredTokens = /(?:^|[\s"`])(?:card|card-border|card-body|card-title|card-actions|bg-base-100|bg-base-200|rounded-box|hero|hero-content|hero-copy|text-warning)(?=$|[\s"`])/;
   const retiredCss = /(?:^|[^a-zA-Z0-9_-])\.(?:card|card-border|card-body|card-title|card-actions|bg-base-100|bg-base-200|rounded-box|hero|hero-content|hero-copy|text-warning)(?=[^a-zA-Z0-9_-]|$)/;
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     if (file.endsWith(".css")) {
       assert.doesNotMatch(source, retiredCss, file);
     }
@@ -460,11 +452,7 @@ test("daisy-era card, hero, bg-base, rounded-box and text-warning classes are re
 });
 
 test("daisy-era .modal-box, .modal-action, and .modal-overlay classes are removed from frontend sources", () => {
-  for (const file of [
-    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
-    "controls.css", "style.css", "index.html", "administration/index.html",
-  ]) {
-    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+  for (const [file, source] of retiredClassSources) {
     assert.doesNotMatch(source, /\bmodal-(?:box|action|overlay)\b/, file);
   }
 });
