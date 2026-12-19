@@ -9536,18 +9536,21 @@ async fn cold_start_starts_built_in_binary_when_registry_request_times_out() {
         .await
         .unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let (_stream, _) = listener.accept().await.unwrap();
-        std::future::pending::<()>().await;
-    });
-    let restored = tokio::time::timeout(
-        Duration::from_secs(40),
-        restore_installed("bot", &db, &root, &baked, &base, current, None),
-    )
-    .await;
-    server.abort();
-    let _ = server.await;
-    let (error, started, logs) = restored.expect("registry request must respect its deadline");
+    let server = async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        tokio::io::AsyncReadExt::read_u8(&mut stream).await.unwrap();
+        // Let the client time out with the silent connection open until restore finishes.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        stream
+    };
+    let restore = restore_installed("bot", &db, &root, &baked, &base, current, None);
+    let ((error, started, logs), _stream) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(restore, server)
+    })
+    .await
+    .expect("registry request must respect its deadline");
     assert!(error.is_ok(), "{error:?}");
     assert_eq!(started.as_deref(), Some(baked.as_path()));
     assert!(logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)));
