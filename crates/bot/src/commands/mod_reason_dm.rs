@@ -312,6 +312,7 @@ const FIXTURE_DM_MESSAGE_JSON: &str = r#"{"id":"1","channel_id":"555","author":{
 mod tests {
     use super::*;
     use crate::commands::Args;
+    use crate::logging::tests::fixture_discord_http_error;
     use std::sync::Arc;
 
     #[test]
@@ -469,49 +470,6 @@ mod tests {
         .await;
         assert_eq!(outcome, ModReasonDmOutcome::Sent);
         tokio::time::advance(MOD_REASON_DM_TIMEOUT).await;
-    }
-
-    async fn fixture_discord_http_error(status: u16, code: isize) -> serenity::Error {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                loop {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = format!(r#"{{"code":{code},"message":"fixture"}}"#);
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .proxy(format!("http://{address}"))
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
-        let err = serenity::model::id::ChannelId::new(1)
-            .say(&http, "x")
-            .await
-            .unwrap_err();
-        server.abort();
-        err
     }
 
     #[test]
