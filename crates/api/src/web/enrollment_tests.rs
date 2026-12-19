@@ -5383,12 +5383,10 @@ async fn cases_are_isolated_and_deletion_requires_administrator() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
 }
 
-#[tokio::test]
-async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
+async fn kick_case_fixture() -> (Fixture, db::GuildEnrollment, String) {
     use crate::db::guild_data::{
         CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
     };
-    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
     let f = Fixture::new(false).await;
     let enrollment = f.enroll_and_activate(10).await;
     f.app
@@ -5415,6 +5413,13 @@ async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
     let (status, body) = f.request("GET", "/api/guilds/10/cases", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["cases"][0].as_str().unwrap().to_owned();
+    (f, enrollment, id)
+}
+
+#[tokio::test]
+async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
+    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    let (f, _, id) = kick_case_fixture().await;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
@@ -5460,38 +5465,10 @@ async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
 #[tokio::test]
 async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
     use crate::db::SqlExecutor;
-    use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource, EvidenceCapture,
-        EvidenceOrigin, EvidenceRequest,
-    };
+    use crate::db::guild_data::{CaseId, EvidenceCapture, EvidenceOrigin, EvidenceRequest};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    f.app
-        .tenant
-        .record_selected_case(
-            enrollment.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                action: CaseAction::Kick,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 2,
-                actor_id: None,
-                occurred_at_ms: 1,
-                reason: Some("private-reason".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-        )
-        .await
-        .unwrap();
-    let (status, body) = f.request("GET", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let id = body["cases"][0].as_str().unwrap().to_owned();
+    let (f, enrollment, id) = kick_case_fixture().await;
     let case = CaseId::try_from(id.clone()).unwrap();
     let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     let storage = CaseId::try_from(db::evidence_storage_id(&f.app.db, "").await.unwrap()).unwrap();
