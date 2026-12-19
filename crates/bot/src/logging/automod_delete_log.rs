@@ -44,24 +44,27 @@ fn fixture_path() -> std::path::PathBuf {
 
 /// A migrated core database built once and copied for each matrix case, so a
 /// case reopens a current core instead of replaying its bootstrap.
-struct CoreTemplate(std::path::PathBuf);
+pub(crate) struct CoreTemplate(std::path::PathBuf);
 
 impl CoreTemplate {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let path = fixture_path();
         // Closing the database leaves no writer behind while its files are copied.
         drop(Db::open(&path, 2).unwrap());
         Self(path)
     }
 
+    pub(crate) fn copy_to(&self, path: &std::path::Path) {
+        std::fs::copy(&self.0, path).unwrap();
+        let wal = format!("{}-wal", self.0.display());
+        if std::path::Path::new(&wal).exists() {
+            std::fs::copy(wal, format!("{}-wal", path.display())).unwrap();
+        }
+    }
+
     fn fixture(&self) -> Fixture {
         let path = fixture_path();
-        for suffix in ["", "-wal"] {
-            let source = format!("{}{suffix}", self.0.display());
-            if std::path::Path::new(&source).exists() {
-                std::fs::copy(source, format!("{}{suffix}", path.display())).unwrap();
-            }
-        }
+        self.copy_to(&path);
         Fixture::open(path)
     }
 }
