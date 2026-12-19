@@ -139,8 +139,8 @@ struct MockDiscord {
     calls: AtomicUsize,
     unbans: parking_lot::Mutex<Vec<(i64, i64, String)>>,
     checks: AtomicUsize,
-    slow_authorization: bool,
-    slow_unban: bool,
+    pending_authorization: bool,
+    pending_unban: Option<std::sync::Arc<tokio::sync::Notify>>,
     check_error: Option<&'static str>,
     live_joined_at_ns: Option<i64>,
     actor_roles: Vec<i64>,
@@ -156,8 +156,8 @@ impl Default for MockDiscord {
             calls: AtomicUsize::new(0),
             unbans: parking_lot::Mutex::new(Vec::new()),
             checks: AtomicUsize::new(0),
-            slow_authorization: false,
-            slow_unban: false,
+            pending_authorization: false,
+            pending_unban: None,
             check_error: None,
             live_joined_at_ns: Some(1),
             actor_roles: Vec::new(),
@@ -185,8 +185,8 @@ impl DiscordActions for MockDiscord {
     }
     async fn authorized(&self, _: &BotAction) -> Result<bool> {
         self.checks.fetch_add(1, Ordering::SeqCst);
-        if self.slow_authorization {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if self.pending_authorization {
+            return std::future::pending().await;
         }
         anyhow::ensure!(
             self.check_error != Some("permission"),
@@ -198,14 +198,16 @@ impl DiscordActions for MockDiscord {
         Ok(self.actor_roles.clone())
     }
     async fn valid_log_channel(&self, _: i64, _: i64) -> Result<bool> {
+        assert!(self.pending_unban.is_none(), "not a log change");
         anyhow::ensure!(self.check_error != Some("channel"), "channel unavailable");
         Ok(self.valid_channel)
     }
     async fn unban(&self, guild: i64, user: i64, reason: &str) -> Outcome {
         self.unbans.lock().push((guild, user, reason.to_owned()));
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.slow_unban {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let Some(entered) = &self.pending_unban {
+            entered.notify_one();
+            return std::future::pending().await;
         }
         self.outcome
     }
@@ -1077,47 +1079,36 @@ async fn direct_config_write_supersedes_in_flight_log_action() {
     assert!(db::list_log_channels(&f.db, 10).await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn timeout_before_discord_mutation_is_failed_without_dispatch() {
+#[tokio::test(start_paused = true)]
+async fn timeout_before_or_after_unban_dispatch_never_resends() {
     let f = Fixture::new();
-    let job = f.enqueue(10, "unban", unban(99)).await;
-    let mock = MockDiscord {
-        slow_authorization: true,
-        ..Default::default()
-    };
     let limits = WorkerLimits {
         request_timeout_secs: 1,
         ..WorkerLimits::default()
     };
-    drain(&f.db, &mock, &limits).await.unwrap();
-    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.status(&job).await.state, "failed");
-    assert_eq!(
-        f.status(&job).await.outcome.as_deref(),
-        Some("validation_timed_out")
-    );
-}
-
-#[tokio::test]
-async fn timeout_after_discord_dispatch_is_uncertain_and_never_resent() {
-    let f = Fixture::new();
-    let job = f.enqueue(10, "unban", unban(99)).await;
-    let mock = MockDiscord {
-        slow_unban: true,
+    let validation = MockDiscord {
+        pending_authorization: true,
         ..Default::default()
     };
-    let limits = WorkerLimits {
-        request_timeout_secs: 1,
-        ..WorkerLimits::default()
+    let dispatch = MockDiscord {
+        pending_unban: Some(Default::default()),
+        ..Default::default()
     };
-    drain(&f.db, &mock, &limits).await.unwrap();
-    assert_eq!(f.status(&job).await.state, "uncertain");
-    assert_eq!(
-        f.status(&job).await.outcome.as_deref(),
-        Some("request_timed_out")
-    );
-    drain(&f.db, &mock, &limits).await.unwrap();
-    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    for (mock, user, state, code, calls) in [
+        (validation, 99, "failed", "validation_timed_out", 0),
+        (dispatch, 100, "uncertain", "request_timed_out", 1),
+    ] {
+        let job = f.enqueue(10, code, unban(user)).await;
+        let start = tokio::time::Instant::now();
+        drain(&f.db, &mock, &limits).await.unwrap();
+        assert_eq!(start.elapsed().as_secs(), 1);
+        let result = f.status(&job).await;
+        assert_eq!(result.state, state);
+        assert_eq!(result.outcome.as_deref(), Some(code));
+        drain(&f.db, &mock, &limits).await.unwrap();
+        assert_eq!(mock.checks.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), calls);
+    }
 }
 
 #[tokio::test]
@@ -1653,28 +1644,14 @@ async fn configuration_or_membership_change_during_channel_validation_wins() {
 #[tokio::test]
 async fn aborted_worker_does_not_reclaim_a_dispatched_mutation() {
     use std::sync::Arc;
-    struct PendingUnban(Arc<tokio::sync::Notify>);
-    #[serenity::async_trait]
-    impl DiscordActions for PendingUnban {
-        async fn membership_matches(&self, _: &BotAction) -> Result<bool> {
-            Ok(true)
-        }
-        async fn authorized(&self, _: &BotAction) -> Result<bool> {
-            Ok(true)
-        }
-        async fn valid_log_channel(&self, _: i64, _: i64) -> Result<bool> {
-            panic!("not a log change")
-        }
-        async fn unban(&self, _: i64, _: i64, _: &str) -> Outcome {
-            self.0.notify_one();
-            std::future::pending().await
-        }
-    }
     let f = Fixture::new();
     let original = f.enqueue(10, "abort", unban(99)).await;
     let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
-    let discord = PendingUnban(entered.clone());
+    let discord = MockDiscord {
+        pending_unban: Some(entered.clone()),
+        ..Default::default()
+    };
     let worker_db = f.db.clone();
     let worker = tokio::spawn(async move {
         execute(&worker_db, &discord, &claim, &WorkerLimits::default()).await
