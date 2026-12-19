@@ -2386,6 +2386,22 @@ async fn remote_commit_timeout_does_not_roll_back_the_closed_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fresh_remote_schema_reconciles_a_lost_migration_commit_response() {
+    let (fixture, db) = HranaFixture::sqlite_backed_database(Path::new(":memory:")).await;
+    // Start at the migration so clear_bootstrap_complete cannot consume the drop.
+    fixture.drop_next_commit_response();
+    db.with_conn(migrate_conn)
+        .await
+        .expect("fresh schema bootstrap should reconcile the lost COMMIT response");
+    assert!(!fixture.state.lock().drop_next_commit_response);
+    let version = db
+        .with_conn(|conn| Ok(super::migration_fixtures::user_version(conn)))
+        .await
+        .unwrap();
+    assert_eq!(version, CORE_SCHEMA_VERSION);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn remote_commit_error_is_reconciled_against_durable_rows() {
     let (path, local) = super::open_tmp_db("remote_commit_receipt");
     let request = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
