@@ -12989,8 +12989,7 @@ async fn ban_members_moderator_with_a_settings_role_sees_its_log_channel_work() 
     }
 }
 
-#[tokio::test]
-async fn role_cache_stays_bounded_with_live_entries() {
+async fn dashboard_role_fixture() -> Fixture {
     let f = Fixture::new(false).await;
     f.enroll_and_activate(10).await;
     set_access_roles(
@@ -13002,6 +13001,12 @@ async fn role_cache_stays_bounded_with_live_entries() {
         }],
     )
     .await;
+    f
+}
+
+#[tokio::test]
+async fn role_cache_stays_bounded_with_live_entries() {
+    let f = dashboard_role_fixture().await;
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     let cached_at = f.app.user_cache.get(&42).unwrap().0;
@@ -13018,17 +13023,7 @@ async fn role_cache_stays_bounded_with_live_entries() {
 
 #[tokio::test]
 async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
-    let f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
-    set_access_roles(
-        &f,
-        10,
-        vec![db::guild_data::AccessRole {
-            role_id: 555,
-            level: db::guild_data::AccessLevel::Dashboard,
-        }],
-    )
-    .await;
+    let f = dashboard_role_fixture().await;
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     f.discord.member_failed.store(true, Ordering::SeqCst);
@@ -13045,17 +13040,7 @@ async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
 
 #[tokio::test]
 async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_access_visible() {
-    let mut f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
-    set_access_roles(
-        &f,
-        10,
-        vec![db::guild_data::AccessRole {
-            role_id: 555,
-            level: db::guild_data::AccessLevel::Dashboard,
-        }],
-    )
-    .await;
+    let mut f = dashboard_role_fixture().await;
     *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     *f.discord.retry_after.lock() = "120".into();
@@ -13093,17 +13078,7 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
 
 #[tokio::test]
 async fn role_discovery_has_one_total_deadline() {
-    let f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
-    set_access_roles(
-        &f,
-        10,
-        vec![db::guild_data::AccessRole {
-            role_id: 555,
-            level: db::guild_data::AccessLevel::Dashboard,
-        }],
-    )
-    .await;
+    let f = dashboard_role_fixture().await;
     demote_to_member(&f).await;
     f.discord.member_delay.store(15_000, Ordering::SeqCst);
     let (status, me) = tokio::time::timeout(
