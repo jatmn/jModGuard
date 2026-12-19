@@ -1,3 +1,4 @@
+use super::super::tests::{seed_auth_caches, session_for_user};
 use super::*;
 use axum::body::Body;
 use axum::http::HeaderValue;
@@ -47,34 +48,13 @@ fn open_fixture(path: std::path::PathBuf, estimate: HostingEstimateConfig) -> Fi
     }
 }
 
-async fn signed_in(app: &ApiState, user_id: u64) -> Session {
-    let session = Session::new(None, Arc::new(MemoryStore::default()), None);
-    session
-        .insert(super::super::SESSION_USER, user_id)
-        .await
-        .unwrap();
-    session
-        .insert(super::super::SESSION_TOKEN, "test-token")
-        .await
-        .unwrap();
-    let now = Instant::now();
-    app.user_cache.insert(
-        user_id,
-        (
-            now,
-            super::super::oauth::DiscordUser {
-                id: user_id.to_string(),
-                username: "tester".into(),
-                global_name: None,
-                avatar: None,
-            },
-        ),
-    );
-    app.guild_cache.insert(user_id, (now, Arc::from([])));
+pub(in crate::web) async fn signed_in(app: &ApiState, user_id: u64) -> Session {
+    let session = session_for_user(user_id).await;
+    seed_auth_caches(app, user_id, vec![]);
     session
 }
 
-fn origin(app: &ApiState) -> HeaderMap {
+pub(in crate::web) fn origin(app: &ApiState) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let origin = reqwest::Url::parse(&app.cfg.web.base_url)
         .unwrap()
