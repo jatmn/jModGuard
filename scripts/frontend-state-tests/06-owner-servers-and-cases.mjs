@@ -845,22 +845,38 @@ test('Members row actions are colored icons and history links open their case', 
   assert.match(textOf(panel), /Case case-one/, 'the case ID stays visible beside its icon');
 });
 
-test('Bans row actions are colored icons and unban confirms the named user', async () => {
-  const prompts = [];
-  const h = harness(async () => response({ bans: [
-    { id: 2, user_id: '9007199254740993', active: true, created_at: '2020-01-01T12:00:00Z' },
-    { id: 1, user_id: '9007199254740997', active: false, created_at: '2020-01-02T12:00:00Z' },
-  ], names: {} }), new Map(), new Map(), message => { prompts.push(message); return false; });
-  const panel = h.app.tabBans();
-  await settle();
-  const unban = iconAction(panel, 'Unban user 9007199254740993');
+test('Bans row actions confirm the selected user and send only the accepted unban', async () => {
+  const data = banRows();
+  const target = data.bans[0];
+  target.user_name = null;
+  target.user_display_name = null;
+  data.bans.reverse(); // Confirm a different row from the first result.
+  const job = queuedAction();
+  job.action.user_id = target.user_id;
+  const prompts = [], calls = [];
+  const h = harness(async (url, opts) => {
+    calls.push({ url, opts });
+    return response(url.endsWith('/unban') ? job : data);
+  }, new Map(), new Map(), message => { prompts.push(message); return prompts.length === 2; });
+  const panel = await bansView(h);
+  const [inactive, named, unnamed] = panel.querySelectorAll('tbody tr');
+  const unban = iconAction(unnamed, 'Unban user 9007199254740993');
   assertIconAction(unban, 'unban', 'Unban user 9007199254740993');
-  assertIconAction(iconAction(panel, 'Copy user ID 9007199254740993'), 'copy', 'Copy user ID 9007199254740993');
-  assert.equal(iconAction(panel, 'Unban user 9007199254740997'), null, 'only the active ban offers Unban');
-  // Per row: copy the user ID and edit the reason; the active ban also offers Unban.
-  assert.equal(assertIconRows(panel), 5);
-  await fire(unban, 'click', {});
-  assert.deepEqual(prompts, ['Unban user 9007199254740993?']);
+  assertIconAction(iconAction(unnamed, 'Copy user ID 9007199254740993'), 'copy', 'Copy user ID 9007199254740993');
+  assert.equal(inactive.querySelector('[aria-label^="Unban"]'), null);
+  // Copy and edit on all three rows, two active unbans and one moderator ID copy.
+  assert.equal(assertIconRows(panel), 9);
+
+  calls.length = 0;
+  await fire(iconAction(named, 'Unban Directory-Name (@directory-user)'), 'click');
+  assert.deepEqual(prompts, ['Unban Directory-Name (@directory-user)?']);
+  assert.equal(calls.length, 0, 'cancel sends nothing');
+  await fire(unban, 'click');
+  assert.deepEqual(prompts, ['Unban Directory-Name (@directory-user)?', 'Unban user 9007199254740993?']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/guilds/987654321098765432/unban');
+  assert.equal(calls[0].opts.method, 'POST');
+  assert.equal(JSON.parse(calls[0].opts.body).user_id, '9007199254740993');
 });
 
 test('Audit log rows carry no text-only actions', async () => {
@@ -2035,14 +2051,47 @@ test('Case file links filter to the member\'s other cases and open their Members
   assert.equal(query.get('status'), 'all', 'banned or departed subjects are found too');
 });
 
-test('Bot actions cancel controls are gray x-circle icons', async () => {
-  const h = harness(async () => response([queuedAction(), { ...queuedAction('running'), id: 'log-run', action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } }]));
+test('Bot actions cancel controls target the right job and refresh on demand', async () => {
+  const jobs = [
+    queuedAction(),
+    { ...queuedAction('claimed'), id: 'claimed' },
+    { ...queuedAction('running'), id: 'unban-run' },
+    { ...queuedAction('running'), id: 'log-run', action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } },
+    { ...queuedAction('uncertain'), id: 'log-unk', action: { kind: 'set_log_channel', event: 'member_ban', channel_id: null } },
+    { ...queuedAction('failed'), id: 'failed', action: { kind: 'set_log_channel', event: 'member_leave', channel_id: '1' } },
+  ];
+  const calls = [];
+  let confirms = 0;
+  const h = harness(async (url, opts) => {
+    calls.push([opts.method, url, opts.headers['x-jmodguard-enrollment']]);
+    return response(opts.method === 'DELETE' ? { ok: true } : jobs);
+  }, new Map(), new Map(), () => { confirms++; return true; });
   h.app.state.config = { enrollment_id: 'membership' };
   const panel = h.app.tabActions();
   await settle();
-  assertIconAction(iconAction(panel, 'Cancel'), 'cancel', 'Cancel');
-  assertIconAction(iconAction(panel, 'Force cancel'), 'cancel', 'Force cancel');
-  assert.equal(assertIconRows(panel), 2);
+  const path = '/api/guilds/987654321098765432/actions';
+  const read = ['POST', path, 'membership'];
+  assert.deepEqual(calls, [read]);
+  const notes = panel.querySelector('details.good-to-know');
+  assert.equal(notes.open, false);
+  assert.match(textOf(notes), /Cancel stops requests that haven't started/);
+  assert.match(textOf(notes), /Force-cancel clears a stuck log-channel request/);
+  assert.equal(assertIconRows(panel), 4);
+  const controls = () => [...panel.querySelectorAll('tbody tr')].map(row => row.querySelector('button'));
+  assert.deepEqual(controls().map(button => button?.getAttribute('aria-label')),
+    ['Cancel', 'Cancel', undefined, 'Force cancel', 'Force cancel', undefined]);
+
+  for (const [index, id, label] of [[0, 'job', 'Cancel'], [1, 'claimed', 'Cancel'], [3, 'log-run', 'Force cancel']]) {
+    const button = controls()[index];
+    assertIconAction(button, 'cancel', label);
+    calls.length = 0;
+    await fire(button, 'click');
+    assert.equal(confirms, label === 'Force cancel' ? 1 : 0);
+    assert.deepEqual(calls, [['DELETE', `${path}/${id}`, 'membership'], read]);
+  }
+  calls.length = 0;
+  await fire(findNode(panel, n => n.localName === 'button' && n.textContent === 'Refresh'), 'click');
+  assert.deepEqual(calls, [read]);
 });
 
 test('Known spam and Badwords remove icons keep owner-only global rows', () => {
