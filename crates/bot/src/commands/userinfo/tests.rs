@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::Args;
+use crate::commands::mod_reason_dm::fixture_context_for_dm_order_test as test_context;
 use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseLimits, CaseOutcome, CaseSource,
     MemberHistoryEntry, MemberHistoryPage, MemberObservation,
@@ -889,7 +890,7 @@ async fn rest_lookup_failure_still_renders_warns_and_cases() {
     let cache = Arc::new(Cache::new());
     remember_guild(&cache, 10, None, None);
     let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(cache, Arc::new(http)).await;
+    let ctx = test_context(Arc::new(http), cache).await;
     let cmd = jmodguard::defaults::default_commands()
         .into_iter()
         .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
@@ -1115,7 +1116,7 @@ async fn omitted_user_argument_defaults_to_actor() {
     let cache = Arc::new(Cache::new());
     remember_guild(&cache, 10, Some(target_member(10, 7, None)), None);
     let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(cache, Arc::new(http)).await;
+    let ctx = test_context(Arc::new(http), cache).await;
     let cmd = jmodguard::defaults::default_commands()
         .into_iter()
         .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
@@ -1223,7 +1224,7 @@ async fn integration_warn_and_case_rows() {
     let cache = Arc::new(Cache::new());
     remember_guild(&cache, 10, Some(target_member(10, 91, Some("Nick"))), None);
     let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(cache, Arc::new(http)).await;
+    let ctx = test_context(Arc::new(http), cache).await;
     let cmd = jmodguard::defaults::default_commands()
         .into_iter()
         .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
@@ -1420,80 +1421,6 @@ async fn rejecting_user_proxy() -> (
     (http, captured, server)
 }
 
-async fn test_context(
-    cache: Arc<Cache>,
-    http: Arc<serenity::http::Http>,
-) -> serenity::client::Context {
-    use serenity::client::Context;
-    use serenity::gateway::{
-        Shard, ShardManager, ShardManagerOptions, ShardMessenger, ShardRunner, ShardRunnerOptions,
-    };
-    use serenity::model::gateway::{GatewayIntents, ShardInfo};
-    use serenity::model::id::ShardId;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    // Test-only loopback connection with a synthetic token, never a production gateway.
-    let url = Arc::new(tokio::sync::Mutex::new(format!(
-        "ws://{}", // nosemgrep: javascript.lang.security.detect-insecure-websocket
-        listener.local_addr().unwrap()
-    )));
-    let accept = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        tokio_tungstenite::accept_async(stream).await.unwrap()
-    });
-    let intents = GatewayIntents::empty();
-    let shard = Shard::new(
-        Arc::clone(&url),
-        "fixture",
-        ShardInfo {
-            id: ShardId(0),
-            total: 1,
-        },
-        intents,
-        None,
-    )
-    .await
-    .unwrap();
-    let socket = accept.await.unwrap();
-    let data = Arc::default();
-    let (manager, _) = ShardManager::new(ShardManagerOptions {
-        data: Arc::clone(&data),
-        event_handlers: vec![],
-        raw_event_handlers: vec![],
-        voice_manager: None,
-        shard_index: 0,
-        shard_init: 0,
-        shard_total: 1,
-        ws_url: url,
-        cache: Arc::clone(&cache),
-        http: Arc::clone(&http),
-        intents,
-        presence: None,
-    });
-    let runner = ShardRunner::new(ShardRunnerOptions {
-        data: Arc::clone(&data),
-        event_handlers: vec![],
-        raw_event_handlers: vec![],
-        voice_manager: None,
-        manager: Arc::clone(&manager),
-        shard,
-        cache: Arc::clone(&cache),
-        http: Arc::clone(&http),
-    });
-    let ctx = Context {
-        data,
-        shard: ShardMessenger::new(&runner),
-        shard_id: ShardId(0),
-        http,
-        cache,
-    };
-    manager.shutdown_all().await;
-    drop(runner);
-    drop(socket);
-    ctx
-}
-
 // The joined timestamp deliberately contains the same digits as a hidden channel.
 const JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS: &str = "2024-01-01T00:00:00.802Z";
 
@@ -1545,7 +1472,7 @@ async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
     let cache = Arc::new(Cache::new());
     let (http, captured, server) = capturing_proxy().await;
     let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
+    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
     let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
 
     let install = |name: Option<&str>, hidden: bool| {
@@ -1839,7 +1766,7 @@ async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
     cache.update(&mut event);
     let (http, captured, server) = capturing_proxy().await;
     let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
+    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
     for token in ["0", "<@0>", OVERFLOW, &format!("<@{OVERFLOW}>")] {
         assert_eq!(
             crate::commands::resolve_user_name(&ctx, GuildId::new(GUILD), token),
@@ -1986,7 +1913,7 @@ async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
     let cache = Arc::new(Cache::new());
     let (http, captured, server) = capturing_proxy().await;
     let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
+    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
     let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
 
     let thread = |id: u64, kind: ChannelType, name: &str, archived: bool| {
@@ -2347,7 +2274,7 @@ async fn assert_command_reports(
     let cache = Arc::new(Cache::new());
     remember_guild(&cache, 10, Some(target_member(10, 91, None)), None);
     let (http, requests, server) = capturing_proxy_for_commands(true).await;
-    let ctx = test_context(cache, Arc::new(http)).await;
+    let ctx = test_context(Arc::new(http), cache).await;
     let mut actor = target_member(10, 7, Some("Moderator"));
     actor.user.name = "Moderator".into();
     for invocation in 1..=invocations {
@@ -2531,7 +2458,7 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
         serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
     cache.update(&mut event);
     let (http, requests, server) = capturing_proxy_for_commands(true).await;
-    let ctx = test_context(cache, Arc::new(http)).await;
+    let ctx = test_context(Arc::new(http), cache).await;
 
     for (step, permission, args, expected_error, expected_write) in [
         (
@@ -2766,7 +2693,7 @@ async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
             .collect();
         let (http, requests, server) =
             capturing_proxy_with(true, false, None, messages, None).await;
-        let ctx = test_context(Arc::new(Cache::new()), Arc::new(http)).await;
+        let ctx = test_context(Arc::new(http), Arc::new(Cache::new())).await;
         let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv {
             app: &app,
             ctx: &ctx,
@@ -3024,7 +2951,7 @@ impl StatsDispatch {
         )
         .await;
         let http = Arc::new(http);
-        let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
+        let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
         let cfg = Arc::new(crate::state::CachedGuildConfig {
             version: 1,
             durable_version: 1,
