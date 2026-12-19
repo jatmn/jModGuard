@@ -2863,6 +2863,21 @@ mod tests {
         (path, app)
     }
 
+    fn pending_invocation<'a>(
+        target: &'a serenity::model::user::User,
+        pending: &'a PendingAction,
+    ) -> super::PendingInvocation<'a> {
+        super::PendingInvocation {
+            guild_id: serenity::model::id::GuildId::new(10),
+            target,
+            provided_member: None,
+            display_name: "member",
+            msg_id: Some(42),
+            msg_channel: Some(70),
+            pending,
+        }
+    }
+
     #[test]
     fn report_excerpt_marks_the_exact_scalar_limit() {
         for input in ["", "abc", "🦀éx", "👩‍🔧"] {
@@ -3363,7 +3378,7 @@ mod tests {
     // configuration. The action must never run more live than it was selected.
     #[tokio::test]
     async fn a_mode_switch_before_execution_never_makes_an_action_live() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         for selected_dry in [true, false] {
@@ -3413,15 +3428,7 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                super::PendingInvocation {
-                    guild_id: GuildId::new(10),
-                    target: &user,
-                    provided_member: None,
-                    display_name: "member",
-                    msg_id: Some(42),
-                    msg_channel: Some(70),
-                    pending: &pending,
-                },
+                pending_invocation(&user, &pending),
             )
             .await;
             let seen = stub.finish();
@@ -4988,7 +4995,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tracing::instrument::WithSubscriber;
 
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
@@ -5118,22 +5125,9 @@ mod tests {
         user.id = UserId::new(99);
         user.name = "member".into();
         let (log, subscriber) = captured_log_dispatch();
-        execute_pending_with(
-            &app,
-            &http,
-            &cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
-        )
-        .with_subscriber(subscriber)
-        .await;
+        execute_pending_with(&app, &http, &cache, pending_invocation(&user, &pending))
+            .with_subscriber(subscriber)
+            .await;
         drop(stop_guard);
         let _ = server.join();
         let seen = lines.lock().clone();
@@ -5262,7 +5256,7 @@ mod tests {
     // Exercise persisted action JSON -> matcher -> executor -> actual HTTP request.
     #[tokio::test]
     async fn ban_purge_generic_and_custom_requests_preserve_legacy_and_dry_run() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
         use std::sync::{Arc, atomic::AtomicBool};
 
@@ -5388,15 +5382,7 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    super::PendingInvocation {
-                        guild_id: GuildId::new(10),
-                        target: &user,
-                        provided_member: None,
-                        display_name: "member",
-                        msg_id: Some(42),
-                        msg_channel: Some(70),
-                        pending: &pending,
-                    },
+                    pending_invocation(&user, &pending),
                 );
                 let edit = async {
                     if let Some((route, edit)) = edit_on {
@@ -5484,7 +5470,7 @@ mod tests {
         method: &'static str,
         remove_pattern: bool,
     ) -> Vec<String> {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
         use std::sync::{Arc, atomic::AtomicBool};
 
@@ -5559,15 +5545,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         );
         let save = async {
             let gate = requests.gate.as_ref().unwrap();
@@ -5628,7 +5606,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_ban_purge_rechecks_effective_matchers_with_unchanged_rule_rows() {
-        use serenity::all::{GuildId, User, UserId};
+        use serenity::all::{User, UserId};
         use std::sync::{Arc, atomic::AtomicBool};
         use std::time::Duration;
 
@@ -5728,15 +5706,7 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    super::PendingInvocation {
-                        guild_id: GuildId::new(10),
-                        target: &user,
-                        provided_member: None,
-                        display_name: "member",
-                        msg_id: Some(42),
-                        msg_channel: Some(70),
-                        pending: &pending,
-                    },
+                    pending_invocation(&user, &pending),
                 );
                 let edit = async {
                     let gate = requests.gate.as_ref().unwrap();
@@ -5857,7 +5827,7 @@ mod tests {
 
     #[tokio::test]
     async fn known_spam_saved_entries_reach_existing_hour_ban_helper_and_dry_run() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use std::sync::{Arc, atomic::AtomicBool};
         for dry in [false, true] {
             for (kind, value, content) in [
@@ -5933,15 +5903,7 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    super::PendingInvocation {
-                        guild_id: GuildId::new(10),
-                        target: &user,
-                        provided_member: None,
-                        display_name: "member",
-                        msg_id: Some(42),
-                        msg_channel: Some(70),
-                        pending: &pending,
-                    },
+                    pending_invocation(&user, &pending),
                 )
                 .await;
                 let seen = stub.finish();
@@ -5980,15 +5942,7 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    super::PendingInvocation {
-                        guild_id: GuildId::new(10),
-                        target: &user,
-                        provided_member: None,
-                        display_name: "member",
-                        msg_id: Some(42),
-                        msg_channel: Some(70),
-                        pending: &pending,
-                    },
+                    pending_invocation(&user, &pending),
                 )
                 .await;
                 assert!(stub.finish().is_empty());
@@ -6019,7 +5973,7 @@ mod tests {
         saved_action: &str,
         expected_requests: &[&str],
     ) {
-        use serenity::all::{GuildId, User, UserId};
+        use serenity::all::{User, UserId};
         use std::sync::{Arc, atomic::AtomicBool};
 
         const RULE: &str = "custom:0123456789abcdef";
@@ -6079,15 +6033,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .await;
         let seen = stub.finish();
@@ -6423,7 +6369,7 @@ mod tests {
 
     #[tokio::test]
     async fn channel_reply_uses_the_rule_admitted_for_delete() {
-        use serenity::all::{GuildId, User, UserId};
+        use serenity::all::{User, UserId};
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -6488,15 +6434,7 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                super::PendingInvocation {
-                    guild_id: GuildId::new(10),
-                    target: &user,
-                    provided_member: None,
-                    display_name: "member",
-                    msg_id: Some(42),
-                    msg_channel: Some(70),
-                    pending: &pending,
-                },
+                pending_invocation(&user, &pending),
             );
             let save = async {
                 if let Some(gate) = &requests.gate {
@@ -6927,15 +6865,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         );
         let edit_and_save = async {
             if let Some(gate) = &requests.gate {
@@ -7514,15 +7444,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .await;
         assert!(
@@ -8055,7 +7977,7 @@ mod tests {
     async fn deleted_dry_run_custom_rule_does_not_ban() {
         use tracing::instrument::WithSubscriber;
 
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         const ID: &str = "custom:0123456789abcdef";
@@ -8088,15 +8010,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .with_subscriber(subscriber)
         .await;
@@ -8125,7 +8039,7 @@ mod tests {
     async fn custom_rule_does_not_act_when_config_read_fails() {
         use tracing::instrument::WithSubscriber;
 
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         let (path, app) = open_active_bot_state("custom_read_fail").await;
@@ -8149,15 +8063,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .with_subscriber(subscriber)
         .await;
@@ -8184,7 +8090,7 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_delete_requires_current_settings_for_live_and_dry_run_matches() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         for dry_run in [false, true] {
@@ -8230,15 +8136,7 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                super::PendingInvocation {
-                    guild_id: GuildId::new(10),
-                    target: &user,
-                    provided_member: None,
-                    display_name: "member",
-                    msg_id: Some(42),
-                    msg_channel: Some(70),
-                    pending: &pending,
-                },
+                pending_invocation(&user, &pending),
             )
             .await;
             let seen = stub.finish();
@@ -8257,7 +8155,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_rule_ban_echo_leaves_one_active_row() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         const ID: &str = "custom:0123456789abcdef";
@@ -8291,15 +8189,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .await;
         let sent_reasons = stub.ban_reasons.clone();
@@ -8423,7 +8313,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_delete_does_not_insert_automod_delete_mark() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
 
         let (path, app) = open_active_bot_state("dry_run_delete_mark").await;
@@ -8445,15 +8335,7 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
+            pending_invocation(&user, &pending),
         )
         .await;
         assert!(stub.finish().is_empty());
@@ -8465,7 +8347,7 @@ mod tests {
 
     #[tokio::test]
     async fn automod_delete_mark_exists_before_delete_rest_finishes() {
-        use serenity::model::id::{GuildId, UserId};
+        use serenity::model::id::UserId;
         use serenity::model::user::User;
         use std::io::{Read, Write};
         use std::sync::Arc;
@@ -8552,15 +8434,7 @@ mod tests {
                 &worker_app,
                 &http,
                 &cache,
-                super::PendingInvocation {
-                    guild_id: GuildId::new(10),
-                    target: &user,
-                    provided_member: None,
-                    display_name: "member",
-                    msg_id: Some(42),
-                    msg_channel: Some(70),
-                    pending: &pending,
-                },
+                pending_invocation(&user, &pending),
             )
             .await;
         });
@@ -8641,21 +8515,7 @@ mod tests {
         let cache = serenity::cache::Cache::new();
         let mut user = User::default();
         user.id = UserId::new(99);
-        execute_pending_with(
-            &app,
-            &http,
-            &cache,
-            super::PendingInvocation {
-                guild_id: GuildId::new(10),
-                target: &user,
-                provided_member: None,
-                display_name: "member",
-                msg_id: Some(42),
-                msg_channel: Some(70),
-                pending: &pending,
-            },
-        )
-        .await;
+        execute_pending_with(&app, &http, &cache, pending_invocation(&user, &pending)).await;
         stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(addr);
         let _ = server.join();
