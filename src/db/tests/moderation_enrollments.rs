@@ -350,6 +350,18 @@ async fn moderation_read_keeps_prior_membership_without_waiting_for_the_writer()
     );
 }
 
+fn dispatch_ban(reason: &str) -> EnrolledBanInput<'_> {
+    EnrolledBanInput {
+        user_id: 55,
+        user_name: None,
+        user_display_name: None,
+        moderator_id: Some(9),
+        moderator_name: None,
+        reason,
+        occurred_at: None,
+    }
+}
+
 #[tokio::test]
 async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twice() {
     let f = fixture();
@@ -358,35 +370,26 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
         &f.db,
         Some(scope.clone()),
         EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
             moderator_id: Some(1),
-            moderator_name: None,
-            reason: "old reason",
             occurred_at: Some("2020-01-01T00:00:00+00:00"),
+            ..dispatch_ban("old reason")
         },
     )
     .await
     .unwrap();
-    let occurred = "2024-02-02T00:00:00+00:00";
-    let id = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "new reason",
-            occurred_at: Some(occurred),
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
+    let retry = || {
+        record_enrolled_ban_if_absent(
+            &f.db,
+            Some(scope.clone()),
+            EnrolledBanInput {
+                occurred_at: Some("2024-02-02T00:00:00+00:00"),
+                ..dispatch_ban("new reason")
+            },
+            BanRecord::Retry,
+            None,
+        )
+    };
+    let id = retry().await.unwrap();
     assert!(id.is_some());
     let rows = list_enrolled_bans(&f.db, scope.clone(), 10).await.unwrap();
     let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
@@ -398,23 +401,7 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
         rows.iter()
             .any(|row| !row.active && row.reason.as_deref() == Some("old reason"))
     );
-    let again = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "new reason",
-            occurred_at: Some(occurred),
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
+    let again = retry().await.unwrap();
     assert_eq!(again, None);
     assert_eq!(
         list_enrolled_bans(&f.db, scope.clone(), 10)
@@ -430,49 +417,26 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
 #[tokio::test]
 async fn same_dispatch_without_occurred_at_inserts_once() {
     let f = fixture();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "handoff",
-            occurred_at: None,
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(first.is_some());
-    let second = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "handoff",
-            occurred_at: None,
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(second, None);
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].id, first.unwrap());
-    assert_eq!(active[0].reason.as_deref(), Some("handoff"));
-    assert_eq!(active[0].moderator_id, Some(9));
+    for (guild, reason) in [(10, "handoff"), (20, "spam")] {
+        let scope = enroll_guild(&f.db, guild, 100).await.unwrap().unwrap();
+        let retry = || {
+            record_enrolled_ban_if_absent(
+                &f.db,
+                Some(scope.clone()),
+                dispatch_ban(reason),
+                BanRecord::Retry,
+                None,
+            )
+        };
+        let first = retry().await.unwrap().expect("initial dispatch inserts");
+        assert_eq!(retry().await.unwrap(), None, "{reason}");
+        let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{reason}");
+        assert!(rows[0].active);
+        assert_eq!(rows[0].id, first);
+        assert_eq!(rows[0].reason.as_deref(), Some(reason));
+        assert_eq!(rows[0].moderator_id, Some(9));
+    }
 }
 
 #[tokio::test]
@@ -483,13 +447,9 @@ async fn ended_ban_does_not_block_a_new_insert() {
         &f.db,
         Some(scope.clone()),
         EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
             moderator_id: Some(1),
-            moderator_name: None,
-            reason: "ended",
             occurred_at: Some("2020-01-01T00:00:00+00:00"),
+            ..dispatch_ban("ended")
         },
     )
     .await
@@ -497,17 +457,13 @@ async fn ended_ban_does_not_block_a_new_insert() {
     mark_enrolled_unbanned(&f.db, Some(scope.clone()), 55)
         .await
         .unwrap();
+    assert_eq!(active_ban_row(&f.db, 10, 55).await.unwrap(), None);
     let id = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
         EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "fresh",
             occurred_at: Some("2024-03-03T00:00:00+00:00"),
+            ..dispatch_ban("fresh")
         },
         BanRecord::Retry,
         None,
@@ -529,205 +485,57 @@ async fn ended_ban_does_not_block_a_new_insert() {
 }
 
 #[tokio::test]
-async fn fresh_ban_replaces_a_matching_active_row() {
+async fn fresh_reban_inserts_a_new_row_with_or_without_an_observed_unban() {
     let f = fixture();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(first.is_some());
-    let replacement = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(replacement.is_some());
-    assert_ne!(replacement, first);
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].id, replacement.unwrap());
-    assert_eq!(rows.iter().filter(|row| !row.active).count(), 1);
-}
-
-#[tokio::test]
-async fn missed_unban_then_the_same_automod_reban_inserts_a_new_active_row() {
-    let f = fixture();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let reason = "[automod:invite] posted a link";
-    let first = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: Some("member"),
-            user_display_name: None,
-            moderator_id: None,
-            moderator_name: None,
-            reason,
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(first.is_some());
-    let replacement = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: Some("member"),
-            user_display_name: None,
-            moderator_id: None,
-            moderator_name: None,
-            reason,
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(replacement.is_some());
-    assert_ne!(replacement, first);
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].id, replacement.unwrap());
-    assert_eq!(active[0].reason.as_deref(), Some(reason));
-    assert_eq!(active[0].moderator_id, None);
-    assert_eq!(rows.iter().filter(|row| !row.active).count(), 1);
-}
-
-#[tokio::test]
-async fn unban_then_reban_with_the_same_reason_and_moderator_inserts() {
-    let f = fixture();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(first.is_some());
-    mark_enrolled_unbanned(&f.db, Some(scope.clone()), 55)
-        .await
-        .unwrap();
-    let again = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Fresh,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(again.is_some());
-    assert_ne!(again, first);
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].id, again.unwrap());
-    assert_eq!(active[0].reason.as_deref(), Some("spam"));
-    assert_eq!(active[0].moderator_id, Some(9));
-}
-
-#[tokio::test]
-async fn retry_of_the_same_ban_dispatch_inserts_once() {
-    let f = fixture();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
-    let again = record_enrolled_ban_if_absent(
-        &f.db,
-        Some(scope.clone()),
-        EnrolledBanInput {
-            user_id: 55,
-            user_name: None,
-            user_display_name: None,
-            moderator_id: Some(9),
-            moderator_name: None,
-            reason: "spam",
-            occurred_at: None,
-        },
-        BanRecord::Retry,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(first.is_some());
-    assert_eq!(again, None);
-    assert_eq!(
-        list_enrolled_bans(&f.db, scope, 10)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|row| row.active)
-            .count(),
-        1
-    );
+    for (guild, reason, user_name, moderator_id, observed_unban) in [
+        (10, "spam", None, Some(9), false),
+        (
+            20,
+            "[automod:invite] posted a link",
+            Some("member"),
+            None,
+            false,
+        ),
+        (30, "spam", None, Some(9), true),
+    ] {
+        let scope = enroll_guild(&f.db, guild, 100).await.unwrap().unwrap();
+        let fresh = || {
+            record_enrolled_ban_if_absent(
+                &f.db,
+                Some(scope.clone()),
+                EnrolledBanInput {
+                    user_name,
+                    moderator_id,
+                    ..dispatch_ban(reason)
+                },
+                BanRecord::Fresh,
+                None,
+            )
+        };
+        let first = fresh().await.unwrap().expect("initial ban inserts");
+        if observed_unban {
+            mark_enrolled_unbanned(&f.db, Some(scope.clone()), 55)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            active_ban_row(&f.db, guild, 55).await.unwrap(),
+            (!observed_unban).then_some(first),
+            "guild {guild}"
+        );
+        let Some(replacement) = fresh().await.unwrap() else {
+            panic!("fresh reban did not insert in guild {guild}");
+        };
+        assert_ne!(replacement, first, "guild {guild}");
+        let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
+        assert_eq!(rows.len(), 2, "guild {guild}");
+        let active: Vec<_> = rows.iter().filter(|row| row.active).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, replacement);
+        assert_eq!(active[0].reason.as_deref(), Some(reason));
+        assert_eq!(active[0].moderator_id, moderator_id);
+        assert!(rows.iter().any(|row| row.id == first && !row.active));
+    }
 }
 
 fn member_ban_events(rows: &[EventRow]) -> usize {
