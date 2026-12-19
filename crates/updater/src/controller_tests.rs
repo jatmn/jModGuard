@@ -2310,6 +2310,26 @@ fn read_only_options(path: &Path) -> DbOpenOptions {
     }
 }
 
+fn bot_and_linked_api_control(bot_db: Db) -> (Arc<jmodguard_bot::state::BotState>, UpdateControl) {
+    let secret = "x".repeat(32);
+    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
+    bot_cfg.db.path = bot_db.path().to_path_buf();
+    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
+    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
+    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
+    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
+        .unwrap()
+        .expect("control listener");
+    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
+        .unwrap()
+        .expect("writer link");
+    let control = UpdateControl::open(&read_only_options(bot.db.path()))
+        .unwrap()
+        .unwrap()
+        .with_writer_link(link);
+    (bot, control)
+}
+
 async fn application_exchange(ready: &Path, request_target: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2430,22 +2450,7 @@ async fn api_role_serves_immediately_and_stores_startup_receipts_once_the_bot_is
     let binary = http_application(&root).await;
     let db_path = root.join("core.db");
     let bot_db = Db::open(&db_path, 2).unwrap();
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = db_path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
+    let (bot, control) = bot_and_linked_api_control(bot_db);
     let hash = "ab".repeat(32);
     let planned = plan_api_startup(&control, "api", &hash, None, None)
         .await
@@ -2473,17 +2478,7 @@ async fn api_role_serves_immediately_and_stores_startup_receipts_once_the_bot_is
             .launcher_sha256
             .is_none()
     );
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
+    claim_writer(&bot).await;
     elapse_startup_retry(&mut service);
     assert!(!service.tick().await.unwrap());
     assert!(service.pending_startup.is_empty());
@@ -2803,22 +2798,7 @@ async fn api_waiting_on_uncontracted_clear(
     let release: ComponentRelease = serde_json::from_str(&raw).unwrap();
     assert!(release.launcher.is_none());
     store_desired_launcher(&bot_db, "api", &raw).await;
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = db_path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
+    let (bot, control) = bot_and_linked_api_control(bot_db);
     assert!(!control.writes_locally());
     let planned = plan_api_startup(&control, "api", &"ab".repeat(32), None, None)
         .await
@@ -3037,22 +3017,7 @@ async fn api_waiting_on_superseded_clear(
         db::LAUNCHER_REVISION
     );
     store_desired_launcher(&bot_db, "api", &serde_json::to_string(&release).unwrap()).await;
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = db_path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
+    let (bot, control) = bot_and_linked_api_control(bot_db);
     assert!(!control.writes_locally());
     let planned = plan_api_startup(&control, "api", &"ab".repeat(32), None, None)
         .await
@@ -11154,22 +11119,7 @@ async fn boot_mismatch_receipts_replay_after_handoff_and_reach_the_bot_writer() 
     let installed = release_at("api", 'c', schema);
     let stamp = 1_700_000_000;
     install_for_outage(&db, &writer, &installed, stamp).await;
-    let secret = "x".repeat(32);
-    let mut cfg = jmodguard::config::BotProcessConfig::default();
-    cfg.db.path = db_path.clone();
-    cfg.bot.control_bind = format!("{}:0", std::net::Ipv4Addr::LOCALHOST);
-    cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(cfg, db.clone()).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .unwrap();
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .unwrap();
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
+    let (bot, control) = bot_and_linked_api_control(db.clone());
     let (refused, reserved) = refused_registry().await;
     let mut service = controller(
         "api",
