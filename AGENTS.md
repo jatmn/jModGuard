@@ -20,6 +20,16 @@ For example, dashboard bans and unbans use `submitBotAction`, API handlers use
 selected target in the row UI and request recovery in the existing helper tests.
 Explain any new implementation path or fixture that cannot reuse these owners.
 
+| Test setup | Existing fixture |
+| --- | --- |
+| Serenity commands | `commands::mod_reason_dm::fixture_context_for_dm_order_test(http, cache)` uses the supplied HTTP client and cache. Its loopback gateway closes before the helper returns. |
+| Discord HTTP errors | `logging::tests::fixture_discord_http_error(status, code)` produces a Serenity error through a local proxy. |
+| Bot cases starting from the same migrated core | Migrate once with `logging::CoreTemplate::new()`. Use `copy_to` and open a fresh writable copy for each row. |
+| API writer links | In `crates/api/tests/writer_link.rs`, `writer_bot` claims the writer. The caller starts the listener. |
+| Updater receipts | In `crates/updater/src/controller_tests.rs`, `bot_and_linked_api_control` links a read-only `UpdateControl` to the bot. The test claims the writer separately. |
+| Members | `memberView(h, enrollmentId)` replaces the harness config with that enrollment and renders the Members panel. |
+| Browser layout | `withBuiltFirefox` shares the default browser process with an isolated tab and user context per test. Passing `defaultFontSize` starts a separate browser process and profile. |
+
 Reviewers should flag duplicate setup, unrelated test rewrites, a second path for
 an existing operation, and avoidable real waits or repeated browser and database
 startup. Cite the changed line, the existing case or helper to reuse and the
