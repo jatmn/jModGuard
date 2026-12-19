@@ -2719,182 +2719,24 @@ async fn api_role_paired_step_over_an_unreachable_launcher_link_warns_once_per_a
 
 #[tokio::test]
 async fn api_role_serves_reads_while_a_superseded_launcher_clear_waits_for_the_writer() {
-    let root = std::env::temp_dir().join(format!(
-        "api-superseded-clear-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let binary = http_application(&root).await;
-    let db_path = root.join("core.db");
-    let bot_db = Db::open(&db_path, 2).unwrap();
-    let release = release_at("api", 'c', db::CORE_SCHEMA_VERSION);
-    assert_eq!(
-        release.launcher.as_ref().unwrap().revision,
-        db::LAUNCHER_REVISION
-    );
-    store_desired_launcher(&bot_db, "api", &serde_json::to_string(&release).unwrap()).await;
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = db_path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
-    assert!(!control.writes_locally());
-    let hash = "ab".repeat(32);
-    let planned = plan_api_startup(&control, "api", &hash, None, None)
-        .await
-        .unwrap();
-    let mut service = controller(
-        "api",
-        binary,
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        &root,
-    );
-    assert!(service.enabled);
-    service.pending_startup = planned;
-    assert!(!service.tick().await.unwrap());
-    assert_eq!(
-        service
-            .pending_startup
-            .iter()
-            .filter(|receipt| {
-                matches!(
-                    receipt,
-                    StartupReceipt::ClearSuperseded { release: selected }
-                        if selected.digest == release.digest
-                )
-            })
-            .count(),
-        1
-    );
-    let ready = service
-        .running
-        .as_ref()
-        .expect("normal application was not started")
-        .ready_file
-        .clone();
-    let health = application_exchange(&ready, "GET /health").await;
-    assert!(health.contains("200"), "{health}");
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    let mode = tokio::fs::read_to_string(ready.with_extension("mode"))
-        .await
-        .unwrap();
-    assert_eq!(mode.trim(), "0");
-    assert_eq!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .as_ref()
-            .map(|selected| selected.digest.as_str()),
-        Some(release.digest.as_str())
-    );
-    assert!(!root.join("jmodguard-launcher-next").exists());
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    elapse_startup_retry(&mut service);
-    assert!(!service.tick().await.unwrap());
-    let saved = service.control.component("api").await.unwrap();
-    assert!(service.pending_startup.is_empty());
-    assert_eq!(saved.launcher_sha256.as_deref(), Some(hash.as_str()));
-    assert!(saved.desired_launcher.is_none());
-    assert!(!service.tick().await.unwrap());
-    assert!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .is_none()
-    );
-    service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
+    let (root, bot, service, release) =
+        api_waiting_on_superseded_clear("api-superseded-clear").await;
+    assert_api_reads_during_launcher_clear(root, bot, service, release).await;
 }
 
 #[tokio::test]
 async fn api_role_serves_reads_while_an_uncontracted_launcher_clear_waits_for_the_writer() {
-    let root = std::env::temp_dir().join(format!(
-        "api-uncontracted-clear-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let binary = http_application(&root).await;
-    let db_path = root.join("core.db");
-    let bot_db = Db::open(&db_path, 2).unwrap();
-    let raw = uncontracted_selection("api", 'd', false);
-    let release: ComponentRelease = serde_json::from_str(&raw).unwrap();
-    assert!(release.launcher.is_none());
-    store_desired_launcher(&bot_db, "api", &raw).await;
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = db_path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(&db_path))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
-    assert!(!control.writes_locally());
-    let hash = "ab".repeat(32);
-    let planned = plan_api_startup(&control, "api", &hash, None, None)
-        .await
-        .unwrap();
-    let mut service = controller(
-        "api",
-        binary,
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        &root,
-    );
-    assert!(service.enabled);
-    service.pending_startup = planned;
-    assert!(!service.tick().await.unwrap());
-    assert_eq!(
-        service
-            .pending_startup
-            .iter()
-            .filter(|receipt| {
-                matches!(
-                    receipt,
-                    StartupReceipt::ClearUncontracted { release: selected }
-                        if selected.digest == release.digest
-                )
-            })
-            .count(),
-        1
-    );
+    let (root, bot, service, release) =
+        api_waiting_on_uncontracted_clear("api-uncontracted-clear").await;
+    assert_api_reads_during_launcher_clear(root, bot, service, release).await;
+}
+
+async fn assert_api_reads_during_launcher_clear(
+    root: PathBuf,
+    bot: Arc<jmodguard_bot::state::BotState>,
+    mut service: Supervisor,
+    release: ComponentRelease,
+) {
     let ready = service
         .running
         .as_ref()
@@ -2921,21 +2763,12 @@ async fn api_role_serves_reads_while_an_uncontracted_launcher_clear_waits_for_th
         Some(release.digest.as_str())
     );
     assert!(!root.join("jmodguard-launcher-next").exists());
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
+    claim_writer(&bot).await;
     elapse_startup_retry(&mut service);
     assert!(!service.tick().await.unwrap());
     let saved = service.control.component("api").await.unwrap();
     assert!(service.pending_startup.is_empty());
+    let hash = "ab".repeat(32);
     assert_eq!(saved.launcher_sha256.as_deref(), Some(hash.as_str()));
     assert!(saved.desired_launcher.is_none());
     assert!(!service.tick().await.unwrap());
@@ -3000,15 +2833,20 @@ async fn api_waiting_on_uncontracted_clear(
     assert!(service.enabled);
     service.pending_startup = planned;
     assert!(!service.tick().await.unwrap());
-    assert!(
-        service.pending_startup.iter().any(|receipt| {
-            matches!(
-                receipt,
-                StartupReceipt::ClearUncontracted { release: selected }
-                    if selected.digest == release.digest
-            )
-        }),
-        "uncontracted clear was not queued"
+    assert_eq!(
+        service
+            .pending_startup
+            .iter()
+            .filter(|receipt| {
+                matches!(
+                    receipt,
+                    StartupReceipt::ClearUncontracted { release: selected }
+                        if selected.digest == release.digest
+                )
+            })
+            .count(),
+        1,
+        "expected exactly one queued uncontracted clear for the selected release"
     );
     assert!(
         service.running.is_some(),
@@ -3229,15 +3067,20 @@ async fn api_waiting_on_superseded_clear(
     assert!(service.enabled);
     service.pending_startup = planned;
     assert!(!service.tick().await.unwrap());
-    assert!(
-        service.pending_startup.iter().any(|receipt| {
-            matches!(
-                receipt,
-                StartupReceipt::ClearSuperseded { release: selected }
-                    if selected.digest == release.digest
-            )
-        }),
-        "superseded clear was not queued"
+    assert_eq!(
+        service
+            .pending_startup
+            .iter()
+            .filter(|receipt| {
+                matches!(
+                    receipt,
+                    StartupReceipt::ClearSuperseded { release: selected }
+                        if selected.digest == release.digest
+                )
+            })
+            .count(),
+        1,
+        "expected exactly one queued superseded clear for the selected release"
     );
     assert!(
         service.running.is_some(),
