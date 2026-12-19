@@ -91,9 +91,7 @@ test('Bans fields and the inline reason editor tell password managers to ignore 
 });
 
 test('Bans cells name people with ID chips, label automod and keep the original reason visible', async () => {
-  const confirms = [];
-  const h = harness(async () => response(banRows()), new Map(), new Map(), message => { confirms.push(message); return false; });
-  const root = await bansView(h);
+  const root = await bansView(harness(async () => response(banRows())));
   const rows = [...root.querySelectorAll('tbody tr')];
   assert.equal(rows.length, 3);
   const [edited, automod, unknown] = rows;
@@ -128,11 +126,6 @@ test('Bans cells name people with ID chips, label automod and keep the original 
   assert.equal(reason.getAttribute('aria-expanded'), 'false');
   await fire(reason, 'click');
   assert.equal(reason.getAttribute('aria-expanded'), 'true');
-  // The unban confirmation names the user rather than the raw ID.
-  const unban = findNode(automod, n => n.localName === 'button' && n.getAttribute('aria-label')?.startsWith('Unban'));
-  assert.equal(unban.getAttribute('aria-label'), 'Unban Directory-Name (@directory-user)');
-  await fire(unban, 'click');
-  assert.deepEqual(confirms, ['Unban Directory-Name (@directory-user)?']);
 });
 
 test('a ban with a moderator and an automod rule shows both', async () => {

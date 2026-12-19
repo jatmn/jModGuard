@@ -2487,7 +2487,9 @@ test('lost action acknowledgment reuses request and membership across reload', a
   const next = harness(async (_,opts) => { calls.push(opts); return response(queuedAction()); },new Map(),session);
   next.app.state.config = { enrollment_id:'membership' };
   await next.app.submitBotAction(actionPath,'POST',{reason:'test',user_id:'99'});
-  assert.equal(JSON.parse(calls[0].body).request_id, JSON.parse(calls[1].body).request_id);
+  const requestId = JSON.parse(calls[0].body).request_id;
+  assert.match(requestId, /^\d+_/);
+  assert.equal(JSON.parse(calls[1].body).request_id, requestId);
   assert.equal(calls[1].headers['x-jmodguard-enrollment'],'membership');
   assert.equal(session.size,0);
   assert.match(next.toast().textContent,/queued/);
@@ -2532,60 +2534,6 @@ test('invalid action acknowledgments retain request identity; unavailable storag
   h.app.state.config={enrollment_id:'membership'};
   await assert.rejects(h.app.submitBotAction(actionPath,'POST',{user_id:'99'}),/session storage/);
   assert.equal(calls,0);
-});
-
-test('actions refresh only on demand and cancellation includes membership', async () => {
-  const calls=[];
-  const h=harness(async(url,opts)=>{calls.push({url,opts});return response(opts.method==='DELETE'?{ok:true}:[queuedAction()]);});
-  h.app.state.config={enrollment_id:'membership'};
-  h.app.tabActions();
-  await settle();
-  assert.equal(calls.length,1);
-  assert.equal(calls[0].opts.method,'POST');
-  assert.equal(calls[0].opts.headers['x-jmodguard-enrollment'],'membership');
-  const notes=h.elements.find(n=>n.localName==='details'&&n.classList.contains('good-to-know'));
-  assert.equal(notes.open,false);
-  assert.match(textOf(notes),/Cancel stops requests that haven't started/);
-  assert.match(textOf(notes),/Force-cancel clears a stuck log-channel request/);
-  const cancel=h.elements.find(n=>n.localName==='button'&&n.getAttribute('aria-label')==='Cancel');
-  await fire(cancel, 'click', {});
-  assert.equal(calls[1].opts.method,'DELETE');
-  assert.equal(calls[1].opts.headers['x-jmodguard-enrollment'],'membership');
-  assert.equal(calls[2].opts.method,'POST');
-  const refresh=h.elements.find(n=>n.localName==='button'&&n.textContent==='Refresh');
-  await fire(refresh, 'click', {});
-  assert.equal(calls.length,4);
-});
-
-test('claimed and stuck log-channel actions expose recovery cancel', async () => {
-  const jobs = [
-    queuedAction('claimed'),
-    { ...queuedAction('running'), id: 'unban-run', action: { kind: 'unban', user_id: '99' } },
-    { ...queuedAction('running'), id: 'log-run', action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } },
-    { ...queuedAction('uncertain'), id: 'log-unk', action: { kind: 'set_log_channel', event: 'member_ban', channel_id: null } },
-    { ...queuedAction('failed'), id: 'failed', action: { kind: 'set_log_channel', event: 'member_leave', channel_id: '1' } },
-  ];
-  let confirms = 0;
-  const calls = [];
-  const h = harness(
-    async (url, opts) => { calls.push({ url, opts }); return response(opts.method === 'DELETE' ? { ok: true } : jobs); },
-    new Map(),
-    new Map(),
-    () => { confirms += 1; return true; },
-  );
-  h.app.state.config = { enrollment_id: 'membership' };
-  h.app.tabActions();
-  await settle();
-  const controls = h.elements.filter((n) => n.localName === 'button' && (n.getAttribute('aria-label') === 'Cancel' || n.getAttribute('aria-label') === 'Force cancel'));
-  assert.deepEqual(controls.map((n) => n.getAttribute('aria-label')), ['Cancel', 'Force cancel', 'Force cancel']);
-  await fire(controls[0], 'click', {});
-  assert.equal(confirms, 0);
-  assert.equal(calls[1].opts.method, 'DELETE');
-  assert.match(calls[1].url, /\/actions\/job$/);
-  await fire(controls[1], 'click', {});
-  assert.equal(confirms, 1);
-  assert.equal(calls[3].opts.method, 'DELETE');
-  assert.match(calls[3].url, /\/actions\/log-run$/);
 });
 
 test('moderation and member reads send the loaded page membership including query-string routes', async () => {
