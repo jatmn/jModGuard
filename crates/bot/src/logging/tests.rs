@@ -4277,7 +4277,7 @@ async fn transient_log_channel_failure_is_retried_on_next_event() {
     server.abort();
 }
 
-async fn fixture_discord_http_error(status: u16, code: isize) -> serenity::Error {
+pub(crate) async fn fixture_discord_http_error(status: u16, code: isize) -> serenity::Error {
     let (http, _, server) = discord_status_proxy(status, code).await;
     let err = ChannelId::new(1)
         .send_message(&http, serenity::builder::CreateMessage::new().content("x"))
