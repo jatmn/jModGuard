@@ -2257,18 +2257,31 @@ mod tests {
         );
     }
 
+    const V2_MOUNT_COUNTERS: &[(&str, &str)] = &[
+        ("memory.current", "1000\n"),
+        ("memory.stat", "inactive_file 100\n"),
+        ("memory.max", "max\n"),
+        ("cpu.stat", "usage_usec 9\n"),
+    ];
+
+    const V2_DECOY_COUNTERS: &[(&str, &str)] = &[
+        ("memory.current", "5\n"),
+        ("memory.stat", "inactive_file 0\n"),
+        ("memory.max", "9\n"),
+        ("cpu.stat", "usage_usec 1\n"),
+    ];
+
+    const V2_UNSTRIPPED_PATH_COUNTERS: &[(&str, &str)] = &[
+        ("memory.current", "50\n"),
+        ("memory.stat", "inactive_file 5\n"),
+        ("memory.max", "99\n"),
+        ("cpu.stat", "usage_usec 7\n"),
+    ];
+
     #[test]
     fn v2_private_namespace_reads_the_mount_point() {
         let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
+        write_files(&tree.path, V2_MOUNT_COUNTERS);
         write_files(
             &tree.path.join("self"),
             &[
@@ -2329,33 +2342,9 @@ mod tests {
     #[test]
     fn v2_subtree_strips_the_mount_root() {
         let tree = temp_tree();
-        write_files(
-            &tree.path.join("bot"),
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "5\n"),
-                ("memory.stat", "inactive_file 0\n"),
-                ("memory.max", "9\n"),
-                ("cpu.stat", "usage_usec 1\n"),
-            ],
-        );
-        write_files(
-            &tree.path.join("workload/bot"),
-            &[
-                ("memory.current", "50\n"),
-                ("memory.stat", "inactive_file 5\n"),
-                ("memory.max", "99\n"),
-                ("cpu.stat", "usage_usec 7\n"),
-            ],
-        );
+        write_files(&tree.path.join("bot"), V2_MOUNT_COUNTERS);
+        write_files(&tree.path, V2_DECOY_COUNTERS);
+        write_files(&tree.path.join("workload/bot"), V2_UNSTRIPPED_PATH_COUNTERS);
         let info = format!("{}\n", v2_mount_line("/workload", &tree.path));
         let reading = read_mounted_cgroup("0::/workload/bot\n", &info, None);
         assert_eq!(reading.memory.unwrap().program_bytes, 900);
@@ -2365,24 +2354,8 @@ mod tests {
     #[test]
     fn v2_path_outside_mount_root_is_unavailable() {
         let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
-        write_files(
-            &tree.path.join("other"),
-            &[
-                ("memory.current", "50\n"),
-                ("memory.stat", "inactive_file 5\n"),
-                ("memory.max", "99\n"),
-                ("cpu.stat", "usage_usec 7\n"),
-            ],
-        );
+        write_files(&tree.path, V2_MOUNT_COUNTERS);
+        write_files(&tree.path.join("other"), V2_UNSTRIPPED_PATH_COUNTERS);
         let info = format!("{}\n", v2_mount_line("/workload", &tree.path));
         let reading = read_mounted_cgroup("0::/other\n", &info, None);
         assert_eq!(reading, CgroupReading::default());
@@ -2391,24 +2364,8 @@ mod tests {
     #[test]
     fn mountinfo_without_cgroup_mount_is_unavailable() {
         let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
-        write_files(
-            &tree.path.join("workload/bot"),
-            &[
-                ("memory.current", "50\n"),
-                ("memory.stat", "inactive_file 5\n"),
-                ("memory.max", "99\n"),
-                ("cpu.stat", "usage_usec 7\n"),
-            ],
-        );
+        write_files(&tree.path, V2_MOUNT_COUNTERS);
+        write_files(&tree.path.join("workload/bot"), V2_UNSTRIPPED_PATH_COUNTERS);
         let point = tree.path.to_str().unwrap();
         let info =
             format!("21 1 8:1 / {point} rw,relatime shared:1 master:2 - ext4 /dev/sda1 rw\n");
@@ -2472,15 +2429,7 @@ mod tests {
         let missing = read_mounted_cgroup("0::/workload/bot\n", &longest_first, None);
         assert_eq!(missing, CgroupReading::default());
 
-        write_files(
-            &specific.join("bot"),
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
+        write_files(&specific.join("bot"), V2_MOUNT_COUNTERS);
         let longest_second = format!(
             "{}\n{}\n",
             v2_mount_line("/", &parent),
@@ -2524,24 +2473,8 @@ mod tests {
     fn mountinfo_octal_escapes_are_decoded() {
         let tree = temp_tree();
         let spaced = tree.path.join("a b");
-        write_files(
-            &spaced,
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "5\n"),
-                ("memory.stat", "inactive_file 0\n"),
-                ("memory.max", "9\n"),
-                ("cpu.stat", "usage_usec 1\n"),
-            ],
-        );
+        write_files(&spaced, V2_MOUNT_COUNTERS);
+        write_files(&tree.path, V2_DECOY_COUNTERS);
         let point = tree.path.to_str().unwrap();
         let info = format!(
             "21 1 0:21 /work\\040load/ {point}/a\\040b rw,relatime shared:1 master:2 - cgroup2 cgroup rw\n"
@@ -2554,24 +2487,8 @@ mod tests {
     #[test]
     fn truncated_or_non_octal_mountinfo_escape_skips_the_line() {
         let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "1000\n"),
-                ("memory.stat", "inactive_file 100\n"),
-                ("memory.max", "max\n"),
-                ("cpu.stat", "usage_usec 9\n"),
-            ],
-        );
-        write_files(
-            &tree.path.join("decoy"),
-            &[
-                ("memory.current", "5\n"),
-                ("memory.stat", "inactive_file 0\n"),
-                ("memory.max", "9\n"),
-                ("cpu.stat", "usage_usec 1\n"),
-            ],
-        );
+        write_files(&tree.path, V2_MOUNT_COUNTERS);
+        write_files(&tree.path.join("decoy"), V2_DECOY_COUNTERS);
         let point = tree.path.to_str().unwrap();
         let decoy_path = tree.path.join("decoy");
         let decoy = decoy_path.to_str().unwrap();
