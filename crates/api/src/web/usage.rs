@@ -844,9 +844,8 @@ pub async fn detail(
 
 #[cfg(test)]
 mod tests {
+    use super::super::resources::tests::{origin, signed_in};
     use super::*;
-    use axum::http::HeaderValue;
-    use axum::http::header::ORIGIN;
     use jmodguard::db::Db;
     use tower_sessions::MemoryStore;
 
@@ -970,42 +969,10 @@ mod tests {
         (ApiState::new(cfg, db).unwrap(), path)
     }
 
-    async fn signed_in(app: &ApiState, user_id: u64) -> Session {
-        let session = Session::new(None, Arc::new(MemoryStore::default()), None);
-        session
-            .insert(super::super::SESSION_USER, user_id)
-            .await
-            .unwrap();
-        session
-            .insert(super::super::SESSION_TOKEN, "test-token")
-            .await
-            .unwrap();
-        let now = Instant::now();
-        app.user_cache.insert(
-            user_id,
-            (
-                now,
-                super::super::oauth::DiscordUser {
-                    id: user_id.to_string(),
-                    username: "tester".into(),
-                    global_name: None,
-                    avatar: None,
-                },
-            ),
-        );
-        app.guild_cache.insert(user_id, (now, Arc::from([])));
-        session
-    }
-
     #[tokio::test]
     async fn owner_read_rejects_anonymous_nonowner_and_untrusted_origin() {
         let (app, path) = fixture();
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let headers = origin(&app);
         let anonymous = Session::new(None, Arc::new(MemoryStore::default()), None);
         assert_eq!(
             authorize(&app, &anonymous, &headers).await.unwrap_err().0,
@@ -1042,12 +1009,7 @@ mod tests {
                 generated_at: 1,
             }));
         let session = signed_in(&app, 42).await;
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let headers = origin(&app);
         assert_eq!(
             overview(State(app.clone()), session, headers)
                 .await
@@ -1095,12 +1057,7 @@ mod tests {
             .await
             .unwrap();
         let session = signed_in(&app, 99).await;
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let headers = origin(&app);
         let read = || overview(State(app.clone()), session.clone(), headers.clone());
         let initial = read().await.unwrap().0;
         assert_eq!(initial.catalog_status, "unavailable");
@@ -1182,12 +1139,7 @@ mod tests {
     async fn cached_overview_stays_available_when_probe_slots_are_busy() {
         let (app, path) = fixture();
         let session = signed_in(&app, 99).await;
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let headers = origin(&app);
         let mut databases = vec![sample_record("core", Some(4096))];
         merge_overview_samples(&mut databases, &[]);
         app.usage_cache.state.lock().await.overview =
@@ -1278,12 +1230,7 @@ mod tests {
             .await
             .unwrap();
         let session = signed_in(&app, 99).await;
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        let headers = origin(&app);
 
         let overview_reply = overview(State(app.clone()), session.clone(), headers.clone())
             .await
