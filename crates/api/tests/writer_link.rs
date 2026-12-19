@@ -146,40 +146,7 @@ fn cleanup(path: &Path) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn api_paths_open_no_write_connection_and_save_through_the_bot() {
-    let path = temp_db("control");
-    let bot_db = Db::open(&path, 2).unwrap();
-    let mut bot_cfg = BotProcessConfig::default();
-    bot_cfg.db.path = path.clone();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = ControlSecret::new("x".repeat(32));
-    let _tenant = TenantRuntime::open(
-        &bot_db,
-        &bot_cfg.db,
-        &bot_cfg.guild_stores,
-        &bot_cfg.evidence,
-    )
-    .unwrap();
-    let enrollment = db::enroll_test_dashboard_guild(&bot_db, 55_555, 1)
-        .await
-        .unwrap();
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    bot.install_control_actor_lookup(|actor, _op| {
-        (actor == 7).then_some(db::CachedGuildActor {
-            guild_owner_id: 0,
-            permissions: 1 << 5,
-        })
-    });
+    let (bot, path, enrollment) = writer_bot("control").await;
     let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
         .unwrap()
         .expect("control listener");
