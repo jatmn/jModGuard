@@ -1620,21 +1620,28 @@ for (const failRead of [false, true]) {
   });
 }
 
-test('queued log-channel receipts reconcile without a configuration refresh', async () => {
-  const pending = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
+function queuedLogChannel(id = 'log-job', channelId = '222') {
+  return {
+    ...queuedAction(), id,
+    action: { kind: 'set_log_channel', event: 'member_join', channel_id: channelId },
   };
+}
+
+function logChannelConfig() {
+  return {
+    enrollment_id: 'membership',
+    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
+  };
+}
+
+test('queued log-channel receipts reconcile without a configuration refresh', async () => {
+  const pending = queuedLogChannel();
   const h = harness(async (url, options) => {
     assert.match(url, /\/actions$/);
     assert.equal(options.method, 'POST', 'receipt reads must not use a cacheable GET');
     return response([{ ...pending, state: 'succeeded', outcome: 'log_channel_set' }]);
   });
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   h.app.state.tab = 'analytics';
   assert.equal(h.app.applyQueuedLogChannel(pending), true);
   await h.app.reconcileQueuedLogChannel(pending);
@@ -1650,11 +1657,7 @@ test('targeted log-channel watcher spans the default action lifetime and dispatc
 });
 
 test('configuration reload preserves an admitted log-channel intent', async () => {
-  const pending = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const pending = queuedLogChannel();
   const h = harness(async (url) => {
     assert.match(url, /\/config$/);
     return response({
@@ -1663,10 +1666,7 @@ test('configuration reload preserves an admitted log-channel intent', async () =
       log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
     });
   });
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   h.app.applyQueuedLogChannel(pending);
   assert.equal(await h.app.loadConfig(), true);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
@@ -1674,11 +1674,7 @@ test('configuration reload preserves an admitted log-channel intent', async () =
 });
 
 test('terminal log receipt repaints while retaining an unrelated row draft', async () => {
-  const pending = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const pending = queuedLogChannel();
   const h = harness(async () => response([{ ...pending, state: 'succeeded', outcome: 'log_channel_set' }]));
   h.app.state.config = {
     enrollment_id: 'membership', rules: [], commands: [], badwords: [],
@@ -1705,19 +1701,12 @@ test('terminal log receipt repaints while retaining an unrelated row draft', asy
 });
 
 test('failed authoritative log read stays unresolved for retry', async () => {
-  const pending = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const pending = queuedLogChannel();
   const h = harness(async (url) => {
     if (url.endsWith('/actions')) return response([{ ...pending, state: 'failed', outcome: 'invalid_channel' }]);
     throw new Error('temporary mapping read failure');
   });
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   h.app.applyQueuedLogChannel(pending);
   await h.app.reconcileQueuedLogChannel(pending);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
@@ -1727,11 +1716,7 @@ test('failed authoritative log read stays unresolved for retry', async () => {
 
 for (const asyncRoot of [false, true]) test(`terminal request-key replay restores authoritative mapping (async React: ${asyncRoot})`, async () => {
   let appRef;
-  const terminal = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'failed', outcome: 'invalid_channel',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const terminal = { ...queuedLogChannel(), state: 'failed', outcome: 'invalid_channel' };
   const h = harness(async (url, options) => {
     if (options.method === 'PUT') return response(terminal);
     if (url.endsWith('/actions')) throw new Error('terminal acknowledgment must not be rediscovered');
@@ -1757,11 +1742,7 @@ for (const asyncRoot of [false, true]) test(`terminal request-key replay restore
 });
 
 test('failed queued clears restore the authoritative mapping', async () => {
-  const pending = {
-    id: 'clear-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: null },
-  };
+  const pending = queuedLogChannel('clear-job', null);
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST', 'receipt reads must not use a cacheable GET');
     if (url.endsWith('/actions')) {
@@ -1770,10 +1751,7 @@ test('failed queued clears restore the authoritative mapping', async () => {
     assert.match(url, /\/logchannels\/member_join$/);
     return response({ effective: '111', guild_override: '111', global: null });
   });
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   assert.equal(h.app.applyQueuedLogChannel(pending), true);
   assert.equal(h.app.state.config.log_channels[0].effective, null);
   await h.app.reconcileQueuedLogChannel(pending);
@@ -1783,11 +1761,7 @@ test('failed queued clears restore the authoritative mapping', async () => {
 });
 
 test('failed queued sets preserve authoritative null mappings', async () => {
-  const pending = {
-    id: 'set-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const pending = queuedLogChannel('set-job');
   const h = harness(async (url) => {
     if (url.endsWith('/actions')) {
       return response([{ ...pending, state: 'failed', outcome: 'invalid_channel' }]);
@@ -1795,10 +1769,7 @@ test('failed queued sets preserve authoritative null mappings', async () => {
     assert.match(url, /\/logchannels\/member_join$/);
     return response({ effective: null, guild_override: null, global: null });
   });
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   assert.equal(h.app.applyQueuedLogChannel(pending), true);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
   await h.app.reconcileQueuedLogChannel(pending);
@@ -1808,17 +1779,10 @@ test('failed queued sets preserve authoritative null mappings', async () => {
 });
 
 test('an older terminal log receipt cannot roll back its queued replacement', async () => {
-  const first = {
-    id: 'first', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'pending',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const first = queuedLogChannel('first');
   const second = { ...first, id: 'second', action: { ...first.action, channel_id: '333' } };
   const h = harness(async () => response([{ ...first, state: 'cancelled', outcome: 'superseded_by_newer_request' }, second]));
-  h.app.state.config = {
-    enrollment_id: 'membership',
-    log_channels: [{ event: 'member_join', effective: '111', guild_override: '111', global: null }],
-  };
+  h.app.state.config = logChannelConfig();
   h.app.applyQueuedLogChannel(first);
   h.app.applyQueuedLogChannel(second);
   assert.equal(h.app.applyQueuedLogChannel({ ...first, state: 'cancelled', outcome: 'superseded_by_newer_request' }), true);
@@ -1831,11 +1795,7 @@ test('an older terminal log receipt cannot roll back its queued replacement', as
 });
 
 test('known terminal log results are not labeled queued while mapping reconciliation retries', async () => {
-  const terminal = {
-    id: 'log-job', guild_id: '987654321098765432', actor_id: '123456789012345678',
-    enrollment_id: 'membership', state: 'failed', outcome: 'invalid_channel',
-    action: { kind: 'set_log_channel', event: 'member_join', channel_id: '222' },
-  };
+  const terminal = { ...queuedLogChannel(), state: 'failed', outcome: 'invalid_channel' };
   const h = harness(async (url) => {
     assert.doesNotMatch(url, /\/actions$/);
     throw new Error('temporary mapping read failure');
