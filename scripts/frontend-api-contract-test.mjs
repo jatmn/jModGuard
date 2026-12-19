@@ -2251,6 +2251,31 @@ function matchesTsconfigPattern(rel, normalizedPattern) {
 }
 
 /**
+ * @param {readonly string[]} normalizedIncludes
+ * @param {ReadonlySet<string>} existingRepoFiles
+ * @returns {string[]}
+ */
+function findStaleTsconfigIncludes(normalizedIncludes, existingRepoFiles) {
+  const existingList = Array.from(existingRepoFiles);
+  /** @type {string[]} */
+  const staleIncludes = [];
+  for (const rel of normalizedIncludes) {
+    if (/[*?[]/.test(rel)) {
+      const re = tsconfigGlobToRegExp(rel);
+      if (!existingList.some((file) => re.test(file))) {
+        staleIncludes.push(rel);
+      }
+    } else if (
+      !existingRepoFiles.has(rel) &&
+      !existingList.some((file) => file.startsWith(`${rel}/`))
+    ) {
+      staleIncludes.push(rel);
+    }
+  }
+  return staleIncludes;
+}
+
+/**
  * @typedef {{
  *   compilerOptions?: Record<string, unknown>,
  *   include?: readonly string[],
@@ -2310,22 +2335,7 @@ function auditFrontendTypeScriptCoverage({
   const normalizedIncludes = includeEntries.map(normalizeTsconfigPath);
   const normalizedExcludes = excludeEntries.map(normalizeTsconfigPath);
 
-  const existingList = Array.from(existingRepoFiles);
-  /** @type {string[]} */
-  const staleIncludes = [];
-  for (const rel of normalizedIncludes) {
-    if (/[*?[]/.test(rel)) {
-      const re = tsconfigGlobToRegExp(rel);
-      if (!existingList.some((file) => re.test(file))) {
-        staleIncludes.push(rel);
-      }
-    } else if (
-      !existingRepoFiles.has(rel) &&
-      !existingList.some((file) => file.startsWith(`${rel}/`))
-    ) {
-      staleIncludes.push(rel);
-    }
-  }
+  const staleIncludes = findStaleTsconfigIncludes(normalizedIncludes, existingRepoFiles);
 
   /** @param {string} rel */
   const isCovered = (rel) => {
@@ -2381,22 +2391,7 @@ function auditNodeTsConfig({
       ? tsconfig.exclude
       : [];
   const normalizedExcludes = effectiveExcludeRaw.map(normalizeTsconfigPath);
-  const existingList = Array.from(existingRepoFiles);
-  /** @type {string[]} */
-  const staleIncludes = [];
-  for (const rel of normalizedIncludes) {
-    if (/[*?[]/.test(rel)) {
-      const re = tsconfigGlobToRegExp(rel);
-      if (!existingList.some((file) => re.test(file))) {
-        staleIncludes.push(rel);
-      }
-    } else if (
-      !existingRepoFiles.has(rel) &&
-      !existingList.some((file) => file.startsWith(`${rel}/`))
-    ) {
-      staleIncludes.push(rel);
-    }
-  }
+  const staleIncludes = findStaleTsconfigIncludes(normalizedIncludes, existingRepoFiles);
 
   const missingRequiredFiles = requiredNodeFiles.filter(
     (rel) => !normalizedIncludes.some((pat) => matchesTsconfigPattern(rel, pat)),
