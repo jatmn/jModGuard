@@ -4,6 +4,32 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.7](https://github.com/jatmn/jModGuard/compare/v0.2.6...v0.2.7) (2026-12-19)
+
+
+### Features
+
+* **webui:** compact Cost drivers and collapse database breakdowns ([#1373](https://github.com/jatmn/jModGuard/issues/1373)) ([4026079](https://github.com/jatmn/jModGuard/commit/40260791e02aee73d8a438f9320972490fd21409))
+* **webui:** compact the server rail and collapse it on navigation when unpinned ([#1375](https://github.com/jatmn/jModGuard/issues/1375)) ([46475f8](https://github.com/jatmn/jModGuard/commit/46475f898495604d4d878fc97d71bb7c6d45cfb1))
+* **webui:** keep server switching in the rail and show status in the header ([#1380](https://github.com/jatmn/jModGuard/issues/1380)) ([52a9022](https://github.com/jatmn/jModGuard/commit/52a9022b0d6323372e018da141745373afd5a2ec))
+* **webui:** make server analytics the default Command Center ([#1381](https://github.com/jatmn/jModGuard/issues/1381)) ([bf08b9e](https://github.com/jatmn/jModGuard/commit/bf08b9e5faaad616cdd3702d4209c35e126291f9))
+* **webui:** move workspace utilities into the server rail ([#1376](https://github.com/jatmn/jModGuard/issues/1376)) ([eccccac](https://github.com/jatmn/jModGuard/commit/eccccacdae4de36f4ea9a91338d0db29e906b89f))
+* **webui:** simplify server cards and guide users through missing setup ([#1377](https://github.com/jatmn/jModGuard/issues/1377)) ([ae4b543](https://github.com/jatmn/jModGuard/commit/ae4b543e99d583067b3b467c33254b02ca5d9ac6))
+
+
+### Bug Fixes
+
+* **db:** avoid idle manual-ban audit transactions and retries ([#1369](https://github.com/jatmn/jModGuard/issues/1369)) ([7d2318a](https://github.com/jatmn/jModGuard/commit/7d2318a204c455dca4ff780ea90b232ba11a7034))
+* **webui:** align Bot Resources freshness and CPU with status ([#1367](https://github.com/jatmn/jModGuard/issues/1367)) ([b383b1c](https://github.com/jatmn/jModGuard/commit/b383b1c8bae895901db6f9148226b7ca2af70fc8))
+* **webui:** distinguish idle API history and label latency bounds ([#1371](https://github.com/jatmn/jModGuard/issues/1371)) ([aa359e9](https://github.com/jatmn/jModGuard/commit/aa359e9b16b83c028a3ef6a3ac8fca18cf95eea8))
+* **webui:** keep database breakdowns open and show allocation trends ([#1372](https://github.com/jatmn/jModGuard/issues/1372)) ([4d7aee1](https://github.com/jatmn/jModGuard/commit/4d7aee1ba276df8783e78314b63bd58b9703b39c))
+* **webui:** soften dark dividers and preserve control contrast ([#1374](https://github.com/jatmn/jModGuard/issues/1374)) ([ede9f5f](https://github.com/jatmn/jModGuard/commit/ede9f5f02bd45e266f37f1bd86933fdfc6441b9c))
+
+
+### Performance Improvements
+
+* reduce startup costs and Bot Resources history memory ([#1368](https://github.com/jatmn/jModGuard/issues/1368)) ([a91050e](https://github.com/jatmn/jModGuard/commit/a91050e8e05b41147fa53c183d472ec3cc1877e0))
+
 ## [0.2.6](https://github.com/jatmn/jModGuard/compare/v0.2.5...v0.2.6) (2026-12-18)
 
 
