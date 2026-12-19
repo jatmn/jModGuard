@@ -5258,7 +5258,6 @@ mod tests {
     async fn ban_purge_generic_and_custom_requests_preserve_legacy_and_dry_run() {
         use serenity::model::id::UserId;
         use serenity::model::user::User;
-        use std::sync::{Arc, atomic::AtomicBool};
 
         #[derive(Clone, Copy)]
         enum ConfigEdit {
@@ -5270,6 +5269,7 @@ mod tests {
         let ban_lookup = ("GET", "/api/v10/guilds/10/bans/99");
         let ban = ("PUT", "/api/v10/guilds/10/bans/99");
         let first_sweep = ("DELETE", "/api/v10/channels/71/messages/41");
+        let core = crate::logging::CoreTemplate::new();
         for id in ["mention_spam", "custom:0123456789abcdee", MEDIA_RULE_ID] {
             for (stored_purge, days, dry, seconds, edit_on) in [
                 (None, 0, false, 0, None),
@@ -5285,22 +5285,8 @@ mod tests {
                 (Some(true), 0, false, 3600, Some((ban, Unrelated))),
                 (Some(true), 0, false, 3600, Some((first_sweep, Disable))),
             ] {
-                let path = std::env::temp_dir()
-                    .join(format!("ban_purge_{:032x}.db", rand::random::<u128>()));
-                let app = BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap())
-                    .unwrap();
-                let now_ms = jmodguard::control::now_ms();
-                assert!(
-                    crate::db::claim_active_bot(
-                        &app.db,
-                        app.activation.instance(),
-                        now_ms,
-                        Arc::new(AtomicBool::new(false))
-                    )
-                    .await
-                    .unwrap()
-                );
-                app.activation.mark_lock_held(true);
+                let (path, app, now_ms) =
+                    crate::spam_actions::tests::open_purge_case(&core, "ban_purge").await;
                 let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
                     .await
                     .unwrap()

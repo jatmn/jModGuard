@@ -1838,6 +1838,32 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) async fn open_purge_case(
+        core: &crate::logging::CoreTemplate,
+        prefix: &str,
+    ) -> (std::path::PathBuf, Arc<BotState>, i64) {
+        use std::sync::atomic::AtomicBool;
+
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
+        core.copy_to(&path);
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        let now_ms = jmodguard::control::now_ms();
+        assert!(
+            crate::db::claim_active_bot(
+                &app.db,
+                app.activation.instance(),
+                now_ms,
+                Arc::new(AtomicBool::new(false))
+            )
+            .await
+            .unwrap()
+        );
+        app.activation.mark_lock_held(true);
+        (path, app, now_ms)
+    }
+
     #[tokio::test]
     async fn ban_purge_repeated_text_uses_saved_selection_and_keeps_matched_deletes() {
         use serenity::client::EventHandler;
@@ -1863,6 +1889,7 @@ pub(crate) mod tests {
         let first_match_delete = ("DELETE", "");
         let first_sweep = ("DELETE", "/api/v10/channels/16/messages/46");
         let second_sweep = ("DELETE", "/api/v10/channels/15/messages/45");
+        let core = crate::logging::CoreTemplate::new();
         for (purge, dry, mut edit_on, expected, swept, matched) in [
             (false, false, None, 0, 0, 3),
             (true, false, None, 3600, 2, 3),
@@ -1945,22 +1972,7 @@ pub(crate) mod tests {
             ),
             (true, true, None, 3600, 0, 0),
         ] {
-            let path = std::env::temp_dir()
-                .join(format!("text_ban_purge_{:032x}.db", rand::random::<u128>()));
-            let app =
-                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-            let now_ms = jmodguard::control::now_ms();
-            assert!(
-                crate::db::claim_active_bot(
-                    &app.db,
-                    app.activation.instance(),
-                    now_ms,
-                    Arc::new(AtomicBool::new(false))
-                )
-                .await
-                .unwrap()
-            );
-            app.activation.mark_lock_held(true);
+            let (path, app, now_ms) = open_purge_case(&core, "text_ban_purge").await;
             let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
                 .await
                 .unwrap()

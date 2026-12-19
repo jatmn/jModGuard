@@ -4500,6 +4500,8 @@ fn default_template(event: &str) -> &'static str {
 
 #[cfg(test)]
 mod automod_delete_log;
+#[cfg(test)]
+pub(crate) use automod_delete_log::CoreTemplate;
 
 #[cfg(test)]
 pub(crate) mod tests;
