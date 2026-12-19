@@ -798,6 +798,13 @@ test('wrapped navigation keeps content and server details accessible at enlarged
   });
 });
 
+async function runLayoutProbe({ browser, origin }, width, height, expression) {
+  const { context } = browser;
+  await browser.send('browsingContext.setViewport', { context, viewport: { width, height } });
+  await browser.send('browsingContext.navigate', { context, url: `${origin}/`, wait: 'complete' });
+  return browser.send('script.evaluate', { expression, target: { context }, awaitPromise: true });
+}
+
 // Measures the dashboard and the compact control sizes in the real layout engine (#590).
 const densityProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
@@ -847,15 +854,12 @@ const densityProbe = `(async () => {
 test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { timeout: 180000 }, async t => {
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
   if (!session) return;
-  const { server, browser } = session;
-  const url = `http://127.0.0.1:${server.address().port}/`;
+  const { browser } = session;
   for (const theme of ['light', 'dark']) {
     const preload = await seedTheme(browser, theme);
     for (const [width, height] of [[1280, 800], [1920, 1080], [700, 800]]) {
       const name = `${theme} ${width}x${height}`;
-      await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-      await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
-      const { result } = await browser.send('script.evaluate', { expression: densityProbe, target: { context: browser.context }, awaitPromise: true });
+      const { result } = await runLayoutProbe(session, width, height, densityProbe);
       const m = JSON.parse(result.value);
       const expectedWidth = Math.min(m.workspace.width, 1440);
       assert.equal(m.content.width, expectedWidth, `${name}: workspace content width`);
@@ -972,16 +976,13 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
 test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
   if (!session) return;
-  const { server, browser } = session;
-  const url = `http://127.0.0.1:${server.address().port}/`;
+  const { browser } = session;
   const bars = new Set();
   for (const theme of ['light', 'dark']) {
     const preload = await seedTheme(browser, theme);
     for (const [width, height] of [[1280, 800], [1920, 1080], [700, 800]]) {
       const name = `${theme} ${width}x${height}`;
-      await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-      await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
-      const { result } = await browser.send('script.evaluate', { expression: analyticsLayoutProbe, target: { context: browser.context }, awaitPromise: true });
+      const { result } = await runLayoutProbe(session, width, height, analyticsLayoutProbe);
       const m = JSON.parse(result.value);
       assert.equal(m.theme, theme, name);
       assert.ok(m.metricControl.height >= 24, `${name}: metric selector has a 24px target`);
@@ -1343,12 +1344,8 @@ test('Members partial-import explanation opens inside narrow screens', { timeout
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined,
     { status: 'running', phase: 'members', run_id: 'one', progress_revision: 2, processed: 42, total_estimate: 100, percent: 42, as_of: 1790000000000 }));
   if (!session) return;
-  const { server, browser } = session;
-  const url = `http://127.0.0.1:${server.address().port}/`;
   for (const width of [320, 390, 1280]) {
-    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height: 800 } });
-    await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
-    const { result } = await browser.send('script.evaluate', { expression: memberHelpProbe, target: { context: browser.context }, awaitPromise: true });
+    const { result } = await runLayoutProbe(session, width, 800, memberHelpProbe);
     const m = JSON.parse(result.value);
     assert.ok(m.shown, `${width}px: focus shows the explanation`);
     assert.equal(m.text, 'Results stay partial until the import finishes. Older join or ban dates may be missing.');
@@ -1397,12 +1394,8 @@ test('the last case of a full page opens on screen and its file stacks on narrow
     return false;
   }));
   if (!session) return;
-  const { server, browser } = session;
-  const url = `http://127.0.0.1:${server.address().port}/`;
   for (const [width, height] of [[1280, 800], [390, 800]]) {
-    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-    await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
-    const { result } = await browser.send('script.evaluate', { expression: caseFileProbe, target: { context: browser.context }, awaitPromise: true });
+    const { result } = await runLayoutProbe(session, width, height, caseFileProbe);
     assert.ok(result?.value, `${width}px: probe failed ${JSON.stringify(result)}`);
     const m = JSON.parse(result.value);
     assert.equal(m.rows, 50);
@@ -1423,7 +1416,7 @@ test('the last case of a full page opens on screen and its file stacks on narrow
   try {
     for (const [width, height] of [[360, 640], [667, 375]]) {
       await enlargedBrowser.send('browsingContext.setViewport', { context: enlargedBrowser.context, viewport: { width, height } });
-      await enlargedBrowser.send('browsingContext.navigate', { context: enlargedBrowser.context, url, wait: 'complete' });
+      await enlargedBrowser.send('browsingContext.navigate', { context: enlargedBrowser.context, url: `${session.origin}/`, wait: 'complete' });
       const { type, result, exceptionDetails } = await enlargedBrowser.send('script.evaluate', {
         target: { context: enlargedBrowser.context },
         awaitPromise: true,
