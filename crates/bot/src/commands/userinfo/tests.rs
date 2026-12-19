@@ -1421,6 +1421,74 @@ async fn rejecting_user_proxy() -> (
     (http, captured, server)
 }
 
+fn userinfo_command_inputs(
+    guild: u64,
+    actor: u64,
+    target: u64,
+    role: u64,
+) -> (
+    serenity::model::channel::Message,
+    serenity::model::application::Interaction,
+) {
+    let mut author = User::default();
+    author.id = UserId::new(actor);
+    author.name = "mod".into();
+    let partial: serenity::model::guild::PartialMember =
+        serde_json::from_value(serde_json::json!({
+            "deaf": false,
+            "joined_at": null,
+            "mute": false,
+            "nick": null,
+            "roles": [role.to_string()],
+            "pending": false,
+            "premium_since": null,
+            "guild_id": guild.to_string(),
+            "user": null,
+            "permissions": null,
+            "unusual_dm_activity_until": null,
+            "avatar": null,
+            "banner": null,
+            "avatar_decoration_data": null,
+        }))
+        .unwrap();
+    let mut message = serenity::model::channel::Message::default();
+    message.id = serenity::model::id::MessageId::new(9);
+    message.content = format!("!userinfo {target}");
+    message.guild_id = Some(GuildId::new(guild));
+    message.channel_id = ChannelId::new(2);
+    message.author = author.clone();
+    message.member = Some(Box::new(partial));
+    let mut slash_member = Member::default();
+    slash_member.user = author.clone();
+    slash_member.guild_id = GuildId::new(guild);
+    slash_member.roles = vec![RoleId::new(role)];
+    let interaction: serenity::model::application::Interaction =
+        serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "application_id": "1",
+            "type": 2,
+            "token": "token",
+            "version": 1,
+            "guild_id": guild.to_string(),
+            "channel_id": "2",
+            "locale": "en-US",
+            "app_permissions": "0",
+            "entitlements": [],
+            "authorizing_integration_owners": {},
+            "attachment_size_limit": 10000000,
+            "user": author,
+            "member": slash_member,
+            "data": {
+                "id": "3",
+                "name": "userinfo",
+                "type": 1,
+                "options": [{"name": "user", "type": 6, "value": target.to_string()}]
+            }
+        }))
+        .unwrap();
+    (message, interaction)
+}
+
 // The joined timestamp deliberately contains the same digits as a hidden channel.
 const JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS: &str = "2024-01-01T00:00:00.802Z";
 
@@ -1539,62 +1607,7 @@ async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
         cache.update(&mut event);
     };
 
-    let mut author = User::default();
-    author.id = UserId::new(ACTOR);
-    author.name = "mod".into();
-    let partial: serenity::model::guild::PartialMember =
-        serde_json::from_value(serde_json::json!({
-            "deaf": false,
-            "joined_at": null,
-            "mute": false,
-            "nick": null,
-            "roles": [ROLE.to_string()],
-            "pending": false,
-            "premium_since": null,
-            "guild_id": GUILD.to_string(),
-            "user": null,
-            "permissions": null,
-            "unusual_dm_activity_until": null,
-            "avatar": null,
-            "banner": null,
-            "avatar_decoration_data": null,
-        }))
-        .unwrap();
-    let mut message = serenity::model::channel::Message::default();
-    message.id = serenity::model::id::MessageId::new(9);
-    message.content = format!("!userinfo {TARGET}");
-    message.guild_id = Some(GuildId::new(GUILD));
-    message.channel_id = ChannelId::new(2);
-    message.author = author.clone();
-    message.member = Some(Box::new(partial));
-    let mut slash_member = Member::default();
-    slash_member.user = author.clone();
-    slash_member.guild_id = GuildId::new(GUILD);
-    slash_member.roles = vec![RoleId::new(ROLE)];
-    let interaction: serenity::model::application::Interaction =
-        serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "1",
-            "type": 2,
-            "token": "token",
-            "version": 1,
-            "guild_id": GUILD.to_string(),
-            "channel_id": "2",
-            "locale": "en-US",
-            "app_permissions": "0",
-            "entitlements": [],
-            "authorizing_integration_owners": {},
-            "attachment_size_limit": 10000000,
-            "user": author,
-            "member": slash_member,
-            "data": {
-                "id": "3",
-                "name": "userinfo",
-                "type": 1,
-                "options": [{"name": "user", "type": 6, "value": TARGET.to_string()}]
-            }
-        }))
-        .unwrap();
+    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
 
     let report_from = |label: &str| {
         let report = report_content(label, &captured);
@@ -1775,62 +1788,7 @@ async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
         );
     }
     let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
-    let mut author = User::default();
-    author.id = UserId::new(ACTOR);
-    author.name = "mod".into();
-    let partial: serenity::model::guild::PartialMember =
-        serde_json::from_value(serde_json::json!({
-            "deaf": false,
-            "joined_at": null,
-            "mute": false,
-            "nick": null,
-            "roles": [ROLE.to_string()],
-            "pending": false,
-            "premium_since": null,
-            "guild_id": GUILD.to_string(),
-            "user": null,
-            "permissions": null,
-            "unusual_dm_activity_until": null,
-            "avatar": null,
-            "banner": null,
-            "avatar_decoration_data": null,
-        }))
-        .unwrap();
-    let mut message = serenity::model::channel::Message::default();
-    message.id = serenity::model::id::MessageId::new(9);
-    message.content = format!("!userinfo {TARGET}");
-    message.guild_id = Some(GuildId::new(GUILD));
-    message.channel_id = ChannelId::new(2);
-    message.author = author.clone();
-    message.member = Some(Box::new(partial));
-    let mut slash_member = Member::default();
-    slash_member.user = author.clone();
-    slash_member.guild_id = GuildId::new(GUILD);
-    slash_member.roles = vec![RoleId::new(ROLE)];
-    let interaction: serenity::model::application::Interaction =
-        serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "1",
-            "type": 2,
-            "token": "token",
-            "version": 1,
-            "guild_id": GUILD.to_string(),
-            "channel_id": "2",
-            "locale": "en-US",
-            "app_permissions": "0",
-            "entitlements": [],
-            "authorizing_integration_owners": {},
-            "attachment_size_limit": 10000000,
-            "user": author,
-            "member": slash_member,
-            "data": {
-                "id": "3",
-                "name": "userinfo",
-                "type": 1,
-                "options": [{"name": "user", "type": 6, "value": TARGET.to_string()}]
-            }
-        }))
-        .unwrap();
+    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
 
     crate::commands::handle_prefix(
         &app,
@@ -2024,62 +1982,7 @@ async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
         cache.update(&mut event);
     };
 
-    let mut author = User::default();
-    author.id = UserId::new(ACTOR);
-    author.name = "mod".into();
-    let partial: serenity::model::guild::PartialMember =
-        serde_json::from_value(serde_json::json!({
-            "deaf": false,
-            "joined_at": null,
-            "mute": false,
-            "nick": null,
-            "roles": [ROLE.to_string()],
-            "pending": false,
-            "premium_since": null,
-            "guild_id": GUILD.to_string(),
-            "user": null,
-            "permissions": null,
-            "unusual_dm_activity_until": null,
-            "avatar": null,
-            "banner": null,
-            "avatar_decoration_data": null,
-        }))
-        .unwrap();
-    let mut message = serenity::model::channel::Message::default();
-    message.id = serenity::model::id::MessageId::new(9);
-    message.content = format!("!userinfo {TARGET}");
-    message.guild_id = Some(GuildId::new(GUILD));
-    message.channel_id = ChannelId::new(2);
-    message.author = author.clone();
-    message.member = Some(Box::new(partial));
-    let mut slash_member = Member::default();
-    slash_member.user = author.clone();
-    slash_member.guild_id = GuildId::new(GUILD);
-    slash_member.roles = vec![RoleId::new(ROLE)];
-    let interaction: serenity::model::application::Interaction =
-        serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "1",
-            "type": 2,
-            "token": "token",
-            "version": 1,
-            "guild_id": GUILD.to_string(),
-            "channel_id": "2",
-            "locale": "en-US",
-            "app_permissions": "0",
-            "entitlements": [],
-            "authorizing_integration_owners": {},
-            "attachment_size_limit": 10000000,
-            "user": author,
-            "member": slash_member,
-            "data": {
-                "id": "3",
-                "name": "userinfo",
-                "type": 1,
-                "options": [{"name": "user", "type": 6, "value": TARGET.to_string()}]
-            }
-        }))
-        .unwrap();
+    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
 
     let run = |label: &str| {
         captured.lock().clear();
