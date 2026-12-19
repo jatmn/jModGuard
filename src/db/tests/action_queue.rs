@@ -1,6 +1,8 @@
 use super::*;
 use crate::bot_actions::{Action, Limits};
 
+const OCCUPYING_LOG_STATES: [&str; 4] = ["pending", "claimed", "running", "uncertain"];
+
 struct Fixture {
     db: Db,
     path: PathBuf,
@@ -26,6 +28,38 @@ impl Fixture {
         )
         .await
         .unwrap()
+    }
+    async fn prepare_log_action(&self, state: &str) -> BotAction {
+        let mut job = self.enqueue(10, state, channel(Some(100))).await;
+        if state != "pending" {
+            let claimed = claim_bot_action(&self.db, 1001).await.unwrap().unwrap();
+            assert_eq!(claimed.id, job.id);
+            job = claimed;
+        }
+        if matches!(state, "running" | "uncertain") {
+            assert!(begin_bot_action(&self.db, &job, 1001).await.unwrap());
+        }
+        if state == "uncertain" {
+            assert!(
+                finish_bot_action(&self.db, &job, "uncertain", "unknown")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(self.state(&job).await, state);
+        // Keep the worker's original claim for the late begin and finish attempts.
+        job
+    }
+    async fn assert_log_action_cancelled(&self, job: &BotAction, outcome: &str) {
+        let stored = bot_action(&self.db, 10, &job.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, "cancelled");
+        assert_eq!(stored.outcome.as_deref(), Some(outcome));
+        assert!(!begin_bot_action(&self.db, job, 1001).await.unwrap());
+        assert!(
+            !finish_bot_action(&self.db, job, "succeeded", "late")
+                .await
+                .unwrap()
+        );
     }
     async fn state(&self, job: &BotAction) -> String {
         bot_action(&self.db, job.guild_id, &job.id)
@@ -629,30 +663,11 @@ async fn absent_log_deletes_preserve_versions_but_supersede_queued_work() {
     assert_eq!(get_version_state(&f.db).await.unwrap(), versions);
     assert_eq!(f.db.config_write_generation(), generation);
 
-    for state in ["pending", "claimed", "running", "uncertain"] {
-        let mut job = f.enqueue(10, state, channel(Some(100))).await;
-        if state != "pending" {
-            job = claim_bot_action(&f.db, 1001).await.unwrap().unwrap();
-        }
-        if matches!(state, "running" | "uncertain") {
-            assert!(begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        }
-        if state == "uncertain" {
-            assert!(
-                finish_bot_action(&f.db, &job, "uncertain", "unknown")
-                    .await
-                    .unwrap()
-            );
-        }
-        assert_eq!(f.state(&job).await, state);
+    for state in OCCUPYING_LOG_STATES {
+        let job = f.prepare_log_action(state).await;
         delete_log_channel(&f.db, 10, "member_join").await.unwrap();
-        assert_eq!(f.state(&job).await, "cancelled");
-        assert!(!begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        assert!(
-            !finish_bot_action(&f.db, &job, "succeeded", "late")
-                .await
-                .unwrap()
-        );
+        f.assert_log_action_cancelled(&job, "superseded_by_config_write")
+            .await;
         assert!(list_log_channels(&f.db, 10).await.unwrap().is_empty());
         assert_eq!(get_version_state(&f.db).await.unwrap(), versions);
         assert_eq!(f.db.config_write_generation(), generation);
@@ -791,30 +806,11 @@ async fn claimed_unban_can_be_cancelled_and_releases_the_target() {
 #[tokio::test]
 async fn running_and_uncertain_log_channels_can_be_force_cancelled() {
     let f = Fixture::new(&[10]).await;
-    for state in ["pending", "claimed", "running", "uncertain"] {
-        let mut job = f.enqueue(10, state, channel(Some(100))).await;
-        if state != "pending" {
-            job = claim_bot_action(&f.db, 1001).await.unwrap().unwrap();
-        }
-        if matches!(state, "running" | "uncertain") {
-            assert!(begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        }
-        if state == "uncertain" {
-            assert!(
-                finish_bot_action(&f.db, &job, "uncertain", "unknown")
-                    .await
-                    .unwrap()
-            );
-        }
-        assert_eq!(f.state(&job).await, state);
+    for state in OCCUPYING_LOG_STATES {
+        let job = f.prepare_log_action(state).await;
         assert!(cancel_bot_action(&f.db, 10, &job.id).await.unwrap());
-        assert_eq!(f.state(&job).await, "cancelled");
-        assert!(!begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        assert!(
-            !finish_bot_action(&f.db, &job, "succeeded", "late")
-                .await
-                .unwrap()
-        );
+        f.assert_log_action_cancelled(&job, "cancelled_before_execution")
+            .await;
         f.enqueue(10, &format!("{state}_after"), channel(Some(200)))
             .await;
         delete_log_channel(&f.db, 10, "member_join").await.unwrap();
@@ -879,37 +875,14 @@ async fn log_supersede_on_admission_frees_the_occupying_slot_before_insert() {
 #[tokio::test]
 async fn queued_log_channel_admission_supersedes_occupying_work() {
     let f = Fixture::new(&[10]).await;
-    for state in ["pending", "claimed", "running", "uncertain"] {
-        let mut job = f.enqueue(10, state, channel(Some(100))).await;
-        if state != "pending" {
-            job = claim_bot_action(&f.db, 1001).await.unwrap().unwrap();
-        }
-        if matches!(state, "running" | "uncertain") {
-            assert!(begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        }
-        if state == "uncertain" {
-            assert!(
-                finish_bot_action(&f.db, &job, "uncertain", "unknown")
-                    .await
-                    .unwrap()
-            );
-        }
+    for state in OCCUPYING_LOG_STATES {
+        let job = f.prepare_log_action(state).await;
         let replacement = f
             .enqueue(10, &format!("{state}_newer"), channel(Some(200)))
             .await;
         assert_eq!(replacement.state, "pending");
-        assert_eq!(f.state(&job).await, "cancelled");
-        let stored = bot_action(&f.db, 10, &job.id).await.unwrap().unwrap();
-        assert_eq!(
-            stored.outcome.as_deref(),
-            Some("superseded_by_newer_request")
-        );
-        assert!(!begin_bot_action(&f.db, &job, 1001).await.unwrap());
-        assert!(
-            !finish_bot_action(&f.db, &job, "succeeded", "late")
-                .await
-                .unwrap()
-        );
+        f.assert_log_action_cancelled(&job, "superseded_by_newer_request")
+            .await;
         delete_log_channel(&f.db, 10, "member_join").await.unwrap();
     }
     let blocking = f.enqueue(10, "unban_block", unban(99)).await;
