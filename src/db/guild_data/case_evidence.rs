@@ -118,16 +118,36 @@ pub enum EvidenceWork {
     Cleanup,
 }
 
+pub(crate) fn evidence_object_key(
+    guild_id: i64,
+    enrollment_id: &str,
+    case_id: &str,
+    evidence_id: &str,
+) -> String {
+    format!("evidence/{guild_id}/{enrollment_id}/{case_id}/{evidence_id}")
+}
+
+pub(crate) fn valid_evidence_object_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    parts.next() == Some("evidence")
+        && parts.next().is_some_and(|guild| {
+            guild
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == guild)
+        })
+        && (0..3).all(|_| parts.next().is_some_and(super::tenant_logs::valid_token))
+        && parts.next().is_none()
+}
+
 fn job(row: &Row, scope: &GuildDataScope) -> Result<EvidenceJob> {
     let case_id = CaseId::try_from(row.get::<String>(0)?)?;
     let id = CaseId::try_from(row.get::<String>(1)?)?;
     Ok(EvidenceJob {
-        object_key: format!(
-            "evidence/{}/{}/{}/{}",
+        object_key: evidence_object_key(
             scope.guild_id(),
-            scope.enrollment.id,
+            &scope.enrollment.id,
             case_id.as_str(),
-            id.as_str()
+            id.as_str(),
         ),
         case_id,
         id,

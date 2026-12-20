@@ -322,9 +322,7 @@ impl BunnyEvidenceStore {
         expected_sha: &str,
     ) -> Result<Vec<u8>> {
         ensure!(
-            object_key.starts_with("evidence/")
-                && !object_key.contains("..")
-                && !object_key.contains('\\'),
+            valid_evidence_object_key(object_key),
             "invalid derived object key"
         );
         self.verify_resource().await?;
@@ -366,9 +364,7 @@ impl BunnyEvidenceStore {
         expected_sha: &str,
     ) -> Result<()> {
         ensure!(
-            object_key.starts_with("evidence/")
-                && !object_key.contains("..")
-                && !object_key.contains('\\'),
+            valid_evidence_object_key(object_key),
             "invalid derived object key"
         );
         let actual_sha = digest_hex(ring::digest::digest(&SHA256, &bytes));
@@ -408,9 +404,7 @@ impl BunnyEvidenceStore {
     /// Remove a Bunny Storage object during restore rollback.
     pub async fn delete_object_for_backup_rollback(&self, object_key: &str) -> Result<()> {
         ensure!(
-            object_key.starts_with("evidence/")
-                && !object_key.contains("..")
-                && !object_key.contains('\\'),
+            valid_evidence_object_key(object_key),
             "invalid derived object key"
         );
         self.verify_resource().await?;

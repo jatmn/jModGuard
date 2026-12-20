@@ -694,7 +694,12 @@ pub async fn list_available_evidence_journal(
         let storage_id: String = row.get(4)?;
         let reserved_bytes = u64::try_from(row.get::<i64>(5)?)?;
         let sha256: String = row.get(6)?;
-        let object_key = format!("evidence/{guild_id}/{enrollment_id}/{case_id}/{evidence_id}");
+        let object_key = crate::db::guild_data::evidence_object_key(
+            guild_id,
+            &enrollment_id,
+            &case_id,
+            &evidence_id,
+        );
         out.push(EvidenceJournalRow {
             guild_id,
             enrollment_id,
