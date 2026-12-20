@@ -38,6 +38,65 @@ impl Drop for TempDbPath {
     }
 }
 
+struct EnrolledTemplate(TempDbPath);
+
+impl EnrolledTemplate {
+    async fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "userinfo_enrolled_tpl_{:032x}.db",
+            rand::random::<u128>()
+        ));
+        {
+            let app =
+                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+            app.activation.mark_lock_held(true);
+            let enrollment = crate::db::enroll_guild(&app.db, GUILD as i64, 100)
+                .await
+                .unwrap()
+                .unwrap();
+            app.tenant.activate(enrollment).await.unwrap();
+        }
+        Self(TempDbPath(path))
+    }
+
+    fn copy_to(&self, dest: &std::path::Path) {
+        let copy_db = |src: &std::path::Path, dst: &std::path::Path| {
+            std::fs::copy(src, dst).unwrap();
+            let wal = format!("{}-wal", src.display());
+            if std::path::Path::new(&wal).exists() {
+                std::fs::copy(wal, format!("{}-wal", dst.display())).unwrap();
+            }
+        };
+        fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            std::fs::set_permissions(dst, std::fs::metadata(src).unwrap().permissions()).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                    std::fs::set_permissions(&target, entry.metadata().unwrap().permissions())
+                        .unwrap();
+                }
+            }
+        }
+        copy_db(&self.0.0, dest);
+        copy_db(
+            &PathBuf::from(format!("{}.guild.db", self.0.0.display())),
+            &PathBuf::from(format!("{}.guild.db", dest.display())),
+        );
+        let src_evidence = PathBuf::from(format!("{}.evidence", self.0.0.display()));
+        if src_evidence.exists() {
+            copy_dir(
+                &src_evidence,
+                &PathBuf::from(format!("{}.evidence", dest.display())),
+            );
+        }
+    }
+}
+
 struct TempApp {
     // Field drop order matters: drop BotState handles before TempDbPath unlinks files.
     app: Arc<BotState>,
@@ -51,6 +110,19 @@ impl TempApp {
         if let Some(core) = core {
             core.copy_to(&path);
         }
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        app.activation.mark_lock_held(true);
+        Self {
+            app,
+            _cleanup: TempDbPath(path),
+        }
+    }
+
+    fn open_enrolled(template: &EnrolledTemplate, prefix: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
+        template.copy_to(&path);
         let app =
             BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
         app.activation.mark_lock_held(true);
@@ -576,6 +648,10 @@ impl StatsDispatch {
         custom: Vec<CommandDef>,
     ) -> Self {
         let temp = TempApp::open(core, "stats_embed_dispatch");
+        Self::open_temp(temp, reject_embeds, custom).await
+    }
+
+    async fn open_temp(temp: TempApp, reject_embeds: bool, custom: Vec<CommandDef>) -> Self {
         let mut commands = jmodguard::defaults::default_commands()
             .into_iter()
             .map(|cmd| (cmd.name.clone(), cmd))
@@ -976,9 +1052,9 @@ impl StatsDispatch {
         .await;
     }
 
-    async fn for_command_logs(core: &CoreTemplate) -> Self {
-        let fx = Self::open(Some(core), false, vec![]).await;
-        let _ = fx.temp.enroll_active().await;
+    async fn for_command_logs(template: &EnrolledTemplate) -> Self {
+        let temp = TempApp::open_enrolled(template, "command_log_row");
+        let fx = Self::open_temp(temp, false, vec![]).await;
         fx.install_with(
             Permissions::VIEW_CHANNEL,
             Permissions::empty(),
@@ -1007,7 +1083,7 @@ impl StatsDispatch {
     // Real behavior execution, SQLite enrollment and REST serialization; only the
     // Discord service is a local HTTP fixture. Prefix and slash share log_outcome.
     async fn assert_command_reports(
-        core: &CoreTemplate,
+        template: &EnrolledTemplate,
         cmd: CommandDef,
         args: &str,
         targeted: bool,
@@ -1015,7 +1091,7 @@ impl StatsDispatch {
         event: &str,
         custom: Option<(&str, &[&str])>,
     ) {
-        let fx = Self::for_command_logs(core).await;
+        let fx = Self::for_command_logs(template).await;
         crate::db::upsert_log_channel(&fx.app().db, GUILD as i64, event, 999)
             .await
             .unwrap();
@@ -2059,7 +2135,7 @@ async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
 
 #[tokio::test]
 async fn command_mod_action_shipped_and_plan_matrix() {
-    let core = CoreTemplate::new();
+    let template = EnrolledTemplate::new().await;
     for (name, args, targeted, invocations) in [
         ("warn", "91 test reason", true, 1),
         ("kick", "91 test reason", true, 1),
@@ -2075,7 +2151,7 @@ async fn command_mod_action_shipped_and_plan_matrix() {
         ("ban", "91 test reason", true, 2),
     ] {
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             default_cmd(name),
             args,
             targeted,
@@ -2094,7 +2170,7 @@ async fn command_mod_action_shipped_and_plan_matrix() {
             });
         }
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             custom_plan_cmd("custom-plan", "mod", "mod_action", steps),
             "91",
             true,
@@ -2105,7 +2181,7 @@ async fn command_mod_action_shipped_and_plan_matrix() {
         .await;
     }
     StatsDispatch::assert_command_reports(
-        &core,
+        &template,
         custom_plan_cmd(
             "review-plan",
             "mod",
@@ -2125,7 +2201,7 @@ async fn command_mod_action_shipped_and_plan_matrix() {
 
 #[tokio::test]
 async fn command_log_context_custom_and_plan_matrix() {
-    let core = CoreTemplate::new();
+    let template = EnrolledTemplate::new().await;
     const STD_TPL: &str = "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{action}|{reason}";
     const PLAN_TPL: &str =
         "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{content}|{response}";
@@ -2146,7 +2222,7 @@ async fn command_log_context_custom_and_plan_matrix() {
             "review-{name}|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{name}|test reason"
         );
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             cmd,
             args,
             true,
@@ -2186,7 +2262,7 @@ async fn command_log_context_custom_and_plan_matrix() {
         let mut cmd = default_cmd(name);
         cmd.name = alias.into();
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             cmd,
             args,
             targeted,
@@ -2210,7 +2286,7 @@ async fn command_log_context_custom_and_plan_matrix() {
             "review-timeout|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{minutes}|{duration}|test reason"
         );
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             cmd,
             &format!("91 {minutes} test reason"),
             true,
@@ -2247,7 +2323,7 @@ async fn command_log_context_custom_and_plan_matrix() {
         let first = format!("{PLAN_HEAD}|step review-plan: targetuser|hello Moderator");
         let second = format!("{PLAN_HEAD}|duplicate|hello Moderator");
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             cmd,
             "91",
             true,
@@ -2278,7 +2354,7 @@ async fn command_log_context_custom_and_plan_matrix() {
             ],
         );
         StatsDispatch::assert_command_reports(
-            &core,
+            &template,
             cmd,
             "",
             false,
@@ -2297,7 +2373,7 @@ async fn command_log_context_custom_and_plan_matrix() {
 
     let auto_expected = format!("{PLAN_HEAD}|hello Moderator|hello Moderator");
     StatsDispatch::assert_command_reports(
-        &core,
+        &template,
         custom_plan_cmd(
             "review-plan",
             "mod",
