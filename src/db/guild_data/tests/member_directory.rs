@@ -1,10 +1,692 @@
 use super::bound_guild_fixture as ready;
 use super::*;
+use crate::db::tests::remote_stream::HranaFixture;
 use crate::db::write_budget::MemberSqlWrites;
+use crate::db_compat::{Connection, SqlExecutor};
+use std::ops::Deref;
+use std::time::Duration;
 
 mod state_machine;
 
 const SCHEMA_BATCH_LIMIT: u64 = 64 * 1024 * 1024;
+const ENROLLMENT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ENROLLMENT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+trait ColVal: Sized + Send + 'static {
+    fn from_row(r: &crate::db_compat::Row) -> Result<Self>;
+}
+
+macro_rules! impl_col_val {
+    ($($t:ty),+ $(,)?) => {$(
+        impl ColVal for $t {
+            fn from_row(r: &crate::db_compat::Row) -> Result<Self> {
+                Ok(r.get(0)?)
+            }
+        }
+    )+};
+}
+impl_col_val!(i64, bool, String, Option<i64>);
+
+#[derive(Clone)]
+struct Bound {
+    store: GuildDataStore,
+    scope: GuildDataScope,
+}
+
+struct Dir {
+    f: Fixture,
+    bound: Bound,
+}
+
+impl Deref for Dir {
+    type Target = Bound;
+    fn deref(&self) -> &Self::Target {
+        &self.bound
+    }
+}
+
+impl Dir {
+    async fn ready() -> Self {
+        let (f, store, scope) = ready().await;
+        Self {
+            f,
+            bound: Bound { store, scope },
+        }
+    }
+
+    async fn init() -> Self {
+        let dir = Self::ready().await;
+        dir.init(1_000).await;
+        dir
+    }
+
+    async fn completed() -> Self {
+        let dir = Self::ready().await;
+        complete_for_checks(&dir.store, &dir.scope).await;
+        dir
+    }
+
+    async fn completed_backfilled() -> Self {
+        let dir = Self::completed().await;
+        dir.backfill().await;
+        dir
+    }
+
+    async fn with_probe(probe: &std::sync::Arc<crate::db_compat::StartupProbe>) -> Self {
+        let (f, store, scope) = ready_with_probe(probe).await;
+        Self {
+            f,
+            bound: Bound { store, scope },
+        }
+    }
+
+    async fn upgraded_from(from_ver: i64, seed_sql: &str) -> Self {
+        let f = Fixture::new();
+        let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
+        let placement = f.placement(&reg, 10).await;
+        let raw = Connection::open(&f.store_path).unwrap();
+        apply_guild_fixture(&raw, 0, from_ver).unwrap();
+        raw.execute_bounded(
+            "INSERT INTO store_identity VALUES(1,?1,?2,NULL)",
+            params![FAMILY, reg.id().as_str()],
+            SCHEMA_BATCH_LIMIT,
+        )
+        .unwrap();
+        raw.execute_bounded(
+            "INSERT INTO guild_bindings VALUES(10,?1)",
+            params![placement.revision()],
+            SCHEMA_BATCH_LIMIT,
+        )
+        .unwrap();
+        raw.execute_batch_bounded(
+            &format!(
+                "INSERT INTO guild_memberships VALUES(10,'{ENROLLMENT_A}',100,1,'{ENROLLMENT_B}');{seed_sql}"
+            ),
+            SCHEMA_BATCH_LIMIT,
+        )
+        .unwrap();
+        apply_guild_fixture(&raw, from_ver, GUILD_BASELINE_VERSION).unwrap();
+        drop(raw);
+        let store = GuildDataStore::initialize(f.options(), reg).unwrap();
+        let scope = GuildDataScope::new(
+            placement,
+            crate::db::GuildEnrollment {
+                guild_id: 10,
+                id: ENROLLMENT_A.into(),
+                joined_at_ns: 100,
+            },
+        )
+        .unwrap();
+        Self {
+            f,
+            bound: Bound { store, scope },
+        }
+    }
+
+    async fn add_guild(&self, guild_id: i64, enrollment_id: &str, joined_at_ns: i64) -> Bound {
+        let placement = self.f.placement(&self.store.expected, guild_id).await;
+        self.store
+            .bind_initial_placement(placement.clone())
+            .await
+            .unwrap();
+        let scope = GuildDataScope::new(
+            placement,
+            crate::db::GuildEnrollment {
+                guild_id,
+                id: enrollment_id.into(),
+                joined_at_ns,
+            },
+        )
+        .unwrap();
+        self.store
+            .bind_initial_membership(scope.clone())
+            .await
+            .unwrap();
+        Bound {
+            store: self.store.clone(),
+            scope,
+        }
+    }
+
+    fn reopen(&self) -> Bound {
+        Bound {
+            store: GuildDataStore::open(self.f.options(), self.store.expected.clone()).unwrap(),
+            scope: self.scope.clone(),
+        }
+    }
+
+    async fn remote_sqlite(&self) -> (HranaFixture, Bound) {
+        let (fixture, db) = HranaFixture::sqlite_backed_database(&self.f.store_path).await;
+        let store = GuildDataStore::from_parts_for_test(db, self.store.expected.clone(), None);
+        (
+            fixture,
+            Bound {
+                store,
+                scope: self.scope.clone(),
+            },
+        )
+    }
+
+    async fn remote_delayed(&self) -> (HranaFixture, Bound) {
+        let (fixture, db) = HranaFixture::delayed_database(
+            &self.f.store_path,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await;
+        let store = GuildDataStore::from_parts_for_test(db, self.store.expected.clone(), None);
+        (
+            fixture,
+            Bound {
+                store,
+                scope: self.scope.clone(),
+            },
+        )
+    }
+}
+
+impl Bound {
+    fn s(&self) -> GuildDataScope {
+        self.scope.clone()
+    }
+
+    async fn init(&self, at: i64) -> MemberSyncStatus {
+        self.store
+            .initialize_member_directory(self.s(), 42, at)
+            .await
+            .unwrap()
+    }
+
+    async fn join(&self, user: i64, joined_at: Option<i64>, at: i64) -> MemberUpsertOutcome {
+        self.observe(observed(user, joined_at, at)).await
+    }
+
+    async fn observe(&self, obs: MemberObservation) -> MemberUpsertOutcome {
+        self.store.observe_member(self.s(), obs).await.unwrap()
+    }
+
+    async fn depart(&self, user: i64, at: i64) -> Option<MemberDeparture> {
+        self.store.depart_member(self.s(), user, at).await.unwrap()
+    }
+
+    async fn depart_checked(
+        &self,
+        user: i64,
+        at: i64,
+        joined_at: Option<i64>,
+    ) -> MemberDepartureDecision {
+        self.store
+            .depart_member_checked(self.s(), user, at, joined_at)
+            .await
+            .unwrap()
+    }
+
+    async fn ban(&self, user: i64, at: i64) -> bool {
+        self.store.observe_ban(self.s(), user, at).await.unwrap()
+    }
+
+    async fn unban(&self, user: i64, at: i64) -> bool {
+        self.store.observe_unban(self.s(), user, at).await.unwrap()
+    }
+
+    async fn ban_id(&self, user: i64, at: i64, username: &str, global: Option<&str>) {
+        self.store
+            .observe_ban_with_identity(
+                self.s(),
+                user,
+                at,
+                username.into(),
+                global.map(str::to_owned),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn unban_id(&self, user: i64, at: i64, username: &str, global: Option<&str>) {
+        self.store
+            .observe_unban_with_identity(
+                self.s(),
+                user,
+                at,
+                username.into(),
+                global.map(str::to_owned),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn member(&self, user: i64) -> MemberProfile {
+        self.try_member(user).await.unwrap()
+    }
+
+    async fn try_member(&self, user: i64) -> Option<MemberProfile> {
+        self.store.get_member(self.s(), user).await.unwrap()
+    }
+
+    async fn status(&self, at: i64) -> MemberSyncStatus {
+        self.store
+            .member_sync_status(self.s(), 42, at)
+            .await
+            .unwrap()
+    }
+
+    async fn dashboard_status(&self, at: i64) -> MemberSyncStatus {
+        self.store
+            .member_sync_dashboard_status(self.s(), at)
+            .await
+            .unwrap()
+    }
+
+    async fn worker_status(&self, at: i64) -> MemberSyncStatus {
+        self.store
+            .member_sync_worker_status(self.s(), 42, at)
+            .await
+            .unwrap()
+    }
+
+    async fn totals(&self) -> DirectoryTotals {
+        self.store.directory_totals(self.s()).await.unwrap()
+    }
+
+    async fn totals_at(&self, names: Vec<i64>, at: i64) -> (DirectoryTotals, Vec<(i64, String)>) {
+        self.store
+            .directory_totals_with_names_at(self.s(), names, at)
+            .await
+            .unwrap()
+    }
+
+    async fn claim(&self, at: i64) -> MemberSyncClaim {
+        self.try_claim(at).await.unwrap()
+    }
+
+    async fn try_claim(&self, at: i64) -> Option<MemberSyncClaim> {
+        self.store
+            .claim_member_sync(self.s(), 42, "worker".into(), at, 90_000)
+            .await
+            .unwrap()
+    }
+
+    async fn commit(&self, claim: MemberSyncClaim, p: MemberSyncPage, at: i64) -> MemberSyncStatus {
+        self.try_commit(claim, p, at).await.unwrap()
+    }
+
+    async fn try_commit(
+        &self,
+        claim: MemberSyncClaim,
+        p: MemberSyncPage,
+        at: i64,
+    ) -> Result<MemberSyncStatus> {
+        self.store.commit_member_page(self.s(), claim, p, at).await
+    }
+
+    async fn commit_empty(&self, phase: MemberSyncPhase, at: i64) -> MemberSyncStatus {
+        let claim = self.claim(at).await;
+        assert_eq!(claim.phase, phase);
+        let p = page(phase, claim.cursor.clone(), true);
+        self.commit(claim, p, at + 1).await
+    }
+
+    async fn defer(&self, claim: MemberSyncClaim, reason: &str, next_at: i64, at: i64) {
+        self.store
+            .defer_member_sync(self.s(), claim, reason.into(), next_at, at)
+            .await
+            .unwrap();
+    }
+
+    async fn action(&self, act: MemberSyncAction, key: &str, at: i64) -> MemberSyncStatus {
+        self.try_action(act, key, at).await.unwrap()
+    }
+
+    async fn try_action(
+        &self,
+        act: MemberSyncAction,
+        key: &str,
+        at: i64,
+    ) -> Result<MemberSyncStatus> {
+        self.store
+            .member_sync_action(self.s(), 42, act, key.into(), at)
+            .await
+    }
+
+    async fn backfill(&self) {
+        assert!(
+            self.store
+                .backfill_member_case_index(self.s(), 42, 100)
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn mark_gap(&self, gap: CoverageGap<'_>, at: i64) {
+        self.try_mark_gap(gap, at).await.unwrap();
+    }
+
+    async fn try_mark_gap(&self, gap: CoverageGap<'_>, at: i64) -> Result<()> {
+        self.store
+            .mark_member_reconciliation_needed(self.s(), gap, at)
+            .await
+    }
+
+    async fn mark_observed_gap(&self, reason: &'static str, at: i64) {
+        self.mark_gap(CoverageGap::Observed(reason), at).await;
+    }
+
+    async fn claim_audit(&self, at: i64) -> MemberAuditRecoveryClaim {
+        self.store
+            .claim_member_audit_recovery(self.s(), 42, "worker".into(), at, 90_000)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn commit_audit(
+        &self,
+        claim: MemberAuditRecoveryClaim,
+        audits: Vec<MemberAuditSnapshot>,
+        next_cursor: Option<String>,
+        terminal: bool,
+        at: i64,
+    ) {
+        self.store
+            .commit_member_audit_recovery_page(
+                self.s(),
+                claim,
+                audits,
+                (next_cursor, terminal),
+                at,
+                15_000,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn finish_audit_recovery(&self, now_ms: i64) {
+        // One terminal ban page, then one terminal unban page.
+        for step in 0..2 {
+            let at = now_ms + step * 20_000;
+            let claim = self.claim_audit(at).await;
+            self.commit_audit(claim, vec![], None, true, at + 1).await;
+        }
+    }
+
+    async fn finish_empty_reconcile(&self, start: i64, audit_start: i64) {
+        for (index, phase) in [
+            MemberSyncPhase::Members,
+            MemberSyncPhase::Bans,
+            MemberSyncPhase::Verify,
+            MemberSyncPhase::Audit,
+            MemberSyncPhase::Audit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = start + index as i64 * 15_001;
+            let claim = self.claim(now).await;
+            assert_eq!(claim.phase, phase);
+            if phase == MemberSyncPhase::Audit {
+                assert_eq!(claim.not_before_ms, Some(audit_start - 45 * 86_400_000));
+            }
+            let p = page(phase, claim.cursor.clone(), true);
+            self.commit(claim, p, now + 1).await;
+        }
+    }
+
+    async fn auto_reconcile(&self, at: i64) -> bool {
+        self.store
+            .enqueue_automatic_member_reconcile(self.s(), 42, at)
+            .await
+            .unwrap()
+    }
+
+    async fn queue_check(&self, user: i64, kind: MemberVerifyKind, reason: &'static str, at: i64) {
+        self.store
+            .queue_member_target_check(self.s(), user, kind, reason, at)
+            .await
+            .unwrap();
+    }
+
+    async fn next_check(&self, at: i64) -> Option<MemberTargetCheck> {
+        self.store
+            .next_member_target_check(self.s(), at)
+            .await
+            .unwrap()
+    }
+
+    async fn settle_member_check(
+        &self,
+        check: &MemberTargetCheck,
+        member: Option<MemberObservation>,
+        at: i64,
+    ) -> Option<MemberDeparture> {
+        self.store
+            .settle_member_target_check(
+                self.s(),
+                check.clone(),
+                member_verification(check, member),
+                at,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn settle_ban_check(&self, check: &MemberTargetCheck, present: bool, at: i64) {
+        self.store
+            .settle_member_target_check(
+                self.s(),
+                check.clone(),
+                ban_verification(check, present),
+                at,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn next_cleanup(&self, at: i64) -> Option<MemberCleanupCandidate> {
+        self.store
+            .next_member_cleanup_candidate(self.s(), at)
+            .await
+            .unwrap()
+    }
+
+    async fn settle_cleanup(&self, cand: MemberCleanupCandidate, banned: bool, at: i64) {
+        self.store
+            .settle_member_cleanup(self.s(), cand, banned, at)
+            .await
+            .unwrap();
+    }
+
+    async fn record_case(&self, id: CaseId, data: CaseData) -> RecordCase {
+        self.store
+            .record_case(self.s(), id, data, CaseLimits::default())
+            .await
+            .unwrap()
+    }
+
+    async fn record_app_case(
+        &self,
+        action: CaseAction,
+        outcome: CaseOutcome,
+        subject: i64,
+        at: i64,
+        reason: Option<&str>,
+    ) -> (CaseId, CaseSource) {
+        let source = CaseSource::Application {
+            operation_id: CaseId::new(),
+        };
+        let id = CaseId::new();
+        let data = case_data(source.clone(), action, outcome, subject, at, reason);
+        self.record_case(id.clone(), data).await;
+        (id, source)
+    }
+
+    async fn record_audit_case(
+        &self,
+        entry_id: i64,
+        action: CaseAction,
+        subject: i64,
+        at: i64,
+    ) -> CaseId {
+        let id = CaseId::new();
+        let data = case_data(
+            CaseSource::DiscordAudit { entry_id },
+            action,
+            CaseOutcome::Succeeded,
+            subject,
+            at,
+            None,
+        );
+        self.record_case(id.clone(), data).await;
+        id
+    }
+
+    async fn link_audit(&self, case_id: CaseId, source: CaseSource, entry_id: i64) {
+        self.store
+            .link_case_source(
+                self.s(),
+                case_id,
+                source,
+                CaseSource::DiscordAudit { entry_id },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn history(&self, user: i64, limit: u32) -> MemberHistoryPage {
+        self.store
+            .member_history(self.s(), user, None, limit)
+            .await
+            .unwrap()
+    }
+
+    async fn case_entries(&self, user: i64, limit: u32) -> Result<(Vec<MemberHistoryEntry>, bool)> {
+        self.store
+            .member_case_entries(self.s(), user, limit, CaseLimits::default())
+            .await
+    }
+
+    async fn list(&self, q: MemberQuery) -> MemberPage {
+        self.store.list_members(self.s(), q).await.unwrap()
+    }
+
+    async fn search(&self, q: Option<&str>, status: MemberStatusFilter) -> MemberPage {
+        self.list(search_query(q, status)).await
+    }
+
+    async fn close(&self) {
+        self.store.close_membership(self.s()).await.unwrap();
+    }
+
+    async fn member_write(&self, stmts: &[&str]) {
+        let stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+        self.store
+            .test_db()
+            .with_conn(move |conn| {
+                let mut tx = conn.transaction_primary_write()?;
+                tx.ensure_mutation_receipt()?;
+                for sql in &stmts {
+                    tx.member_execute(sql, ())?;
+                }
+                tx.commit()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn exec_batch(&self, sql: &str) {
+        let sql = sql.to_owned();
+        self.store
+            .test_db()
+            .with_conn(move |conn| conn.execute_batch_bounded(&sql, SCHEMA_BATCH_LIMIT))
+            .await
+            .unwrap();
+    }
+
+    async fn query_one<T: ColVal>(&self, sql: &str) -> T {
+        let sql = sql.to_owned();
+        self.store
+            .test_db()
+            .with_conn(move |conn| conn.query_row(&sql, (), T::from_row))
+            .await
+            .unwrap()
+    }
+
+    async fn query_opt<T: ColVal>(&self, sql: &str) -> Option<T> {
+        let sql = sql.to_owned();
+        self.store
+            .test_db()
+            .with_conn(move |conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                let row = tx.query_row(&sql, (), T::from_row).optional()?;
+                tx.finish_read()?;
+                Ok(row)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn stay_count(&self, user: i64) -> i64 {
+        self.query_one(&format!(
+            "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id={user}"
+        ))
+        .await
+    }
+
+    async fn stay_ended_unknown(&self, user: i64) -> bool {
+        self.query_one(&format!(
+            "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id={user}"
+        ))
+        .await
+    }
+
+    async fn mark_complete(&self, completed_at: i64, backfill_done: bool) {
+        let bf = if backfill_done {
+            ",case_backfill_done=1"
+        } else {
+            ""
+        };
+        self.member_write(&[
+            &format!("UPDATE guild_member_seed SET initial_completed_at_ms={completed_at}{bf} WHERE guild_id=10"),
+            "UPDATE guild_member_sync SET phase='complete',status='complete',lease_owner=NULL,lease_until_ms=NULL WHERE guild_id=10",
+        ])
+        .await;
+    }
+
+    async fn set_estimate(
+        &self,
+        member_count: i64,
+        page_size: u16,
+        active_guild_count: u32,
+        now_ms: i64,
+    ) {
+        self.store
+            .set_initial_member_estimate(
+                self.s(),
+                42,
+                MemberInitialEstimate {
+                    member_count,
+                    page_size,
+                    pace_ms: 15_000,
+                    active_guild_count,
+                    now_ms,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn claim_bot(catalog: &Db, owner: &str, expires_at_ms: i64) {
+    assert!(
+        claim_active_bot(
+            catalog,
+            owner,
+            expires_at_ms,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
+    );
+}
 
 async fn initialized() -> (Fixture, GuildDataStore, GuildDataScope) {
     let (f, store, scope) = ready().await;
@@ -15,16 +697,26 @@ async fn initialized() -> (Fixture, GuildDataStore, GuildDataScope) {
     (f, store, scope)
 }
 
-async fn claim_sync(
-    store: &GuildDataStore,
-    scope: &GuildDataScope,
-    now_ms: i64,
-) -> MemberSyncClaim {
-    store
-        .claim_member_sync(scope.clone(), 42, "worker".into(), now_ms, 90_000)
-        .await
-        .unwrap()
-        .unwrap()
+fn case_data(
+    source: CaseSource,
+    action: CaseAction,
+    outcome: CaseOutcome,
+    subject_id: i64,
+    occurred_at_ms: i64,
+    reason: Option<&str>,
+) -> CaseData {
+    CaseData {
+        redacted: Default::default(),
+        ban_attempt_tag: None,
+        source,
+        action,
+        outcome,
+        subject_id,
+        actor_id: Some(42),
+        occurred_at_ms,
+        reason: reason.map(str::to_owned),
+        evidence: CaseEvidence::Unavailable,
+    }
 }
 
 fn app_case_data(
@@ -33,101 +725,99 @@ fn app_case_data(
     occurred_at_ms: i64,
     reason: Option<String>,
 ) -> CaseData {
-    CaseData {
-        redacted: Default::default(),
-        ban_attempt_tag: None,
-        source: CaseSource::Application {
+    case_data(
+        CaseSource::Application {
             operation_id: CaseId::new(),
         },
         action,
-        outcome: CaseOutcome::Succeeded,
+        CaseOutcome::Succeeded,
         subject_id,
-        actor_id: Some(42),
         occurred_at_ms,
-        reason,
-        evidence: CaseEvidence::Unavailable,
+        reason.as_deref(),
+    )
+}
+
+fn search_query(q: Option<&str>, status: MemberStatusFilter) -> MemberQuery {
+    MemberQuery {
+        q: q.map(str::to_owned),
+        status,
+        joined_from_ms: None,
+        joined_to_ms: None,
+        sort: MemberSort::Joined,
+        descending: true,
+        after: None,
+        limit: 50,
+        include_total: false,
     }
+}
+
+fn ban_snap(user_id: i64, username: Option<&str>, reason: Option<&str>) -> MemberBanSnapshot {
+    MemberBanSnapshot {
+        user_id,
+        username: username.map(str::to_owned),
+        global_name: None,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+fn audit_snap(
+    entry_id: i64,
+    user_id: i64,
+    executor_id: Option<i64>,
+    action: MemberAuditAction,
+    occurred_at_ms: i64,
+    reason: Option<&str>,
+) -> MemberAuditSnapshot {
+    MemberAuditSnapshot {
+        entry_id,
+        user_id,
+        executor_id,
+        action,
+        occurred_at_ms,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+fn ban_verification(check: &MemberTargetCheck, present: bool) -> MemberVerification {
+    MemberVerification {
+        user_id: check.user_id,
+        revision: check.revision,
+        kind: MemberVerifyKind::Ban,
+        present,
+        member: None,
+        ban: present.then(|| ban_snap(check.user_id, None, None)),
+    }
+}
+
+fn is_sync_err(err: &anyhow::Error, pred: impl FnOnce(&MemberSyncError) -> bool) -> bool {
+    err.downcast_ref::<MemberSyncError>().is_some_and(pred)
+}
+
+fn is_tenant_err(err: &anyhow::Error, pred: impl FnOnce(&TenantDataError) -> bool) -> bool {
+    err.downcast_ref::<TenantDataError>().is_some_and(pred)
 }
 
 #[tokio::test]
 async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
-    let (f, store, scope) = ready().await;
-    let placement = f.placement(&store.expected, 20).await;
-    store
-        .bind_initial_placement(placement.clone())
-        .await
-        .unwrap();
-    let other = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 20,
-            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-            joined_at_ns: 200,
-        },
-    )
-    .unwrap();
-    store.bind_initial_membership(other.clone()).await.unwrap();
-    complete_for_checks(&store, &scope).await;
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    store
-        .initialize_member_directory(other.clone(), 42, 1_000)
-        .await
-        .unwrap();
+    let d = Dir::completed_backfilled().await;
+    let other = d.add_guild(20, ENROLLMENT_B, 200).await;
+    other.init(1_000).await;
 
     let shared_user = 77;
-    store
-        .observe_member(scope.clone(), observed(shared_user, Some(500), 1_000))
-        .await
-        .unwrap();
-    store
-        .depart_member(scope.clone(), shared_user, 2_500)
-        .await
-        .unwrap();
+    d.join(shared_user, Some(500), 1_000).await;
+    d.depart(shared_user, 2_500).await;
     // A second member keeps data in the first guild for the erasure step.
-    store
-        .observe_member(scope.clone(), observed(78, Some(800), 1_000))
-        .await
-        .unwrap();
-    store
-        .observe_member(other.clone(), observed(shared_user, Some(900), 1_000))
-        .await
-        .unwrap();
-    store
-        .observe_ban(other.clone(), shared_user, 3_000)
-        .await
-        .unwrap();
-    let ban = CaseId::new();
-    store
-        .record_case(
-            other.clone(),
-            ban.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::DiscordAudit { entry_id: 123 },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: shared_user,
-                actor_id: Some(42),
-                occurred_at_ms: 3_000,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
+    d.join(78, Some(800), 1_000).await;
+    other.join(shared_user, Some(900), 1_000).await;
+    other.ban(shared_user, 3_000).await;
+    let ban = other
+        .record_audit_case(123, CaseAction::Ban, shared_user, 3_000)
+        .await;
 
     let assert_neighbor = async |after: &str| {
-        let retained = store
-            .get_member(other.clone(), shared_user)
+        let retained = other
+            .try_member(shared_user)
             .await
-            .unwrap()
             .unwrap_or_else(|| panic!("neighbor's member missing {after}"));
         assert!(
             retained.ever_banned && retained.is_banned,
@@ -138,10 +828,7 @@ async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
             Some(900),
             "neighbor's join changed {after}"
         );
-        let history = store
-            .member_history(other.clone(), shared_user, None, 10)
-            .await
-            .unwrap();
+        let history = other.history(shared_user, 10).await;
         assert!(
             history
                 .entries
@@ -156,78 +843,36 @@ async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
                 .any(|e| e.kind == "ban" && e.case_id.as_deref() == Some(ban.as_str())),
             "neighbor's ban history missing {after}",
         );
-        let page = store
-            .list_members(
-                other.clone(),
-                MemberQuery {
-                    q: None,
-                    status: MemberStatusFilter::All,
-                    joined_from_ms: None,
-                    joined_to_ms: None,
-                    sort: MemberSort::UserId,
-                    descending: false,
-                    after: None,
-                    limit: 10,
-                    include_total: true,
-                },
-            )
-            .await
-            .unwrap();
+        let mut q = search_query(None, MemberStatusFilter::All);
+        q.sort = MemberSort::UserId;
+        q.descending = false;
+        q.limit = 10;
+        q.include_total = true;
+        let page = other.list(q).await;
         assert_eq!(page.total, Some(1), "neighbor's count {after}");
         assert_eq!(page.members.len(), 1, "neighbor's page {after}");
         assert_eq!(page.members[0].user_id, "77", "neighbor's member {after}");
     };
-    let departed = store
-        .get_member(scope.clone(), shared_user)
-        .await
-        .unwrap()
-        .unwrap();
+    let departed = d.member(shared_user).await;
     assert!(!departed.is_current && !departed.ever_banned);
     assert_eq!(departed.joined_at_ms, Some(500));
     assert_neighbor("before cleanup").await;
 
     // Ordinary departures are eligible at five minutes, not a millisecond sooner.
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 302_499)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), 302_500)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(d.next_cleanup(302_499).await.is_none());
+    let candidate = d.next_cleanup(302_500).await.unwrap();
     assert_eq!(candidate.user_id, shared_user);
-    store
-        .settle_member_cleanup(scope.clone(), candidate, false, 302_501)
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), shared_user)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.get_member(scope.clone(), 78).await.unwrap().is_some());
+    d.settle_cleanup(candidate, false, 302_501).await;
+    assert!(d.try_member(shared_user).await.is_none());
+    assert!(d.try_member(78).await.is_some());
     assert_neighbor("after cleanup").await;
 
-    store.close_membership(scope.clone()).await.unwrap();
-    assert!(store.erase_closed_scope(scope).await.unwrap());
+    d.close().await;
+    assert!(d.store.erase_closed_scope(d.scope.clone()).await.unwrap());
     // A public lookup refuses the erased scope, so inspect the target rows directly.
-    let remaining: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_directory WHERE guild_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    let remaining: i64 = d
+        .query_one("SELECT COUNT(*) FROM guild_member_directory WHERE guild_id=10")
+        .await;
     assert_eq!(
         remaining, 0,
         "erasure must remove the closed guild's member"
@@ -237,8 +882,6 @@ async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
 
 #[tokio::test]
 async fn member_orders_seek_the_scoped_indexes_after_schema_21_upgrade() {
-    use crate::db_compat::Connection;
-
     let f = Fixture::new();
     let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
     GuildDataStore::create_historical_store(f.options(), reg.clone(), 21).unwrap();
@@ -357,8 +1000,6 @@ async fn member_orders_seek_the_scoped_indexes_after_schema_21_upgrade() {
 
 #[tokio::test]
 async fn member_name_sort_key_skips_empty_names_after_schema_22_upgrade() {
-    use crate::db_compat::Connection;
-
     let f = Fixture::new();
     let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
     GuildDataStore::create_historical_store(f.options(), reg.clone(), 22).unwrap();
@@ -409,117 +1050,41 @@ async fn member_name_sort_key_skips_empty_names_after_schema_22_upgrade() {
 
 #[tokio::test]
 async fn version_eight_upgrade_admits_existing_enrollment_once() {
-    use crate::db_compat::Connection;
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let placement = f.placement(&reg, 10).await;
-    let raw = Connection::open(&f.store_path).unwrap();
-    apply_guild_fixture(&raw, 0, 8).unwrap();
-    raw.execute_bounded(
-        "INSERT INTO store_identity VALUES(1,?1,?2,NULL)",
-        params![FAMILY, reg.id().as_str()],
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    raw.execute_bounded(
-        "INSERT INTO guild_bindings VALUES(10,?1)",
-        params![placement.revision()],
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    raw.execute_batch_bounded(
-        "INSERT INTO guild_memberships VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',100,1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
     let legacy_payload = r#"{"source":{"discord_audit":{"entry_id":"99"}},"action":"ban","outcome":"succeeded","subject_id":"77","actor_id":null,"occurred_at_ms":900,"reason":"legacy","evidence":"unavailable"}"#;
-    raw.execute_bounded("INSERT INTO guild_cases(guild_id,enrollment_id,case_id,source_key,payload,deleted) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','cccccccccccccccccccccccccccccccc','discord:99',?1,0)",params![legacy_payload], SCHEMA_BATCH_LIMIT).unwrap();
     let old_app_unban = r#"{"source":{"application":{"operation_id":"dddddddddddddddddddddddddddddddd"}},"action":"unban","outcome":"succeeded","subject_id":"78","actor_id":null,"occurred_at_ms":901,"reason":null,"evidence":"unavailable"}"#;
-    raw.execute_bounded("INSERT INTO guild_cases(guild_id,enrollment_id,case_id,source_key,payload,deleted) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','dddddddddddddddddddddddddddddddd','app:dddddddddddddddddddddddddddddddd',?1,0)",params![old_app_unban], SCHEMA_BATCH_LIMIT).unwrap();
-    apply_guild_fixture(&raw, 8, GUILD_BASELINE_VERSION).unwrap();
-    let store = GuildDataStore::initialize(f.options(), reg).unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
+    let d = Dir::upgraded_from(
+        8,
+        &format!(
+            "INSERT INTO guild_cases(guild_id,enrollment_id,case_id,source_key,payload,deleted) VALUES
+             (10,'{ENROLLMENT_A}','cccccccccccccccccccccccccccccccc','discord:99','{legacy_payload}',0),
+             (10,'{ENROLLMENT_A}','dddddddddddddddddddddddddddddddd','app:dddddddddddddddddddddddddddddddd','{old_app_unban}',0);"
+        ),
     )
-    .unwrap();
-    assert_eq!(
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_000)
-            .await
-            .unwrap()
-            .status,
-        "queued"
-    );
+    .await;
+    assert_eq!(d.init(1_000).await.status, "queued");
+    d.backfill().await;
+    assert!(d.member(77).await.ever_banned);
     assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .get_member(scope.clone(), 77)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-    assert!(
-        store.get_member(scope.clone(), 78).await.unwrap().is_none(),
+        d.try_member(78).await.is_none(),
         "ambiguous historical application unban does not prove a ban"
     );
     assert_eq!(
-        store
-            .member_history(scope.clone(), 78, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
+        d.history(78, 50).await.entries.len(),
         1,
         "case remains in the timeline"
     );
-    assert_eq!(
-        store
-            .member_history(scope.clone(), 77, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-    store.test_db().with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_cases SET deleted=1,payload=NULL WHERE guild_id=10 AND case_id='cccccccccccccccccccccccccccccccc'",())?;tx.commit()}).await.unwrap();
-    assert!(
-        store
-            .member_history(scope.clone(), 77, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())?;
-            tx.member_execute("DELETE FROM guild_member_seed WHERE guild_id=10", ())?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .initialize_member_directory(scope, 42, 2_000)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
-    );
+    assert_eq!(d.history(77, 50).await.entries.len(), 1);
+    d.member_write(&[
+        "UPDATE guild_cases SET deleted=1,payload=NULL WHERE guild_id=10 AND case_id='cccccccccccccccccccccccccccccccc'",
+    ])
+    .await;
+    assert!(d.history(77, 50).await.entries.is_empty());
+    d.member_write(&[
+        "DELETE FROM guild_member_sync WHERE guild_id=10",
+        "DELETE FROM guild_member_seed WHERE guild_id=10",
+    ])
+    .await;
+    assert_eq!(d.init(2_000).await.status, "needs_attention");
 }
 
 fn page(phase: MemberSyncPhase, cursor: Option<String>, terminal: bool) -> MemberSyncPage {
@@ -541,195 +1106,62 @@ fn page(phase: MemberSyncPhase, cursor: Option<String>, terminal: bool) -> Membe
 
 #[tokio::test]
 async fn long_request_lease_commits_member_and_audit_pages_after_ninety_seconds() {
-    let (_f, store, scope) = initialized().await;
-    let claim = store
-        .claim_member_sync(scope.clone(), 42, "worker".into(), 1_000, 150_000)
+    let d = Dir::init().await;
+    let claim = d
+        .store
+        .claim_member_sync(d.scope.clone(), 42, "worker".into(), 1_000, 150_000)
         .await
         .unwrap()
         .unwrap();
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            121_000,
-        )
-        .await
-        .unwrap();
+    d.commit(claim, page(MemberSyncPhase::Members, None, true), 121_000)
+        .await;
 
     // The separate audit recovery lane uses the same lease budget.
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute(
-                "UPDATE guild_member_seed SET initial_completed_at_ms=121001 WHERE guild_id=10",
-                (),
-            )?;
-            tx.member_execute(
-                "UPDATE guild_member_sync SET phase='complete',status='complete' WHERE guild_id=10",
-                (),
-            )?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
-        .await
-        .unwrap();
-    let audit = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 122_000, 150_000)
+    d.mark_complete(121_001, false).await;
+    d.mark_observed_gap("gateway_gap", 122_000).await;
+    let audit = d
+        .store
+        .claim_member_audit_recovery(d.scope.clone(), 42, "worker".into(), 122_000, 150_000)
         .await
         .unwrap()
         .unwrap();
-    store
-        .commit_member_audit_recovery_page(scope, audit, vec![], (None, true), 242_000, 15_000)
-        .await
-        .unwrap();
+    d.commit_audit(audit, vec![], None, true, 242_000).await;
 }
 
 #[tokio::test]
 async fn one_time_seed_batch_search_and_missing_checkpoint_fail_closed() {
-    let (_f, store, scope) = ready().await;
-    let initial = store
-        .initialize_member_directory(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
-    assert_eq!(initial.status, "queued");
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::ready().await;
+    assert_eq!(d.init(1_000).await.status, "queued");
+    let claim = d.claim(1_000).await;
     let mut first = page(MemberSyncPhase::Members, None, false);
     first.members = vec![
         MemberObservation {
-            user_id: 9_007_199_254_740_993,
             username: Some(Some("Alpha".into())),
-            global_name: None,
             nickname: Some(Some("Émoji 🐇".into())),
-            joined_at_ms: Some(500),
-            observed_at_ms: 1_000,
-            is_join: true,
+            ..observed(9_007_199_254_740_993, Some(500), 1_000)
         },
         MemberObservation {
-            user_id: 9_007_199_254_740_994,
             username: Some(Some("Second".into())),
-            global_name: None,
-            nickname: None,
-            joined_at_ms: None,
-            observed_at_ms: 1_000,
-            is_join: true,
+            ..observed(9_007_199_254_740_994, None, 1_000)
         },
     ];
     first.next_cursor = Some("9007199254740994".into());
-    let status = store
-        .commit_member_page(scope.clone(), claim, first, 1_001)
-        .await
-        .unwrap();
-    assert_eq!(status.processed, 2);
-    let members = store
-        .list_members(
-            scope.clone(),
-            MemberQuery {
-                q: Some("éMOJI".into()),
-                status: MemberStatusFilter::Current,
-                joined_from_ms: None,
-                joined_to_ms: None,
-                sort: MemberSort::Joined,
-                descending: true,
-                after: None,
-                limit: 50,
-                include_total: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(members.members.len(), 1);
-    assert_eq!(members.members[0].user_id, "9007199254740993");
-    let by_id = store
-        .list_members(
-            scope.clone(),
-            MemberQuery {
-                q: Some("9007199254740993".into()),
-                status: MemberStatusFilter::Current,
-                joined_from_ms: None,
-                joined_to_ms: None,
-                sort: MemberSort::Joined,
-                descending: true,
-                after: None,
-                limit: 50,
-                include_total: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(by_id.members.len(), 1);
-    assert_eq!(by_id.members[0].user_id, "9007199254740993");
-    let by_mention = store
-        .list_members(
-            scope.clone(),
-            MemberQuery {
-                q: Some("<@!9007199254740993>".into()),
-                status: MemberStatusFilter::Current,
-                joined_from_ms: None,
-                joined_to_ms: None,
-                sort: MemberSort::Joined,
-                descending: true,
-                after: None,
-                limit: 50,
-                include_total: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(by_mention.members.len(), 1);
-    let complete_members = claim_sync(&store, &scope, 16_001).await;
-    assert_eq!(complete_members.phase, MemberSyncPhase::Members);
-    store
-        .commit_member_page(
-            scope.clone(),
-            complete_members.clone(),
-            page(
-                MemberSyncPhase::Members,
-                complete_members.cursor.clone(),
-                true,
-            ),
-            16_002,
-        )
-        .await
-        .unwrap();
-    let bans = claim_sync(&store, &scope, 31_002).await;
+    assert_eq!(d.commit(claim, first, 1_001).await.processed, 2);
+    for q in ["éMOJI", "9007199254740993", "<@!9007199254740993>"] {
+        let found = d.search(Some(q), MemberStatusFilter::Current).await;
+        assert_eq!(found.members.len(), 1, "query {q}");
+        assert_eq!(found.members[0].user_id, "9007199254740993");
+    }
+    d.commit_empty(MemberSyncPhase::Members, 16_001).await;
+    let bans = d.claim(31_002).await;
     let mut ban_page = page(MemberSyncPhase::Bans, bans.cursor.clone(), true);
-    ban_page.bans.push(MemberBanSnapshot {
-        user_id: 9_007_199_254_740_993,
-        username: Some("Alpha".into()),
-        global_name: None,
-        reason: Some("known current reason".into()),
-    });
-    store
-        .commit_member_page(scope.clone(), bans.clone(), ban_page, 31_003)
-        .await
-        .unwrap();
-    let after_ban = store
-        .list_members(
-            scope.clone(),
-            MemberQuery {
-                q: Some("éMOJI".into()),
-                status: MemberStatusFilter::Banned,
-                joined_from_ms: None,
-                joined_to_ms: None,
-                sort: MemberSort::Joined,
-                descending: true,
-                after: None,
-                limit: 50,
-                include_total: false,
-            },
-        )
-        .await
-        .unwrap();
+    ban_page.bans.push(ban_snap(
+        9_007_199_254_740_993,
+        Some("Alpha"),
+        Some("known current reason"),
+    ));
+    d.commit(bans, ban_page, 31_003).await;
+    let after_ban = d.search(Some("éMOJI"), MemberStatusFilter::Banned).await;
     assert_eq!(
         after_ban.members.len(),
         1,
@@ -739,215 +1171,81 @@ async fn one_time_seed_batch_search_and_missing_checkpoint_fail_closed() {
         after_ban.members[0].current_ban_reason.as_deref(),
         Some("known current reason")
     );
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    let audit = claim_sync(&store, &scope, 46_003).await;
-    let ban_audit = store
-        .commit_member_page(
-            scope.clone(),
-            audit.clone(),
-            page(MemberSyncPhase::Audit, audit.cursor.clone(), true),
-            46_004,
-        )
-        .await
-        .unwrap();
+    d.backfill().await;
+    let ban_audit = d.commit_empty(MemberSyncPhase::Audit, 46_003).await;
     assert_eq!(ban_audit.phase.as_deref(), Some("audit"));
-    let unban_claim = claim_sync(&store, &scope, 61_004).await;
+    let unban_claim = d.claim(61_004).await;
     assert_eq!(unban_claim.cursor.as_deref(), Some("unban:"));
-    let completed = store
-        .commit_member_page(
-            scope.clone(),
+    let completed = d
+        .commit(
             unban_claim.clone(),
             page(MemberSyncPhase::Audit, unban_claim.cursor, true),
             61_005,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(completed.initial_completed_at, Some(61_005));
     assert_eq!(completed.status, "complete");
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), 100_000, 90_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        store
-            .initialize_member_directory(scope.clone(), 42, 200_000)
-            .await
-            .unwrap()
-            .initial_completed_at,
-        Some(61_005)
-    );
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())?;
-            tx.member_execute("DELETE FROM guild_member_seed WHERE guild_id=10", ())?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .initialize_member_directory(scope, 42, 300_000)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
-    );
+    assert!(d.try_claim(100_000).await.is_none());
+    assert_eq!(d.init(200_000).await.initial_completed_at, Some(61_005));
+    d.member_write(&[
+        "DELETE FROM guild_member_sync WHERE guild_id=10",
+        "DELETE FROM guild_member_seed WHERE guild_id=10",
+    ])
+    .await;
+    assert_eq!(d.init(300_000).await.status, "needs_attention");
 }
 
 #[tokio::test]
 async fn ban_retains_stay_and_same_state_delivery_remains_unresolved_observation() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(
-            scope.clone(),
-            MemberObservation {
-                user_id: 77,
-                username: Some(Some("join".into())),
-                global_name: None,
-                nickname: None,
-                joined_at_ms: Some(500),
-                observed_at_ms: 1_000,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(store.observe_ban(scope.clone(), 77, 2_000).await.unwrap());
-    assert!(store.observe_ban(scope.clone(), 77, 2_001).await.unwrap());
-    let banned = store.get_member(scope.clone(), 77).await.unwrap().unwrap();
-    assert!(banned.is_banned);
-    assert!(!banned.is_current);
-    assert_eq!(banned.departed_at_ms, None);
-    let ended_unknown: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=77",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(ended_unknown);
-    let departed = store
-        .depart_member(scope.clone(), 77, 3_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(departed.completed_stay_ms, Some(2_500));
-    let ended_unknown: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=77",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(!ended_unknown);
-    assert!(store.observe_unban(scope.clone(), 77, 4_000).await.unwrap());
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
+    let d = Dir::init().await;
+    d.observe(MemberObservation {
+        username: Some(Some("join".into())),
+        ..observed(77, Some(500), 1_000)
+    })
+    .await;
+    assert!(d.ban(77, 2_000).await);
+    assert!(d.ban(77, 2_001).await);
+    let banned = d.member(77).await;
+    assert!(banned.is_banned && !banned.is_current && banned.departed_at_ms.is_none());
+    assert!(d.stay_ended_unknown(77).await);
+    assert_eq!(
+        d.depart(77, 3_000).await.unwrap().completed_stay_ms,
+        Some(2_500)
     );
+    assert!(!d.stay_ended_unknown(77).await);
+    assert!(d.unban(77, 4_000).await);
+    d.backfill().await;
+    assert!(d.next_cleanup(10_000_000).await.is_none());
     assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 10_000_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .next_member_target_check(scope.clone(), 10_000_000)
-            .await
-            .unwrap()
-            .is_none(),
+        d.next_check(10_000_000).await.is_none(),
         "retained member must not be queued for departure cleanup"
     );
-    assert!(store.observe_ban(scope.clone(), 77, 5_000).await.unwrap());
-    let profile = store.get_member(scope, 77).await.unwrap().unwrap();
-    assert!(profile.ever_banned);
+    assert!(d.ban(77, 5_000).await);
+    assert!(d.member(77).await.ever_banned);
 }
 
 #[tokio::test]
 async fn pending_ban_fences_cleanup_until_verified_or_failed() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute(
-                "UPDATE guild_member_seed SET initial_completed_at_ms=2000,case_backfill_done=1 WHERE guild_id=10",
-                (),
-            )?;
-            tx.member_execute(
-                "UPDATE guild_member_sync SET phase='complete',status='complete' WHERE guild_id=10",
-                (),
-            )?;
-            tx.commit()
-        })
+    let d = Dir::init().await;
+    d.mark_complete(2_000, true).await;
+    d.join(91, Some(500), 1_000).await;
+    d.depart(91, 3_000).await;
+    let candidate = d.next_cleanup(400_000).await.unwrap();
+    let operation = ENROLLMENT_B.to_string();
+    d.store
+        .begin_member_ban_attempt(d.scope.clone(), 91, operation.clone(), 400_001)
         .await
         .unwrap();
-    store
-        .observe_member(
-            scope.clone(),
-            MemberObservation {
-                user_id: 91,
-                username: None,
-                global_name: None,
-                nickname: None,
-                joined_at_ms: Some(500),
-                observed_at_ms: 1_000,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 91, 3_000).await.unwrap();
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), 400_000)
-        .await
-        .unwrap()
-        .unwrap();
-    let operation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
-    store
-        .begin_member_ban_attempt(scope.clone(), 91, operation.clone(), 400_001)
-        .await
-        .unwrap();
+    assert!(d.next_cleanup(400_002).await.is_none());
     assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_002)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .settle_member_cleanup(scope.clone(), candidate, false, 400_002)
+        d.store
+            .settle_member_cleanup(d.scope.clone(), candidate, false, 400_002)
             .await
             .is_err()
     );
-    store
+    d.store
         .finish_member_ban_attempt(
-            scope.clone(),
+            d.scope.clone(),
             91,
             &operation,
             CaseOutcome::Uncertain,
@@ -955,39 +1253,27 @@ async fn pending_ban_fences_cleanup_until_verified_or_failed() {
         )
         .await
         .unwrap();
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_004)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let pending = store
-        .next_member_pending_ban_verification(scope.clone(), 700_001)
+    assert!(d.next_cleanup(400_004).await.is_none());
+    let pending = d
+        .store
+        .next_member_pending_ban_verification(d.scope.clone(), 700_001)
         .await
         .unwrap()
         .unwrap();
-    store
-        .settle_member_pending_ban_verification(scope.clone(), pending, false, 700_002)
+    d.store
+        .settle_member_pending_ban_verification(d.scope.clone(), pending, false, 700_002)
         .await
         .unwrap();
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), 1_100_002)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_cleanup(scope.clone(), candidate, false, 1_100_002)
+    let candidate = d.next_cleanup(1_100_002).await.unwrap();
+    d.settle_cleanup(candidate, false, 1_100_002).await;
+    assert!(d.try_member(91).await.is_none());
+    d.store
+        .begin_member_ban_attempt(d.scope.clone(), 92, operation.clone(), 2_000_000)
         .await
         .unwrap();
-    assert!(store.get_member(scope.clone(), 91).await.unwrap().is_none());
-    store
-        .begin_member_ban_attempt(scope.clone(), 92, operation.clone(), 2_000_000)
-        .await
-        .unwrap();
-    store
+    d.store
         .finish_member_ban_attempt(
-            scope.clone(),
+            d.scope.clone(),
             92,
             &operation,
             CaseOutcome::Succeeded,
@@ -995,14 +1281,7 @@ async fn pending_ban_fences_cleanup_until_verified_or_failed() {
         )
         .await
         .unwrap();
-    assert!(
-        store
-            .get_member(scope, 92)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
+    assert!(d.member(92).await.ever_banned);
 }
 
 pub(super) fn observed(
@@ -1047,80 +1326,48 @@ async fn complete_for_checks(store: &GuildDataStore, scope: &GuildDataScope) {
 
 #[tokio::test]
 async fn directory_totals_report_import_and_gap_coverage() {
-    let (_f, store, scope) = ready().await;
-    let missing = store.directory_totals(scope.clone()).await.unwrap();
-    assert_eq!(missing.coverage, DirectoryCoverage::NotStarted);
-    let pending = store
-        .member_sync_status(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
+    let d = Dir::ready().await;
+    assert_eq!(d.totals().await.coverage, DirectoryCoverage::NotStarted);
+    let pending = d.status(1_000).await;
     assert_eq!(pending.coverage, DirectoryCoverage::NotStarted);
     assert!(pending.run_id.is_none());
     let now = 1_000;
-    store
-        .initialize_member_directory(scope.clone(), 42, now)
-        .await
-        .unwrap();
-    store
-        .observe_member(scope.clone(), observed(77, Some(900), 1_500))
-        .await
-        .unwrap();
-    let (importing, _) = store
-        .directory_totals_with_names_at(scope.clone(), Vec::new(), now)
-        .await
-        .unwrap();
+    d.init(now).await;
+    d.join(77, Some(900), 1_500).await;
+    let (importing, _) = d.totals_at(Vec::new(), now).await;
     assert_eq!((importing.current, importing.known), (1, 1));
     assert_eq!(importing.coverage, DirectoryCoverage::Importing);
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute(
-                "UPDATE guild_member_seed SET initial_completed_at_ms=2000 WHERE guild_id=10",
-                (),
-            )?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    let complete = store.directory_totals(scope.clone()).await.unwrap();
-    assert_eq!(complete.current, 1);
-    assert_eq!(complete.coverage, DirectoryCoverage::Complete);
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let gap = store.directory_totals(scope).await.unwrap();
-    assert_eq!(gap.current, 1);
-    assert_eq!(gap.coverage, DirectoryCoverage::Uncertain);
+    d.member_write(&[
+        "UPDATE guild_member_seed SET initial_completed_at_ms=2000 WHERE guild_id=10",
+    ])
+    .await;
+    let complete = d.totals().await;
+    assert_eq!(
+        (complete.current, complete.coverage),
+        (1, DirectoryCoverage::Complete)
+    );
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let gap = d.totals().await;
+    assert_eq!(
+        (gap.current, gap.coverage),
+        (1, DirectoryCoverage::Uncertain)
+    );
     assert_eq!(gap.reconciliation_reason.as_deref(), Some("gateway_gap"));
     assert_eq!(gap.gap_at, Some(3_000));
 }
 
 #[tokio::test]
 async fn initial_import_stall_uses_the_latest_progress_and_expected_pace() {
-    let (_f, store, scope) = ready().await;
+    let d = Dir::ready().await;
     let hour_ms = 60 * 60 * 1_000;
     let start = 1_000;
-    store
-        .initialize_member_directory(scope.clone(), 42, start)
-        .await
-        .unwrap();
+    d.init(start).await;
     let boundary = start + hour_ms;
-    let at_bound = store
-        .member_sync_status(scope.clone(), 42, boundary)
-        .await
-        .unwrap();
-    assert_eq!(at_bound.coverage, DirectoryCoverage::Importing);
-    let stalled = store
-        .member_sync_status(scope.clone(), 42, boundary + 1)
-        .await
-        .unwrap();
+    assert_eq!(
+        d.status(boundary).await.coverage,
+        DirectoryCoverage::Importing
+    );
+    let stalled = d.status(boundary + 1).await;
     assert_eq!(stalled.coverage, DirectoryCoverage::Stalled);
     assert_eq!(stalled.status, "queued");
     assert_eq!(
@@ -1128,19 +1375,13 @@ async fn initial_import_stall_uses_the_latest_progress_and_expected_pace() {
         Some("Initial import has not made progress within its expected interval")
     );
     assert_eq!(stalled.next_attempt_at, Some(start));
-    let (totals, _) = store
-        .directory_totals_with_names_at(scope.clone(), Vec::new(), boundary + 1)
-        .await
-        .unwrap();
+    let (totals, _) = d.totals_at(Vec::new(), boundary + 1).await;
     assert_eq!(totals.coverage, DirectoryCoverage::Stalled);
     assert_eq!(totals.status_reason, stalled.status_reason);
     assert_eq!(totals.next_attempt_at, Some(start));
 
-    let claim = claim_sync(&store, &scope, start).await;
-    let expired = store
-        .member_sync_status(scope.clone(), 42, boundary + 1)
-        .await
-        .unwrap();
+    let claim = d.claim(start).await;
+    let expired = d.status(boundary + 1).await;
     assert_eq!(expired.coverage, DirectoryCoverage::Stalled);
     assert_eq!(
         expired.status_reason.as_deref(),
@@ -1151,19 +1392,13 @@ async fn initial_import_stall_uses_the_latest_progress_and_expected_pace() {
     first_page.next_cursor = Some("77".into());
     first_page.pace_ms = hour_ms;
     let progress_at = start + 1;
-    store
-        .commit_member_page(scope.clone(), claim, first_page, progress_at)
-        .await
-        .unwrap();
+    d.commit(claim, first_page, progress_at).await;
     for (age, expected) in [
         (hour_ms + 1, DirectoryCoverage::Importing),
         (2 * hour_ms, DirectoryCoverage::Importing),
         (2 * hour_ms + 1, DirectoryCoverage::Stalled),
     ] {
-        let status = store
-            .member_sync_status(scope.clone(), 42, progress_at + age)
-            .await
-            .unwrap();
+        let status = d.status(progress_at + age).await;
         assert_eq!(status.last_progress_at, Some(progress_at));
         assert_eq!(status.coverage, expected);
     }
@@ -1171,7 +1406,7 @@ async fn initial_import_stall_uses_the_latest_progress_and_expected_pace() {
 
 #[tokio::test]
 async fn directory_names_come_only_from_stored_rows_in_one_bounded_lookup() {
-    let (_f, store, scope) = initialized().await;
+    let d = Dir::init().await;
     // A snowflake above JS MAX_SAFE_INTEGER must round-trip exactly.
     let big = 9_007_199_254_740_993_i64;
     for (id, username, global, nick) in [
@@ -1180,14 +1415,17 @@ async fn directory_names_come_only_from_stored_rows_in_one_bounded_lookup() {
         (big, Some("big"), None, Some("")),
         (79, None, None, None),
     ] {
-        let mut member = observed(id, Some(900), 1_500);
-        member.username = Some(username.map(str::to_owned));
-        member.global_name = Some(global.map(str::to_owned));
-        member.nickname = Some(nick.map(str::to_owned));
-        store.observe_member(scope.clone(), member).await.unwrap();
+        d.observe(MemberObservation {
+            username: Some(username.map(str::to_owned)),
+            global_name: Some(global.map(str::to_owned)),
+            nickname: Some(nick.map(str::to_owned)),
+            ..observed(id, Some(900), 1_500)
+        })
+        .await;
     }
-    let (totals, mut names) = store
-        .directory_totals_with_names(scope.clone(), vec![77, 78, big, 79, 80])
+    let (totals, mut names) = d
+        .store
+        .directory_totals_with_names(d.scope.clone(), vec![77, 78, big, 79, 80])
         .await
         .unwrap();
     names.sort();
@@ -1201,21 +1439,23 @@ async fn directory_names_come_only_from_stored_rows_in_one_bounded_lookup() {
         ],
         "nickname, then global name, then username; nameless and unknown IDs are omitted"
     );
-    let (_, none) = store
-        .directory_totals_with_names(scope.clone(), Vec::new())
+    let (_, none) = d
+        .store
+        .directory_totals_with_names(d.scope.clone(), Vec::new())
         .await
         .unwrap();
     assert!(none.is_empty());
     let too_many = (1..=DIRECTORY_NAME_LOOKUP_LIMIT as i64 + 1).collect();
     assert!(
-        store
-            .directory_totals_with_names(scope.clone(), too_many)
+        d.store
+            .directory_totals_with_names(d.scope.clone(), too_many)
             .await
             .is_err(),
         "the lookup stays bounded"
     );
-    let profiles = store
-        .member_profiles(scope.clone(), vec![77, 78, big, 79, 80])
+    let profiles = d
+        .store
+        .member_profiles(d.scope.clone(), vec![77, 78, big, 79, 80])
         .await
         .unwrap();
     assert_eq!(
@@ -1240,37 +1480,40 @@ async fn directory_names_come_only_from_stored_rows_in_one_bounded_lookup() {
         "stored rows only, in ID order; unknown IDs are omitted"
     );
     assert!(
-        store
-            .member_profiles(scope.clone(), Vec::new())
+        d.store
+            .member_profiles(d.scope.clone(), Vec::new())
             .await
             .unwrap()
             .is_empty()
     );
     let too_many = (1..=DIRECTORY_PROFILE_LOOKUP_LIMIT as i64 + 1).collect();
     assert!(
-        store
-            .member_profiles(scope.clone(), too_many)
+        d.store
+            .member_profiles(d.scope.clone(), too_many)
             .await
             .is_err()
     );
-    assert!(store.member_profiles(scope.clone(), vec![0]).await.is_err());
-
-    store.close_membership(scope.clone()).await.unwrap();
-    let empty = store.member_profiles(scope, Vec::new()).await;
     assert!(
-        empty
-            .unwrap_err()
-            .downcast_ref::<TenantDataError>()
-            .is_some_and(|error| matches!(error, TenantDataError::Membership)),
+        d.store
+            .member_profiles(d.scope.clone(), vec![0])
+            .await
+            .is_err()
+    );
+
+    d.close().await;
+    let empty = d.store.member_profiles(d.scope.clone(), Vec::new()).await;
+    assert!(
+        is_tenant_err(&empty.unwrap_err(), |e| matches!(
+            e,
+            TenantDataError::Membership
+        )),
         "empty reads must verify captured membership"
     );
 }
 
 #[tokio::test]
 async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
-    use crate::db::tests::remote_stream::HranaFixture;
-
-    let (f, local, scope) = initialized().await;
+    let d = Dir::init().await;
     // A snowflake above JS MAX_SAFE_INTEGER must round-trip exactly.
     let big = 9_007_199_254_740_993_i64;
     for (id, username, global, nick) in [
@@ -1281,14 +1524,15 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
         (81, Some(""), Some(""), Some("")),
         (big, Some("big"), None, None),
     ] {
-        let mut member = observed(id, Some(900), 1_500);
-        member.username = Some(username.map(str::to_owned));
-        member.global_name = Some(global.map(str::to_owned));
-        member.nickname = Some(nick.map(str::to_owned));
-        local.observe_member(scope.clone(), member).await.unwrap();
+        d.observe(MemberObservation {
+            username: Some(username.map(str::to_owned)),
+            global_name: Some(global.map(str::to_owned)),
+            nickname: Some(nick.map(str::to_owned)),
+            ..observed(id, Some(900), 1_500)
+        })
+        .await;
     }
-    let (fixture, db) = HranaFixture::sqlite_backed_database(&f.store_path).await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+    let (fixture, remote) = d.remote_sqlite().await;
     let ids = vec![big, 82, 81, 80, 79, 78, 77];
     let directory_reads = |statements: Vec<String>| {
         statements
@@ -1309,7 +1553,8 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
 
     fixture.take_data_statements();
     let profiles = remote
-        .member_profiles(scope.clone(), ids.clone())
+        .store
+        .member_profiles(remote.scope.clone(), ids.clone())
         .await
         .unwrap();
     let profile_sql = directory_reads(fixture.take_data_statements());
@@ -1323,7 +1568,8 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
     }
 
     let names = remote
-        .member_display_names(scope.clone(), ids.clone())
+        .store
+        .member_display_names(remote.scope.clone(), ids.clone())
         .await
         .unwrap();
     let display_sql = directory_reads(fixture.take_data_statements());
@@ -1386,7 +1632,8 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
 
     assert!(
         remote
-            .member_display_names(scope.clone(), Vec::new())
+            .store
+            .member_display_names(remote.scope.clone(), Vec::new())
             .await
             .unwrap()
             .is_empty()
@@ -1394,76 +1641,58 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
     let too_many = (1..=DIRECTORY_PROFILE_LOOKUP_LIMIT as i64 + 1).collect();
     assert!(
         remote
-            .member_display_names(scope.clone(), too_many)
+            .store
+            .member_display_names(remote.scope.clone(), too_many)
             .await
             .is_err(),
         "the lookup stays bounded"
     );
     assert!(
         remote
-            .member_display_names(scope.clone(), vec![0])
+            .store
+            .member_display_names(remote.scope.clone(), vec![0])
             .await
             .is_err()
     );
-    local.close_membership(scope.clone()).await.unwrap();
+    d.close().await;
     assert!(
-        remote
-            .member_display_names(scope, Vec::new())
-            .await
-            .unwrap_err()
-            .downcast_ref::<TenantDataError>()
-            .is_some_and(|error| matches!(error, TenantDataError::Membership)),
+        is_tenant_err(
+            &remote
+                .store
+                .member_display_names(remote.scope.clone(), Vec::new())
+                .await
+                .unwrap_err(),
+            |e| matches!(e, TenantDataError::Membership)
+        ),
         "empty reads must verify captured membership"
     );
 }
 
 #[tokio::test]
-async fn first_profile_insert_creates_pending_rejoin_receipt() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(77, Some(900), 1_500))
-        .await
-        .unwrap();
+async fn pending_rejoin_receipt_created_on_first_insert_and_removed_on_erasure() {
+    let d = Dir::init().await;
+    d.join(77, Some(900), 1_500).await;
     assert!(
-        store
-            .has_pending_rejoin_note(scope.clone(), 77)
+        d.store
+            .has_pending_rejoin_note(d.scope.clone(), 77)
             .await
             .unwrap(),
         "first directory row must persist durable rejoin-note eligibility"
     );
-}
-
-#[tokio::test]
-async fn closed_scope_erasure_removes_pending_rejoin_notes() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(12, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 12, 2_000).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(12, Some(2_500), 3_000))
-        .await
-        .unwrap();
+    d.join(12, Some(500), 1_000).await;
+    d.depart(12, 2_000).await;
+    d.join(12, Some(2_500), 3_000).await;
     assert!(
-        store
-            .has_pending_rejoin_note(scope.clone(), 12)
+        d.store
+            .has_pending_rejoin_note(d.scope.clone(), 12)
             .await
             .unwrap()
     );
-    store.close_membership(scope.clone()).await.unwrap();
-    assert!(store.erase_closed_scope(scope.clone()).await.unwrap());
-    let pending: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_pending_rejoin_notes WHERE guild_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    d.close().await;
+    assert!(d.store.erase_closed_scope(d.scope.clone()).await.unwrap());
+    let pending: i64 = d
+        .query_one("SELECT COUNT(*) FROM guild_member_pending_rejoin_notes WHERE guild_id=10")
+        .await;
     assert_eq!(pending, 0);
 }
 
@@ -1471,40 +1700,29 @@ async fn closed_scope_erasure_removes_pending_rejoin_notes() {
 async fn current_rejoin_note_pairs_receipt_with_the_current_stay() {
     const USER: i64 = 10;
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
-    let (_f, store, scope) = ready_with_probe(&probe).await;
-    store
-        .initialize_member_directory(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
+    let d = Dir::with_probe(&probe).await;
+    d.init(1_000).await;
     let read = || async {
-        let (stay, pending) = store
-            .current_rejoin_note(scope.clone(), USER)
+        let (stay, pending) = d
+            .store
+            .current_rejoin_note(d.scope.clone(), USER)
             .await
             .unwrap();
         (stay, pending.unwrap())
     };
     assert_eq!(read().await, (None, false));
 
-    store
-        .observe_member(scope.clone(), observed(USER, Some(1_000), 1_000))
-        .await
-        .unwrap();
+    d.join(USER, Some(1_000), 1_000).await;
     let (old_stay, pending) = read().await;
     let old_stay = old_stay.unwrap();
     assert!(pending);
     // A ban retains the stay and its receipt while taking the member off the roster.
-    store.observe_ban(scope.clone(), USER, 1_500).await.unwrap();
+    d.ban(USER, 1_500).await;
     assert_eq!(read().await, (None, false));
-    store
-        .depart_member(scope.clone(), USER, 2_000)
-        .await
-        .unwrap();
+    d.depart(USER, 2_000).await;
     assert_eq!(read().await, (None, false));
 
-    store
-        .observe_member(scope.clone(), observed(USER, Some(3_000), 3_000))
-        .await
-        .unwrap();
+    d.join(USER, Some(3_000), 3_000).await;
     let before = probe.transactions();
     let (current_stay, pending) = read().await;
     assert_eq!(probe.transactions() - before, 1);
@@ -1512,9 +1730,10 @@ async fn current_rejoin_note_pairs_receipt_with_the_current_stay() {
     assert_ne!(current_stay, old_stay);
     assert!(pending);
 
-    let receipt_scope = scope.clone();
+    let receipt_scope = d.scope.clone();
     let receipt_stay = old_stay.clone();
-    let changed = store
+    let changed = d
+        .store
         .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
@@ -1534,44 +1753,42 @@ async fn current_rejoin_note_pairs_receipt_with_the_current_stay() {
     assert_eq!(changed, 1);
     assert_eq!(read().await, (Some(current_stay.clone()), false));
 
-    store
-        .clear_pending_rejoin_note(scope.clone(), USER, &old_stay)
+    d.store
+        .clear_pending_rejoin_note(d.scope.clone(), USER, &old_stay)
         .await
         .unwrap();
     assert_eq!(read().await, (Some(current_stay), false));
 
-    store.close_membership(scope.clone()).await.unwrap();
-    assert!(matches!(
-        store
-            .current_rejoin_note(scope, USER)
+    d.close().await;
+    assert!(is_tenant_err(
+        &d.store
+            .current_rejoin_note(d.scope.clone(), USER)
             .await
-            .unwrap_err()
-            .downcast_ref::<TenantDataError>(),
-        Some(TenantDataError::Membership)
+            .unwrap_err(),
+        |e| matches!(e, TenantDataError::Membership)
     ));
 }
 
 #[tokio::test]
 async fn rejoin_receipt_timeout_reopens_a_verified_stay_snapshot() {
-    use crate::db::tests::remote_stream::HranaFixture;
-
     const USER: i64 = 10;
-    let (f, local, scope) = initialized().await;
-    local
-        .observe_member(scope.clone(), observed(USER, Some(1_000), 1_000))
-        .await
-        .unwrap();
-    let expected_stay = local
-        .current_member_stay_id(scope.clone(), USER)
+    let d = Dir::init().await;
+    d.join(USER, Some(1_000), 1_000).await;
+    let expected_stay = d
+        .store
+        .current_member_stay_id(d.scope.clone(), USER)
         .await
         .unwrap()
         .unwrap();
-    let (fixture, db) = HranaFixture::sqlite_backed_database(&f.store_path).await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+    let (fixture, remote) = d.remote_sqlite().await;
 
     fixture.timeout_next_matching_cursor("guild_member_pending_rejoin_notes");
     let before = fixture.read_begins();
-    let (stay, receipt) = remote.current_rejoin_note(scope, USER).await.unwrap();
+    let (stay, receipt) = remote
+        .store
+        .current_rejoin_note(remote.scope.clone(), USER)
+        .await
+        .unwrap();
     assert_eq!(stay.as_deref(), Some(expected_stay.as_str()));
     assert!(crate::db_compat::is_remote_interactive_timeout(
         &receipt.unwrap_err()
@@ -1581,128 +1798,70 @@ async fn rejoin_receipt_timeout_reopens_a_verified_stay_snapshot() {
 
 #[tokio::test]
 async fn live_and_page_rejoins_use_new_stays_without_old_join_reuse() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(10, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 10, 2_000).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(10, Some(2_500), 3_000))
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.join(10, Some(500), 1_000).await;
+    d.depart(10, 2_000).await;
+    d.join(10, Some(2_500), 3_000).await;
+    assert_eq!(d.member(10).await.joined_at_ms, Some(2_500));
     assert_eq!(
-        store
-            .get_member(scope.clone(), 10)
-            .await
-            .unwrap()
-            .unwrap()
-            .joined_at_ms,
-        Some(2_500)
-    );
-    let stays: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        stays, 1,
+        d.stay_count(10).await,
+        1,
         "ordinary prior stay must be purged on live rejoin"
     );
     assert!(
-        store
-            .has_pending_rejoin_note(scope.clone(), 10)
+        d.store
+            .has_pending_rejoin_note(d.scope.clone(), 10)
             .await
             .unwrap(),
         "live rejoin must persist a durable rejoin-note receipt"
     );
-    let stale = store
-        .observe_member(scope.clone(), observed(10, Some(2_500), 3_500))
-        .await
-        .unwrap();
+    let stale = d.join(10, Some(2_500), 3_500).await;
     assert!(
         !stale.membership_refresh,
         "stale gateway add must not rotate the stay again"
     );
     assert!(
-        store
-            .has_pending_rejoin_note(scope.clone(), 10)
+        d.store
+            .has_pending_rejoin_note(d.scope.clone(), 10)
             .await
             .unwrap(),
         "durable receipt must survive a stale gateway observation"
     );
-    let stay = store
-        .current_member_stay_id(scope.clone(), 10)
+    let stay = d
+        .store
+        .current_member_stay_id(d.scope.clone(), 10)
         .await
         .unwrap()
         .expect("rejoin must capture a current stay");
-    store
-        .clear_pending_rejoin_note(scope.clone(), 10, &stay)
+    d.store
+        .clear_pending_rejoin_note(d.scope.clone(), 10, &stay)
         .await
         .unwrap();
     assert!(
-        !store
-            .has_pending_rejoin_note(scope.clone(), 10)
+        !d.store
+            .has_pending_rejoin_note(d.scope.clone(), 10)
             .await
             .unwrap()
     );
     assert_eq!(
-        store
-            .depart_member(scope.clone(), 10, 4_000)
-            .await
-            .unwrap()
-            .unwrap()
-            .completed_stay_ms,
+        d.depart(10, 4_000).await.unwrap().completed_stay_ms,
         Some(1_500)
     );
-    store
-        .observe_member(scope.clone(), observed(10, None, 5_000))
-        .await
-        .unwrap();
+    d.join(10, None, 5_000).await;
     assert_eq!(
-        store
-            .get_member(scope.clone(), 10)
-            .await
-            .unwrap()
-            .unwrap()
-            .joined_at_ms,
+        d.member(10).await.joined_at_ms,
         None,
         "unknown new join must not inherit old stay date"
     );
 
-    let claim = claim_sync(&store, &scope, 5_001).await;
+    let claim = d.claim(5_001).await;
     let mut p = page(MemberSyncPhase::Members, None, false);
     p.members.push(observed(10, Some(5_500), 5_500));
-    store
-        .commit_member_page(scope.clone(), claim, p, 5_501)
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .get_member(scope.clone(), 10)
-            .await
-            .unwrap()
-            .unwrap()
-            .joined_at_ms,
-        Some(5_500)
-    );
-    let stay: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT joined_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    d.commit(claim, p, 5_501).await;
+    assert_eq!(d.member(10).await.joined_at_ms, Some(5_500));
+    let stay: i64 = d
+        .query_one("SELECT joined_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=10")
+        .await;
     assert_eq!(stay, 5_500);
 }
 
@@ -1736,41 +1895,33 @@ async fn member_history(
 #[tokio::test]
 async fn member_page_rejoin_purges_the_prior_ordinary_history() {
     const USER: i64 = 30;
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(USER, Some(500), 1_000))
-        .await
-        .unwrap();
-    store
-        .depart_member(scope.clone(), USER, 2_000)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.join(USER, Some(500), 1_000).await;
+    d.depart(USER, 2_000).await;
     // Leftovers of the prior stay: a rejoin note and a state observation.
-    store
+    d.store
         .test_db()
         .with_conn(|conn| {
             conn.execute_bounded("INSERT INTO guild_member_pending_rejoin_notes(guild_id,enrollment_id,user_id,stay_id,joined_at_ms) SELECT guild_id,enrollment_id,user_id,stay_id,joined_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=?1", params![USER], 1 << 20)?;
-            conn.execute_bounded("INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','prior',?1,'membership_changed',2000)", params![USER], 1 << 20)
+            conn.execute_bounded(&format!("INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'{ENROLLMENT_A}','prior',?1,'membership_changed',2000)"), params![USER], 1 << 20)
         })
         .await
         .unwrap();
-    let (stays, notes, kinds) = member_history(&store, USER).await;
+    let (stays, notes, kinds) = member_history(&d.store, USER).await;
     assert_eq!(stays, vec![(Some(500), false)]);
     assert_eq!((notes.len(), kinds.len()), (1, 1));
 
-    let claim = claim_sync(&store, &scope, 2_500).await;
+    let claim = d.claim(2_500).await;
     let mut p = page(MemberSyncPhase::Members, None, false);
     p.members.push(observed(USER, Some(2_600), 3_000));
-    store
-        .commit_member_page(scope.clone(), claim, p, 3_000)
-        .await
-        .unwrap();
-    let stay = store
-        .current_member_stay_id(scope.clone(), USER)
+    d.commit(claim, p, 3_000).await;
+    let stay = d
+        .store
+        .current_member_stay_id(d.scope.clone(), USER)
         .await
         .unwrap()
         .expect("rejoin starts a stay");
-    let (stays, notes, kinds) = member_history(&store, USER).await;
+    let (stays, notes, kinds) = member_history(&d.store, USER).await;
     assert_eq!(stays, vec![(Some(2_600), false)], "prior stay purged");
     assert_eq!(notes, vec![stay], "rejoin note names the new stay");
     assert!(kinds.is_empty(), "prior observations purged: {kinds:?}");
@@ -1779,27 +1930,18 @@ async fn member_page_rejoin_purges_the_prior_ordinary_history() {
 #[tokio::test]
 async fn member_page_join_change_ends_a_ban_history_stay_as_unknown() {
     const USER: i64 = 31;
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(USER, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), USER, 1_100).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(USER, Some(2_000), 2_100))
-        .await
-        .unwrap();
-    let (stays, _, before) = member_history(&store, USER).await;
+    let d = Dir::init().await;
+    d.join(USER, Some(500), 1_000).await;
+    d.ban(USER, 1_100).await;
+    d.join(USER, Some(2_000), 2_100).await;
+    let (stays, _, before) = member_history(&d.store, USER).await;
     assert_eq!(stays.last(), Some(&(Some(2_000), false)));
 
-    let claim = claim_sync(&store, &scope, 2_500).await;
+    let claim = d.claim(2_500).await;
     let mut p = page(MemberSyncPhase::Members, None, false);
     p.members.push(observed(USER, Some(3_000), 3_100));
-    store
-        .commit_member_page(scope.clone(), claim, p, 3_100)
-        .await
-        .unwrap();
-    let (after, _, kinds) = member_history(&store, USER).await;
+    d.commit(claim, p, 3_100).await;
+    let (after, _, kinds) = member_history(&d.store, USER).await;
     let mut expected = stays;
     *expected.last_mut().unwrap() = (Some(2_000), true);
     expected.push((Some(3_000), false));
@@ -1824,7 +1966,7 @@ async fn run_batch_write(
             conn.execute_batch("PRAGMA foreign_keys=OFF")?;
             let changed = (|| {
                 let tx = conn.transaction_immediate()?;
-                let params = params![10, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", data];
+                let params = params![10, ENROLLMENT_A, data];
                 tx.execute_bounded(sql, params, 64 << 20)
             })();
             conn.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -1837,25 +1979,20 @@ async fn run_batch_write(
 async fn member_batch_write_filters_match_their_skip_predicates() {
     use super::super::member_directory::{MEMBER_BATCH_WRITES, MemberBatchRows};
     const USER: i64 = 40;
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(USER, None, 1_000))
-        .await
-        .unwrap();
-    let stay = store
-        .current_member_stay_id(scope.clone(), USER)
+    let d = Dir::init().await;
+    d.join(USER, None, 1_000).await;
+    let stay = d
+        .store
+        .current_member_stay_id(d.scope.clone(), USER)
         .await
         .unwrap()
         .unwrap();
     // State every gated write acts on: the join left an open stay without a
     // join time and a rejoin note; add a state observation.
-    store
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_bounded("INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','prior',?1,'membership_changed',900)", params![USER], 1 << 20)
-        })
-        .await
-        .unwrap();
+    d.exec_batch(&format!(
+        "INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'{ENROLLMENT_A}','prior',{USER},'membership_changed',900)"
+    ))
+    .await;
     // A changed member that selects every gated write.
     let selecting = serde_json::json!({
         "id": USER, "username": "user", "global_name": null, "nickname": null,
@@ -1892,7 +2029,7 @@ async fn member_batch_write_filters_match_their_skip_predicates() {
             }
             let changed = serde_json::json!([member]);
             let selected = rows.selects(changed.as_array().unwrap());
-            let result = run_batch_write(&store, sql, &changed).await;
+            let result = run_batch_write(&d.store, sql, &changed).await;
             // A write the predicate skips must change nothing; a write it
             // selects must change rows of this state.
             match (selected, result) {
@@ -1907,89 +2044,41 @@ async fn member_batch_write_filters_match_their_skip_predicates() {
 
 #[tokio::test]
 async fn changed_join_and_delayed_leave_preserve_new_stay() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(11, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 11, 1_100).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(11, Some(3_000), 3_100))
-        .await
-        .unwrap();
-    let decision = store
-        .depart_member_checked(scope.clone(), 11, 3_200, Some(500))
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.join(11, Some(500), 1_000).await;
+    d.ban(11, 1_100).await;
+    d.join(11, Some(3_000), 3_100).await;
     assert!(matches!(
-        decision,
+        d.depart_checked(11, 3_200, Some(500)).await,
         MemberDepartureDecision::NeedsVerification
     ));
-    assert!(
-        store
-            .get_member(scope.clone(), 11)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
-    let ban_check = store
-        .next_member_target_check(scope.clone(), 3_200)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(d.member(11).await.is_current);
+    let ban_check = d.next_check(3_200).await.unwrap();
     assert_eq!(ban_check.kind, MemberVerifyKind::Ban);
-    store
-        .defer_member_target_check(scope.clone(), ban_check, 10_000)
+    d.store
+        .defer_member_target_check(d.scope.clone(), ban_check, 10_000)
         .await
         .unwrap();
-    let check = store
-        .next_member_target_check(scope.clone(), 3_200)
-        .await
-        .unwrap()
-        .unwrap();
+    let check = d.next_check(3_200).await.unwrap();
     assert_eq!(check.kind, MemberVerifyKind::Member);
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 11,
-                revision: check.revision,
-                kind: MemberVerifyKind::Member,
-                present: true,
-                member: Some(observed(11, Some(3_000), 3_300)),
-                ban: None,
-            },
-            3_300,
-        )
-        .await
-        .unwrap();
-    let stays=store.test_db().with_conn(|conn|{let mut stmt=conn.prepare("SELECT joined_at_ms,ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=11 ORDER BY joined_at_ms")?;let rows=stmt.query_map((),|r|Ok((r.get::<i64>(0)?,r.get::<bool>(1)?)))?;rows.collect::<std::result::Result<Vec<_>,_>>()} ).await.unwrap();
-    assert_eq!(stays, vec![(500, true), (3_000, false)]);
+    d.settle_member_check(&check, Some(observed(11, Some(3_000), 3_300)), 3_300)
+        .await;
+    let (stays, _, _) = member_history(&d.store, 11).await;
+    assert_eq!(stays, vec![(Some(500), true), (Some(3_000), false)]);
     assert!(matches!(
-        store
-            .depart_member_checked(scope.clone(), 11, 4_000, Some(3_000))
-            .await
-            .unwrap(),
+        d.depart_checked(11, 4_000, Some(3_000)).await,
         MemberDepartureDecision::Applied(Some(_))
     ));
 }
 
 #[tokio::test]
 async fn missing_cache_departure_uses_saved_join_and_positive_update_starts_new_stay() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(21, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 21, 1_100).await.unwrap();
+    let d = Dir::init().await;
+    d.join(21, Some(500), 1_000).await;
+    d.ban(21, 1_100).await;
 
-    let decision = store
-        .depart_member_checked(scope.clone(), 21, 2_000, None)
-        .await
-        .unwrap();
-    let MemberDepartureDecision::Applied(Some(departure)) = decision else {
+    let MemberDepartureDecision::Applied(Some(departure)) = d.depart_checked(21, 2_000, None).await
+    else {
         panic!("saved current stay should be applied without a Gateway cache token");
     };
     assert_eq!(departure.joined_at_ms, Some(500));
@@ -1997,124 +2086,96 @@ async fn missing_cache_departure_uses_saved_join_and_positive_update_starts_new_
 
     let mut update = observed(21, Some(2_500), 3_000);
     update.is_join = false;
-    store.observe_member(scope.clone(), update).await.unwrap();
-    let member = store.get_member(scope.clone(), 21).await.unwrap().unwrap();
-    assert!(member.is_current);
-    assert_eq!(member.joined_at_ms, Some(2_500));
-    assert_eq!(member.departed_at_ms, None);
-    let stays = store.test_db().with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT joined_at_ms,departed_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=21 ORDER BY joined_at_ms")?;
-        let rows = stmt.query_map((), |r| Ok((r.get::<Option<i64>>(0)?, r.get::<Option<i64>>(1)?)))?;
-        rows.collect::<std::result::Result<Vec<_>,_>>()
-    }).await.unwrap();
+    d.observe(update).await;
+    let member = d.member(21).await;
+    assert!(
+        member.is_current && member.joined_at_ms == Some(2_500) && member.departed_at_ms.is_none()
+    );
+    let stays = d
+        .store
+        .test_db()
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT joined_at_ms,departed_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=21 ORDER BY joined_at_ms")?;
+            let rows = stmt.query_map((), |r| Ok((r.get::<Option<i64>>(0)?, r.get::<Option<i64>>(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .await
+        .unwrap();
     assert_eq!(stays, vec![(Some(500), Some(2_000)), (Some(2_500), None)]);
 }
 
 #[tokio::test]
-async fn absent_update_without_join_time_queues_bounded_member_check() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(22, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 22, 2_000).await.unwrap();
-    let mut update = observed(22, None, 3_000);
-    update.is_join = false;
-    store.observe_member(scope.clone(), update).await.unwrap();
-    assert!(
-        !store
-            .get_member(scope.clone(), 22)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
-    let check = store
-        .next_member_target_check(scope.clone(), 3_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 22);
-    assert_eq!(check.kind, MemberVerifyKind::Member);
-}
+async fn stale_or_ambiguous_member_updates_preserve_stay_and_queue_check() {
+    let d = Dir::init().await;
 
-#[tokio::test]
-async fn delayed_old_join_update_cannot_resurrect_departed_member() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(23, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 23, 1_100).await.unwrap();
-    store.depart_member(scope.clone(), 23, 2_000).await.unwrap();
-    let mut delayed = observed(23, Some(500), 3_000);
-    delayed.is_join = false;
-    delayed.username = Some(Some("new display".into()));
-    store.observe_member(scope.clone(), delayed).await.unwrap();
-    let member = store.get_member(scope.clone(), 23).await.unwrap().unwrap();
+    // 1) Absent member receiving a tokenless non-join update queues a member check.
+    d.join(22, Some(500), 1_000).await;
+    d.depart(22, 2_000).await;
+    d.observe(MemberObservation {
+        is_join: false,
+        ..observed(22, None, 3_000)
+    })
+    .await;
+    assert!(!d.member(22).await.is_current);
+    let check = d.next_check(3_000).await.unwrap();
+    assert_eq!((check.user_id, check.kind), (22, MemberVerifyKind::Member));
+    d.settle_member_check(&check, None, 3_001).await;
+
+    // 2) Delayed old-join update cannot resurrect a departed banned member.
+    d.join(23, Some(500), 1_000).await;
+    d.ban(23, 1_100).await;
+    d.depart(23, 2_000).await;
+    d.observe(MemberObservation {
+        is_join: false,
+        username: Some(Some("new display".into())),
+        ..observed(23, Some(500), 3_000)
+    })
+    .await;
+    let member = d.member(23).await;
     assert!(!member.is_current);
-    assert_eq!(member.joined_at_ms, Some(500));
-    assert_eq!(member.departed_at_ms, Some(2_000));
-    let check = store
-        .next_member_target_check(scope.clone(), 3_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 23);
-    assert_eq!(check.revision, member.revision);
-    let stays: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=23",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(stays, 1);
-}
+    assert_eq!(
+        (member.joined_at_ms, member.departed_at_ms),
+        (Some(500), Some(2_000))
+    );
+    let check = d.next_check(3_000).await.unwrap();
+    assert_eq!((check.user_id, check.revision), (23, member.revision));
+    assert_eq!(d.stay_count(23).await, 1);
+    d.settle_member_check(&check, None, 3_001).await;
 
-#[tokio::test]
-async fn older_join_token_cannot_replace_current_newer_stay() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(24, Some(3_000), 3_100))
-        .await
-        .unwrap();
-    let mut delayed = observed(24, Some(500), 3_200);
-    delayed.is_join = false;
-    delayed.username = Some(Some("updated display".into()));
-    store.observe_member(scope.clone(), delayed).await.unwrap();
-    let member = store.get_member(scope.clone(), 24).await.unwrap().unwrap();
-    assert!(member.is_current);
-    assert_eq!(member.joined_at_ms, Some(3_000));
-    let check = store
-        .next_member_target_check(scope.clone(), 3_200)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 24);
-    assert_eq!(check.revision, member.revision);
-    let stays: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=24",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(stays, 1);
+    // 3) Older join token cannot replace a current newer stay.
+    d.join(24, Some(3_000), 3_100).await;
+    d.observe(MemberObservation {
+        is_join: false,
+        username: Some(Some("updated display".into())),
+        ..observed(24, Some(500), 3_200)
+    })
+    .await;
+    let member = d.member(24).await;
+    assert!(member.is_current && member.joined_at_ms == Some(3_000));
+    let check = d.next_check(3_200).await.unwrap();
+    assert_eq!((check.user_id, check.revision), (24, member.revision));
+    assert_eq!(d.stay_count(24).await, 1);
+    d.settle_member_check(&check, Some(observed(24, Some(3_000), 3_201)), 3_201)
+        .await;
+
+    // 4) Positive non-join update after departure queues check at current revision.
+    d.join(87, Some(500), 1_000).await;
+    d.depart(87, 2_000).await;
+    d.observe(MemberObservation {
+        is_join: false,
+        ..observed(87, Some(500), 3_000)
+    })
+    .await;
+    let check = d.next_check(3_000).await.unwrap();
+    assert_eq!(check.user_id, 87);
+    assert_eq!(check.reason, "positive_update_join_uncertain");
+    assert_eq!(check.revision, d.member(87).await.revision);
 }
 
 #[tokio::test]
 async fn member_total_is_exact_after_terminal_page_and_survives_later_stages() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     let mut first = page(MemberSyncPhase::Members, None, false);
     first.members = vec![
         observed(31, Some(500), 1_000),
@@ -2122,84 +2183,56 @@ async fn member_total_is_exact_after_terminal_page_and_survives_later_stages() {
     ];
     first.total_estimate = Some(999);
     first.next_cursor = Some("32".into());
-    let queued = store
-        .commit_member_page(scope.clone(), claim, first, 1_001)
-        .await
-        .unwrap();
+    let queued = d.commit(claim, first, 1_001).await;
     assert_eq!(queued.total_estimate, Some(999));
     assert!(queued.total_is_estimated);
 
-    let claim = claim_sync(&store, &scope, 16_001).await;
+    let claim = d.claim(16_001).await;
     let mut terminal = page(MemberSyncPhase::Members, claim.cursor.clone(), true);
     terminal.members = vec![observed(33, Some(500), 16_001)];
     terminal.total_estimate = Some(999);
-    let after_members = store
-        .commit_member_page(scope.clone(), claim, terminal, 16_002)
-        .await
-        .unwrap();
+    let after_members = d.commit(claim, terminal, 16_002).await;
     assert_eq!(after_members.phase.as_deref(), Some("bans"));
     assert_eq!(after_members.total_estimate, Some(3));
     assert!(!after_members.total_is_estimated);
 
-    let claim = claim_sync(&store, &scope, 31_002).await;
+    let claim = d.claim(31_002).await;
     let mut bans = page(MemberSyncPhase::Bans, claim.cursor.clone(), true);
     bans.total_estimate = Some(1_000);
-    let after_bans = store
-        .commit_member_page(scope.clone(), claim, bans, 31_003)
-        .await
-        .unwrap();
+    let after_bans = d.commit(claim, bans, 31_003).await;
     assert_eq!(after_bans.total_estimate, Some(3));
     assert!(!after_bans.total_is_estimated);
 }
 
 #[tokio::test]
 async fn queued_eta_is_anchored_then_becomes_unknown_without_progress() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     let mut first = page(MemberSyncPhase::Members, None, false);
     first.members = vec![observed(41, Some(500), 1_000)];
     first.next_cursor = Some("41".into());
     first.total_estimate = Some(100);
     first.page_size = 10;
     first.active_guild_count = 3;
-    let first_status = store
-        .commit_member_page(scope.clone(), claim, first, 1_001)
-        .await
-        .unwrap();
+    let first_status = d.commit(claim, first, 1_001).await;
     assert_eq!(first_status.status, "queued");
     let finish = first_status.phase_finish_at.unwrap();
     // Ten remaining data pages and a terminal request share the 15s pace
     // across three active guilds after the next request becomes due.
     assert_eq!(finish, 16_001 + 11 * 45_000);
-    let later = store
-        .member_sync_status(scope.clone(), 42, 10_001)
-        .await
-        .unwrap();
+    let later = d.status(10_001).await;
     assert_eq!(later.phase_finish_at, Some(finish));
     assert!(later.phase_remaining_seconds.unwrap() < first_status.phase_remaining_seconds.unwrap());
-    let stale = store
-        .member_sync_status(scope.clone(), 42, 121_002)
-        .await
-        .unwrap();
+    let stale = d.status(121_002).await;
     assert_eq!(stale.status, "queued");
-    assert_eq!(stale.phase_finish_at, None);
-    assert_eq!(stale.phase_remaining_seconds, None);
+    assert_eq!(
+        (stale.phase_finish_at, stale.phase_remaining_seconds),
+        (None, None)
+    );
     assert_eq!(stale.estimate_reason.as_deref(), Some("worker_unconfirmed"));
-    let claim = claim_sync(&store, &scope, 121_002).await;
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "rate_limited".into(),
-            200_000,
-            121_003,
-        )
-        .await
-        .unwrap();
-    let waiting = store
-        .member_sync_status(scope.clone(), 42, 121_003)
-        .await
-        .unwrap();
+    let claim = d.claim(121_002).await;
+    d.defer(claim, "rate_limited", 200_000, 121_003).await;
+    let waiting = d.status(121_003).await;
     assert_eq!(waiting.status, "waiting");
     assert_eq!(waiting.status_reason.as_deref(), Some("rate_limited"));
     assert_eq!(waiting.next_attempt_at, Some(200_000));
@@ -2209,50 +2242,32 @@ async fn queued_eta_is_anchored_then_becomes_unknown_without_progress() {
 
 #[tokio::test]
 async fn revision_stale_page_can_release_only_its_claim_at_normal_pace() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .observe_member(scope.clone(), observed(51, Some(500), 1_001))
-        .await
-        .unwrap();
-    let stale = store
-        .commit_member_page(
-            scope.clone(),
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
+    d.join(51, Some(500), 1_001).await;
+    let stale = d
+        .try_commit(
             claim.clone(),
             page(MemberSyncPhase::Members, None, false),
             1_002,
         )
         .await;
-    assert!(
-        stale
-            .unwrap_err()
-            .downcast_ref::<MemberSyncError>()
-            .is_some_and(|e| matches!(e, MemberSyncError::Stale))
+    assert!(is_sync_err(&stale.unwrap_err(), |e| matches!(
+        e,
+        MemberSyncError::Stale
+    )));
+    d.defer(claim.clone(), "directory_changed", 16_002, 1_002)
+        .await;
+    assert!(d.try_claim(16_001).await.is_none());
+    let retry = d.claim(16_002).await;
+    assert_eq!(
+        (&retry.cursor, &retry.run_id),
+        (&claim.cursor, &claim.run_id)
     );
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim.clone(),
-            "directory_changed".into(),
-            16_002,
-            1_002,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), 16_001, 90_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let retry = claim_sync(&store, &scope, 16_002).await;
-    assert_eq!(retry.cursor, claim.cursor);
-    assert_eq!(retry.run_id, claim.run_id);
     assert!(retry.generation > claim.generation);
     assert!(
-        store
-            .defer_member_sync(scope.clone(), claim, "late".into(), 31_002, 16_003)
+        d.store
+            .defer_member_sync(d.scope.clone(), claim, "late".into(), 31_002, 16_003)
             .await
             .is_err()
     );
@@ -2260,99 +2275,51 @@ async fn revision_stale_page_can_release_only_its_claim_at_normal_pace() {
 
 #[tokio::test]
 async fn verified_absence_has_unknown_event_time_and_gap_cleanup_is_targeted() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    store
-        .observe_member(scope.clone(), observed(12, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 12, 1_500).await.unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            12,
-            MemberVerifyKind::Member,
-            "missed_event",
-            2_000,
-        )
-        .await
-        .unwrap();
-    let check = store
-        .next_member_target_check(scope.clone(), 2_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 12,
-                revision: check.revision,
-                kind: MemberVerifyKind::Member,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            2_100,
-        )
-        .await
-        .unwrap();
-    let history = store
-        .member_history(scope.clone(), 12, None, 50)
-        .await
-        .unwrap();
+    let d = Dir::completed_backfilled().await;
+    d.join(12, Some(500), 1_000).await;
+    d.ban(12, 1_500).await;
+    d.queue_check(12, MemberVerifyKind::Member, "missed_event", 2_000)
+        .await;
+    let check = d.next_check(2_000).await.unwrap();
+    d.settle_member_check(&check, None, 2_100).await;
+    let history = d.history(12, 50).await;
     let missing = history
         .entries
         .iter()
         .find(|e| e.kind == "member_state_observation")
         .unwrap();
-    assert_eq!(missing.occurred_at_ms, None);
-    assert_eq!(missing.observed_at_ms, Some(1_500));
+    assert_eq!(
+        (missing.occurred_at_ms, missing.observed_at_ms),
+        (None, Some(1_500))
+    );
     assert!(missing.case_id.is_none());
-    let first = store
-        .member_history(scope.clone(), 12, None, 1)
-        .await
-        .unwrap();
+    let first = d.history(12, 1).await;
     assert_eq!(first.entries[0].kind, "member_state_observation");
-    let second = store
-        .member_history(scope.clone(), 12, first.next_cursor, 1)
+    let second = d
+        .store
+        .member_history(d.scope.clone(), 12, first.next_cursor, 1)
         .await
         .unwrap();
     assert_eq!(
         second.entries[0].kind, "join",
         "unknown event time paginates by verification time without inventing a dated departure"
     );
-    let ended: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=12",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(ended);
-    let departed = store
-        .depart_member_checked(scope.clone(), 12, 2_200, None)
-        .await
-        .unwrap();
-    let MemberDepartureDecision::Applied(Some(departed)) = departed else {
+    assert!(d.stay_ended_unknown(12).await);
+    let MemberDepartureDecision::Applied(Some(departed)) = d.depart_checked(12, 2_200, None).await
+    else {
         panic!("a later matching remove should close the pending stay");
     };
-    assert_eq!(departed.user_id, 12);
-    assert_eq!(departed.joined_at_ms, Some(500));
-    assert_eq!(departed.departed_at_ms, 2_200);
-    assert_eq!(departed.completed_stay_ms, Some(1_700));
-    let stay: (Option<i64>, bool) = store
+    assert_eq!(
+        (
+            departed.user_id,
+            departed.joined_at_ms,
+            departed.departed_at_ms,
+            departed.completed_stay_ms
+        ),
+        (12, Some(500), 2_200, Some(1_700))
+    );
+    let stay: (Option<i64>, bool) = d
+        .store
         .test_db()
         .with_conn(|conn| {
             conn.query_row(
@@ -2364,252 +2331,83 @@ async fn verified_absence_has_unknown_event_time_and_gap_cleanup_is_targeted() {
         .await
         .unwrap();
     assert_eq!(stay, (Some(2_200), false));
-    store.observe_ban(scope.clone(), 13, 2_200).await.unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            13,
-            MemberVerifyKind::Ban,
-            "missed_event",
-            2_300,
-        )
-        .await
-        .unwrap();
-    let ban_check = store
-        .next_member_target_check(scope.clone(), 2_300)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            ban_check.clone(),
-            MemberVerification {
-                user_id: 13,
-                revision: ban_check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            2_400,
-        )
-        .await
-        .unwrap();
-    let ban_history = store
-        .member_history(scope.clone(), 13, None, 50)
-        .await
-        .unwrap();
-    assert!(
-        ban_history
-            .entries
-            .iter()
-            .any(|e| e.kind == "ban_absent_state_observation"
-                && e.occurred_at_ms.is_none()
-                && e.observed_at_ms == Some(2_400))
-    );
-    assert!(
-        !store
-            .get_member(scope.clone(), 13)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
+    d.ban(13, 2_200).await;
+    d.queue_check(13, MemberVerifyKind::Ban, "missed_event", 2_300)
+        .await;
+    let ban_check = d.next_check(2_300).await.unwrap();
+    d.settle_ban_check(&ban_check, false, 2_400).await;
+    let ban_history = d.history(13, 50).await;
+    assert!(ban_history.entries.iter().any(|e| {
+        e.kind == "ban_absent_state_observation"
+            && e.occurred_at_ms.is_none()
+            && e.observed_at_ms == Some(2_400)
+    }));
+    assert!(!d.member(13).await.is_banned);
 
-    store
-        .observe_member(scope.clone(), observed(14, Some(500), 2_500))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 14, 3_000).await.unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_100,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    d.join(14, Some(500), 2_500).await;
+    d.depart(14, 3_000).await;
+    d.mark_observed_gap("gateway_gap", 3_100).await;
+    assert!(d.next_cleanup(400_000).await.is_none());
     for (claim_at, committed_at) in [(3_100, 3_101), (18_101, 18_102)] {
-        let claim = store
-            .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), claim_at, 90_000)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .commit_member_audit_recovery_page(
-                scope.clone(),
-                claim,
-                vec![],
-                (None, true),
-                committed_at,
-                15_000,
-            )
-            .await
-            .unwrap();
+        let claim = d.claim_audit(claim_at).await;
+        d.commit_audit(claim, vec![], None, true, committed_at)
+            .await;
     }
     assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_000)
-            .await
-            .unwrap()
-            .is_none(),
+        d.next_cleanup(400_000).await.is_none(),
         "after audit recovery, gap cleanup first queues a member presence check"
     );
-    let check = store
-        .next_member_target_check(scope.clone(), 400_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let check = d.next_check(400_000).await.unwrap();
     assert_eq!(check.user_id, 14);
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 14,
-                revision: check.revision,
-                kind: MemberVerifyKind::Member,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            400_001,
-        )
-        .await
-        .unwrap();
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), 400_001)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_cleanup(scope.clone(), candidate, false, 400_002)
-        .await
-        .unwrap();
-    assert!(store.get_member(scope.clone(), 14).await.unwrap().is_none());
+    d.settle_member_check(&check, None, 400_001).await;
+    let candidate = d.next_cleanup(400_001).await.unwrap();
+    d.settle_cleanup(candidate, false, 400_002).await;
+    assert!(d.try_member(14).await.is_none());
 }
 
 #[tokio::test]
 async fn stalled_pagination_needs_attention_and_stale_controls_do_not_overwrite_it() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "pagination_stalled".into(),
-            2_000,
-            1_001,
-        )
-        .await
-        .unwrap();
-    let stalled = store
-        .member_sync_status(scope.clone(), 42, 2_000)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
+    d.defer(claim, "pagination_stalled", 2_000, 1_001).await;
+    let stalled = d.status(2_000).await;
     assert_eq!(stalled.status, "needs_attention");
     assert_eq!(stalled.status_reason.as_deref(), Some("pagination_stalled"));
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), 3_000, 90_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let error = store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Pause,
-            "stale-pause".into(),
-            3_100,
-        )
+    assert!(d.try_claim(3_000).await.is_none());
+    let error = d
+        .try_action(MemberSyncAction::Pause, "stale-pause", 3_100)
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::Invalid)
-    ));
-    assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 3_100)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
-    );
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "retry-stall".into(),
-            3_200,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), 3_200, 90_000)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(is_sync_err(&error, |e| matches!(
+        e,
+        MemberSyncError::Invalid
+    )));
+    assert_eq!(d.status(3_100).await.status, "needs_attention");
+    d.action(MemberSyncAction::Retry, "retry-stall", 3_200)
+        .await;
+    assert!(d.try_claim(3_200).await.is_some());
+}
+
+async fn seed_stalled_audit_recovery(d: &Bound) {
+    d.init(5_000).await;
+    d.member_write(&[
+        "UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10",
+        "UPDATE guild_member_sync SET phase='complete',status='complete',completed_at_ms=5000,last_success_at_ms=5000 WHERE guild_id=10",
+        "INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,status_reason,generation,processed)
+         VALUES(10,(SELECT enrollment_id FROM guild_member_seed WHERE guild_id=10 LIMIT 1),42,'audit-run',5000,'needs_attention','pagination_stalled',0,0)
+         ON CONFLICT(guild_id) DO UPDATE SET status='needs_attention',status_reason='pagination_stalled',lease_owner=NULL,lease_until_ms=NULL",
+    ])
+    .await;
 }
 
 #[tokio::test]
 async fn retry_requeues_audit_pagination_stall_after_initial_complete() {
-    let (_f, store, scope) = ready().await;
-    store
-        .initialize_member_directory(scope.clone(), 42, 5_000)
-        .await
-        .unwrap();
-    store.test_db().with_conn(|conn| {
-        let mut tx = conn.transaction_primary_write()?;
-        tx.ensure_mutation_receipt()?;
-        tx.member_execute(
-            "UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10",
-            (),
-        )?;
-        tx.member_execute(
-            "UPDATE guild_member_sync SET phase='complete',status='complete',completed_at_ms=5000,last_success_at_ms=5000 WHERE guild_id=10",
-            (),
-        )?;
-        tx.member_execute(
-            "INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,status_reason,generation,processed)
-             VALUES(10,(SELECT enrollment_id FROM guild_member_seed WHERE guild_id=10 LIMIT 1),42,'audit-run',5000,'needs_attention','pagination_stalled',0,0)
-             ON CONFLICT(guild_id) DO UPDATE SET status='needs_attention',status_reason='pagination_stalled',lease_owner=NULL,lease_until_ms=NULL",
-            (),
-        )?;
-        tx.commit()
-    }).await.unwrap();
-    let stalled = store
-        .member_sync_status(scope.clone(), 42, 5_500)
-        .await
-        .unwrap();
-    assert!(!stalled.audit_recovery_pending);
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "retry-audit-stall".into(),
-            6_000,
-        )
-        .await
-        .unwrap();
-    let status = store
-        .member_sync_status(scope.clone(), 42, 6_000)
-        .await
-        .unwrap();
+    let d = Dir::ready().await;
+    seed_stalled_audit_recovery(&d).await;
+    assert!(!d.status(5_500).await.audit_recovery_pending);
+    d.action(MemberSyncAction::Retry, "retry-audit-stall", 6_000)
+        .await;
+    let status = d.status(6_000).await;
     assert_eq!(status.status, "complete");
     assert_eq!(status.audit_recovery_status.as_deref(), Some("queued"));
     assert_eq!(status.audit_recovery_reason, None);
@@ -2618,63 +2416,23 @@ async fn retry_requeues_audit_pagination_stall_after_initial_complete() {
 
 #[tokio::test]
 async fn retry_does_not_resume_paused_reconciliation_for_stalled_audit() {
-    let (_f, store, scope) = ready().await;
-    store
-        .initialize_member_directory(scope.clone(), 42, 5_000)
-        .await
-        .unwrap();
-    store.test_db().with_conn(|conn| {
-        let mut tx = conn.transaction_primary_write()?;
-        tx.ensure_mutation_receipt()?;
-        tx.member_execute("UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10", ())?;
-        tx.member_execute("UPDATE guild_member_sync SET phase='complete',status='complete',completed_at_ms=5000 WHERE guild_id=10", ())?;
-        tx.member_execute("INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,status_reason,generation,processed) VALUES(10,(SELECT enrollment_id FROM guild_member_seed WHERE guild_id=10),42,'audit-run',5000,'needs_attention','pagination_stalled',0,0)", ())?;
-        tx.commit()
-    }).await.unwrap();
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Reconcile,
-            "reconcile".into(),
-            6_000,
-        )
-        .await
-        .unwrap();
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Pause,
-            "pause".into(),
-            6_001,
-        )
-        .await
-        .unwrap();
-    let before = store
-        .member_sync_status(scope.clone(), 42, 6_002)
-        .await
-        .unwrap();
+    let d = Dir::ready().await;
+    seed_stalled_audit_recovery(&d).await;
+    d.action(MemberSyncAction::Reconcile, "reconcile", 6_000)
+        .await;
+    d.action(MemberSyncAction::Pause, "pause", 6_001).await;
+    let before = d.status(6_002).await;
     assert_eq!(before.status, "paused");
     assert!(!before.allows_member_sync_retry());
-    let error = store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "retry".into(),
-            6_003,
-        )
+    let error = d
+        .try_action(MemberSyncAction::Retry, "retry", 6_003)
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::Invalid)
-    ));
-    let after = store
-        .member_sync_status(scope.clone(), 42, 6_003)
-        .await
-        .unwrap();
+    assert!(is_sync_err(&error, |e| matches!(
+        e,
+        MemberSyncError::Invalid
+    )));
+    let after = d.status(6_003).await;
     assert_eq!(after.status, "paused");
     assert_eq!(
         after.audit_recovery_status.as_deref(),
@@ -2685,32 +2443,20 @@ async fn retry_does_not_resume_paused_reconciliation_for_stalled_audit() {
 
 #[tokio::test]
 async fn control_status_failure_rolls_back_instead_of_reporting_committed_failure() {
-    let (_f, store, scope) = initialized().await;
+    let d = Dir::init().await;
     // A trigger changes the bot identity after the control update, so the
     // subsequent status projection fails. The control must roll back with it.
-    store
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "CREATE TRIGGER bad_pause_status AFTER UPDATE OF status ON guild_member_sync WHEN NEW.status='paused' BEGIN UPDATE guild_member_seed SET bot_id=999 WHERE guild_id=NEW.guild_id; END;",
-                SCHEMA_BATCH_LIMIT,
-            )
-        })
-        .await
-        .unwrap();
+    d.exec_batch(
+        "CREATE TRIGGER bad_pause_status AFTER UPDATE OF status ON guild_member_sync WHEN NEW.status='paused' BEGIN UPDATE guild_member_seed SET bot_id=999 WHERE guild_id=NEW.guild_id; END;",
+    )
+    .await;
     assert!(
-        store
-            .member_sync_action(
-                scope.clone(),
-                42,
-                MemberSyncAction::Pause,
-                "pause".into(),
-                1_100
-            )
+        d.try_action(MemberSyncAction::Pause, "pause", 1_100)
             .await
             .is_err()
     );
-    let (state, bot_id): (String, i64) = store
+    let (state, bot_id): (String, i64) = d
+        .store
         .test_db()
         .with_conn(|conn| {
             conn.query_row(
@@ -2721,71 +2467,54 @@ async fn control_status_failure_rolls_back_instead_of_reporting_committed_failur
         })
         .await
         .unwrap();
-    assert_eq!(state, "queued");
-    assert_eq!(bot_id, 42);
+    assert_eq!((state.as_str(), bot_id), ("queued", 42));
 }
 
 #[tokio::test]
 async fn retry_accepts_expired_running_lease_and_fences_old_worker() {
-    let (_f, store, scope) = initialized().await;
-    let old_claim = store
-        .claim_member_sync(scope.clone(), 42, "old-worker".into(), 1_000, 90_000)
+    let d = Dir::init().await;
+    let old_claim = d
+        .store
+        .claim_member_sync(d.scope.clone(), 42, "old-worker".into(), 1_000, 90_000)
         .await
         .unwrap()
         .unwrap();
 
-    assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 91_000)
-            .await
-            .unwrap()
-            .status,
-        "running"
-    );
-    let error = store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "active-lease".into(),
-            91_000,
-        )
+    assert_eq!(d.status(91_000).await.status, "running");
+    let error = d
+        .try_action(MemberSyncAction::Retry, "active-lease", 91_000)
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::Invalid)
-    ));
+    assert!(is_sync_err(&error, |e| matches!(
+        e,
+        MemberSyncError::Invalid
+    )));
 
-    let expired = store
-        .member_sync_status(scope.clone(), 42, 91_001)
-        .await
-        .unwrap();
+    let expired = d.status(91_001).await;
     assert_eq!(expired.status, "waiting");
     assert!(expired.allows_member_sync_retry());
-    let retried = store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "expired-lease".into(),
+    assert_eq!(
+        d.action(MemberSyncAction::Retry, "expired-lease", 91_001)
+            .await
+            .status,
+        "queued"
+    );
+
+    let error = d
+        .store
+        .defer_member_sync(
+            d.scope.clone(),
+            old_claim,
+            "transient".into(),
+            92_000,
             91_001,
         )
         .await
-        .unwrap();
-    assert_eq!(retried.status, "queued");
-
-    let error = store
-        .defer_member_sync(scope.clone(), old_claim, "transient".into(), 92_000, 91_001)
-        .await
         .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::Stale)
-    ));
+    assert!(is_sync_err(&error, |e| matches!(e, MemberSyncError::Stale)));
     assert!(
-        store
-            .claim_member_sync(scope, 42, "new-worker".into(), 91_001, 90_000)
+        d.store
+            .claim_member_sync(d.scope.clone(), 42, "new-worker".into(), 91_001, 90_000)
             .await
             .unwrap()
             .is_some()
@@ -2794,17 +2523,9 @@ async fn retry_accepts_expired_running_lease_and_fences_old_worker() {
 
 #[tokio::test]
 async fn foreign_audit_recovery_commit_survives_modest_capacity_headroom() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            6_000,
-        )
-        .await
-        .unwrap();
-    store
+    let d = Dir::completed().await;
+    d.mark_observed_gap("gateway_gap", 6_000).await;
+    d.store
         .test_db()
         .with_conn(|conn| {
             let allocated = crate::capacity::sample(conn)?.allocated_bytes;
@@ -2816,171 +2537,61 @@ async fn foreign_audit_recovery_commit_survives_modest_capacity_headroom() {
         })
         .await
         .unwrap();
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 6_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    let audit = MemberAuditSnapshot {
-        entry_id: 8_001,
-        user_id: 55,
-        executor_id: Some(99),
-        action: MemberAuditAction::Ban,
-        occurred_at_ms: 5_500,
-        reason: Some("foreign moderator".into()),
-    };
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![audit],
-            (None, true),
-            6_001,
-            15_000,
+    let claim = d.claim_audit(6_000).await;
+    let audit = audit_snap(
+        8_001,
+        55,
+        Some(99),
+        MemberAuditAction::Ban,
+        5_500,
+        Some("foreign moderator"),
+    );
+    d.commit_audit(claim, vec![audit], None, true, 6_001).await;
+    let case = d
+        .store
+        .case_for_source(
+            d.scope.clone(),
+            CaseSource::DiscordAudit { entry_id: 8_001 },
         )
-        .await
-        .unwrap();
-    let case = store
-        .case_for_source(scope.clone(), CaseSource::DiscordAudit { entry_id: 8_001 })
         .await
         .unwrap()
         .expect("foreign audit must materialize a guild case");
     assert!(!case.removed);
-    let indexed: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND user_id=55",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    let indexed: i64 = d
+        .query_one("SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND user_id=55")
+        .await;
     assert_eq!(indexed, 1, "trigger must index the recovered case");
 }
 
 #[tokio::test]
 async fn retry_clears_only_permission_deadline_and_audit_only_keeps_completion() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "permission_denied".into(),
-            3_601_000,
-            1_001,
-        )
-        .await
-        .unwrap();
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Retry,
-            "retry-once".into(),
-            2_000,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), 2_000, 90_000)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    store.test_db().with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10",())?;tx.member_execute("UPDATE guild_member_sync SET phase='complete',status='complete',lease_owner=NULL,lease_until_ms=NULL WHERE guild_id=10",())?;tx.commit()}).await.unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            6_000,
-        )
-        .await
-        .unwrap();
-    let status = store
-        .member_sync_status(scope.clone(), 42, 6_000)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
+    d.defer(claim, "permission_denied", 3_601_000, 1_001).await;
+    d.action(MemberSyncAction::Retry, "retry-once", 2_000).await;
+    assert!(d.try_claim(2_000).await.is_some());
+    d.mark_complete(5_000, false).await;
+    d.mark_observed_gap("gateway_gap", 6_000).await;
+    let status = d.status(6_000).await;
     assert_eq!(status.initial_completed_at, Some(5_000));
     assert!(status.audit_recovery_pending);
-    let ban = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 6_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let ban = d.claim_audit(6_000).await;
     assert_eq!(ban.cursor, None);
-    store
-        .commit_member_audit_recovery_page(scope.clone(), ban, vec![], (None, true), 6_001, 15_000)
-        .await
-        .unwrap();
-    let unban = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 21_001, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    d.commit_audit(ban, vec![], None, true, 6_001).await;
+    let unban = d.claim_audit(21_001).await;
     assert_eq!(unban.cursor.as_deref(), Some("unban:"));
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("another_gateway_gap"),
-            21_001,
-        )
-        .await
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            unban,
-            vec![],
-            (None, true),
-            21_002,
-            15_000,
-        )
-        .await
-        .unwrap();
-    let followup = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 36_002, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    d.mark_observed_gap("another_gateway_gap", 21_001).await;
+    d.commit_audit(unban, vec![], None, true, 21_002).await;
+    let followup = d.claim_audit(36_002).await;
     assert_eq!(
         followup.cursor, None,
         "gap after first cursor must restart at newest audit entries"
     );
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            followup,
-            vec![],
-            (None, true),
-            36_003,
-            15_000,
-        )
-        .await
-        .unwrap();
-    let followup_unban = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 51_003, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            followup_unban,
-            vec![],
-            (None, true),
-            51_004,
-            15_000,
-        )
-        .await
-        .unwrap();
-    let done = store
-        .member_sync_status(scope.clone(), 42, 51_004)
-        .await
-        .unwrap();
+    d.commit_audit(followup, vec![], None, true, 36_003).await;
+    let followup_unban = d.claim_audit(51_003).await;
+    d.commit_audit(followup_unban, vec![], None, true, 51_004)
+        .await;
+    let done = d.status(51_004).await;
     assert_eq!(done.initial_completed_at, Some(5_000));
     assert_eq!(done.audit_recovery_status.as_deref(), Some("complete"));
     assert_eq!(done.status, "complete");
@@ -2988,28 +2599,11 @@ async fn retry_clears_only_permission_deadline_and_audit_only_keeps_completion()
 
 #[tokio::test]
 async fn previously_banned_excludes_current_and_pending_success_respects_newer_unban() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store.observe_ban(scope.clone(), 20, 2_000).await.unwrap();
-    store.observe_ban(scope.clone(), 21, 2_000).await.unwrap();
-    store.observe_unban(scope.clone(), 21, 3_000).await.unwrap();
-    let previous = store
-        .list_members(
-            scope.clone(),
-            MemberQuery {
-                q: None,
-                status: MemberStatusFilter::PreviouslyBanned,
-                joined_from_ms: None,
-                joined_to_ms: None,
-                sort: MemberSort::Joined,
-                descending: true,
-                after: None,
-                limit: 50,
-                include_total: false,
-            },
-        )
-        .await
-        .unwrap();
+    let d = Dir::completed().await;
+    d.ban(20, 2_000).await;
+    d.ban(21, 2_000).await;
+    d.unban(21, 3_000).await;
+    let previous = d.search(None, MemberStatusFilter::PreviouslyBanned).await;
     assert_eq!(
         previous
             .members
@@ -3018,243 +2612,129 @@ async fn previously_banned_excludes_current_and_pending_success_respects_newer_u
             .collect::<Vec<_>>(),
         vec!["21"]
     );
-    let op = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
-    store
-        .begin_member_ban_attempt(scope.clone(), 21, op.clone(), 4_000)
+    let op = ENROLLMENT_B.to_string();
+    d.store
+        .begin_member_ban_attempt(d.scope.clone(), 21, op.clone(), 4_000)
         .await
         .unwrap();
     assert!(
-        store.observe_unban(scope.clone(), 21, 4_100).await.unwrap(),
+        d.unban(21, 4_100).await,
         "same-state delivery is an unresolved observation"
     );
-    store
-        .finish_member_ban_attempt(scope.clone(), 21, &op, CaseOutcome::Succeeded, 4_200)
+    d.store
+        .finish_member_ban_attempt(d.scope.clone(), 21, &op, CaseOutcome::Succeeded, 4_200)
         .await
         .unwrap();
     assert!(
-        !store
-            .get_member(scope.clone(), 21)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned,
+        !d.member(21).await.is_banned,
         "later observed unban wins current-state fence"
     );
-    let check = store
-        .next_member_target_check(scope.clone(), 4_200)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.kind, MemberVerifyKind::Ban);
+    assert_eq!(
+        d.next_check(4_200).await.unwrap().kind,
+        MemberVerifyKind::Ban
+    );
 }
 
 #[tokio::test]
 async fn no_row_remove_fences_inflight_page_and_old_join_cannot_reappear() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     assert!(matches!(
-        store
-            .depart_member_checked(scope.clone(), 61, 1_001, None)
-            .await
-            .unwrap(),
+        d.depart_checked(61, 1_001, None).await,
         MemberDepartureDecision::Applied(None)
     ));
     let mut old_page = page(MemberSyncPhase::Members, None, false);
     old_page.members = vec![observed(61, Some(500), 1_000)];
     old_page.next_cursor = Some("61".into());
-    assert!(
-        store
-            .commit_member_page(scope.clone(), claim.clone(), old_page, 1_002)
+    assert!(is_sync_err(
+        &d.try_commit(claim.clone(), old_page, 1_002)
             .await
-            .unwrap_err()
-            .downcast_ref::<MemberSyncError>()
-            .is_some_and(|e| matches!(e, MemberSyncError::Stale))
-    );
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "directory_changed".into(),
-            16_002,
-            1_002,
-        )
-        .await
-        .unwrap();
-    let retry = claim_sync(&store, &scope, 16_002).await;
+            .unwrap_err(),
+        |e| matches!(e, MemberSyncError::Stale)
+    ));
+    d.defer(claim, "directory_changed", 16_002, 1_002).await;
+    let retry = d.claim(16_002).await;
     let mut repeated = page(MemberSyncPhase::Members, None, false);
     repeated.members = vec![observed(61, Some(500), 16_002)];
     repeated.next_cursor = Some("61".into());
-    store
-        .commit_member_page(scope.clone(), retry, repeated, 16_003)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 61).await.unwrap().unwrap();
-    assert!(!member.is_current);
-    assert_eq!(member.departed_at_ms, Some(1_001));
-    let check = store
-        .next_member_target_check(scope.clone(), 16_003)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 61);
+    d.commit(retry, repeated, 16_003).await;
+    let member = d.member(61).await;
+    assert!(!member.is_current && member.departed_at_ms == Some(1_001));
+    assert_eq!(d.next_check(16_003).await.unwrap().user_id, 61);
 }
 
 #[tokio::test]
 async fn older_member_page_token_preserves_live_newer_stay() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(62, Some(3_000), 3_100))
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 5_000).await;
+    let d = Dir::init().await;
+    d.join(62, Some(3_000), 3_100).await;
+    let claim = d.claim(5_000).await;
     let mut stale = page(MemberSyncPhase::Members, None, false);
     stale.members = vec![observed(62, Some(500), 5_000)];
     stale.next_cursor = Some("62".into());
-    store
-        .commit_member_page(scope.clone(), claim, stale, 5_001)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 62).await.unwrap().unwrap();
-    assert!(member.is_current);
-    assert_eq!(member.joined_at_ms, Some(3_000));
-    let check = store
-        .next_member_target_check(scope.clone(), 5_001)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 62);
-    assert_eq!(check.revision, member.revision);
+    d.commit(claim, stale, 5_001).await;
+    let member = d.member(62).await;
+    assert!(member.is_current && member.joined_at_ms == Some(3_000));
+    let check = d.next_check(5_001).await.unwrap();
+    assert_eq!((check.user_id, check.revision), (62, member.revision));
 }
 
 #[tokio::test]
 async fn confirmed_ban_page_closes_open_stay_without_leave_time() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     let mut members = page(MemberSyncPhase::Members, None, true);
     members.members = vec![observed(63, Some(500), 1_000)];
-    store
-        .commit_member_page(scope.clone(), claim, members, 1_001)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_001).await;
+    d.commit(claim, members, 1_001).await;
+    let claim = d.claim(16_001).await;
     let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans = vec![MemberBanSnapshot {
-        user_id: 63,
-        username: None,
-        global_name: None,
-        reason: Some("confirmed".into()),
-    }];
-    store
-        .commit_member_page(scope.clone(), claim, bans, 16_002)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 63).await.unwrap().unwrap();
-    assert!(member.is_banned && member.ever_banned);
-    assert!(!member.is_current);
-    assert_eq!(member.joined_at_ms, Some(500));
-    assert_eq!(member.departed_at_ms, None);
-    let ended_unknown: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=63",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(ended_unknown);
-    let departed = store
-        .depart_member(scope.clone(), 63, 17_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(departed.joined_at_ms, Some(500));
-    assert_eq!(departed.completed_stay_ms, Some(16_500));
-    let resolved = store.get_member(scope.clone(), 63).await.unwrap().unwrap();
-    assert_eq!(resolved.departed_at_ms, Some(17_000));
-    let ended_unknown: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=63",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(!ended_unknown);
+    bans.bans = vec![ban_snap(63, None, Some("confirmed"))];
+    d.commit(claim, bans, 16_002).await;
+    let member = d.member(63).await;
+    assert!(member.is_banned && member.ever_banned && !member.is_current);
+    assert_eq!(
+        (member.joined_at_ms, member.departed_at_ms),
+        (Some(500), None)
+    );
+    assert!(d.stay_ended_unknown(63).await);
+    let departed = d.depart(63, 17_000).await.unwrap();
+    assert_eq!(
+        (departed.joined_at_ms, departed.completed_stay_ms),
+        (Some(500), Some(16_500))
+    );
+    assert_eq!(d.member(63).await.departed_at_ms, Some(17_000));
+    assert!(!d.stay_ended_unknown(63).await);
 }
 
 #[tokio::test]
 async fn remove_before_confirmed_ban_keeps_saved_departure() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(66, Some(500), 1_000))
-        .await
-        .unwrap();
-    let departure = store
-        .depart_member(scope.clone(), 66, 2_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(departure.completed_stay_ms, Some(1_500));
-    assert!(store.observe_ban(scope.clone(), 66, 2_100).await.unwrap());
-    let profile = store.get_member(scope.clone(), 66).await.unwrap().unwrap();
+    let d = Dir::init().await;
+    d.join(66, Some(500), 1_000).await;
+    assert_eq!(
+        d.depart(66, 2_000).await.unwrap().completed_stay_ms,
+        Some(1_500)
+    );
+    assert!(d.ban(66, 2_100).await);
+    let profile = d.member(66).await;
     assert!(!profile.is_current && profile.is_banned && profile.ever_banned);
     assert_eq!(profile.departed_at_ms, Some(2_000));
-    assert!(
-        store
-            .depart_member(scope.clone(), 66, 2_200)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(d.depart(66, 2_200).await.is_none());
 }
 
 #[tokio::test]
 async fn known_count_has_fixed_preliminary_eta_only_during_recent_queued_initialization() {
-    let (_f, store, scope) = ready().await;
-    let initial = store
-        .initialize_member_directory(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
-    assert_eq!(initial.phase_finish_at, None);
-    store
-        .set_initial_member_estimate(
-            scope.clone(),
-            42,
-            MemberInitialEstimate {
-                member_count: 200,
-                page_size: 100,
-                pace_ms: 15_000,
-                active_guild_count: 3,
-                now_ms: 1_001,
-            },
-        )
-        .await
-        .unwrap();
-    let first = store
-        .member_sync_status(scope.clone(), 42, 1_001)
-        .await
-        .unwrap();
+    let d = Dir::ready().await;
+    assert_eq!(d.init(1_000).await.phase_finish_at, None);
+    d.set_estimate(200, 100, 3, 1_001).await;
+    let first = d.status(1_001).await;
     let finish = first.phase_finish_at.unwrap();
     assert_eq!(
         first.estimate_reason.as_deref(),
         Some("preliminary member-stage estimate; later stages have unknown totals")
     );
-    let later = store
-        .member_sync_status(scope.clone(), 42, 10_001)
-        .await
-        .unwrap();
+    let later = d.status(10_001).await;
     assert_eq!(later.phase_finish_at, Some(finish));
     assert!(later.phase_remaining_seconds.unwrap() < first.phase_remaining_seconds.unwrap());
-    let stale = store
-        .member_sync_status(scope.clone(), 42, 121_002)
-        .await
-        .unwrap();
+    let stale = d.status(121_002).await;
     assert_eq!(stale.phase_finish_at, None);
     assert_eq!(stale.estimate_reason.as_deref(), Some("worker_unconfirmed"));
 }
@@ -3276,364 +2756,142 @@ fn member_verification(
 #[tokio::test]
 async fn tokenless_second_stay_leave_verifies_absence_then_returns_saved_duration_after_reopen() {
     for (replace_revision, remove_time) in [(true, 2_000), (false, 2_050), (false, 2_000)] {
-        let (f, store, scope) = initialized().await;
-        store
-            .observe_member(scope.clone(), observed(64, Some(500), 1_000))
-            .await
-            .unwrap();
-        store.depart_member(scope.clone(), 64, 1_100).await.unwrap();
-        store
-            .observe_member(scope.clone(), observed(64, Some(1_500), 1_600))
-            .await
-            .unwrap();
+        let d = Dir::init().await;
+        d.join(64, Some(500), 1_000).await;
+        d.depart(64, 1_100).await;
+        d.join(64, Some(1_500), 1_600).await;
         assert!(matches!(
-            store
-                .depart_member_checked(scope.clone(), 64, 2_000, None)
-                .await
-                .unwrap(),
+            d.depart_checked(64, 2_000, None).await,
             MemberDepartureDecision::NeedsVerification
         ));
-        let old = store
-            .next_member_target_check(scope.clone(), 2_000)
-            .await
-            .unwrap()
-            .unwrap();
+        let old = d.next_check(2_000).await.unwrap();
         if replace_revision {
-            let mut changed = observed(64, Some(1_500), 2_000);
-            changed.username = Some(Some("changed profile".into()));
-            store.observe_member(scope.clone(), changed).await.unwrap();
+            d.observe(MemberObservation {
+                username: Some(Some("changed profile".into())),
+                ..observed(64, Some(1_500), 2_000)
+            })
+            .await;
         }
         assert!(matches!(
-            store
-                .depart_member_checked(scope.clone(), 64, remove_time, None)
-                .await
-                .unwrap(),
+            d.depart_checked(64, remove_time, None).await,
             MemberDepartureDecision::NeedsVerification
         ));
         let verification = member_verification(&old, Some(observed(64, Some(1_500), 2_020)));
-        let err = store
-            .settle_member_target_check(scope.clone(), old.clone(), verification, 2_100)
+        let err = d
+            .store
+            .settle_member_target_check(d.scope.clone(), old.clone(), verification, 2_100)
             .await
             .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<MemberSyncError>(),
-            Some(MemberSyncError::Stale)
-        ));
-        let reopened = GuildDataStore::open(f.options(), store.expected.clone()).unwrap();
-        let check = reopened
-            .next_member_target_check(scope.clone(), 2_000)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(is_sync_err(&err, |e| matches!(e, MemberSyncError::Stale)));
+        let reopened = d.reopen();
+        let check = reopened.next_check(2_000).await.unwrap();
         assert_eq!(check.reason, "ambiguous_departure");
         assert!(check.expected_stay_id.is_some());
         assert_eq!(check.expected_stay_id, old.expected_stay_id);
         assert_eq!(check.requested_at_ms, 2_000);
         let departure = reopened
-            .settle_member_target_check(
-                scope.clone(),
-                check.clone(),
-                member_verification(&check, None),
-                2_100,
-            )
+            .settle_member_check(&check, None, 2_100)
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(departure.joined_at_ms, Some(1_500));
-        assert_eq!(departure.departed_at_ms, 2_000);
-        assert_eq!(departure.completed_stay_ms, Some(500));
-        assert!(
-            !reopened
-                .get_member(scope.clone(), 64)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_current
+        assert_eq!(
+            (
+                departure.joined_at_ms,
+                departure.departed_at_ms,
+                departure.completed_stay_ms
+            ),
+            (Some(1_500), 2_000, Some(500))
         );
-        assert!(
-            reopened
-                .next_member_target_check(scope.clone(), 2_100)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(!reopened.member(64).await.is_current);
+        assert!(reopened.next_check(2_100).await.is_none());
     }
 }
 
 #[tokio::test]
 async fn tokenless_second_stay_leave_preserves_present_or_newer_stay_without_orphan_check() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(65, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 65, 1_100).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(65, Some(1_500), 1_600))
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.join(65, Some(500), 1_000).await;
+    d.depart(65, 1_100).await;
+    d.join(65, Some(1_500), 1_600).await;
     assert!(matches!(
-        store
-            .depart_member_checked(scope.clone(), 65, 2_000, None)
-            .await
-            .unwrap(),
+        d.depart_checked(65, 2_000, None).await,
         MemberDepartureDecision::NeedsVerification
     ));
-    let check = store
-        .next_member_target_check(scope.clone(), 2_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let check = d.next_check(2_000).await.unwrap();
     assert!(
-        store
-            .settle_member_target_check(
-                scope.clone(),
-                check.clone(),
-                member_verification(&check, Some(observed(65, Some(1_500), 2_100))),
-                2_100
-            )
+        d.settle_member_check(&check, Some(observed(65, Some(1_500), 2_100)), 2_100)
             .await
-            .unwrap()
             .is_none()
     );
-    assert!(
-        store
-            .get_member(scope.clone(), 65)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
-    assert!(
-        store
-            .next_member_target_check(scope.clone(), 2_100)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(d.member(65).await.is_current);
+    assert!(d.next_check(2_100).await.is_none());
 
     assert!(matches!(
-        store
-            .depart_member_checked(scope.clone(), 65, 2_200, None)
-            .await
-            .unwrap(),
+        d.depart_checked(65, 2_200, None).await,
         MemberDepartureDecision::NeedsVerification
     ));
-    let stale = store
-        .next_member_target_check(scope.clone(), 2_200)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .observe_member(scope.clone(), observed(65, Some(3_000), 3_100))
-        .await
-        .unwrap();
-    assert!(
-        store
-            .settle_member_target_check(
-                scope.clone(),
-                stale.clone(),
-                member_verification(&stale, None),
-                3_200
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        store
-            .get_member(scope.clone(), 65)
-            .await
-            .unwrap()
-            .unwrap()
-            .joined_at_ms,
-        Some(3_000)
-    );
-    assert!(
-        store
-            .next_member_target_check(scope.clone(), 3_200)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let stale = d.next_check(2_200).await.unwrap();
+    d.join(65, Some(3_000), 3_100).await;
+    assert!(d.settle_member_check(&stale, None, 3_200).await.is_none());
+    assert_eq!(d.member(65).await.joined_at_ms, Some(3_000));
+    assert!(d.next_check(3_200).await.is_none());
 }
 
 #[tokio::test]
 async fn retained_short_second_stay_confirms_ban_then_saved_departure() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(67, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 67, 1_100).await.unwrap();
-    let first = store
-        .depart_member(scope.clone(), 67, 1_200)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.completed_stay_ms, Some(700));
-    store.observe_unban(scope.clone(), 67, 1_300).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(67, Some(1_500), 1_600))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 67, 1_700).await.unwrap();
-    let before = store.get_member(scope.clone(), 67).await.unwrap().unwrap();
-    assert!(!before.is_current && before.is_banned);
-    assert_eq!(before.departed_at_ms, None);
+    let d = Dir::init().await;
+    d.join(67, Some(500), 1_000).await;
+    d.ban(67, 1_100).await;
+    assert_eq!(
+        d.depart(67, 1_200).await.unwrap().completed_stay_ms,
+        Some(700)
+    );
+    d.unban(67, 1_300).await;
+    d.join(67, Some(1_500), 1_600).await;
+    d.ban(67, 1_700).await;
+    let before = d.member(67).await;
+    assert!(!before.is_current && before.is_banned && before.departed_at_ms.is_none());
     assert!(matches!(
-        store
-            .depart_member_checked(scope.clone(), 67, 1_800, None)
-            .await
-            .unwrap(),
+        d.depart_checked(67, 1_800, None).await,
         MemberDepartureDecision::NeedsVerification
     ));
-    let check = store
-        .next_member_target_check(scope.clone(), 1_800)
-        .await
-        .unwrap()
-        .unwrap();
+    let check = d.next_check(1_800).await.unwrap();
     assert_eq!(check.reason, "ambiguous_departure");
-    let second = store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            member_verification(&check, None),
-            1_900,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.joined_at_ms, Some(1_500));
-    assert_eq!(second.departed_at_ms, 1_800);
-    assert_eq!(second.completed_stay_ms, Some(300));
-    let after = store.get_member(scope.clone(), 67).await.unwrap().unwrap();
+    let second = d.settle_member_check(&check, None, 1_900).await.unwrap();
+    assert_eq!(
+        (
+            second.joined_at_ms,
+            second.departed_at_ms,
+            second.completed_stay_ms
+        ),
+        (Some(1_500), 1_800, Some(300))
+    );
+    let after = d.member(67).await;
     assert!(!after.is_current && after.is_banned && after.ever_banned);
     assert_eq!(after.departed_at_ms, Some(1_800));
 }
 
 #[tokio::test]
 async fn case_projection_keeps_noop_and_ambiguous_app_unban_in_history_without_retention() {
-    let (_f, store, scope) = initialized().await;
-    let data = |source, action, outcome, subject_id| CaseData {
-        redacted: Default::default(),
-        ban_attempt_tag: None,
-        source,
-        action,
-        outcome,
-        subject_id,
-        actor_id: Some(42),
-        occurred_at_ms: 2_000,
-        reason: None,
-        evidence: CaseEvidence::Unavailable,
-    };
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            data(
-                CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                CaseAction::Unban,
-                CaseOutcome::Attempted,
-                71,
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            data(
-                CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                CaseAction::Unban,
-                CaseOutcome::Succeeded,
-                72,
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    assert!(store.get_member(scope.clone(), 71).await.unwrap().is_none());
-    assert!(store.get_member(scope.clone(), 72).await.unwrap().is_none());
-    assert_eq!(
-        store
-            .member_history(scope.clone(), 71, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-    assert_eq!(
-        store
-            .member_history(scope.clone(), 72, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            data(
-                CaseSource::DiscordAudit { entry_id: 79 },
-                CaseAction::Unban,
-                CaseOutcome::Succeeded,
-                73,
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 73)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            data(
-                CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                CaseAction::Ban,
-                CaseOutcome::Succeeded,
-                74,
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 74)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
+    let d = Dir::init().await;
+    d.record_app_case(CaseAction::Unban, CaseOutcome::Attempted, 71, 2_000, None)
+        .await;
+    d.record_app_case(CaseAction::Unban, CaseOutcome::Succeeded, 72, 2_000, None)
+        .await;
+    for id in [71, 72] {
+        assert!(d.try_member(id).await.is_none());
+        assert_eq!(d.history(id, 50).await.entries.len(), 1);
+    }
+    d.record_audit_case(79, CaseAction::Unban, 73, 2_000).await;
+    assert!(d.member(73).await.ever_banned);
+    d.record_app_case(CaseAction::Ban, CaseOutcome::Succeeded, 74, 2_000, None)
+        .await;
+    assert!(d.member(74).await.ever_banned);
 }
 
 #[tokio::test]
-async fn eligible_first_status_is_queued_but_admitted_missing_metadata_fails_closed() {
-    let (_f, store, scope) = ready().await;
-    let first = store
-        .member_sync_status(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
+async fn eligible_first_status_and_missing_sync_job_fail_closed() {
+    let d = Dir::ready().await;
+    let first = d.status(1_000).await;
     assert_eq!(first.status, "queued");
     assert_eq!(first.run_kind.as_deref(), Some("initial"));
     assert_eq!(
@@ -3641,87 +2899,79 @@ async fn eligible_first_status_is_queued_but_admitted_missing_metadata_fails_clo
         Some("awaiting first bot initialization")
     );
     assert_eq!(first.run_id, None);
-    let admitted = store
-        .initialize_member_directory(scope.clone(), 42, 1_100)
-        .await
-        .unwrap();
+    let admitted = d.init(1_100).await;
     assert_eq!(admitted.status, "queued");
     assert!(admitted.run_id.is_some());
-    assert_eq!(
-        store
-            .member_sync_dashboard_status(scope.clone(), 1_100)
+    assert_eq!(d.dashboard_status(1_100).await.run_id, admitted.run_id);
+
+    d.member_write(&["DELETE FROM guild_member_sync WHERE guild_id=10"])
+        .await;
+    for (index, action) in [
+        MemberSyncAction::Pause,
+        MemberSyncAction::Resume,
+        MemberSyncAction::Retry,
+        MemberSyncAction::Reconcile,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = d
+            .try_action(action, &format!("missing-{index}"), 1_150 + index as i64)
             .await
-            .unwrap()
-            .run_id,
-        admitted.run_id
-    );
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    let corrupt = store
-        .member_sync_status(scope.clone(), 42, 1_200)
-        .await
-        .unwrap();
-    assert_eq!(corrupt.status, "needs_attention");
-    assert_eq!(corrupt.run_id, None);
+            .unwrap_err();
+        assert!(is_sync_err(&err, |e| matches!(
+            e,
+            MemberSyncError::MissingJob
+        )));
+    }
+    let corrupt = d.status(1_200).await;
     assert_eq!(
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_300)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
+        (corrupt.status.as_str(), corrupt.run_id),
+        ("needs_attention", None)
     );
+    assert_eq!(d.init(1_300).await.status, "needs_attention");
 }
 
 #[tokio::test]
 async fn dashboard_status_checks_stale_seed_and_legacy_bot_identity() {
-    let (fixture, store, scope) = initialized().await;
-    let wrong_bot = store
-        .member_sync_status(scope.clone(), 43, 1_001)
+    let d = Dir::init().await;
+    let wrong_bot = d
+        .store
+        .member_sync_status(d.scope.clone(), 43, 1_001)
         .await
         .unwrap_err();
-    assert!(matches!(
-        wrong_bot.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::BotIdentity)
-    ));
+    assert!(is_sync_err(&wrong_bot, |e| matches!(
+        e,
+        MemberSyncError::BotIdentity
+    )));
 
     // Model incompatible saved rows in the test store while keeping its
     // active membership intact so the checks exercise the status projection.
-    let saved = libsql::Builder::new_local(fixture.store_path.clone())
+    let saved = libsql::Builder::new_local(d.f.store_path.clone())
         .build()
         .await
         .unwrap();
     let conn = saved.connect().unwrap();
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "DROP TRIGGER guild_member_seed_identity;
-         UPDATE guild_member_seed SET enrollment_id='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' WHERE guild_id=10;",
-    )
+         UPDATE guild_member_seed SET enrollment_id='{ENROLLMENT_B}' WHERE guild_id=10;"
+    ))
     .await
     .unwrap();
-    let stale_seed = store
-        .member_sync_dashboard_status(scope.clone(), 1_001)
+    let stale_seed = d
+        .store
+        .member_sync_dashboard_status(d.scope.clone(), 1_001)
         .await
         .unwrap_err();
-    assert!(matches!(
-        stale_seed.downcast_ref::<TenantDataError>(),
-        Some(TenantDataError::Membership)
-    ));
+    assert!(is_tenant_err(&stale_seed, |e| matches!(
+        e,
+        TenantDataError::Membership
+    )));
 
     conn.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM guild_member_seed WHERE guild_id=10;")
         .await
         .unwrap();
-    let legacy = store
-        .member_sync_dashboard_status(scope.clone(), 1_001)
-        .await
-        .unwrap();
+    let legacy = d.dashboard_status(1_001).await;
     assert_eq!(legacy.status, "needs_attention");
     assert_eq!(legacy.coverage, DirectoryCoverage::NotStarted);
     assert!(legacy.run_id.is_none());
@@ -3732,133 +2982,77 @@ async fn dashboard_status_checks_stale_seed_and_legacy_bot_identity() {
     )
     .await
     .unwrap();
-    let invalid_bot = store
-        .member_sync_dashboard_status(scope, 1_001)
+    let invalid_bot = d
+        .store
+        .member_sync_dashboard_status(d.scope.clone(), 1_001)
         .await
         .unwrap_err();
-    assert!(matches!(
-        invalid_bot.downcast_ref::<MemberSyncError>(),
-        Some(MemberSyncError::Invalid)
-    ));
+    assert!(is_sync_err(&invalid_bot, |e| matches!(
+        e,
+        MemberSyncError::Invalid
+    )));
 }
 
 #[tokio::test]
-async fn live_rejoin_clears_stale_current_ban_and_checks_only_affected_user() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(81, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 81, 1_100).await.unwrap();
-    store
-        .observe_member(scope.clone(), observed(81, Some(1_500), 1_600))
-        .await
-        .unwrap();
-    let profile = store.get_member(scope.clone(), 81).await.unwrap().unwrap();
+async fn rejoin_clears_stale_current_ban_and_queues_ban_check() {
+    let d = Dir::init().await;
+    // Live rejoin clears stale ban and checks only the affected user.
+    d.join(81, Some(500), 1_000).await;
+    d.ban(81, 1_100).await;
+    d.join(81, Some(1_500), 1_600).await;
+    let profile = d.member(81).await;
     assert!(profile.is_current && !profile.is_banned && profile.ever_banned);
-    let check = store
-        .next_member_target_check(scope.clone(), 1_600)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.kind, MemberVerifyKind::Ban);
-    assert_eq!(check.user_id, 81);
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 81,
-                revision: check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            1_700,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 81)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
-    assert!(
-        store
-            .next_member_target_check(scope.clone(), 1_700)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
+    let check = d.next_check(1_600).await.unwrap();
+    assert_eq!((check.kind, check.user_id), (MemberVerifyKind::Ban, 81));
+    d.settle_ban_check(&check, false, 1_700).await;
+    assert!(d.member(81).await.is_current);
+    assert!(d.next_check(1_700).await.is_none());
 
-#[tokio::test]
-async fn member_page_rejoin_clears_stale_current_ban() {
-    let (_f, store, scope) = initialized().await;
-    store.observe_ban(scope.clone(), 82, 1_100).await.unwrap();
-    let claim = claim_sync(&store, &scope, 1_200).await;
+    // Member page rejoin clears stale ban and queues a ban check.
+    d.ban(82, 1_750).await;
+    let claim = d.claim(1_800).await;
     let mut members = page(MemberSyncPhase::Members, None, false);
-    members.members = vec![observed(82, Some(1_500), 1_600)];
+    members.members = vec![observed(82, Some(1_900), 2_000)];
     members.next_cursor = Some("82".into());
-    store
-        .commit_member_page(scope.clone(), claim, members, 1_601)
-        .await
-        .unwrap();
-    let profile = store.get_member(scope.clone(), 82).await.unwrap().unwrap();
+    d.commit(claim, members, 2_001).await;
+    let profile = d.member(82).await;
     assert!(profile.is_current && !profile.is_banned && profile.ever_banned);
-    let check = store
-        .next_member_target_check(scope.clone(), 1_601)
-        .await
-        .unwrap()
-        .unwrap();
+    let check = d.next_check(2_001).await.unwrap();
     assert_eq!((check.kind, check.user_id), (MemberVerifyKind::Ban, 82));
 }
 
 #[tokio::test]
 async fn old_stay_payload_cannot_replace_new_stay_name_or_search() {
-    let (_f, store, scope) = initialized().await;
-    let mut first = observed(83, Some(500), 1_000);
-    first.username = Some(Some("Old Name".into()));
-    store.observe_member(scope.clone(), first).await.unwrap();
-    store.depart_member(scope.clone(), 83, 1_100).await.unwrap();
-    let mut newer = observed(83, Some(1_500), 1_600);
-    newer.username = Some(Some("New Name".into()));
-    store.observe_member(scope.clone(), newer).await.unwrap();
-    let mut late = observed(83, Some(500), 1_700);
-    late.username = Some(Some("Old Alias".into()));
-    store.observe_member(scope.clone(), late).await.unwrap();
-    let profile = store.get_member(scope.clone(), 83).await.unwrap().unwrap();
+    let d = Dir::init().await;
+    d.observe(MemberObservation {
+        username: Some(Some("Old Name".into())),
+        ..observed(83, Some(500), 1_000)
+    })
+    .await;
+    d.depart(83, 1_100).await;
+    d.observe(MemberObservation {
+        username: Some(Some("New Name".into())),
+        ..observed(83, Some(1_500), 1_600)
+    })
+    .await;
+    d.observe(MemberObservation {
+        username: Some(Some("Old Alias".into())),
+        ..observed(83, Some(500), 1_700)
+    })
+    .await;
+    let profile = d.member(83).await;
     assert_eq!(profile.username.as_deref(), Some("New Name"));
     assert_eq!(profile.joined_at_ms, Some(1_500));
-    let query = |q: &str| MemberQuery {
-        q: Some(q.into()),
-        status: MemberStatusFilter::Current,
-        joined_from_ms: None,
-        joined_to_ms: None,
-        sort: MemberSort::Joined,
-        descending: true,
-        after: None,
-        limit: 10,
-        include_total: false,
-    };
     assert_eq!(
-        store
-            .list_members(scope.clone(), query("new name"))
+        d.search(Some("new name"), MemberStatusFilter::Current)
             .await
-            .unwrap()
             .members
             .len(),
         1
     );
     assert!(
-        store
-            .list_members(scope.clone(), query("old alias"))
+        d.search(Some("old alias"), MemberStatusFilter::Current)
             .await
-            .unwrap()
             .members
             .is_empty()
     );
@@ -3866,124 +3060,59 @@ async fn old_stay_payload_cannot_replace_new_stay_name_or_search() {
 
 #[tokio::test]
 async fn known_rate_limit_has_retry_deadline_and_recent_anchored_finish() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .set_initial_member_estimate(
-            scope.clone(),
-            42,
-            MemberInitialEstimate {
-                member_count: 300,
-                page_size: 100,
-                pace_ms: 15_000,
-                active_guild_count: 2,
-                now_ms: 1_001,
-            },
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_001).await;
+    let d = Dir::init().await;
+    d.set_estimate(300, 100, 2, 1_001).await;
+    let claim = d.claim(1_001).await;
     let mut first = page(MemberSyncPhase::Members, None, false);
     first.members = vec![observed(84, Some(500), 1_001)];
     first.next_cursor = Some("84".into());
     first.total_estimate = Some(300);
     first.active_guild_count = 2;
-    store
-        .commit_member_page(scope.clone(), claim, first, 1_002)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_002).await;
-    store
-        .defer_member_sync(scope.clone(), claim, "rate_limited".into(), 50_000, 16_003)
-        .await
-        .unwrap();
-    let waiting = store
-        .member_sync_status(scope.clone(), 42, 16_003)
-        .await
-        .unwrap();
+    d.commit(claim, first, 1_002).await;
+    let claim = d.claim(16_002).await;
+    d.defer(claim, "rate_limited", 50_000, 16_003).await;
+    let waiting = d.status(16_003).await;
     assert_eq!(waiting.status, "waiting");
     assert_eq!(waiting.status_reason.as_deref(), Some("rate_limited"));
     assert_eq!(waiting.estimate_reason.as_deref(), Some("rate_limited"));
-    assert_eq!(waiting.next_attempt_at, Some(50_000));
-    assert_eq!(waiting.last_progress_at, Some(1_002));
-    assert_eq!(waiting.as_of, 16_003);
+    assert_eq!(
+        (
+            waiting.next_attempt_at,
+            waiting.last_progress_at,
+            waiting.as_of
+        ),
+        (Some(50_000), Some(1_002), 16_003)
+    );
     let finish = waiting.phase_finish_at.unwrap();
     assert!(finish > 50_000);
-    assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 17_000)
-            .await
-            .unwrap()
-            .phase_finish_at,
-        Some(finish)
-    );
-    let stale = store
-        .member_sync_status(scope.clone(), 42, 200_000)
-        .await
-        .unwrap();
-    assert_eq!(stale.phase_finish_at, None);
+    assert_eq!(d.status(17_000).await.phase_finish_at, Some(finish));
+    assert_eq!(d.status(200_000).await.phase_finish_at, None);
 }
 
 #[tokio::test]
 async fn stalled_initial_import_checks_departures_then_preserves_stays_until_history_is_ready() {
-    let (_f, store, scope) = initialized().await;
+    let d = Dir::init().await;
     for user_id in [85, 86] {
-        store
-            .observe_member(scope.clone(), observed(user_id, Some(500), 1_000))
-            .await
-            .unwrap();
-        store
-            .depart_member(scope.clone(), user_id, 1_100)
-            .await
-            .unwrap();
+        d.join(user_id, Some(500), 1_000).await;
+        d.depart(user_id, 1_100).await;
     }
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 301_101)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(d.next_cleanup(301_101).await.is_none());
     for (user_id, checked_at) in [(85, 301_102), (86, 301_104)] {
-        let check = store
-            .next_member_target_check(scope.clone(), checked_at - 1)
-            .await
-            .unwrap()
-            .unwrap();
+        let check = d.next_check(checked_at - 1).await.unwrap();
         assert_eq!(
             check.user_id, user_id,
             "a checked row cannot starve the next departure"
         );
         assert_eq!(check.reason, "cleanup_before_initial_coverage");
-        store
-            .settle_member_target_check(
-                scope.clone(),
-                check.clone(),
-                MemberVerification {
-                    user_id,
-                    revision: check.revision,
-                    kind: MemberVerifyKind::Member,
-                    present: false,
-                    member: None,
-                    ban: None,
-                },
-                checked_at,
-            )
-            .await
-            .unwrap();
-        assert!(
-            store
-                .next_member_cleanup_candidate(scope.clone(), checked_at + 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        d.settle_member_check(&check, None, checked_at).await;
+        assert!(d.next_cleanup(checked_at + 1).await.is_none());
     }
-    let saved = store.get_member(scope.clone(), 85).await.unwrap().unwrap();
+    let saved = d.member(85).await;
     assert_eq!(saved.joined_at_ms, Some(500));
     assert!(
-        store
+        d.store
             .settle_member_cleanup(
-                scope.clone(),
+                d.scope.clone(),
                 MemberCleanupCandidate {
                     user_id: 85,
                     revision: saved.revision,
@@ -3996,292 +3125,121 @@ async fn stalled_initial_import_checks_departures_then_preserves_stays_until_his
         "a stale candidate cannot bypass the initial-history gate"
     );
 
-    let members = claim_sync(&store, &scope, 301_106).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            members,
-            page(MemberSyncPhase::Members, None, true),
-            301_107,
-        )
-        .await
-        .unwrap();
-    let bans = claim_sync(&store, &scope, 316_107).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            bans,
-            page(MemberSyncPhase::Bans, None, true),
-            316_108,
-        )
-        .await
-        .unwrap();
-    let ban_audit = claim_sync(&store, &scope, 331_108).await;
+    d.commit_empty(MemberSyncPhase::Members, 301_106).await;
+    d.commit_empty(MemberSyncPhase::Bans, 316_107).await;
+    let ban_audit = d.claim(331_108).await;
     let mut ban_page = page(MemberSyncPhase::Audit, None, true);
-    ban_page.audits = vec![MemberAuditSnapshot {
-        entry_id: 101,
-        user_id: 85,
-        executor_id: Some(42),
-        action: MemberAuditAction::Ban,
-        occurred_at_ms: 100,
-        reason: None,
-    }];
-    store
-        .commit_member_page(scope.clone(), ban_audit, ban_page, 331_109)
-        .await
-        .unwrap();
-    let unban_audit = claim_sync(&store, &scope, 346_109).await;
+    ban_page.audits = vec![audit_snap(
+        101,
+        85,
+        Some(42),
+        MemberAuditAction::Ban,
+        100,
+        None,
+    )];
+    d.commit(ban_audit, ban_page, 331_109).await;
+    let unban_audit = d.claim(346_109).await;
     let mut unban_page = page(MemberSyncPhase::Audit, Some("unban:".into()), true);
-    unban_page.audits = vec![MemberAuditSnapshot {
-        entry_id: 102,
-        user_id: 85,
-        executor_id: Some(42),
-        action: MemberAuditAction::Unban,
-        occurred_at_ms: 200,
-        reason: None,
-    }];
-    let waiting = store
-        .commit_member_page(scope.clone(), unban_audit, unban_page, 346_110)
-        .await
-        .unwrap();
+    unban_page.audits = vec![audit_snap(
+        102,
+        85,
+        Some(42),
+        MemberAuditAction::Unban,
+        200,
+        None,
+    )];
+    let waiting = d.commit(unban_audit, unban_page, 346_110).await;
     assert_eq!(waiting.status, "waiting");
     assert!(
         waiting.initial_completed_at.is_none(),
         "local case backfill is pending"
     );
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 346_111)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    let completed = store
-        .member_sync_status(scope.clone(), 42, 346_112)
-        .await
-        .unwrap();
+    assert!(d.next_cleanup(346_111).await.is_none());
+    d.backfill().await;
+    let completed = d.status(346_112).await;
     assert!(completed.initial_completed_at.is_some());
     assert_eq!(completed.status, "complete");
-    let retained = store.get_member(scope.clone(), 85).await.unwrap().unwrap();
-    assert!(retained.ever_banned);
-    assert!(!retained.is_banned);
-    assert_eq!(retained.joined_at_ms, Some(500));
-    let history = store
-        .member_history(scope.clone(), 85, None, 50)
-        .await
-        .unwrap();
+    let retained = d.member(85).await;
+    assert!(retained.ever_banned && !retained.is_banned && retained.joined_at_ms == Some(500));
+    let history = d.history(85, 50).await;
     assert!(history.entries.iter().any(|entry| entry.kind == "ban"));
     assert!(history.entries.iter().any(|entry| entry.kind == "unban"));
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 346_112)
-            .await
-            .unwrap()
-            .is_some_and(|candidate| candidate.user_id == 86)
-    );
-    let ordinary = store
-        .next_member_cleanup_candidate(scope.clone(), 346_112)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_cleanup(scope.clone(), ordinary, false, 346_113)
-        .await
-        .unwrap();
-    assert!(store.get_member(scope.clone(), 86).await.unwrap().is_none());
-    assert!(store.get_member(scope.clone(), 85).await.unwrap().is_some());
+    let ordinary = d.next_cleanup(346_112).await.unwrap();
+    assert_eq!(ordinary.user_id, 86);
+    d.settle_cleanup(ordinary, false, 346_113).await;
+    assert!(d.try_member(86).await.is_none());
+    assert!(d.try_member(85).await.is_some());
 }
 
 #[tokio::test]
-async fn undated_ban_snapshot_adds_one_state_observation_without_action_case() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            1_001,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_001).await;
+async fn undated_ban_snapshot_records_single_observation_even_with_failed_case() {
+    let d = Dir::init().await;
+    d.record_app_case(CaseAction::Ban, CaseOutcome::Failed, 88, 900, None)
+        .await;
+    d.commit_empty(MemberSyncPhase::Members, 1_000).await;
+    let claim = d.claim(16_001).await;
     let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans = vec![MemberBanSnapshot {
-        user_id: 86,
-        username: None,
-        global_name: None,
-        reason: None,
-    }];
-    store
-        .commit_member_page(scope.clone(), claim, bans, 16_002)
-        .await
-        .unwrap();
-    let history = store
-        .member_history(scope.clone(), 86, None, 50)
-        .await
-        .unwrap();
+    bans.bans = vec![ban_snap(86, None, None), ban_snap(88, None, None)];
+    d.commit(claim, bans, 16_002).await;
+
+    let history = d.history(86, 50).await;
     assert_eq!(history.entries.len(), 1);
     assert_eq!(history.entries[0].kind, "ban_present_state_observation");
-    assert_eq!(history.entries[0].occurred_at_ms, None);
-    assert_eq!(history.entries[0].observed_at_ms, Some(16_002));
-    assert_eq!(history.entries[0].case_id, None);
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            86,
-            MemberVerifyKind::Ban,
-            "confirm_snapshot",
-            17_000,
-        )
-        .await
-        .unwrap();
-    let check = store
-        .next_member_target_check(scope.clone(), 17_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 86,
-                revision: check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: true,
-                member: None,
-                ban: Some(MemberBanSnapshot {
-                    user_id: 86,
-                    username: None,
-                    global_name: None,
-                    reason: None,
-                }),
-            },
-            17_001,
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        store
-            .member_history(scope.clone(), 86, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        1
+        (
+            history.entries[0].occurred_at_ms,
+            history.entries[0].observed_at_ms,
+            &history.entries[0].case_id
+        ),
+        (None, Some(16_002), &None)
     );
-}
+    d.queue_check(86, MemberVerifyKind::Ban, "confirm_snapshot", 17_000)
+        .await;
+    let check = d.next_check(17_000).await.unwrap();
+    d.settle_ban_check(&check, true, 17_001).await;
+    assert_eq!(d.history(86, 50).await.entries.len(), 1);
 
-async fn finish_empty_reconcile(
-    store: &GuildDataStore,
-    scope: &GuildDataScope,
-    start: i64,
-    audit_start: i64,
-) {
-    for (index, phase) in [
-        MemberSyncPhase::Members,
-        MemberSyncPhase::Bans,
-        MemberSyncPhase::Verify,
-        MemberSyncPhase::Audit,
-        MemberSyncPhase::Audit,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let now = start + index as i64 * 15_001;
-        let claim = claim_sync(store, scope, now).await;
-        assert_eq!(claim.phase, phase);
-        if phase == MemberSyncPhase::Audit {
-            assert_eq!(claim.not_before_ms, Some(audit_start - 45 * 86_400_000));
-        }
-        store
-            .commit_member_page(
-                scope.clone(),
-                claim.clone(),
-                page(phase, claim.cursor.clone(), true),
-                now + 1,
-            )
-            .await
-            .unwrap();
-    }
+    let failed_history = d.history(88, 50).await;
+    assert!(
+        failed_history
+            .entries
+            .iter()
+            .any(|e| e.kind == "ban" && e.outcome.as_deref() == Some("failed"))
+    );
+    assert!(failed_history.entries.iter().any(|e| {
+        e.kind == "ban_present_state_observation"
+            && e.occurred_at_ms.is_none()
+            && e.observed_at_ms == Some(16_002)
+            && e.case_id.is_none()
+    }));
+    assert!(d.member(88).await.is_banned);
 }
 
 #[tokio::test]
 async fn automatic_reconcile_runs_after_a_gap_and_rechecks_the_durable_cooldown() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
+    let d = Dir::completed_backfilled().await;
     let start = 10_000;
-    assert!(
-        !store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, start)
-            .await
-            .unwrap()
-    );
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            start,
-        )
-        .await
-        .unwrap();
-    let gap = store
-        .member_sync_status(scope.clone(), 42, start)
-        .await
-        .unwrap();
+    assert!(!d.auto_reconcile(start).await);
+    d.mark_observed_gap("gateway_gap", start).await;
+    let gap = d.status(start).await;
     assert_eq!(gap.automatic_reconcile_at, Some(start));
     assert_eq!(gap.status, "complete");
     assert_eq!(gap.coverage, DirectoryCoverage::Uncertain);
-    let (totals, _) = store
-        .directory_totals_with_names_at(scope.clone(), Vec::new(), start)
-        .await
-        .unwrap();
-    assert_eq!(totals.coverage, DirectoryCoverage::Uncertain);
-    assert_eq!(totals.next_attempt_at, Some(start));
-    assert!(
-        store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, start)
-            .await
-            .unwrap()
+    let (totals, _) = d.totals_at(Vec::new(), start).await;
+    assert_eq!(
+        (totals.coverage, totals.next_attempt_at),
+        (DirectoryCoverage::Uncertain, Some(start))
     );
-    assert!(
-        !store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, start)
-            .await
-            .unwrap()
-    );
-    let queued = store
-        .member_sync_status(scope.clone(), 42, start)
-        .await
-        .unwrap();
+    assert!(d.auto_reconcile(start).await);
+    assert!(!d.auto_reconcile(start).await);
+    let queued = d.status(start).await;
     assert_ne!(queued.run_id, gap.run_id);
     assert_eq!(queued.run_kind.as_deref(), Some("reconcile"));
     assert_eq!(queued.status, "queued");
-    assert_eq!(
-        store
-            .directory_totals(scope.clone())
-            .await
-            .unwrap()
-            .coverage,
-        DirectoryCoverage::Reconciling
-    );
+    assert_eq!(d.totals().await.coverage, DirectoryCoverage::Reconciling);
 
-    finish_empty_reconcile(&store, &scope, start, start).await;
-    let complete = store
-        .member_sync_status(scope.clone(), 42, start + 100_000)
-        .await
-        .unwrap();
+    d.finish_empty_reconcile(start, start).await;
+    let complete = d.status(start + 100_000).await;
     assert_eq!(complete.coverage, DirectoryCoverage::Complete);
     assert!(!complete.reconciliation_needed);
     assert_eq!(
@@ -4292,63 +3250,33 @@ async fn automatic_reconcile_runs_after_a_gap_and_rechecks_the_durable_cooldown(
 
     let cooldown = start + 6 * 60 * 60 * 1_000;
     for now in [start + 100_000, cooldown - 1] {
-        store
-            .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("new_gap"), now)
-            .await
-            .unwrap();
-        let waiting = store
-            .member_sync_status(scope.clone(), 42, now)
-            .await
-            .unwrap();
+        d.mark_observed_gap("new_gap", now).await;
+        let waiting = d.status(now).await;
         assert_eq!(waiting.automatic_reconcile_at, Some(cooldown));
         assert_eq!(waiting.coverage, DirectoryCoverage::Uncertain);
         assert_eq!(waiting.run_id, queued.run_id);
-        assert!(
-            !store
-                .enqueue_automatic_member_reconcile(scope.clone(), 42, now)
-                .await
-                .unwrap()
-        );
+        assert!(!d.auto_reconcile(now).await);
     }
-    assert!(
-        store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, cooldown)
-            .await
-            .unwrap()
-    );
-    let next = store.member_sync_status(scope, 42, cooldown).await.unwrap();
+    assert!(d.auto_reconcile(cooldown).await);
+    let next = d.status(cooldown).await;
     assert_ne!(next.run_id, queued.run_id);
     assert_eq!(next.coverage, DirectoryCoverage::Reconciling);
 }
 
 #[tokio::test]
 async fn stalled_audit_hands_off_its_older_window_and_releases_departure_cleanup() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .observe_member(scope.clone(), observed(99, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 99, 1_100).await.unwrap();
+    let d = Dir::completed().await;
+    d.join(99, Some(500), 1_000).await;
+    d.depart(99, 1_100).await;
 
     let audit_start = 45 * 86_400_000 + 500_000;
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::ShortPlannedRestart,
-            audit_start,
-        )
-        .await
-        .unwrap();
-    let audit = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), audit_start, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    d.mark_gap(CoverageGap::ShortPlannedRestart, audit_start)
+        .await;
+    let audit = d.claim_audit(audit_start).await;
     let start = audit_start + 60_000;
-    store
+    d.store
         .defer_member_audit_recovery(
-            scope.clone(),
+            d.scope.clone(),
             audit,
             "pagination_stalled".into(),
             start,
@@ -4356,82 +3284,43 @@ async fn stalled_audit_hands_off_its_older_window_and_releases_departure_cleanup
         )
         .await
         .unwrap();
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), start)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, start)
-            .await
-            .unwrap()
-    );
-    finish_empty_reconcile(&store, &scope, start, audit_start).await;
+    assert!(d.next_cleanup(start).await.is_none());
+    assert!(d.auto_reconcile(start).await);
+    d.finish_empty_reconcile(start, audit_start).await;
 
     let now = start + 100_000;
-    let awaiting_history = store
-        .member_sync_status(scope.clone(), 42, now)
-        .await
-        .unwrap();
-    assert_eq!(awaiting_history.coverage, DirectoryCoverage::Uncertain);
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), now)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(d.status(now).await.coverage, DirectoryCoverage::Uncertain);
+    assert!(d.next_cleanup(now).await.is_none());
 
     // Some older stores still have local case history to finish after Discord pages.
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    let complete = store
-        .member_sync_status(scope.clone(), 42, now)
-        .await
-        .unwrap();
+    d.backfill().await;
+    let complete = d.status(now).await;
     assert_eq!(complete.coverage, DirectoryCoverage::Complete);
     assert_eq!(complete.audit_recovery_status.as_deref(), Some("complete"));
-    assert_eq!(complete.audit_recovery_reason, None);
-    assert_eq!(complete.audit_recovery_next_attempt_at, None);
+    assert_eq!(
+        (
+            complete.audit_recovery_reason.as_deref(),
+            complete.audit_recovery_next_attempt_at
+        ),
+        (None, None)
+    );
     assert!(!complete.allows_member_sync_retry());
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), now)
-        .await
-        .unwrap()
-        .unwrap();
+    let candidate = d.next_cleanup(now).await.unwrap();
     assert_eq!(candidate.user_id, 99);
-    store
-        .settle_member_cleanup(scope.clone(), candidate, false, now + 1)
-        .await
-        .unwrap();
-    assert!(store.get_member(scope, 99).await.unwrap().is_none());
+    d.settle_cleanup(candidate, false, now + 1).await;
+    assert!(d.try_member(99).await.is_none());
 }
 
 #[tokio::test]
 async fn short_restart_waits_for_bounded_audit_permission_retry() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
+    let d = Dir::completed().await;
     let start = 10_000;
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::ShortPlannedRestart, start)
-        .await
-        .unwrap();
-    let audit = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), start, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    d.mark_gap(CoverageGap::ShortPlannedRestart, start).await;
+    let audit = d.claim_audit(start).await;
     let retry = start + 3_600_000;
-    store
+    d.store
         .defer_member_audit_recovery(
-            scope.clone(),
+            d.scope.clone(),
             audit,
             "permission_denied".into(),
             retry,
@@ -4440,10 +3329,7 @@ async fn short_restart_waits_for_bounded_audit_permission_retry() {
         .await
         .unwrap();
     for now in [retry - 1, retry] {
-        let sync = store
-            .member_sync_worker_status(scope.clone(), 42, now)
-            .await
-            .unwrap();
+        let sync = d.worker_status(now).await;
         assert_eq!(sync.status, "complete");
         assert_eq!(sync.coverage, DirectoryCoverage::Uncertain);
         assert_eq!(sync.automatic_reconcile_at, None);
@@ -4453,92 +3339,41 @@ async fn short_restart_waits_for_bounded_audit_permission_retry() {
         );
         assert_eq!(sync.audit_recovery_next_attempt_at, Some(retry));
         assert_eq!(sync.audit_recovery_pending, now == retry);
-        let (totals, _) = store
-            .directory_totals_with_names_at(scope.clone(), Vec::new(), now)
-            .await
-            .unwrap();
+        let (totals, _) = d.totals_at(Vec::new(), now).await;
         assert_eq!(totals.status_reason, sync.audit_recovery_reason);
         assert_eq!(totals.next_attempt_at, Some(retry));
-        assert!(
-            !store
-                .enqueue_automatic_member_reconcile(scope.clone(), 42, now)
-                .await
-                .unwrap()
-        );
+        assert!(!d.auto_reconcile(now).await);
     }
     assert!(
-        store
-            .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), retry - 1, 90_000)
+        d.store
+            .claim_member_audit_recovery(d.scope.clone(), 42, "worker".into(), retry - 1, 90_000)
             .await
             .unwrap()
             .is_none()
     );
     for now in [retry, retry + 15_001] {
-        let audit = store
-            .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), now, 90_000)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .commit_member_audit_recovery_page(
-                scope.clone(),
-                audit,
-                Vec::new(),
-                (None, true),
-                now + 1,
-                15_000,
-            )
-            .await
-            .unwrap();
+        let audit = d.claim_audit(now).await;
+        d.commit_audit(audit, Vec::new(), None, true, now + 1).await;
     }
-    let complete = store
-        .member_sync_status(scope, 42, retry + 15_002)
-        .await
-        .unwrap();
+    let complete = d.status(retry + 15_002).await;
     assert_eq!(complete.coverage, DirectoryCoverage::Complete);
     assert_eq!(complete.run_kind.as_deref(), Some("initial"));
 }
 
 #[tokio::test]
 async fn automatic_reconcile_keeps_failure_reason_and_scheduled_retry_visible() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
+    let d = Dir::completed().await;
     let start = 10_000;
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            start,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, start)
-            .await
-            .unwrap()
-    );
-    let claim = claim_sync(&store, &scope, start).await;
+    d.mark_observed_gap("gateway_gap", start).await;
+    assert!(d.auto_reconcile(start).await);
+    let claim = d.claim(start).await;
     assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, start)
-            .await
-            .unwrap()
-            .coverage,
+        d.status(start).await.coverage,
         DirectoryCoverage::Reconciling
     );
     let retry_at = start + 120_000;
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "rate_limited".into(),
-            retry_at,
-            start + 1,
-        )
-        .await
-        .unwrap();
-    let waiting = store.directory_totals(scope.clone()).await.unwrap();
+    d.defer(claim, "rate_limited", retry_at, start + 1).await;
+    let waiting = d.totals().await;
     assert_eq!(waiting.coverage, DirectoryCoverage::Uncertain);
     assert_eq!(
         waiting.reconciliation_reason.as_deref(),
@@ -4547,100 +3382,34 @@ async fn automatic_reconcile_keeps_failure_reason_and_scheduled_retry_visible() 
     assert_eq!(waiting.gap_at, Some(start));
     assert_eq!(waiting.status_reason.as_deref(), Some("rate_limited"));
     assert_eq!(waiting.next_attempt_at, Some(retry_at));
-    assert!(
-        !store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, retry_at - 1)
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .claim_member_sync(scope.clone(), 42, "worker".into(), retry_at - 1, 90_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let claim = claim_sync(&store, &scope, retry_at).await;
-    store
-        .defer_member_sync(
-            scope.clone(),
-            claim,
-            "permission_denied".into(),
-            retry_at + 60_000,
-            retry_at,
-        )
-        .await
-        .unwrap();
-    let failed = store
-        .member_sync_status(scope.clone(), 42, retry_at + 1)
-        .await
-        .unwrap();
+    assert!(!d.auto_reconcile(retry_at - 1).await);
+    assert!(d.try_claim(retry_at - 1).await.is_none());
+    let claim = d.claim(retry_at).await;
+    d.defer(claim, "permission_denied", retry_at + 60_000, retry_at)
+        .await;
+    let failed = d.status(retry_at + 1).await;
     assert_eq!(failed.coverage, DirectoryCoverage::Uncertain);
     assert_eq!(failed.status, "waiting");
     assert!(failed.reconciliation_needed && failed.allows_member_sync_retry());
     assert_eq!(failed.status_reason.as_deref(), Some("permission_denied"));
     assert_eq!(failed.next_attempt_at, Some(retry_at + 60_000));
-    let totals = store.directory_totals(scope.clone()).await.unwrap();
-    assert_eq!(totals.status_reason, failed.status_reason);
-    assert_eq!(totals.next_attempt_at, failed.next_attempt_at);
-    assert!(
-        store
-            .claim_member_sync(
-                scope.clone(),
-                42,
-                "worker".into(),
-                retry_at + 59_999,
-                90_000
-            )
-            .await
-            .unwrap()
-            .is_none()
+    let totals = d.totals().await;
+    assert_eq!(
+        (totals.status_reason, totals.next_attempt_at),
+        (failed.status_reason, failed.next_attempt_at)
     );
-    let resumed = store
-        .claim_member_sync(scope, 42, "worker".into(), retry_at + 60_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(d.try_claim(retry_at + 59_999).await.is_none());
+    let resumed = d.claim(retry_at + 60_000).await;
     assert_eq!(Some(resumed.run_id), failed.run_id);
 }
 
-async fn reconcile_with_newer_gap(
-    store: &GuildDataStore,
-    scope: &GuildDataScope,
-    operation_key: &str,
-) {
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
-        .await
-        .unwrap();
-    store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Reconcile,
-            operation_key.into(),
-            3_001,
-        )
-        .await
-        .unwrap();
-    for (phase, now) in [
-        (MemberSyncPhase::Members, 3_001),
-        (MemberSyncPhase::Bans, 18_002),
-    ] {
-        let claim = claim_sync(store, scope, now).await;
-        store
-            .commit_member_page(scope.clone(), claim, page(phase, None, true), now + 1)
-            .await
-            .unwrap();
-    }
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("newer_gap"),
-            18_004,
-        )
-        .await
-        .unwrap();
+async fn reconcile_with_newer_gap(d: &Bound, operation_key: &str) {
+    d.mark_observed_gap("first_gap", 3_000).await;
+    d.action(MemberSyncAction::Reconcile, operation_key, 3_001)
+        .await;
+    d.commit_empty(MemberSyncPhase::Members, 3_001).await;
+    d.commit_empty(MemberSyncPhase::Bans, 18_002).await;
+    d.mark_observed_gap("newer_gap", 18_004).await;
     for (index, phase) in [
         MemberSyncPhase::Verify,
         MemberSyncPhase::Audit,
@@ -4649,33 +3418,15 @@ async fn reconcile_with_newer_gap(
     .into_iter()
     .enumerate()
     {
-        let now = 33_004 + index as i64 * 15_001;
-        let claim = claim_sync(store, scope, now).await;
-        store
-            .commit_member_page(
-                scope.clone(),
-                claim.clone(),
-                page(phase, claim.cursor.clone(), true),
-                now + 1,
-            )
-            .await
-            .unwrap();
+        d.commit_empty(phase, 33_004 + index as i64 * 15_001).await;
     }
 }
 
 #[tokio::test]
 async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
-    reconcile_with_newer_gap(&store, &scope, "first-reconcile").await;
-    let completed = store
-        .member_sync_status(scope.clone(), 42, 63_007)
-        .await
-        .unwrap();
+    let d = Dir::completed_backfilled().await;
+    reconcile_with_newer_gap(&d, "first-reconcile").await;
+    let completed = d.status(63_007).await;
     assert_eq!(completed.status, "complete");
     assert_ne!(completed.audit_recovery_status.as_deref(), Some("complete"));
     assert!(completed.reconciliation_needed);
@@ -4692,16 +3443,9 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
         completed.last_success_updated,
         completed.last_success_unchanged,
     );
-    let next = store
-        .member_sync_action(
-            scope.clone(),
-            42,
-            MemberSyncAction::Reconcile,
-            "second-reconcile".into(),
-            80_000,
-        )
-        .await
-        .unwrap();
+    let next = d
+        .action(MemberSyncAction::Reconcile, "second-reconcile", 80_000)
+        .await;
     assert_eq!(next.processed, 0);
     assert_eq!(
         (
@@ -4713,90 +3457,35 @@ async fn newer_gap_survives_reconcile_final_and_last_summary_survives_next_run()
         ),
         old_summary
     );
-    finish_empty_reconcile(&store, &scope, 80_000, 3_000).await;
-    assert!(
-        !store
-            .member_sync_status(scope.clone(), 42, 140_005)
-            .await
-            .unwrap()
-            .reconciliation_needed
-    );
+    d.finish_empty_reconcile(80_000, 3_000).await;
+    assert!(!d.status(140_005).await.reconciliation_needed);
 }
 
 #[tokio::test]
 async fn delayed_case_backfill_finishes_run_but_cannot_clear_newer_gap() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    reconcile_with_newer_gap(&store, &scope, "backfill-reconcile").await;
-    assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 63_007)
-            .await
-            .unwrap()
-            .status,
-        "waiting"
-    );
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    let done = store
-        .member_sync_status(scope.clone(), 42, 63_008)
-        .await
-        .unwrap();
+    let d = Dir::completed().await;
+    reconcile_with_newer_gap(&d, "backfill-reconcile").await;
+    assert_eq!(d.status(63_007).await.status, "waiting");
+    d.backfill().await;
+    let done = d.status(63_008).await;
     assert_eq!(done.status, "complete");
-    assert!(done.reconciliation_needed);
-    assert!(done.last_success_at.is_some());
+    assert!(done.reconciliation_needed && done.last_success_at.is_some());
     assert_eq!(done.last_success_processed, Some(done.processed));
 }
 
 #[tokio::test]
 async fn version_nine_upgrade_preserves_completion_and_unknown_time_history() {
-    use crate::db_compat::Connection;
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let placement = f.placement(&reg, 10).await;
-    let raw = Connection::open(&f.store_path).unwrap();
-    apply_guild_fixture(&raw, 0, 10).unwrap();
-    raw.execute_bounded(
-        "INSERT INTO store_identity VALUES(1,?1,?2,NULL)",
-        params![FAMILY, reg.id().as_str()],
-        SCHEMA_BATCH_LIMIT,
+    let d = Dir::upgraded_from(
+        10,
+        &format!(
+            "UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
+             INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,reconciliation_needed,gap_at_ms) VALUES(10,'{ENROLLMENT_A}',42,1000,2000,1,2100);
+             INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,processed,inserted,updated,unchanged,started_at_ms,last_success_at_ms) VALUES(10,'{ENROLLMENT_A}',42,'cccccccccccccccccccccccccccccccc','initial','complete','complete',3,1,1,1,1000,2000);
+             INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'{ENROLLMENT_A}','dddddddddddddddddddddddddddddddd',87,'ban_absent',1500);"
+        ),
     )
-    .unwrap();
-    raw.execute_bounded(
-        "INSERT INTO guild_bindings VALUES(10,?1)",
-        params![placement.revision()],
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    raw.execute_batch_bounded(
-        "INSERT INTO guild_memberships VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',100,1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-        UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
-        INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,reconciliation_needed,gap_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,1000,2000,1,2100);
-        INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,processed,inserted,updated,unchanged,started_at_ms,last_success_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,'cccccccccccccccccccccccccccccccc','initial','complete','complete',3,1,1,1,1000,2000);
-        INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','dddddddddddddddddddddddddddddddd',87,'ban_absent',1500);",
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    apply_guild_fixture(&raw, 10, GUILD_BASELINE_VERSION).unwrap();
-    drop(raw);
-    let store = GuildDataStore::initialize(f.options(), reg).unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    let status = store
-        .member_sync_status(scope.clone(), 42, 3_000)
-        .await
-        .unwrap();
+    .await;
+    let status = d.status(3_000).await;
     assert_eq!(status.initial_completed_at, Some(2_000));
     assert!(status.reconciliation_needed);
     assert_eq!(
@@ -4808,82 +3497,44 @@ async fn version_nine_upgrade_preserves_completion_and_unknown_time_history() {
         ),
         (Some(3), Some(1), Some(1), Some(1))
     );
-    let history = store
-        .member_history(scope.clone(), 87, None, 50)
-        .await
-        .unwrap();
+    let history = d.history(87, 50).await;
     assert_eq!(history.entries[0].kind, "ban_absent_state_observation");
     assert_eq!(history.entries[0].occurred_at_ms, None);
-    let version: i64 = store
-        .test_db()
-        .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
-        .await
-        .unwrap();
-    assert_eq!(version, VERSION);
+    assert_eq!(d.query_one::<i64>("PRAGMA user_version").await, VERSION);
 }
 
 #[tokio::test]
 async fn version_ten_upgrade_preserves_existing_run_and_marks_old_phase_counts_unknown() {
-    use crate::db_compat::Connection;
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let placement = f.placement(&reg, 10).await;
-    let raw = Connection::open(&f.store_path).unwrap();
-    apply_guild_fixture(&raw, 0, 11).unwrap();
-    raw.execute_bounded(
-        "INSERT INTO store_identity VALUES(1,?1,?2,NULL)",
-        params![FAMILY, reg.id().as_str()],
-        SCHEMA_BATCH_LIMIT,
+    let d = Dir::upgraded_from(
+        11,
+        &format!(
+            "UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
+             INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,case_backfill_done) VALUES(10,'{ENROLLMENT_A}',42,1000,2000,1);
+             INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,processed,inserted,updated,unchanged,started_at_ms,last_success_at_ms) VALUES(10,'{ENROLLMENT_A}',42,'cccccccccccccccccccccccccccccccc','initial','complete','complete',3,1,1,1,1000,2000);"
+        ),
     )
-    .unwrap();
-    raw.execute_bounded(
-        "INSERT INTO guild_bindings VALUES(10,?1)",
-        params![placement.revision()],
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    raw.execute_batch_bounded(
-        "INSERT INTO guild_memberships VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',100,1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-        UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
-        INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,case_backfill_done) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,1000,2000,1);
-        INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,processed,inserted,updated,unchanged,started_at_ms,last_success_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,'cccccccccccccccccccccccccccccccc','initial','complete','complete',3,1,1,1,1000,2000);",
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    apply_guild_fixture(&raw, 11, GUILD_BASELINE_VERSION).unwrap();
-    drop(raw);
-    let store = GuildDataStore::initialize(f.options(), reg).unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    let status = store.member_sync_status(scope, 42, 3_000).await.unwrap();
+    .await;
+    let status = d.status(3_000).await;
     assert_eq!(
         status.run_id.as_deref(),
         Some("cccccccccccccccccccccccccccccccc")
     );
     assert_eq!(status.last_success_at, Some(2_000));
-    assert_eq!(status.ban_processed, None);
-    assert_eq!(status.verify_processed, None);
-    assert_eq!(status.audit_processed, None);
+    assert_eq!(
+        (
+            status.ban_processed,
+            status.verify_processed,
+            status.audit_processed
+        ),
+        (None, None, None)
+    );
     assert!(status.local_history_complete);
-    let version: i64 = store
-        .test_db()
-        .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
-        .await
-        .unwrap();
-    assert_eq!(version, VERSION);
+    assert_eq!(d.query_one::<i64>("PRAGMA user_version").await, VERSION);
 }
 
 #[tokio::test]
 async fn legacy_case_backfill_retains_only_confirmed_bans() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
+    let d = Dir::completed().await;
 
     for (user_id, outcome) in [
         (81, CaseOutcome::Failed),
@@ -4891,70 +3542,31 @@ async fn legacy_case_backfill_retains_only_confirmed_bans() {
         (83, CaseOutcome::Attempted),
         (84, CaseOutcome::Succeeded),
     ] {
-        let case_id = CaseId::new();
-        store
-            .record_case(
-                scope.clone(),
-                case_id.clone(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::Application {
-                        operation_id: CaseId::new(),
-                    },
-                    action: CaseAction::Ban,
-                    outcome,
-                    subject_id: user_id,
-                    actor_id: Some(42),
-                    occurred_at_ms: 4_000,
-                    reason: None,
-                    evidence: CaseEvidence::Unavailable,
-                },
-                CaseLimits::default(),
-            )
-            .await
-            .unwrap();
+        let (case_id, _) = d
+            .record_app_case(CaseAction::Ban, outcome, user_id, 4_000, None)
+            .await;
         // Recreate the missing projection of a legacy case after the live insert.
-        store
-            .remove_case_index_for_test(scope.clone(), case_id)
+        d.store
+            .remove_case_index_for_test(d.scope.clone(), case_id)
             .await
             .unwrap();
     }
     // Remove the row made by the live trigger before recording the departures.
-    let enrollment_id = scope.enrollment.id.clone();
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "DELETE FROM guild_member_directory WHERE guild_id=10 AND enrollment_id=?1 AND user_id=84",
-                params![enrollment_id.as_str()],
-                65_536,
-            )
-        })
-        .await
-        .unwrap();
+    d.exec_batch(&format!(
+        "DELETE FROM guild_member_directory WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}' AND user_id=84"
+    ))
+    .await;
     for user_id in 81..=84 {
-        store
-            .observe_member(scope.clone(), observed(user_id, Some(500), 2_000))
-            .await
-            .unwrap();
-        store
-            .depart_member(scope.clone(), user_id, 3_000)
-            .await
-            .unwrap();
+        d.join(user_id, Some(500), 2_000).await;
+        d.depart(user_id, 3_000).await;
     }
-    let confirmed_departure = store.get_member(scope.clone(), 84).await.unwrap().unwrap();
+    let confirmed_departure = d.member(84).await;
     assert!(!confirmed_departure.is_current && !confirmed_departure.ever_banned);
 
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
+    d.backfill().await;
     for user_id in 81..=84 {
-        let (entries, _) = store
-            .member_case_entries(scope.clone(), user_id, 8, CaseLimits::default())
+        let (entries, _) = d
+            .case_entries(user_id, 8)
             .await
             .expect("backfill must make the legacy case readable");
         assert_eq!(
@@ -4964,287 +3576,58 @@ async fn legacy_case_backfill_retains_only_confirmed_bans() {
         );
     }
     for user_id in 81..=83 {
-        let member = store
-            .get_member(scope.clone(), user_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!member.ever_banned, "backfill retained an unconfirmed ban");
+        assert!(
+            !d.member(user_id).await.ever_banned,
+            "backfill retained an unconfirmed ban"
+        );
     }
-    let confirmed_departure = store.get_member(scope.clone(), 84).await.unwrap().unwrap();
     assert!(
-        confirmed_departure.ever_banned,
+        d.member(84).await.ever_banned,
         "backfill must retain the confirmed departure"
     );
     // All three ordinary departures remain eligible, including at the same
     // time as the confirmed historic ban, which is retained.
     for _ in 0..3 {
-        let candidate = store
-            .next_member_cleanup_candidate(scope.clone(), 303_000)
+        let candidate = d
+            .next_cleanup(303_000)
             .await
-            .unwrap()
             .expect("ordinary departure remains eligible for cleanup");
         assert!((81..=83).contains(&candidate.user_id));
-        store
-            .settle_member_cleanup(scope.clone(), candidate, false, 303_001)
-            .await
-            .unwrap();
+        d.settle_cleanup(candidate, false, 303_001).await;
     }
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope, 303_001)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn failed_historical_ban_does_not_hide_confirmed_undated_ban_state() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Failed,
-                subject_id: 88,
-                actor_id: Some(42),
-                occurred_at_ms: 900,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            1_001,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_001).await;
-    let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans = vec![MemberBanSnapshot {
-        user_id: 88,
-        username: None,
-        global_name: None,
-        reason: None,
-    }];
-    store
-        .commit_member_page(scope.clone(), claim, bans, 16_002)
-        .await
-        .unwrap();
-    let history = store
-        .member_history(scope.clone(), 88, None, 50)
-        .await
-        .unwrap();
-    assert!(
-        history
-            .entries
-            .iter()
-            .any(|e| e.kind == "ban" && e.outcome.as_deref() == Some("failed"))
-    );
-    assert!(
-        history
-            .entries
-            .iter()
-            .any(|e| e.kind == "ban_present_state_observation"
-                && e.occurred_at_ms.is_none()
-                && e.observed_at_ms == Some(16_002)
-                && e.case_id.is_none())
-    );
-    assert!(
-        store
-            .get_member(scope.clone(), 88)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
-}
-
-#[tokio::test]
-async fn admitted_missing_sync_job_rejects_controls_without_reseeding() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    for (index, action) in [
-        MemberSyncAction::Pause,
-        MemberSyncAction::Resume,
-        MemberSyncAction::Retry,
-        MemberSyncAction::Reconcile,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let error = store
-            .member_sync_action(
-                scope.clone(),
-                42,
-                action,
-                format!("missing-{index}"),
-                1_100 + index as i64,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<MemberSyncError>(),
-            Some(MemberSyncError::MissingJob)
-        ));
-    }
-    assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 1_200)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
-    );
-    assert_eq!(
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_300)
-            .await
-            .unwrap()
-            .status,
-        "needs_attention"
-    );
+    assert!(d.next_cleanup(303_001).await.is_none());
 }
 
 #[tokio::test]
 async fn equal_millisecond_opposite_ban_events_need_persisted_target_check() {
-    let (f, store, scope) = initialized().await;
-    store.observe_ban(scope.clone(), 89, 2_000).await.unwrap();
-    store.observe_unban(scope.clone(), 89, 2_000).await.unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 89)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
+    let d = Dir::init().await;
+    d.ban(89, 2_000).await;
+    d.unban(89, 2_000).await;
+    assert!(d.member(89).await.is_banned);
+    let reopened = d.reopen();
+    let check = reopened.next_check(2_000).await.unwrap();
+    assert_eq!(
+        (check.kind, check.reason.as_str()),
+        (MemberVerifyKind::Ban, "ban_order_uncertain")
     );
-    let reopened = GuildDataStore::open(f.options(), store.expected.clone()).unwrap();
-    let check = reopened
-        .next_member_target_check(scope.clone(), 2_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.kind, MemberVerifyKind::Ban);
+    reopened.settle_ban_check(&check, false, 2_100).await;
+    assert!(!reopened.member(89).await.is_banned);
+
+    reopened.unban(90, 3_000).await;
+    reopened.ban(90, 3_000).await;
+    let check = reopened.next_check(3_000).await.unwrap();
     assert_eq!(check.reason, "ban_order_uncertain");
-    reopened
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 89,
-                revision: check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            2_100,
-        )
-        .await
-        .unwrap();
-    assert!(
-        !reopened
-            .get_member(scope.clone(), 89)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
-    reopened
-        .observe_unban(scope.clone(), 90, 3_000)
-        .await
-        .unwrap();
-    reopened
-        .observe_ban(scope.clone(), 90, 3_000)
-        .await
-        .unwrap();
-    let check = reopened
-        .next_member_target_check(scope.clone(), 3_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.reason, "ban_order_uncertain");
-    reopened
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 90,
-                revision: check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: true,
-                member: None,
-                ban: Some(MemberBanSnapshot {
-                    user_id: 90,
-                    username: None,
-                    global_name: None,
-                    reason: None,
-                }),
-            },
-            3_100,
-        )
-        .await
-        .unwrap();
-    assert!(
+    reopened.settle_ban_check(&check, true, 3_100).await;
+    assert!(reopened.member(90).await.is_banned);
+
+    for (user_id, at, first_id, second_id) in [(89, 2_000, 189, 190), (90, 3_000, 191, 192)] {
         reopened
-            .get_member(scope.clone(), 90)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
-    for (user_id, first_id, second_id) in [(89, 189, 190), (90, 191, 192)] {
-        for (entry_id, action) in [(first_id, CaseAction::Ban), (second_id, CaseAction::Unban)] {
-            reopened
-                .record_case(
-                    scope.clone(),
-                    CaseId::new(),
-                    CaseData {
-                        redacted: Default::default(),
-                        ban_attempt_tag: None,
-                        source: CaseSource::DiscordAudit { entry_id },
-                        action,
-                        outcome: CaseOutcome::Succeeded,
-                        subject_id: user_id,
-                        actor_id: Some(42),
-                        occurred_at_ms: if user_id == 89 { 2_000 } else { 3_000 },
-                        reason: None,
-                        evidence: CaseEvidence::Unavailable,
-                    },
-                    CaseLimits::default(),
-                )
-                .await
-                .unwrap();
-        }
-        let history = reopened
-            .member_history(scope.clone(), user_id, None, 50)
-            .await
-            .unwrap();
+            .record_audit_case(first_id, CaseAction::Ban, user_id, at)
+            .await;
+        reopened
+            .record_audit_case(second_id, CaseAction::Unban, user_id, at)
+            .await;
+        let history = reopened.history(user_id, 50).await;
         let cases: Vec<_> = history
             .entries
             .iter()
@@ -5263,192 +3646,97 @@ async fn equal_millisecond_opposite_ban_events_need_persisted_target_check() {
 
 #[tokio::test]
 async fn measured_second_member_page_accounts_for_competing_paced_check() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .set_initial_member_estimate(
-            scope.clone(),
-            42,
-            MemberInitialEstimate {
-                member_count: 3,
-                page_size: 1,
-                pace_ms: 15_000,
-                active_guild_count: 1,
-                now_ms: 1_001,
-            },
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_001).await;
+    let d = Dir::init().await;
+    d.set_estimate(3, 1, 1, 1_001).await;
+    let claim = d.claim(1_001).await;
     let mut first = page(MemberSyncPhase::Members, None, false);
     first.members = vec![observed(91, Some(500), 1_001)];
     first.next_cursor = Some("91".into());
     first.total_estimate = Some(3);
     first.page_size = 1;
-    store
-        .commit_member_page(scope.clone(), claim, first, 1_002)
-        .await
-        .unwrap();
-    let first_eta = store
-        .member_sync_status(scope.clone(), 42, 1_002)
-        .await
-        .unwrap()
-        .phase_finish_at
-        .unwrap();
-    assert_eq!(first_eta, 61_002);
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            91,
-            MemberVerifyKind::Member,
-            "paced_check",
-            16_002,
-        )
-        .await
-        .unwrap();
-    let check = store
-        .next_member_target_check(scope.clone(), 16_002)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 91,
-                revision: check.revision,
-                kind: MemberVerifyKind::Member,
-                present: true,
-                member: Some(observed(91, Some(500), 16_003)),
-                ban: None,
-            },
-            16_003,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 31_002).await;
+    d.commit(claim, first, 1_002).await;
+    assert_eq!(d.status(1_002).await.phase_finish_at, Some(61_002));
+    d.queue_check(91, MemberVerifyKind::Member, "paced_check", 16_002)
+        .await;
+    let check = d.next_check(16_002).await.unwrap();
+    d.settle_member_check(&check, Some(observed(91, Some(500), 16_003)), 16_003)
+        .await;
+    let claim = d.claim(31_002).await;
     let mut second = page(MemberSyncPhase::Members, Some("91".into()), false);
     second.members = vec![observed(92, Some(1_500), 31_002)];
     second.next_cursor = Some("92".into());
     second.total_estimate = Some(3);
     second.page_size = 1;
-    store
-        .commit_member_page(scope.clone(), claim, second, 31_003)
-        .await
-        .unwrap();
-    let measured: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT member_page_interval_ms FROM guild_member_sync WHERE guild_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    d.commit(claim, second, 31_003).await;
+    let measured: i64 = d
+        .query_one("SELECT member_page_interval_ms FROM guild_member_sync WHERE guild_id=10")
+        .await;
     assert_eq!(measured, 30_001);
-    let status = store
-        .member_sync_status(scope.clone(), 42, 31_003)
-        .await
-        .unwrap();
+    let status = d.status(31_003).await;
     assert_eq!(status.member_processed, Some(2));
     // The next request is due at 46_003; one member page and the terminal
     // request each take the measured 30_001 ms cycle, including the check.
     assert_eq!(status.phase_finish_at, Some(106_005));
     assert_eq!(
-        store
-            .member_sync_status(scope.clone(), 42, 32_000)
-            .await
-            .unwrap()
-            .phase_finish_at,
+        d.status(32_000).await.phase_finish_at,
         status.phase_finish_at
     );
 }
 
 #[tokio::test]
 async fn phase_counts_and_local_history_wait_reflect_committed_work() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     let mut members = page(MemberSyncPhase::Members, None, true);
     members.members = vec![
         observed(95, Some(500), 1_000),
         observed(96, Some(500), 1_000),
     ];
-    store
-        .commit_member_page(scope.clone(), claim, members, 1_001)
-        .await
-        .unwrap();
-    let after_members = store
-        .member_sync_status(scope.clone(), 42, 1_001)
-        .await
-        .unwrap();
-    assert_eq!(after_members.phase.as_deref(), Some("bans"));
-    assert_eq!(after_members.member_processed, Some(2));
-    assert_eq!(after_members.ban_processed, Some(0));
-    let claim = claim_sync(&store, &scope, 16_001).await;
-    let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans = vec![MemberBanSnapshot {
-        user_id: 97,
-        username: None,
-        global_name: None,
-        reason: None,
-    }];
-    store
-        .commit_member_page(scope.clone(), claim, bans, 16_002)
-        .await
-        .unwrap();
-    let after_bans = store
-        .member_sync_status(scope.clone(), 42, 16_002)
-        .await
-        .unwrap();
-    assert_eq!(after_bans.phase.as_deref(), Some("audit"));
-    assert_eq!(after_bans.ban_processed, Some(1));
-    let claim = claim_sync(&store, &scope, 31_002).await;
-    let mut audits = page(MemberSyncPhase::Audit, None, true);
-    audits.audits = vec![MemberAuditSnapshot {
-        entry_id: 100,
-        user_id: 97,
-        executor_id: Some(42),
-        action: MemberAuditAction::Ban,
-        occurred_at_ms: 10_000,
-        reason: None,
-    }];
-    store
-        .commit_member_page(scope.clone(), claim, audits, 31_003)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 46_003).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Audit, Some("unban:".into()), true),
-            46_004,
-        )
-        .await
-        .unwrap();
-    let pending = store
-        .member_sync_status(scope.clone(), 42, 46_004)
-        .await
-        .unwrap();
-    assert_eq!(pending.phase.as_deref(), Some("complete"));
-    assert_eq!(pending.status, "waiting");
-    assert_eq!(pending.audit_processed, Some(1));
-    assert_eq!(pending.verify_processed, Some(0));
-    assert!(!pending.local_history_complete);
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
+    d.commit(claim, members, 1_001).await;
+    let after_members = d.status(1_001).await;
+    assert_eq!(
+        (
+            after_members.phase.as_deref(),
+            after_members.member_processed,
+            after_members.ban_processed
+        ),
+        (Some("bans"), Some(2), Some(0))
     );
-    let done = store
-        .member_sync_status(scope.clone(), 42, 46_005)
-        .await
-        .unwrap();
-    assert!(done.local_history_complete);
-    assert_eq!(done.status, "complete");
+    let claim = d.claim(16_001).await;
+    let mut bans = page(MemberSyncPhase::Bans, None, true);
+    bans.bans = vec![ban_snap(97, None, None)];
+    d.commit(claim, bans, 16_002).await;
+    let after_bans = d.status(16_002).await;
+    assert_eq!(
+        (after_bans.phase.as_deref(), after_bans.ban_processed),
+        (Some("audit"), Some(1))
+    );
+    let claim = d.claim(31_002).await;
+    let mut audits = page(MemberSyncPhase::Audit, None, true);
+    audits.audits = vec![audit_snap(
+        100,
+        97,
+        Some(42),
+        MemberAuditAction::Ban,
+        10_000,
+        None,
+    )];
+    d.commit(claim, audits, 31_003).await;
+    d.commit_empty(MemberSyncPhase::Audit, 46_003).await;
+    let pending = d.status(46_004).await;
+    assert_eq!(
+        (
+            pending.phase.as_deref(),
+            pending.status.as_str(),
+            pending.audit_processed,
+            pending.verify_processed
+        ),
+        (Some("complete"), "waiting", Some(1), Some(0))
+    );
+    assert!(!pending.local_history_complete);
+    d.backfill().await;
+    let done = d.status(46_005).await;
+    assert!(done.local_history_complete && done.status == "complete");
     assert_eq!(
         (
             done.member_processed,
@@ -5459,41 +3747,11 @@ async fn phase_counts_and_local_history_wait_reflect_committed_work() {
     );
 }
 
-async fn finish_audit_recovery(store: &GuildDataStore, scope: &GuildDataScope, now_ms: i64) {
-    // One terminal ban page, then one terminal unban page.
-    for step in 0..2 {
-        let at = now_ms + step * 20_000;
-        let claim = store
-            .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), at, 90_000)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .commit_member_audit_recovery_page(
-                scope.clone(),
-                claim,
-                vec![],
-                (None, true),
-                at + 1,
-                15_000,
-            )
-            .await
-            .unwrap();
-    }
-}
-
 #[tokio::test]
 async fn completed_audit_recovery_clears_only_a_short_restart_gap() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::ShortPlannedRestart, 3_000)
-        .await
-        .unwrap();
-    let status = store
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
+    let d = Dir::completed().await;
+    d.mark_gap(CoverageGap::ShortPlannedRestart, 3_000).await;
+    let status = d.status(3_001).await;
     assert!(status.reconciliation_needed && status.gap_auto_clear);
     assert_eq!(status.gap_at, Some(3_000));
     assert_eq!(
@@ -5502,32 +3760,16 @@ async fn completed_audit_recovery_clears_only_a_short_restart_gap() {
     );
     assert_eq!(status.coverage, DirectoryCoverage::Reconciling);
     assert_eq!(status.automatic_reconcile_at, None);
-    assert!(
-        !store
-            .enqueue_automatic_member_reconcile(scope.clone(), 42, 3_001)
-            .await
-            .unwrap()
-    );
-    finish_audit_recovery(&store, &scope, 3_001).await;
-    let status = store
-        .member_sync_status(scope.clone(), 42, 50_000)
-        .await
-        .unwrap();
+    assert!(!d.auto_reconcile(3_001).await);
+    d.finish_audit_recovery(3_001).await;
+    let status = d.status(50_000).await;
     assert_eq!(status.audit_recovery_status.as_deref(), Some("complete"));
     assert!(!status.reconciliation_needed && !status.gap_auto_clear);
     assert_eq!((status.gap_at, status.reconciliation_reason), (None, None));
     // Cleanup keeps its membership-check boundary across the cleared gap.
-    let gap_at: Option<i64> = store
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT gap_at_ms FROM guild_member_seed WHERE guild_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    let gap_at: Option<i64> = d
+        .query_one("SELECT gap_at_ms FROM guild_member_seed WHERE guild_id=10")
+        .await;
     assert_eq!(gap_at, Some(3_000));
 
     // Any other pending gap keeps the warning, in either order.
@@ -5536,58 +3778,31 @@ async fn completed_audit_recovery_clears_only_a_short_restart_gap() {
         (restart, CoverageGap::Observed("second_gap")),
         (CoverageGap::Observed("first_gap"), restart),
     ] {
-        store
-            .mark_member_reconciliation_needed(scope.clone(), first, 100_000)
-            .await
-            .unwrap();
-        store
-            .mark_member_reconciliation_needed(scope.clone(), second, 100_001)
-            .await
-            .unwrap();
-        let status = store
-            .member_sync_status(scope.clone(), 42, 100_002)
-            .await
-            .unwrap();
+        d.mark_gap(first, 100_000).await;
+        d.mark_gap(second, 100_001).await;
+        let status = d.status(100_002).await;
         assert!(status.reconciliation_needed && !status.gap_auto_clear);
-        finish_audit_recovery(&store, &scope, 100_002).await;
-        let status = store
-            .member_sync_status(scope.clone(), 42, 200_000)
-            .await
-            .unwrap();
+        d.finish_audit_recovery(100_002).await;
+        let status = d.status(200_000).await;
         assert_eq!(status.audit_recovery_status.as_deref(), Some("complete"));
         assert!(
             status.reconciliation_needed,
             "{first:?} then {second:?} must need Reconcile"
         );
-        store
-            .test_db()
-            .with_conn(|conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.member_execute(
-                    "UPDATE guild_member_seed SET reconciliation_needed=0,reconciliation_reason=NULL,gap_at_ms=NULL WHERE guild_id=10",
-                    (),
-                )?;
-                tx.commit()
-            })
-            .await
-            .unwrap();
+        d.member_write(&[
+            "UPDATE guild_member_seed SET reconciliation_needed=0,reconciliation_reason=NULL,gap_at_ms=NULL WHERE guild_id=10",
+        ])
+        .await;
     }
 }
 
 #[tokio::test]
 async fn short_restart_during_initial_import_still_needs_reconcile() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::ShortPlannedRestart, 3_000)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.mark_gap(CoverageGap::ShortPlannedRestart, 3_000).await;
     // No audit recovery is queued before the initial import completes, so
     // nothing in this mark can clear the gap on its own.
-    let status = store
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
+    let status = d.status(3_001).await;
     assert!(status.initial_completed_at.is_none());
     assert!(status.reconciliation_needed && !status.gap_auto_clear);
     assert_eq!(status.audit_recovery_status, None);
@@ -5595,244 +3810,123 @@ async fn short_restart_during_initial_import_still_needs_reconcile() {
 
 #[tokio::test]
 async fn pending_audit_gap_blocks_cleanup_then_preserves_recovered_ban_history() {
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
+    let d = Dir::completed_backfilled().await;
     for user in [98, 99] {
-        store
-            .observe_member(scope.clone(), observed(user, Some(500), 1_000))
-            .await
-            .unwrap();
-        store
-            .depart_member(scope.clone(), user, 1_100)
-            .await
-            .unwrap();
+        d.join(user, Some(500), 1_000).await;
+        d.depart(user, 1_100).await;
     }
-    let pre_gap = store
-        .next_member_cleanup_candidate(scope.clone(), 301_100)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            301_101,
-        )
-        .await
-        .unwrap();
+    let pre_gap = d.next_cleanup(301_100).await.unwrap();
+    d.mark_observed_gap("gateway_gap", 301_101).await;
+    assert!(d.next_cleanup(301_102).await.is_none());
     assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 301_102)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .settle_member_cleanup(scope.clone(), pre_gap, false, 301_102)
+        d.store
+            .settle_member_cleanup(d.scope.clone(), pre_gap, false, 301_102)
             .await
             .is_err()
     );
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 301_101, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![MemberAuditSnapshot {
-                entry_id: 101,
-                user_id: 98,
-                executor_id: Some(42),
-                action: MemberAuditAction::Ban,
-                occurred_at_ms: 1_200,
-                reason: None,
-            }],
-            (None, true),
-            301_103,
-            15_000,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 301_104)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 316_103, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![MemberAuditSnapshot {
-                entry_id: 102,
-                user_id: 98,
-                executor_id: Some(42),
-                action: MemberAuditAction::Unban,
-                occurred_at_ms: 1_300,
-                reason: None,
-            }],
-            (None, true),
-            316_104,
-            15_000,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 98)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-    let history = store
-        .member_history(scope.clone(), 98, None, 50)
-        .await
-        .unwrap();
+    let claim = d.claim_audit(301_101).await;
+    d.commit_audit(
+        claim,
+        vec![audit_snap(
+            101,
+            98,
+            Some(42),
+            MemberAuditAction::Ban,
+            1_200,
+            None,
+        )],
+        None,
+        true,
+        301_103,
+    )
+    .await;
+    assert!(d.next_cleanup(301_104).await.is_none());
+    let claim = d.claim_audit(316_103).await;
+    d.commit_audit(
+        claim,
+        vec![audit_snap(
+            102,
+            98,
+            Some(42),
+            MemberAuditAction::Unban,
+            1_300,
+            None,
+        )],
+        None,
+        true,
+        316_104,
+    )
+    .await;
+    assert!(d.member(98).await.ever_banned);
+    let history = d.history(98, 50).await;
     assert!(history.entries.iter().any(|e| e.kind == "ban"));
     assert!(history.entries.iter().any(|e| e.kind == "unban"));
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 316_105)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let check = store
-        .next_member_target_check(scope.clone(), 316_105)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(d.next_cleanup(316_105).await.is_none());
+    let check = d.next_check(316_105).await.unwrap();
     assert_eq!(check.user_id, 99);
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 99,
-                revision: check.revision,
-                kind: MemberVerifyKind::Member,
-                present: false,
-                member: None,
-                ban: None,
-            },
-            316_106,
-        )
-        .await
-        .unwrap();
-    let candidate = store
-        .next_member_cleanup_candidate(scope.clone(), 316_107)
-        .await
-        .unwrap()
-        .unwrap();
+    d.settle_member_check(&check, None, 316_106).await;
+    let candidate = d.next_cleanup(316_107).await.unwrap();
     assert_eq!(candidate.user_id, 99);
-    store
-        .settle_member_cleanup(scope.clone(), candidate, false, 316_108)
-        .await
-        .unwrap();
-    assert!(store.get_member(scope.clone(), 99).await.unwrap().is_none());
-    assert!(store.get_member(scope.clone(), 98).await.unwrap().is_some());
+    d.settle_cleanup(candidate, false, 316_108).await;
+    assert!(d.try_member(99).await.is_none());
+    assert!(d.try_member(98).await.is_some());
 }
 
 #[tokio::test]
 async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() {
-    let (f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let app_source = CaseSource::Application {
-        operation_id: CaseId::new(),
+    let d = Dir::completed().await;
+    let (app_case, app_source) = d
+        .record_app_case(
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            77,
+            2_100,
+            Some("application reason"),
+        )
+        .await;
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let claim = d.claim_audit(3_000).await;
+    let audit = |entry_id| {
+        audit_snap(
+            entry_id,
+            77,
+            Some(42),
+            MemberAuditAction::Ban,
+            2_500,
+            Some("audit reason"),
+        )
     };
-    let app_case = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            app_case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: app_source.clone(),
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 77,
-                actor_id: Some(42),
-                occurred_at_ms: 2_100,
-                reason: Some("application reason".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 3_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    let audit = |entry_id| MemberAuditSnapshot {
-        entry_id,
-        user_id: 77,
-        executor_id: Some(42),
-        action: MemberAuditAction::Ban,
-        occurred_at_ms: 2_500,
-        reason: Some("audit reason".into()),
-    };
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![audit(501), audit(502)],
-            (None, true),
-            3_001,
-            15_000,
-        )
-        .await
-        .unwrap();
-    let reopened = GuildDataStore::open(f.options(), store.expected.clone()).unwrap();
+    d.commit_audit(claim, vec![audit(501), audit(502)], None, true, 3_001)
+        .await;
+    let reopened = d.reopen();
     assert!(
         reopened
-            .case_for_source(scope.clone(), CaseSource::DiscordAudit { entry_id: 501 })
+            .store
+            .case_for_source(
+                reopened.scope.clone(),
+                CaseSource::DiscordAudit { entry_id: 501 }
+            )
             .await
             .unwrap()
             .is_none()
     );
     let mut after = None;
-    let mut observed = Vec::new();
+    let mut entries = Vec::new();
     loop {
-        let page = reopened
-            .member_history(scope.clone(), 77, after, 1)
+        let p = reopened
+            .store
+            .member_history(reopened.scope.clone(), 77, after, 1)
             .await
             .unwrap();
-        observed.extend(page.entries);
-        if page.next_cursor.is_none() {
+        entries.extend(p.entries);
+        if p.next_cursor.is_none() {
             break;
         }
-        after = page.next_cursor;
+        after = p.next_cursor;
     }
-    assert_eq!(observed.len(), 3);
+    assert_eq!(entries.len(), 3);
     for entry_id in ["501", "502"] {
-        let entry = observed
+        let entry = entries
             .iter()
             .find(|row| row.observation_id.as_deref() == Some(entry_id))
             .unwrap();
@@ -5848,20 +3942,13 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
     }
 
     reopened
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "CREATE TRIGGER refuse_unresolved_delete BEFORE DELETE ON guild_member_unresolved_audits BEGIN SELECT RAISE(ABORT,'test rollback'); END",
-                SCHEMA_BATCH_LIMIT,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+        .exec_batch("CREATE TRIGGER refuse_unresolved_delete BEFORE DELETE ON guild_member_unresolved_audits BEGIN SELECT RAISE(ABORT,'test rollback'); END")
+        .await;
     assert!(
         reopened
+            .store
             .link_case_source(
-                scope.clone(),
+                reopened.scope.clone(),
                 app_case.clone(),
                 app_source.clone(),
                 CaseSource::DiscordAudit { entry_id: 501 },
@@ -5872,44 +3959,33 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
     );
     assert!(
         reopened
-            .case_for_source(scope.clone(), CaseSource::DiscordAudit { entry_id: 501 })
+            .store
+            .case_for_source(
+                reopened.scope.clone(),
+                CaseSource::DiscordAudit { entry_id: 501 }
+            )
             .await
             .unwrap()
             .is_none()
     );
     reopened
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "DROP TRIGGER refuse_unresolved_delete",
-                SCHEMA_BATCH_LIMIT,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    reopened
-        .link_case_source(
-            scope.clone(),
-            app_case.clone(),
-            app_source.clone(),
-            CaseSource::DiscordAudit { entry_id: 501 },
-        )
-        .await
-        .unwrap();
+        .exec_batch("DROP TRIGGER refuse_unresolved_delete")
+        .await;
+    reopened.link_audit(app_case.clone(), app_source, 501).await;
     assert_eq!(
         reopened
-            .case_for_source(scope.clone(), CaseSource::DiscordAudit { entry_id: 501 })
+            .store
+            .case_for_source(
+                reopened.scope.clone(),
+                CaseSource::DiscordAudit { entry_id: 501 }
+            )
             .await
             .unwrap()
             .unwrap()
             .id,
         app_case
     );
-    let linked = reopened
-        .member_history(scope.clone(), 77, None, 50)
-        .await
-        .unwrap();
+    let linked = reopened.history(77, 50).await;
     assert_eq!(linked.entries.len(), 2);
     assert!(
         linked
@@ -5928,118 +4004,39 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
         Some("application_audit_linked")
     );
 
-    let unban_stage = reopened
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 18_001, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let unban_stage = reopened.claim_audit(18_001).await;
     reopened
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            unban_stage,
-            vec![],
-            (None, true),
-            18_002,
-            15_000,
-        )
-        .await
-        .unwrap();
-    reopened
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("another_gap"),
-            20_000,
-        )
-        .await
-        .unwrap();
-    let replay = reopened
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 20_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+        .commit_audit(unban_stage, vec![], None, true, 18_002)
+        .await;
+    reopened.mark_observed_gap("another_gap", 20_000).await;
+    let replay = reopened.claim_audit(20_000).await;
     let revision_before: i64 = reopened
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+        .query_one("SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77")
+        .await;
     reopened
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            replay,
-            vec![audit(501), audit(502)],
-            (None, true),
-            20_001,
-            15_000,
-        )
-        .await
-        .unwrap();
+        .commit_audit(replay, vec![audit(501), audit(502)], None, true, 20_001)
+        .await;
     let revision_after: i64 = reopened
-        .test_db()
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77",
-                (),
-                |r| Ok(r.get(0)?),
-            )
-        })
-        .await
-        .unwrap();
+        .query_one("SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77")
+        .await;
     assert_eq!(
         revision_after, revision_before,
         "replayed audit should not rewrite an already retained profile"
     );
-    assert_eq!(
-        reopened
-            .member_history(scope.clone(), 77, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        2
-    );
-    let second_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let second_case = CaseId::new();
-    reopened
-        .record_case(
-            scope.clone(),
-            second_case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: second_source.clone(),
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 77,
-                actor_id: Some(42),
-                occurred_at_ms: 2_200,
-                reason: Some("second action".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
+    assert_eq!(reopened.history(77, 50).await.entries.len(), 2);
+    let (second_case, second_source) = reopened
+        .record_app_case(
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            77,
+            2_200,
+            Some("second action"),
         )
-        .await
-        .unwrap();
+        .await;
     reopened
-        .link_case_source(
-            scope.clone(),
-            second_case.clone(),
-            second_source,
-            CaseSource::DiscordAudit { entry_id: 502 },
-        )
-        .await
-        .unwrap();
-    let distinct = reopened
-        .member_history(scope.clone(), 77, None, 50)
-        .await
-        .unwrap();
+        .link_audit(second_case.clone(), second_source, 502)
+        .await;
+    let distinct = reopened.history(77, 50).await;
     assert_eq!(distinct.entries.len(), 2);
     assert!(
         distinct
@@ -6058,719 +4055,353 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
 
 #[tokio::test]
 async fn removed_application_case_consumes_exact_staged_audit_as_tombstone() {
-    let (f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let app_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let case_id = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            case_id.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: app_source.clone(),
-                action: CaseAction::Unban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 78,
-                actor_id: Some(42),
-                occurred_at_ms: 2_100,
-                reason: Some("private application reason".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
+    let d = Dir::completed().await;
+    let (case_id, app_source) = d
+        .record_app_case(
+            CaseAction::Unban,
+            CaseOutcome::Succeeded,
+            78,
+            2_100,
+            Some("private application reason"),
         )
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 3_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![MemberAuditSnapshot {
-                entry_id: 503,
-                user_id: 78,
-                executor_id: Some(42),
-                action: MemberAuditAction::Unban,
-                occurred_at_ms: 2_500,
-                reason: Some("audit reason".into()),
-            }],
-            (None, true),
-            3_001,
-            15_000,
-        )
-        .await
-        .unwrap();
+        .await;
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let claim = d.claim_audit(3_000).await;
+    d.commit_audit(
+        claim,
+        vec![audit_snap(
+            503,
+            78,
+            Some(42),
+            MemberAuditAction::Unban,
+            2_500,
+            Some("audit reason"),
+        )],
+        None,
+        true,
+        3_001,
+    )
+    .await;
     assert!(
-        store
-            .remove_case(scope.clone(), case_id.clone())
+        d.store
+            .remove_case(d.scope.clone(), case_id.clone())
             .await
             .unwrap()
     );
-    let reopened = GuildDataStore::open(f.options(), store.expected.clone()).unwrap();
+    let reopened = d.reopen();
     assert!(
         reopened
-            .member_history(scope.clone(), 78, None, 50)
+            .history(78, 50)
             .await
-            .unwrap()
             .entries
             .iter()
             .any(|entry| entry.observation_id.as_deref() == Some("503"))
     );
-    reopened
-        .link_case_source(
-            scope.clone(),
-            case_id.clone(),
-            app_source,
+    reopened.link_audit(case_id.clone(), app_source, 503).await;
+    let replay = reopened
+        .store
+        .case_for_source(
+            reopened.scope.clone(),
             CaseSource::DiscordAudit { entry_id: 503 },
         )
-        .await
-        .unwrap();
-    let replay = reopened
-        .case_for_source(scope.clone(), CaseSource::DiscordAudit { entry_id: 503 })
         .await
         .unwrap()
         .unwrap();
     assert_eq!(replay.id, case_id);
     assert!(replay.removed);
     assert!(
-        reopened
-            .member_history(scope.clone(), 78, None, 50)
-            .await
-            .unwrap()
-            .entries
-            .is_empty(),
+        reopened.history(78, 50).await.entries.is_empty(),
         "exact late link leaves only the removed-case replay key"
     );
 }
 
 #[tokio::test]
 async fn version_eleven_upgrade_keeps_completed_seed_and_reconcile_cursor() {
-    use crate::db_compat::Connection;
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let placement = f.placement(&reg, 10).await;
-    let raw = Connection::open(&f.store_path).unwrap();
-    apply_guild_fixture(&raw, 0, 12).unwrap();
-    raw.execute_bounded(
-        "INSERT INTO store_identity VALUES(1,?1,?2,NULL)",
-        params![FAMILY, reg.id().as_str()],
-        SCHEMA_BATCH_LIMIT,
+    let d = Dir::upgraded_from(
+        12,
+        &format!(
+            "UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
+             INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,case_backfill_done) VALUES(10,'{ENROLLMENT_A}',42,1000,2000,1);
+             INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,cursor,started_at_ms,member_processed,ban_processed,verify_processed,audit_processed) VALUES(10,'{ENROLLMENT_A}',42,'cccccccccccccccccccccccccccccccc','reconcile','members','queued','123',2100,7,2,1,3);"
+        ),
     )
-    .unwrap();
-    raw.execute_bounded(
-        "INSERT INTO guild_bindings VALUES(10,?1)",
-        params![placement.revision()],
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    raw.execute_batch_bounded(
-        "INSERT INTO guild_memberships VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',100,1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-        UPDATE guild_member_feature SET seed_admitted=1 WHERE guild_id=10;
-        INSERT INTO guild_member_seed(guild_id,enrollment_id,bot_id,initialized_at_ms,initial_completed_at_ms,case_backfill_done) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,1000,2000,1);
-        INSERT INTO guild_member_sync(guild_id,enrollment_id,bot_id,run_id,run_kind,phase,status,cursor,started_at_ms,member_processed,ban_processed,verify_processed,audit_processed) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',42,'cccccccccccccccccccccccccccccccc','reconcile','members','queued','123',2100,7,2,1,3);",
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
-    apply_guild_fixture(&raw, 12, GUILD_BASELINE_VERSION).unwrap();
-    drop(raw);
-    let store = GuildDataStore::initialize(f.options(), reg).unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    let status = store
-        .initialize_member_directory(scope.clone(), 42, 3_000)
-        .await
-        .unwrap();
+    .await;
+    let status = d.init(3_000).await;
     assert_eq!(status.initial_completed_at, Some(2_000));
     assert_eq!(
         status.run_id.as_deref(),
         Some("cccccccccccccccccccccccccccccccc")
     );
     assert_eq!(status.member_processed, Some(7));
-    let claim = claim_sync(&store, &scope, 3_000).await;
-    assert_eq!(claim.cursor.as_deref(), Some("123"));
-    let version: i64 = store
-        .test_db()
-        .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
-        .await
-        .unwrap();
-    assert_eq!(version, VERSION);
-    let unresolved_table: i64 = store
-        .test_db()
-        .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='guild_member_unresolved_audits'", (), |r| Ok(r.get(0)?)))
-        .await
-        .unwrap();
+    assert_eq!(d.claim(3_000).await.cursor.as_deref(), Some("123"));
+    assert_eq!(d.query_one::<i64>("PRAGMA user_version").await, VERSION);
+    let unresolved_table: i64 = d
+        .query_one("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='guild_member_unresolved_audits'")
+        .await;
     assert_eq!(unresolved_table, 1);
 }
 
 #[tokio::test]
 async fn gateway_ban_identity_updates_saved_names_without_losing_nickname_or_order() {
-    let (_f, store, scope) = initialized().await;
-    let query = |q: &str, status| MemberQuery {
-        q: Some(q.into()),
-        status,
-        joined_from_ms: None,
-        joined_to_ms: None,
-        sort: MemberSort::Joined,
-        descending: true,
-        after: None,
-        limit: 10,
-        include_total: false,
-    };
+    let d = Dir::init().await;
 
     // The user was absent from the seed. A later Gateway ban supplies real
     // identity even though the directory has no prior member row to enrich.
-    store
-        .observe_ban_with_identity(
-            scope.clone(),
-            501,
-            2_000,
-            "BanUser".into(),
-            Some("Ban Display".into()),
-        )
-        .await
-        .unwrap();
-    let banned = store.get_member(scope.clone(), 501).await.unwrap().unwrap();
-    assert_eq!(banned.username.as_deref(), Some("BanUser"));
-    assert_eq!(banned.global_name.as_deref(), Some("Ban Display"));
+    d.ban_id(501, 2_000, "BanUser", Some("Ban Display")).await;
+    let banned = d.member(501).await;
+    assert_eq!(
+        (banned.username.as_deref(), banned.global_name.as_deref()),
+        (Some("BanUser"), Some("Ban Display"))
+    );
     assert!(banned.is_banned && banned.ever_banned);
     for name in ["banuser", "ban display", "501"] {
         assert_eq!(
-            store
-                .list_members(scope.clone(), query(name, MemberStatusFilter::Banned))
+            d.search(Some(name), MemberStatusFilter::Banned)
                 .await
-                .unwrap()
                 .members
                 .len(),
             1,
             "ban identity must be searchable by name and ID"
         );
     }
-    store
-        .observe_unban_with_identity(scope.clone(), 501, 3_000, "UnbanUser".into(), None)
-        .await
-        .unwrap();
-    let unbanned = store.get_member(scope.clone(), 501).await.unwrap().unwrap();
-    assert_eq!(unbanned.username.as_deref(), Some("UnbanUser"));
-    assert_eq!(unbanned.global_name, None);
+    d.unban_id(501, 3_000, "UnbanUser", None).await;
+    let unbanned = d.member(501).await;
+    assert_eq!(
+        (
+            unbanned.username.as_deref(),
+            unbanned.global_name.as_deref()
+        ),
+        (Some("UnbanUser"), None)
+    );
     assert!(!unbanned.is_banned && unbanned.ever_banned);
     assert_eq!(
-        store
-            .list_members(
-                scope.clone(),
-                query("unbanuser", MemberStatusFilter::PreviouslyBanned)
-            )
+        d.search(Some("unbanuser"), MemberStatusFilter::PreviouslyBanned)
             .await
-            .unwrap()
             .members
             .len(),
         1
     );
     assert!(
-        store
-            .list_members(scope.clone(), query("ban display", MemberStatusFilter::All))
+        d.search(Some("ban display"), MemberStatusFilter::All)
             .await
-            .unwrap()
             .members
             .is_empty()
     );
 
-    store
-        .observe_member(
-            scope.clone(),
-            MemberObservation {
-                user_id: 502,
-                username: Some(Some("MemberUser".into())),
-                global_name: Some(Some("Member Display".into())),
-                nickname: Some(Some("Favorite Nick".into())),
-                joined_at_ms: Some(1_200),
-                observed_at_ms: 1_500,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .observe_ban_with_identity(
-            scope.clone(),
-            502,
-            2_000,
-            "Current Ban".into(),
-            Some("Current Global".into()),
-        )
-        .await
-        .unwrap();
-    let known = store.get_member(scope.clone(), 502).await.unwrap().unwrap();
-    assert_eq!(known.nickname.as_deref(), Some("Favorite Nick"));
-    assert_eq!(known.username.as_deref(), Some("Current Ban"));
-    assert_eq!(known.global_name.as_deref(), Some("Current Global"));
+    d.observe(MemberObservation {
+        username: Some(Some("MemberUser".into())),
+        global_name: Some(Some("Member Display".into())),
+        nickname: Some(Some("Favorite Nick".into())),
+        ..observed(502, Some(1_200), 1_500)
+    })
+    .await;
+    d.ban_id(502, 2_000, "Current Ban", Some("Current Global"))
+        .await;
+    let known = d.member(502).await;
     assert_eq!(
-        store
-            .list_members(
-                scope.clone(),
-                query("favorite nick", MemberStatusFilter::Banned)
-            )
+        (
+            known.nickname.as_deref(),
+            known.username.as_deref(),
+            known.global_name.as_deref()
+        ),
+        (
+            Some("Favorite Nick"),
+            Some("Current Ban"),
+            Some("Current Global")
+        )
+    );
+    assert_eq!(
+        d.search(Some("favorite nick"), MemberStatusFilter::Banned)
             .await
-            .unwrap()
             .members
             .len(),
         1
     );
     // An older opposite event must be verified and must not overwrite names.
-    store
-        .observe_unban_with_identity(scope.clone(), 502, 1_900, "Stale Name".into(), None)
-        .await
-        .unwrap();
-    let after_stale = store.get_member(scope.clone(), 502).await.unwrap().unwrap();
+    d.unban_id(502, 1_900, "Stale Name", None).await;
+    let after_stale = d.member(502).await;
     assert!(after_stale.is_banned);
-    assert_eq!(after_stale.username.as_deref(), Some("Current Ban"));
-    assert_eq!(after_stale.global_name.as_deref(), Some("Current Global"));
-    store
-        .observe_ban_with_identity(scope.clone(), 502, 2_100, "Fresh Ban".into(), None)
-        .await
-        .unwrap();
-    let refreshed = store.get_member(scope.clone(), 502).await.unwrap().unwrap();
-    assert_eq!(refreshed.username.as_deref(), Some("Fresh Ban"));
-    assert_eq!(refreshed.global_name, None);
-    assert_eq!(refreshed.nickname.as_deref(), Some("Favorite Nick"));
+    assert_eq!(
+        (
+            after_stale.username.as_deref(),
+            after_stale.global_name.as_deref()
+        ),
+        (Some("Current Ban"), Some("Current Global"))
+    );
+    d.ban_id(502, 2_100, "Fresh Ban", None).await;
+    let refreshed = d.member(502).await;
+    assert_eq!(
+        (
+            refreshed.username.as_deref(),
+            refreshed.global_name.as_deref(),
+            refreshed.nickname.as_deref()
+        ),
+        (Some("Fresh Ban"), None, Some("Favorite Nick"))
+    );
 }
 
-async fn departed_member(store: &GuildDataStore, scope: &GuildDataScope, user_id: i64) {
-    complete_for_checks(store, scope).await;
-    store
-        .observe_member(
-            scope.clone(),
-            MemberObservation {
-                user_id,
-                username: Some(Some("Leaver".into())),
-                global_name: None,
-                nickname: None,
-                joined_at_ms: Some(1_500),
-                observed_at_ms: 2_000,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .depart_member(scope.clone(), user_id, 2_500)
-        .await
-        .unwrap();
+async fn departed_member(d: &Bound, user_id: i64) {
+    complete_for_checks(&d.store, &d.scope).await;
+    d.observe(MemberObservation {
+        username: Some(Some("Leaver".into())),
+        ..observed(user_id, Some(1_500), 2_000)
+    })
+    .await;
+    d.depart(user_id, 2_500).await;
 }
 
 #[tokio::test]
-async fn confirmed_unban_without_prior_local_ban_retains_departed_member() {
-    let (_f, store, scope) = ready().await;
-    departed_member(&store, &scope, 62).await;
-    let before = store.get_member(scope.clone(), 62).await.unwrap().unwrap();
+async fn confirmed_unban_and_audit_alias_retention_rules() {
+    // 1) Confirmed unban without prior local ban retains departed member.
+    let d = Dir::ready().await;
+    departed_member(&d, 60).await;
+    let before = d.member(60).await;
     assert!(!before.is_banned && !before.ever_banned);
-    store.observe_unban(scope.clone(), 62, 2_600).await.unwrap();
-    let retained = store.get_member(scope.clone(), 62).await.unwrap().unwrap();
-    assert!(!retained.is_banned && retained.ever_banned);
-    assert_eq!(retained.joined_at_ms, Some(1_500));
+    d.unban(60, 2_600).await;
+    let retained = d.member(60).await;
+    assert!(!retained.is_banned && retained.ever_banned && retained.joined_at_ms == Some(1_500));
+
+    // 2) Audit alias before recovery retains a confirmed unban.
+    d.observe(MemberObservation {
+        username: Some(Some("Leaver".into())),
+        ..observed(61, Some(1_500), 2_000)
+    })
+    .await;
+    d.depart(61, 2_500).await;
+    let (case_id, app_source) = d
+        .record_app_case(
+            CaseAction::Unban,
+            CaseOutcome::Succeeded,
+            61,
+            2_600,
+            Some("command unban"),
+        )
+        .await;
+    assert!(!d.member(61).await.ever_banned);
+    d.link_audit(case_id, app_source, 9001).await;
+    let retained = d.member(61).await;
+    assert!(retained.ever_banned && !retained.is_banned);
+
+    // 3) Re-linking an audit that is already attached still retains the unban.
+    d.observe(MemberObservation {
+        username: Some(Some("Leaver".into())),
+        ..observed(71, Some(1_500), 2_000)
+    })
+    .await;
+    d.depart(71, 2_500).await;
+    let (case_id, app_source) = d
+        .record_app_case(CaseAction::Unban, CaseOutcome::Succeeded, 71, 2_500, None)
+        .await;
+    d.link_audit(case_id.clone(), app_source.clone(), 9004)
+        .await;
+    d.member_write(&[
+        "UPDATE guild_member_directory SET ever_banned=0 WHERE guild_id=10 AND user_id=71",
+    ])
+    .await;
+    d.link_audit(case_id, app_source, 9004).await;
+    assert!(d.member(71).await.ever_banned);
+
+    d.backfill().await;
+    assert!(d.next_cleanup(400_000).await.is_none());
     assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
+        d.next_check(400_000).await.is_none(),
+        "retained members must not be queued for departure cleanup"
     );
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_000)
-            .await
-            .unwrap()
-            .is_none()
+
+    // 4) Recovery before alias retains confirmed unban, while attempted unban does not.
+    let d = Dir::ready().await;
+    departed_member(&d, 62).await;
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let claim = d.claim_audit(3_000).await;
+    d.commit_audit(
+        claim,
+        vec![audit_snap(
+            9002,
+            62,
+            Some(42),
+            MemberAuditAction::Unban,
+            2_700,
+            None,
+        )],
+        None,
+        true,
+        3_001,
+    )
+    .await;
+    assert!(d.member(62).await.ever_banned);
+    let (case_id, app_source) = d
+        .record_app_case(CaseAction::Unban, CaseOutcome::Succeeded, 62, 2_700, None)
+        .await;
+    d.link_audit(case_id, app_source, 9002).await;
+    assert!(d.member(62).await.ever_banned);
+
+    departed_member(&d, 63).await;
+    let (noop_case, noop_source) = d
+        .record_app_case(
+            CaseAction::Unban,
+            CaseOutcome::Attempted,
+            63,
+            2_800,
+            Some("already unbanned"),
+        )
+        .await;
+    d.link_audit(noop_case, noop_source, 9003).await;
+    assert!(!d.member(63).await.ever_banned);
+}
+
+#[tokio::test]
+async fn contested_ban_and_unban_events_always_request_polarity_check() {
+    let d = Dir::init().await;
+    // Unban then contested ban requests check and settles banned.
+    d.unban(64, 4_000).await;
+    d.store
+        .observe_ban_contested(d.scope.clone(), 64, 5_000, "User".into(), None)
+        .await
+        .unwrap();
+    assert!(d.member(64).await.is_banned);
+    let check = d.next_check(5_000).await.unwrap();
+    assert_eq!(
+        (check.kind, check.reason.as_str()),
+        (MemberVerifyKind::Ban, "ban_order_uncertain")
     );
-    assert!(
-        store
-            .next_member_target_check(scope.clone(), 400_000)
-            .await
-            .unwrap()
-            .is_none(),
-        "retained member must not be queued for departure cleanup"
+    d.settle_ban_check(&check, true, 5_100).await;
+
+    // Ban then contested unban requests check.
+    d.ban(65, 6_000).await;
+    d.store
+        .observe_unban_contested(d.scope.clone(), 65, 7_000, "User".into(), None)
+        .await
+        .unwrap();
+    assert!(!d.member(65).await.is_banned);
+    let check = d.next_check(7_000).await.unwrap();
+    assert_eq!(
+        (check.user_id, check.reason.as_str()),
+        (65, "ban_order_uncertain")
+    );
+    d.settle_ban_check(&check, false, 7_100).await;
+
+    // Contested repeat of the current polarity still requests a check.
+    d.unban(70, 8_000).await;
+    d.store
+        .observe_unban_contested(d.scope.clone(), 70, 9_000, "User".into(), None)
+        .await
+        .unwrap();
+    assert!(!d.member(70).await.is_banned);
+    let check = d.next_check(9_000).await.unwrap();
+    assert_eq!(
+        (check.user_id, check.reason.as_str()),
+        (70, "ban_order_uncertain")
     );
 }
 
 #[tokio::test]
-async fn audit_alias_before_recovery_retains_a_confirmed_unban() {
-    let (_f, store, scope) = ready().await;
-    departed_member(&store, &scope, 61).await;
-    let app_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let case_id = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            case_id.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: app_source.clone(),
-                action: CaseAction::Unban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 61,
-                actor_id: Some(42),
-                occurred_at_ms: 2_600,
-                reason: Some("command unban".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !store
-            .get_member(scope.clone(), 61)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-    store
-        .link_case_source(
-            scope.clone(),
-            case_id,
-            app_source,
-            CaseSource::DiscordAudit { entry_id: 9001 },
-        )
-        .await
-        .unwrap();
-    let retained = store.get_member(scope.clone(), 61).await.unwrap().unwrap();
-    assert!(retained.ever_banned);
-    assert!(!retained.is_banned);
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 400_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn recovery_before_alias_and_attempted_unban_keep_retention_rules() {
-    let (_f, store, scope) = ready().await;
-    departed_member(&store, &scope, 62).await;
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 3_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![MemberAuditSnapshot {
-                entry_id: 9002,
-                user_id: 62,
-                executor_id: Some(42),
-                action: MemberAuditAction::Unban,
-                occurred_at_ms: 2_700,
-                reason: None,
-            }],
-            (None, true),
-            3_001,
-            15_000,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 62)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-    let app_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let case_id = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            case_id.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: app_source.clone(),
-                action: CaseAction::Unban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 62,
-                actor_id: Some(42),
-                occurred_at_ms: 2_700,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    store
-        .link_case_source(
-            scope.clone(),
-            case_id,
-            app_source,
-            CaseSource::DiscordAudit { entry_id: 9002 },
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope.clone(), 62)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-
-    departed_member(&store, &scope, 63).await;
-    let noop_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let noop_case = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            noop_case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: noop_source.clone(),
-                action: CaseAction::Unban,
-                outcome: CaseOutcome::Attempted,
-                subject_id: 63,
-                actor_id: Some(42),
-                occurred_at_ms: 2_800,
-                reason: Some("already unbanned".into()),
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    store
-        .link_case_source(
-            scope.clone(),
-            noop_case,
-            noop_source,
-            CaseSource::DiscordAudit { entry_id: 9003 },
-        )
-        .await
-        .unwrap();
-    assert!(
-        !store
-            .get_member(scope.clone(), 63)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-}
-
-#[tokio::test]
-async fn newer_local_ban_after_unban_still_requests_a_polarity_check() {
-    let (_f, store, scope) = initialized().await;
-    store.observe_unban(scope.clone(), 64, 4_000).await.unwrap();
-    store
-        .observe_ban_contested(scope.clone(), 64, 5_000, "User".into(), None)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 64).await.unwrap().unwrap();
-    assert!(member.is_banned);
-    let check = store
-        .next_member_target_check(scope.clone(), 5_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.reason, "ban_order_uncertain");
-    assert_eq!(check.kind, MemberVerifyKind::Ban);
-    store
-        .settle_member_target_check(
-            scope.clone(),
-            check.clone(),
-            MemberVerification {
-                user_id: 64,
-                revision: check.revision,
-                kind: MemberVerifyKind::Ban,
-                present: true,
-                member: None,
-                ban: Some(MemberBanSnapshot {
-                    user_id: 64,
-                    username: None,
-                    global_name: None,
-                    reason: None,
-                }),
-            },
-            5_100,
-        )
-        .await
-        .unwrap();
-    store.observe_ban(scope.clone(), 65, 6_000).await.unwrap();
-    store
-        .observe_unban_contested(scope.clone(), 65, 7_000, "User".into(), None)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 65).await.unwrap().unwrap();
-    assert!(!member.is_banned);
-    let check = store
-        .next_member_target_check(scope.clone(), 7_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 65);
-    assert_eq!(check.reason, "ban_order_uncertain");
-}
-
-#[tokio::test]
-async fn contested_repeat_of_the_current_polarity_still_requests_a_check() {
-    let (_f, store, scope) = initialized().await;
-    store.observe_unban(scope.clone(), 70, 4_000).await.unwrap();
-    store
-        .observe_unban_contested(scope.clone(), 70, 5_000, "User".into(), None)
-        .await
-        .unwrap();
-    let member = store.get_member(scope.clone(), 70).await.unwrap().unwrap();
-    assert!(!member.is_banned);
-    let check = store
-        .next_member_target_check(scope.clone(), 5_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.user_id, 70);
-    assert_eq!(check.reason, "ban_order_uncertain");
-}
-
-#[tokio::test]
-async fn linking_an_audit_that_is_already_attached_still_retains_the_unban() {
-    let (_f, store, scope) = initialized().await;
-    departed_member(&store, &scope, 71).await;
-    let app_source = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let case_id = CaseId::new();
-    store
-        .record_case(
-            scope.clone(),
-            case_id.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: app_source.clone(),
-                action: CaseAction::Unban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 71,
-                actor_id: Some(42),
-                occurred_at_ms: 2_500,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    store
-        .link_case_source(
-            scope.clone(),
-            case_id.clone(),
-            app_source.clone(),
-            CaseSource::DiscordAudit { entry_id: 9004 },
-        )
-        .await
-        .unwrap();
-    store
-        .test_db()
-        .with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.member_execute(
-                "UPDATE guild_member_directory SET ever_banned=0 WHERE guild_id=10 AND user_id=71",
-                (),
-            )?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-    store
-        .link_case_source(
-            scope.clone(),
-            case_id,
-            app_source,
-            CaseSource::DiscordAudit { entry_id: 9004 },
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope, 71)
-            .await
-            .unwrap()
-            .unwrap()
-            .ever_banned
-    );
-}
-
-#[tokio::test]
-async fn status_counts_due_absence_rows_instead_of_the_unused_sync_column() {
-    let (_f, store, scope) = ready().await;
-    departed_member(&store, &scope, 88).await;
-    let due = store
-        .member_sync_status(scope.clone(), 42, 400_000)
-        .await
-        .unwrap();
-    assert_eq!(due.unseen_candidate_count, 1);
-    let waiting = store.member_sync_status(scope, 42, 2_500).await.unwrap();
-    assert_eq!(waiting.unseen_candidate_count, 0);
-}
-
-#[tokio::test]
-async fn worker_status_skips_the_absence_backlog_count() {
-    let (_f, store, scope) = ready().await;
-    departed_member(&store, &scope, 89).await;
-    let dashboard = store
-        .member_sync_dashboard_status(scope.clone(), 400_000)
-        .await
-        .unwrap();
-    let worker = store
-        .member_sync_worker_status(scope, 42, 400_000)
-        .await
-        .unwrap();
+async fn sync_status_counts_due_absence_rows_except_for_worker_status() {
+    let d = Dir::ready().await;
+    departed_member(&d, 88).await;
+    assert_eq!(d.status(400_000).await.unseen_candidate_count, 1);
+    assert_eq!(d.status(2_500).await.unseen_candidate_count, 0);
+    let dashboard = d.dashboard_status(400_000).await;
+    let worker = d.worker_status(400_000).await;
     assert_eq!(dashboard.unseen_candidate_count, 1);
     assert_eq!(worker.unseen_candidate_count, 0);
     assert_eq!(worker.status, dashboard.status);
@@ -6779,418 +4410,178 @@ async fn worker_status_skips_the_absence_backlog_count() {
 
 #[tokio::test]
 async fn newer_unchanged_member_observations_fence_delayed_names() {
-    let (_f, store, scope) = initialized().await;
-    let mut current = observed(81, Some(500), 1_000);
-    current.username = Some(Some("Ada".into()));
-    store
-        .observe_member(scope.clone(), current.clone())
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    let mut current = MemberObservation {
+        username: Some(Some("Ada".into())),
+        ..observed(81, Some(500), 1_000)
+    };
+    d.observe(current.clone()).await;
 
     let mut unchanged = current.clone();
     unchanged.is_join = false;
     unchanged.observed_at_ms = 2_000;
-    store
-        .observe_member(scope.clone(), unchanged)
-        .await
-        .unwrap();
+    d.observe(unchanged).await;
     let mut delayed = current.clone();
     delayed.is_join = false;
     delayed.observed_at_ms = 1_500;
     delayed.username = Some(Some("Older".into()));
-    store
-        .observe_member(scope.clone(), delayed.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .get_member(scope.clone(), 81)
-            .await
-            .unwrap()
-            .unwrap()
-            .username
-            .as_deref(),
-        Some("Ada")
-    );
+    d.observe(delayed.clone()).await;
+    assert_eq!(d.member(81).await.username.as_deref(), Some("Ada"));
 
-    let claim = claim_sync(&store, &scope, 2_000).await;
+    let claim = d.claim(2_000).await;
     let mut roster = page(MemberSyncPhase::Members, None, true);
     current.observed_at_ms = 3_000;
     roster.members = vec![current];
-    store
-        .commit_member_page(scope.clone(), claim, roster, 3_001)
-        .await
-        .unwrap();
+    d.commit(claim, roster, 3_001).await;
     delayed.observed_at_ms = 2_500;
-    store.observe_member(scope.clone(), delayed).await.unwrap();
-    assert_eq!(
-        store
-            .get_member(scope, 81)
-            .await
-            .unwrap()
-            .unwrap()
-            .username
-            .as_deref(),
-        Some("Ada")
-    );
+    d.observe(delayed).await;
+    assert_eq!(d.member(81).await.username.as_deref(), Some("Ada"));
 }
 
 #[tokio::test]
-async fn unchanged_ban_page_fences_delayed_unban() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_ban_with_identity(scope.clone(), 82, 1_000, "Ada".into(), None)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            1_001,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_001).await;
+async fn ban_page_fences_delayed_unban_and_discards_mid_fetch_unban() {
+    // 1) Unchanged ban page fences a delayed unban with an older timestamp.
+    let d = Dir::init().await;
+    d.ban_id(82, 1_000, "Ada", None).await;
+    d.commit_empty(MemberSyncPhase::Members, 1_000).await;
+    let claim = d.claim(16_001).await;
     let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans.push(MemberBanSnapshot {
-        user_id: 82,
-        username: Some("Ada".into()),
-        global_name: None,
-        reason: None,
-    });
-    store
-        .commit_member_page(scope.clone(), claim, bans, 16_002)
-        .await
-        .unwrap();
-    store
-        .observe_unban(scope.clone(), 82, 15_000)
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_member(scope, 82)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
-}
+    bans.bans.push(ban_snap(82, Some("Ada"), None));
+    d.commit(claim, bans, 16_002).await;
+    d.unban(82, 15_000).await;
+    assert!(d.member(82).await.is_banned);
 
-#[tokio::test]
-async fn ban_page_claim_is_discarded_when_unban_commits_during_fetch() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_ban_with_identity(scope.clone(), 86, 1_000, "Ada".into(), None)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_000).await;
-    store
-        .commit_member_page(
-            scope.clone(),
-            claim,
-            page(MemberSyncPhase::Members, None, true),
-            1_001,
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 16_001).await;
-    store
-        .observe_unban(scope.clone(), 86, 16_002)
-        .await
-        .unwrap();
+    // 2) Ban page claim is discarded when an unban commits during fetch.
+    let d = Dir::init().await;
+    d.ban_id(86, 1_000, "Ada", None).await;
+    d.commit_empty(MemberSyncPhase::Members, 1_000).await;
+    let claim = d.claim(16_001).await;
+    d.unban(86, 16_002).await;
     let mut bans = page(MemberSyncPhase::Bans, None, true);
-    bans.bans.push(MemberBanSnapshot {
-        user_id: 86,
-        username: Some("Ada".into()),
-        global_name: None,
-        reason: None,
-    });
-    assert!(
-        store
-            .commit_member_page(scope.clone(), claim, bans, 16_003)
-            .await
-            .is_err()
-    );
-    assert!(
-        !store
-            .get_member(scope, 86)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_banned
-    );
+    bans.bans.push(ban_snap(86, Some("Ada"), None));
+    assert!(d.try_commit(claim, bans, 16_003).await.is_err());
+    assert!(!d.member(86).await.is_banned);
 }
 
 #[tokio::test]
 async fn import_progress_accepts_more_than_one_thousand_ready_guilds() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .set_initial_member_estimate(
-            scope.clone(),
-            42,
-            MemberInitialEstimate {
-                member_count: 1,
-                page_size: 100,
-                pace_ms: 15_000,
-                active_guild_count: 1_001,
-                now_ms: 1_001,
-            },
-        )
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 1_001).await;
+    let d = Dir::init().await;
+    d.set_estimate(1, 100, 1_001, 1_001).await;
+    let claim = d.claim(1_001).await;
     let mut first = page(MemberSyncPhase::Members, None, true);
     first.members = vec![observed(83, Some(500), 1_001)];
     first.active_guild_count = 1_001;
-    let status = store
-        .commit_member_page(scope, claim, first, 1_002)
-        .await
-        .unwrap();
-    assert_eq!(status.processed, 1);
-    assert_eq!(status.phase.as_deref(), Some("bans"));
+    let status = d.commit(claim, first, 1_002).await;
+    assert_eq!(
+        (status.processed, status.phase.as_deref()),
+        (1, Some("bans"))
+    );
 }
 
 #[tokio::test]
 async fn replaced_target_check_rejects_old_result_and_failure_at_the_same_millisecond() {
-    let (_f, store, scope) = initialized().await;
-    store
-        .observe_member(scope.clone(), observed(84, Some(500), 1_000))
-        .await
-        .unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            84,
-            MemberVerifyKind::Member,
-            "coverage_uncertain",
-            2_000,
-        )
-        .await
-        .unwrap();
-    let old = store
-        .next_member_target_check(scope.clone(), 2_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            84,
-            MemberVerifyKind::Member,
-            "coverage_uncertain",
-            2_000,
-        )
-        .await
-        .unwrap();
-    let newer = store
-        .next_member_target_check(scope.clone(), 2_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let d = Dir::init().await;
+    d.join(84, Some(500), 1_000).await;
+    d.queue_check(84, MemberVerifyKind::Member, "coverage_uncertain", 2_000)
+        .await;
+    let old = d.next_check(2_000).await.unwrap();
+    d.queue_check(84, MemberVerifyKind::Member, "coverage_uncertain", 2_000)
+        .await;
+    let newer = d.next_check(2_000).await.unwrap();
     assert!(newer.requested_at_ms > old.requested_at_ms);
     assert!(
-        store
-            .defer_member_target_check(scope.clone(), old.clone(), 10_000)
+        d.store
+            .defer_member_target_check(d.scope.clone(), old.clone(), 10_000)
             .await
             .is_err()
     );
     assert!(
-        store
+        d.store
             .settle_member_target_check(
-                scope.clone(),
+                d.scope.clone(),
                 old.clone(),
-                MemberVerification {
-                    user_id: 84,
-                    revision: old.revision,
-                    kind: MemberVerifyKind::Member,
-                    present: false,
-                    member: None,
-                    ban: None
-                },
+                member_verification(&old, None),
                 2_100
             )
             .await
             .is_err()
     );
-    assert!(
-        store
-            .get_member(scope.clone(), 84)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
+    assert!(d.member(84).await.is_current);
     assert_eq!(
-        store
-            .next_member_target_check(scope, 2_100)
-            .await
-            .unwrap()
-            .unwrap()
-            .requested_at_ms,
+        d.next_check(2_100).await.unwrap().requested_at_ms,
         newer.requested_at_ms
     );
 }
 
 #[tokio::test]
 async fn stale_check_refresh_only_requeues_the_same_stored_work_item() {
-    let (_f, store, scope) = initialized().await;
+    let d = Dir::init().await;
     let original = observed(85, Some(500), 1_000);
-    store
-        .observe_member(scope.clone(), original.clone())
-        .await
-        .unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            85,
-            MemberVerifyKind::Member,
-            "old_reason",
-            1_100,
-        )
-        .await
-        .unwrap();
-    let old = store
-        .next_member_target_check(scope.clone(), 1_100)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .queue_member_target_check(
-            scope.clone(),
-            85,
-            MemberVerifyKind::Member,
-            "new_reason",
-            1_200,
-        )
-        .await
-        .unwrap();
+    d.observe(original.clone()).await;
+    d.queue_check(85, MemberVerifyKind::Member, "old_reason", 1_100)
+        .await;
+    let old = d.next_check(1_100).await.unwrap();
+    d.queue_check(85, MemberVerifyKind::Member, "new_reason", 1_200)
+        .await;
     assert!(
-        !store
-            .refresh_stale_member_target_check(scope.clone(), old, 1_300)
+        !d.store
+            .refresh_stale_member_target_check(d.scope.clone(), old, 1_300)
             .await
             .unwrap()
     );
-    let current = store
-        .next_member_target_check(scope.clone(), 1_300)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = d.next_check(1_300).await.unwrap();
     assert_eq!(current.reason, "new_reason");
 
     let mut unchanged = original;
     unchanged.is_join = false;
     unchanged.observed_at_ms = 2_000;
-    store
-        .observe_member(scope.clone(), unchanged)
-        .await
-        .unwrap();
+    d.observe(unchanged).await;
     assert!(
-        store
+        d.store
             .settle_member_target_check(
-                scope.clone(),
+                d.scope.clone(),
                 current.clone(),
-                MemberVerification {
-                    user_id: 85,
-                    revision: current.revision,
-                    kind: MemberVerifyKind::Member,
-                    present: false,
-                    member: None,
-                    ban: None,
-                },
+                member_verification(&current, None),
                 2_100,
             )
             .await
             .is_err()
     );
     assert!(
-        store
-            .refresh_stale_member_target_check(scope.clone(), current.clone(), 2_100)
+        d.store
+            .refresh_stale_member_target_check(d.scope.clone(), current.clone(), 2_100)
             .await
             .unwrap()
     );
-    let refreshed = store
-        .next_member_target_check(scope.clone(), 2_100)
-        .await
-        .unwrap()
-        .unwrap();
+    let refreshed = d.next_check(2_100).await.unwrap();
     assert_eq!(refreshed.reason, "new_reason");
     assert!(refreshed.revision > current.revision);
-    assert!(
-        store
-            .get_member(scope, 85)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_current
-    );
-}
-
-#[tokio::test]
-async fn positive_update_after_departure_queues_current_revision() {
-    let (_f, store, scope) = initialized().await;
-    let original = observed(87, Some(500), 1_000);
-    store
-        .observe_member(scope.clone(), original.clone())
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 87, 2_000).await.unwrap();
-    let mut update = original;
-    update.is_join = false;
-    update.observed_at_ms = 3_000;
-    store.observe_member(scope.clone(), update).await.unwrap();
-    let check = store
-        .next_member_target_check(scope.clone(), 3_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(check.reason, "positive_update_join_uncertain");
-    assert_eq!(
-        check.revision,
-        store.get_member(scope, 87).await.unwrap().unwrap().revision
-    );
+    assert!(d.member(85).await.is_current);
 }
 
 #[tokio::test]
 async fn configured_large_roster_and_ban_pages_commit_with_one_cursor_each() {
-    let (_f, store, scope) = initialized().await;
-    let claim = claim_sync(&store, &scope, 1_000).await;
+    let d = Dir::init().await;
+    let claim = d.claim(1_000).await;
     let mut members = page(MemberSyncPhase::Members, None, false);
     members.members = (1_000..1_500)
         .map(|id| observed(id, Some(500), 1_000))
         .collect();
     members.next_cursor = Some("1499".into());
     members.page_size = 500;
-    let status = store
-        .commit_member_page(scope.clone(), claim, members, 1_001)
-        .await
-        .unwrap();
-    assert_eq!(status.processed, 500);
-    let claim = claim_sync(&store, &scope, 16_001).await;
+    assert_eq!(d.commit(claim, members, 1_001).await.processed, 500);
+    let claim = d.claim(16_001).await;
     let mut terminal = page(MemberSyncPhase::Members, claim.cursor.clone(), true);
     terminal.page_size = 500;
-    store
-        .commit_member_page(scope.clone(), claim, terminal, 16_002)
-        .await
-        .unwrap();
-    let claim = claim_sync(&store, &scope, 31_002).await;
+    d.commit(claim, terminal, 16_002).await;
+    let claim = d.claim(31_002).await;
     let mut bans = page(MemberSyncPhase::Bans, None, false);
     bans.bans = (2_000..2_500)
-        .map(|id| MemberBanSnapshot {
-            user_id: id,
-            username: Some("Ada".into()),
-            global_name: None,
-            reason: Some("reason".into()),
-        })
+        .map(|id| ban_snap(id, Some("Ada"), Some("reason")))
         .collect();
     bans.next_cursor = Some("2499".into());
     bans.page_size = 500;
-    let status = store
-        .commit_member_page(scope, claim, bans, 31_003)
-        .await
-        .unwrap();
-    assert_eq!(status.ban_processed, Some(500));
+    assert_eq!(d.commit(claim, bans, 31_003).await.ban_processed, Some(500));
 }
 
 const QUERY_COUNT_GUILD: i64 = 424_242;
@@ -7294,53 +4685,28 @@ async fn ready_with_probe(
     probe: &std::sync::Arc<crate::db_compat::StartupProbe>,
 ) -> (Fixture, GuildDataStore, GuildDataScope) {
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
-    let f = Fixture::new();
-    let (reg, store) = f.shared_store().await;
-    let placement = f.placement(&reg, 10).await;
-    store
-        .bind_initial_placement(placement.clone())
-        .await
-        .unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    store.bind_initial_membership(scope.clone()).await.unwrap();
-    (f, store, scope)
+    ready().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coverage_gap_mark_commits_with_hrana_latency_within_transaction_lifetime() {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
+    let d = Dir::completed().await;
     let owner = "ab".repeat(16);
-    assert!(
-        claim_active_bot(
-            &f.catalog,
-            &owner,
-            crate::control::now_ms().saturating_add(120_000),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    let generation = f.catalog.leased_generation().unwrap();
-    local.raise_writer_epoch(generation).await.unwrap();
+    claim_bot(
+        &d.f.catalog,
+        &owner,
+        crate::control::now_ms().saturating_add(120_000),
+    )
+    .await;
+    let generation = d.f.catalog.leased_generation().unwrap();
+    d.store.raise_writer_epoch(generation).await.unwrap();
     // ~350 ms per request is the reported remote latency. Both databases are
     // delayed, and the writer lease plus epoch check are armed. The whole
     // guild write transaction, including COMMIT, has to finish inside 5 s.
     let elapsed = std::sync::Arc::default();
     let (_core_fixture, core_db) = HranaFixture::modeled_latency_database(
-        &f.catalog_path,
+        &d.f.catalog_path,
         Duration::from_millis(350),
         Duration::from_secs(5),
         std::sync::Arc::clone(&elapsed),
@@ -7348,49 +4714,38 @@ async fn coverage_gap_mark_commits_with_hrana_latency_within_transaction_lifetim
     .await;
     core_db.arm_writer_term(&owner, generation);
     let (fixture, db) = HranaFixture::modeled_latency_database(
-        &f.store_path,
+        &d.f.store_path,
         Duration::from_millis(350),
         Duration::from_secs(5),
         elapsed,
     )
     .await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
-        .with_core_write_fence(core_db);
-    assert!(remote.test_db().is_remote());
+    let remote = Bound {
+        store: GuildDataStore::from_parts_for_test(db, d.store.expected.clone(), None)
+            .with_core_write_fence(core_db),
+        scope: d.scope.clone(),
+    };
+    assert!(remote.store.test_db().is_remote());
 
     remote
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
+        .try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .expect("coverage-gap mark must commit within the provider lifetime");
     fixture.assert_committed_within_lifetime(1);
     // Read independently from SQLite: the HTTP fixture cannot manufacture the
     // mark or the audit recovery row by returning a successful response.
-    let marked = local
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
+    let marked = d.status(3_001).await;
     assert!(marked.reconciliation_needed);
     assert_eq!(marked.reconciliation_reason.as_deref(), Some("gateway_gap"));
     assert_eq!(marked.initial_completed_at, Some(2_000));
     assert_eq!(marked.audit_recovery_status.as_deref(), Some("queued"));
 
-    local
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 3_001, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
+    d.claim_audit(3_001).await;
     // A running recovery must see the second statement in the Hrana batch,
     // even when the first INSERT/UPSERT does not update the existing row.
-    remote
-        .mark_member_reconciliation_needed(scope, CoverageGap::Observed("newer_gap"), 4_000)
-        .await
-        .unwrap();
+    remote.mark_observed_gap("newer_gap", 4_000).await;
     fixture.assert_committed_within_lifetime(2);
-    let persisted = local.test_db().with_conn(|conn| {
+    let persisted = d.store.test_db().with_conn(|conn| {
         conn.query_row(
             "SELECT s.reconciliation_needed,s.reconciliation_reason,s.gap_at_ms,s.gap_generation,a.status,a.restart_requested_at_ms FROM guild_member_seed s JOIN guild_member_audit_recovery a USING(guild_id,enrollment_id) WHERE s.guild_id=10",
             (),
@@ -7426,371 +4781,194 @@ async fn coverage_gap_persisted_mark(
         .unwrap()
 }
 
-fn armed_coverage_gap_store(local: &GuildDataStore, catalog: &Db) -> GuildDataStore {
-    GuildDataStore::from_parts_for_test(local.test_db().clone(), local.expected.clone(), None)
-        .with_core_write_fence(catalog.clone())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_epoch_changes_before_commit() {
-    assert_coverage_gap_epoch_race(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_epoch_changes_before_commit_over_http() {
-    assert_coverage_gap_epoch_race(true).await;
-}
-
-async fn assert_coverage_gap_epoch_race(http: bool) {
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
+async fn setup_armed_coverage_gap(http: bool) -> (Dir, Option<HranaFixture>, Bound) {
+    let d = Dir::completed().await;
     let owner = "ab".repeat(16);
-    assert!(
-        claim_active_bot(
-            &f.catalog,
-            &owner,
-            crate::control::now_ms(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    local
-        .raise_writer_epoch(f.catalog.leased_generation().unwrap())
+    claim_bot(&d.f.catalog, &owner, crate::control::now_ms()).await;
+    d.store
+        .raise_writer_epoch(d.f.catalog.leased_generation().unwrap())
         .await
         .unwrap();
-    let (_fixture, store) = if http {
-        let (fixture, db) = crate::db::tests::remote_stream::HranaFixture::delayed_database(
-            &f.store_path,
-            std::time::Duration::ZERO,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-        (
-            Some(fixture),
-            GuildDataStore::from_parts_for_test(db, local.expected.clone(), None),
-        )
+    let (fixture, store) = if http {
+        let (fixture, remote) = d.remote_delayed().await;
+        (Some(fixture), remote.store)
     } else {
-        (None, local.clone())
+        (
+            None,
+            GuildDataStore::from_parts_for_test(
+                d.store.test_db().clone(),
+                d.store.expected.clone(),
+                None,
+            ),
+        )
     };
-    let remote = armed_coverage_gap_store(&store, &f.catalog);
-    let before = coverage_gap_persisted_mark(&local).await;
-    let path = f.store_path.clone();
-    super::super::member_directory::test_set_coverage_gap_after_writer_fence(
-        remote.test_db().path(),
-        Some(Box::new(move || {
-            let conn = crate::db_compat::Connection::open(&path).unwrap();
-            conn.execute_batch_bounded(
-                "UPDATE guild_writer_epoch SET generation=generation+1 WHERE singleton=1",
-                SCHEMA_BATCH_LIMIT,
-            )
-            .unwrap();
-        })),
-    );
-    let error = remote
-        .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_writer_fence(
-        remote.test_db().path(),
-        None,
-    );
-    assert!(super::lease_rejected(&error), "{error:#}");
-    assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-    assert!(!before.0);
+    let armed = Bound {
+        store: store.with_core_write_fence(d.f.catalog.clone()),
+        scope: d.scope.clone(),
+    };
+    (d, fixture, armed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coverage_gap_mark_rolls_back_when_epoch_changes_before_commit() {
+    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
+    for http in [false, true] {
+        let (d, _fixture, remote) = setup_armed_coverage_gap(http).await;
+        let before = coverage_gap_persisted_mark(&d.store).await;
+        let path = d.f.store_path.clone();
+        super::super::member_directory::test_set_coverage_gap_after_writer_fence(
+            remote.store.test_db().path(),
+            Some(Box::new(move || {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch_bounded(
+                    "UPDATE guild_writer_epoch SET generation=generation+1 WHERE singleton=1",
+                    SCHEMA_BATCH_LIMIT,
+                )
+                .unwrap();
+            })),
+        );
+        let error = remote
+            .try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000)
+            .await
+            .unwrap_err();
+        super::super::member_directory::test_set_coverage_gap_after_writer_fence(
+            remote.store.test_db().path(),
+            None,
+        );
+        assert!(super::lease_rejected(&error), "http={http}: {error:#}");
+        assert_eq!(coverage_gap_persisted_mark(&d.store).await, before);
+        assert!(!before.0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coverage_gap_mark_requires_the_replacement_epoch_over_http() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    let (fixture, db) = crate::db::tests::remote_stream::HranaFixture::delayed_database(
-        &f.store_path,
-        std::time::Duration::ZERO,
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
-        .with_core_write_fence(f.catalog.clone());
+    let d = Dir::completed().await;
+    let (fixture, remote) = d.remote_delayed().await;
+    let remote = Bound {
+        store: remote.store.with_core_write_fence(d.f.catalog.clone()),
+        scope: d.scope.clone(),
+    };
     // First no epoch exists; then the old epoch remains until propagation.
     for (index, owner) in ["ab".repeat(16), "cd".repeat(16)].into_iter().enumerate() {
-        assert!(
-            claim_active_bot(
-                &f.catalog,
-                &owner,
-                crate::control::now_ms(),
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-            )
-            .await
-            .unwrap()
-        );
-        let before = coverage_gap_persisted_mark(&local).await;
+        claim_bot(&d.f.catalog, &owner, crate::control::now_ms()).await;
+        let before = coverage_gap_persisted_mark(&d.store).await;
         let now = 3_000 + index as i64;
         let error = remote
-            .mark_member_reconciliation_needed(
-                scope.clone(),
-                CoverageGap::Observed("gateway_gap"),
-                now,
-            )
+            .try_mark_gap(CoverageGap::Observed("gateway_gap"), now)
             .await
             .unwrap_err();
         assert!(super::lease_rejected(&error), "{error:#}");
-        assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-        let generation = f.catalog.leased_generation().unwrap();
+        assert_eq!(coverage_gap_persisted_mark(&d.store).await, before);
+        let generation = d.f.catalog.leased_generation().unwrap();
         assert_eq!(generation, index as i64 + 1);
-        remote.raise_writer_epoch(generation).await.unwrap();
-        remote
-            .mark_member_reconciliation_needed(
-                scope.clone(),
-                CoverageGap::Observed("gateway_gap"),
-                now,
-            )
-            .await
-            .unwrap();
-        let after = coverage_gap_persisted_mark(&local).await;
+        remote.store.raise_writer_epoch(generation).await.unwrap();
+        remote.mark_observed_gap("gateway_gap", now).await;
+        let after = coverage_gap_persisted_mark(&d.store).await;
         assert!(after.0);
         assert_eq!(
             after.2,
             before.2 + 1,
             "one durable mark per accepted generation"
         );
-        crate::db::release_active_bot(&f.catalog, &owner)
+        crate::db::release_active_bot(&d.f.catalog, &owner)
             .await
             .unwrap();
     }
     fixture.assert_committed_within_lifetime(4);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_lease_is_lost_before_commit() {
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    let owner = "ab".repeat(16);
-    assert!(
-        claim_active_bot(
-            &f.catalog,
-            &owner,
-            crate::control::now_ms(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    local
-        .raise_writer_epoch(f.catalog.leased_generation().unwrap())
-        .await
-        .unwrap();
-    let remote = armed_coverage_gap_store(&local, &f.catalog);
-    let before = coverage_gap_persisted_mark(&local).await;
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        Some(delete_active_bot_lease(f.catalog_path.clone())),
-    );
-    let error = remote
-        .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        None,
-    );
-    assert!(super::lease_rejected(&error), "{error:#}");
-    assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-    assert!(!before.0);
-}
-
-fn delete_active_bot_lease(path: std::path::PathBuf) -> Box<dyn Fn() + Send + Sync> {
-    Box::new(move || {
-        let conn = crate::db_compat::Connection::open(&path).unwrap();
-        conn.execute_batch_bounded(
-            "DELETE FROM meta WHERE key='active_bot_lease'",
-            SCHEMA_BATCH_LIMIT,
-        )
-        .unwrap();
-    })
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_lease_is_lost_before_commit_over_http() {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    let owner = "ab".repeat(16);
-    assert!(
-        claim_active_bot(
-            &f.catalog,
-            &owner,
-            crate::control::now_ms(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    local
-        .raise_writer_epoch(f.catalog.leased_generation().unwrap())
-        .await
-        .unwrap();
-    let (_fixture, db) =
-        HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
-        .with_core_write_fence(f.catalog.clone());
-    let before = coverage_gap_persisted_mark(&local).await;
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        Some(delete_active_bot_lease(f.catalog_path.clone())),
-    );
-    let error = remote
-        .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        None,
-    );
-    assert!(super::lease_rejected(&error), "{error:#}");
-    assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-    assert!(!before.0);
-}
-
 #[derive(Clone, Copy)]
 enum AdmittedLeaseLoss {
+    Deleted,
     Replaced,
     DeletedAndCleared,
 }
 
-async fn assert_admitted_lease_loss_rolls_back(http: bool, kind: AdmittedLeaseLoss) {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use crate::db_compat::{Connection, SqlExecutor};
-    use std::time::Duration;
-
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coverage_gap_mark_rolls_back_on_lease_loss_before_commit() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    let owner = "ab".repeat(16);
-    assert!(
-        claim_active_bot(
-            &f.catalog,
-            &owner,
-            crate::control::now_ms(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    local
-        .raise_writer_epoch(f.catalog.leased_generation().unwrap())
-        .await
-        .unwrap();
-    let mut http_fixture = None;
-    let remote = if http {
-        let (fixture, db) =
-            HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5))
-                .await;
-        let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
-            .with_core_write_fence(f.catalog.clone());
-        http_fixture = Some(fixture);
-        remote
-    } else {
-        armed_coverage_gap_store(&local, &f.catalog)
-    };
-    let before = coverage_gap_persisted_mark(&local).await;
-    let catalog = f.catalog.clone();
-    let path = f.catalog_path.clone();
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        Some(Box::new(move || {
-            let conn = Connection::open(&path).unwrap();
-            match kind {
-                AdmittedLeaseLoss::Replaced => {
-                    let replacement = "cd".repeat(16);
-                    let expires = crate::control::now_ms().saturating_add(120_000);
-                    let changed = conn
-                        .execute_bounded(
-                            "UPDATE meta SET value=?1 WHERE key='active_bot_lease'",
-                            params![format!("{replacement} {expires}")],
-                            SCHEMA_BATCH_LIMIT,
-                        )
-                        .unwrap();
-                    assert_eq!(changed, 1);
-                    let generation = catalog.leased_generation().unwrap_or(1);
-                    catalog.arm_writer_term(&replacement, generation);
-                }
-                AdmittedLeaseLoss::DeletedAndCleared => {
-                    let changed = conn
-                        .execute_bounded(
-                            "DELETE FROM meta WHERE key='active_bot_lease'",
-                            params![],
-                            SCHEMA_BATCH_LIMIT,
-                        )
-                        .unwrap();
-                    assert_eq!(changed, 1);
-                    catalog.restore_lease_owner(None);
-                }
-            }
-        })),
-    );
-    let error = remote
-        .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.test_db().path(),
-        None,
-    );
-    assert!(super::lease_rejected(&error), "{error:#}");
-    assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-    assert!(!before.0);
-    drop(http_fixture);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_another_owner_takes_the_lease_before_commit() {
-    assert_admitted_lease_loss_rolls_back(false, AdmittedLeaseLoss::Replaced).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_another_owner_takes_the_lease_before_commit_over_http() {
-    assert_admitted_lease_loss_rolls_back(true, AdmittedLeaseLoss::Replaced).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_admitted_owner_is_cleared_before_commit() {
-    assert_admitted_lease_loss_rolls_back(false, AdmittedLeaseLoss::DeletedAndCleared).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_mark_rolls_back_when_the_admitted_owner_is_cleared_before_commit_over_http() {
-    assert_admitted_lease_loss_rolls_back(true, AdmittedLeaseLoss::DeletedAndCleared).await;
+    for http in [false, true] {
+        for kind in [
+            AdmittedLeaseLoss::Deleted,
+            AdmittedLeaseLoss::Replaced,
+            AdmittedLeaseLoss::DeletedAndCleared,
+        ] {
+            let (d, _fixture, remote) = setup_armed_coverage_gap(http).await;
+            let before = coverage_gap_persisted_mark(&d.store).await;
+            let catalog = d.f.catalog.clone();
+            let path = d.f.catalog_path.clone();
+            super::super::member_directory::test_set_coverage_gap_after_batch(
+                remote.store.test_db().path(),
+                Some(Box::new(move || {
+                    let conn = Connection::open(&path).unwrap();
+                    match kind {
+                        AdmittedLeaseLoss::Deleted => {
+                            conn.execute_batch_bounded(
+                                "DELETE FROM meta WHERE key='active_bot_lease'",
+                                SCHEMA_BATCH_LIMIT,
+                            )
+                            .unwrap();
+                        }
+                        AdmittedLeaseLoss::Replaced => {
+                            let replacement = "cd".repeat(16);
+                            let expires = crate::control::now_ms().saturating_add(120_000);
+                            let changed = conn
+                                .execute_bounded(
+                                    "UPDATE meta SET value=?1 WHERE key='active_bot_lease'",
+                                    params![format!("{replacement} {expires}")],
+                                    SCHEMA_BATCH_LIMIT,
+                                )
+                                .unwrap();
+                            assert_eq!(changed, 1);
+                            let generation = catalog.leased_generation().unwrap_or(1);
+                            catalog.arm_writer_term(&replacement, generation);
+                        }
+                        AdmittedLeaseLoss::DeletedAndCleared => {
+                            let changed = conn
+                                .execute_bounded(
+                                    "DELETE FROM meta WHERE key='active_bot_lease'",
+                                    params![],
+                                    SCHEMA_BATCH_LIMIT,
+                                )
+                                .unwrap();
+                            assert_eq!(changed, 1);
+                            catalog.restore_lease_owner(None);
+                        }
+                    }
+                })),
+            );
+            let error = remote
+                .try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000)
+                .await
+                .unwrap_err();
+            super::super::member_directory::test_set_coverage_gap_after_batch(
+                remote.store.test_db().path(),
+                None,
+            );
+            assert!(super::lease_rejected(&error), "http={http}: {error:#}");
+            assert_eq!(coverage_gap_persisted_mark(&d.store).await, before);
+            assert!(!before.0);
+        }
+    }
 }
 
 #[tokio::test]
 async fn coverage_gap_receipt_admission_fails_before_begin() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
-    let (_f, store, scope) = ready_with_probe(&probe).await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','1');",
-                64 * 1024 * 1024,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let d = Dir::with_probe(&probe).await;
+    complete_for_checks(&d.store, &d.scope).await;
+    d.exec_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','1');",
+    )
+    .await;
     let queries_before_admission = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let queries_for_hook = queries_before_admission.clone();
     let probe_for_hook = probe.clone();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.test_db().path(),
+        d.store.test_db().path(),
         Some(Box::new(move || {
             queries_for_hook.store(
                 probe_for_hook.queries(),
@@ -7799,14 +4977,14 @@ async fn coverage_gap_receipt_admission_fails_before_begin() {
         })),
     );
     let immediate = probe.immediate();
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
+    let error = d
+        .try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .unwrap_err();
+    super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
+        d.store.test_db().path(),
+        None,
+    );
     assert!(
         error.to_string().contains("restore is in progress"),
         "{error:#}"
@@ -7821,157 +4999,97 @@ async fn coverage_gap_receipt_admission_fails_before_begin() {
         1,
         "receipt admission must read the restore fence in a single query"
     );
-    let status = store.member_sync_status(scope, 42, 3_001).await.unwrap();
-    assert!(!status.reconciliation_needed);
+    assert!(!d.status(3_001).await.reconciliation_needed);
 }
 
-async fn assert_restore_fence_after_admission_rolls_back(
-    meta_present: bool,
-    meta_name: &'static str,
-) {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coverage_gap_restore_fence_after_admission_rolls_back() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    if meta_present {
-        local
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
+    for (meta_present, meta_name) in [
+        (true, "meta"),
+        (false, "meta"),
+        (false, "META"),
+        (false, "mEtA"),
+    ] {
+        let d = Dir::completed().await;
+        if meta_present {
+            d.exec_batch(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','0');",
-                64 * 1024 * 1024,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
-    let (_fixture, db) =
-        HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
-    remote
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
-        .await
-        .unwrap();
-    let before = coverage_gap_persisted_mark(&local).await;
-    let local_for_hook = local.clone();
-    super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
-        remote.test_db().path(),
-        Some(Box::new(move || {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(async {
-                    local_for_hook
-                        .test_db()
-                        .with_conn(move |conn| {
-                            let mut tx = conn.transaction_primary_write()?;
-                            tx.ensure_mutation_receipt()?;
-                            if !meta_present {
-                                tx.execute_batch_bounded(
-                                    &format!("CREATE TABLE {meta_name}(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','0');"),
-                                    64 * 1024 * 1024,
+            )
+            .await;
+        }
+        let (_fixture, remote) = d.remote_delayed().await;
+        remote.mark_observed_gap("first_gap", 3_000).await;
+        let before = coverage_gap_persisted_mark(&d.store).await;
+        let local_for_hook = d.store.clone();
+        super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
+            remote.store.test_db().path(),
+            Some(Box::new(move || {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(async {
+                        local_for_hook
+                            .test_db()
+                            .with_conn(move |conn| {
+                                let mut tx = conn.transaction_primary_write()?;
+                                tx.ensure_mutation_receipt()?;
+                                if !meta_present {
+                                    tx.execute_batch_bounded(
+                                        &format!("CREATE TABLE {meta_name}(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','0');"),
+                                        SCHEMA_BATCH_LIMIT,
+                                    )?;
+                                }
+                                tx.execute_bounded(
+                                    "UPDATE meta SET value='1' WHERE key='restore_fence'",
+                                    (),
+                                    4096,
                                 )?;
-                            }
-                            tx.execute_bounded(
-                                "UPDATE meta SET value='1' WHERE key='restore_fence'",
-                                (),
-                                4096,
-                            )?;
-                            tx.commit()?;
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-            }
-        })),
-    );
-    let error = remote
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("second_gap"),
-            4_000,
-        )
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
-        remote.test_db().path(),
-        None,
-    );
-    assert!(
-        error.to_string().contains("restore is in progress"),
-        "{error:#}"
-    );
-    assert_eq!(coverage_gap_persisted_mark(&local).await, before);
-    let status = local.member_sync_status(scope, 42, 4_001).await.unwrap();
-    assert_eq!(status.reconciliation_reason.as_deref(), Some("first_gap"));
-    assert!(status.reconciliation_needed);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_restore_fence_after_admission_rolls_back_the_mark() {
-    assert_restore_fence_after_admission_rolls_back(true, "meta").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_gap_meta_created_after_admission_rolls_back_the_mark() {
-    for meta_name in ["meta", "META", "mEtA"] {
-        assert_restore_fence_after_admission_rolls_back(false, meta_name).await;
+                                tx.commit()?;
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                    });
+                }
+            })),
+        );
+        let error = remote
+            .try_mark_gap(CoverageGap::Observed("second_gap"), 4_000)
+            .await
+            .unwrap_err();
+        super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
+            remote.store.test_db().path(),
+            None,
+        );
+        assert!(
+            error.to_string().contains("restore is in progress"),
+            "{error:#}"
+        );
+        assert_eq!(coverage_gap_persisted_mark(&d.store).await, before);
+        let status = d.status(4_001).await;
+        assert_eq!(status.reconciliation_reason.as_deref(), Some("first_gap"));
+        assert!(status.reconciliation_needed);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_cleanup_lookup_takes_the_writer_lock_only_to_queue_a_check() {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
     // (case backfill finished, lookup time, expected immediate BEGINs)
     for (backfill_done, now_ms, queues_check, begins_expected) in [
         (false, 3_001, false, 0),
         (true, 400_000, false, 0),
         (false, 400_000, true, 1),
     ] {
-        let (f, local, scope) = ready().await;
-        complete_for_checks(&local, &scope).await;
-        local
-            .test_db()
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.member_execute(
-                    "UPDATE guild_member_seed SET case_backfill_done=?1 WHERE guild_id=10",
-                    params![backfill_done],
-                )?;
-                tx.commit()
-            })
-            .await
-            .unwrap();
-        local
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: 91,
-                    username: None,
-                    global_name: None,
-                    nickname: None,
-                    joined_at_ms: Some(500),
-                    observed_at_ms: 1_000,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
-        local.depart_member(scope.clone(), 91, 3_000).await.unwrap();
-        let (fixture, db) =
-            HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5))
-                .await;
-        let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+        let d = Dir::completed().await;
+        d.member_write(&[&format!(
+            "UPDATE guild_member_seed SET case_backfill_done={} WHERE guild_id=10",
+            i32::from(backfill_done)
+        )])
+        .await;
+        d.join(91, Some(500), 1_000).await;
+        d.depart(91, 3_000).await;
+        let (fixture, remote) = d.remote_delayed().await;
         let begins = fixture.immediate_begins();
-        let candidate = remote
-            .next_member_cleanup_candidate(scope.clone(), now_ms)
-            .await
-            .unwrap();
+        let candidate = remote.next_cleanup(now_ms).await;
         assert_eq!(
             candidate.is_some(),
             backfill_done && now_ms > 3_001,
@@ -7982,37 +5100,20 @@ async fn remote_cleanup_lookup_takes_the_writer_lock_only_to_queue_a_check() {
             begins_expected,
             "backfill_done={backfill_done} now_ms={now_ms}"
         );
-        assert_eq!(
-            local
-                .next_member_target_check(scope.clone(), now_ms)
-                .await
-                .unwrap()
-                .is_some(),
-            queues_check
-        );
+        assert_eq!(d.next_check(now_ms).await.is_some(), queues_check);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coverage_gap_mark_returns_rate_limit_before_begin_without_backoff() {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (f, local, scope) = ready().await;
-    complete_for_checks(&local, &scope).await;
-    let (fixture, db) =
-        HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+    let d = Dir::completed().await;
+    let (fixture, remote) = d.remote_delayed().await;
     fixture.fail_next_meta_probe();
     let begins = fixture.immediate_begins();
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        remote.mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        ),
+        remote.try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000),
     )
     .await
     .expect("a 429 must return instead of backing off inside the mark")
@@ -8027,20 +5128,9 @@ async fn coverage_gap_mark_returns_rate_limit_before_begin_without_backoff() {
         begins,
         "receipt admission must fail before BEGIN IMMEDIATE"
     );
-    let status = local
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
-    assert!(!status.reconciliation_needed);
-    remote
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let status = local.member_sync_status(scope, 42, 3_002).await.unwrap();
+    assert!(!d.status(3_001).await.reconciliation_needed);
+    remote.mark_observed_gap("gateway_gap", 3_000).await;
+    let status = d.status(3_002).await;
     assert!(status.reconciliation_needed);
     assert_eq!(status.reconciliation_reason.as_deref(), Some("gateway_gap"));
 }
@@ -8048,53 +5138,23 @@ async fn coverage_gap_mark_returns_rate_limit_before_begin_without_backoff() {
 #[tokio::test]
 async fn coverage_gap_mark_rolls_back_mid_batch_and_retries() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "CREATE TRIGGER coverage_gap_fail BEFORE INSERT ON guild_member_audit_recovery BEGIN SELECT RAISE(ABORT, 'injected mark failure'); END",
-                64 * 1024 * 1024,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
+    let d = Dir::completed().await;
+    d.exec_batch(
+        "CREATE TRIGGER coverage_gap_fail BEFORE INSERT ON guild_member_audit_recovery BEGIN SELECT RAISE(ABORT, 'injected mark failure'); END",
+    )
+    .await;
+    let error = d
+        .try_mark_gap(CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .unwrap_err();
     assert!(
         error.to_string().contains("injected mark failure"),
         "{error:#}"
     );
-    let status = store
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
-    assert!(!status.reconciliation_needed);
-    store
-        .test_db()
-        .with_conn(|conn| {
-            conn.execute_batch_bounded("DROP TRIGGER coverage_gap_fail", 64 * 1024 * 1024)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let status = store.member_sync_status(scope, 42, 3_002).await.unwrap();
+    assert!(!d.status(3_001).await.reconciliation_needed);
+    d.exec_batch("DROP TRIGGER coverage_gap_fail").await;
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let status = d.status(3_002).await;
     assert!(status.reconciliation_needed);
     assert_eq!(status.reconciliation_reason.as_deref(), Some("gateway_gap"));
     assert_eq!(status.audit_recovery_status.as_deref(), Some("queued"));
@@ -8104,34 +5164,13 @@ async fn coverage_gap_mark_rolls_back_mid_batch_and_retries() {
 async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
     use parking_lot::Mutex;
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
 
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
     for mark_first in [false, true] {
-        let (f, store, scope) = ready().await;
-        complete_for_checks(&store, &scope).await;
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap();
-        store
-            .mark_member_reconciliation_needed(
-                scope.clone(),
-                CoverageGap::Observed("first_gap"),
-                3_000,
-            )
-            .await
-            .unwrap();
-        store
-            .member_sync_action(
-                scope.clone(),
-                42,
-                MemberSyncAction::Reconcile,
-                "reconcile".into(),
-                3_001,
-            )
-            .await
-            .unwrap();
+        let d = Dir::completed_backfilled().await;
+        d.mark_observed_gap("first_gap", 3_000).await;
+        d.action(MemberSyncAction::Reconcile, "reconcile", 3_001)
+            .await;
         // Advance through the real page owner, stopping at the final unban page.
         for (index, phase) in [
             MemberSyncPhase::Members,
@@ -8142,21 +5181,10 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         .into_iter()
         .enumerate()
         {
-            let now = 3_001 + index as i64 * 15_001;
-            let claim = claim_sync(&store, &scope, now).await;
-            assert_eq!(claim.phase, phase);
-            store
-                .commit_member_page(
-                    scope.clone(),
-                    claim.clone(),
-                    page(phase, claim.cursor, true),
-                    now + 1,
-                )
-                .await
-                .unwrap();
+            d.commit_empty(phase, 3_001 + index as i64 * 15_001).await;
         }
         let now = 63_005;
-        let claim = claim_sync(&store, &scope, now).await;
+        let claim = d.claim(now).await;
         assert_eq!(claim.cursor.as_deref(), Some("unban:"));
         let last_page = page(MemberSyncPhase::Audit, claim.cursor.clone(), true);
 
@@ -8164,12 +5192,13 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         // its SQLite transaction until the rival's DB worker checks out a
         // connection, so both commit orders run with overlapping calls and
         // without timing sleeps. The first writer already owns the write lock.
-        let first = GuildDataStore::open(f.options(), store.expected.clone()).unwrap();
+        let first = d.reopen();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let entered = Mutex::new(Some(entered_tx));
         let (release_tx, release_rx) = mpsc::channel();
         let release = Mutex::new(release_rx);
         first
+            .store
             .test_db()
             .install_commit_lease_probe(Arc::new(move |commit| {
                 if let Some(entered) = entered.lock().take() {
@@ -8178,22 +5207,17 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
                 }
                 commit()
             }));
-        let first_scope = scope.clone();
         let reconcile_run = claim.run_id.clone();
         let first_claim = claim.clone();
         let first_page = last_page.clone();
         let writer = tokio::spawn(async move {
             if mark_first {
                 first
-                    .mark_member_reconciliation_needed(
-                        first_scope,
-                        CoverageGap::Observed("newer_gap"),
-                        now + 1,
-                    )
+                    .try_mark_gap(CoverageGap::Observed("newer_gap"), now + 1)
                     .await
             } else {
                 first
-                    .commit_member_page(first_scope, first_claim, first_page, now + 1)
+                    .try_commit(first_claim, first_page, now + 1)
                     .await
                     .map(|_| ())
             }
@@ -8204,25 +5228,17 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
             .unwrap();
         let rival = async {
             if mark_first {
-                store
-                    .commit_member_page(scope.clone(), claim, last_page, now + 2)
-                    .await
-                    .map(|_| ())
+                d.try_commit(claim, last_page, now + 2).await.map(|_| ())
             } else {
-                store
-                    .mark_member_reconciliation_needed(
-                        scope.clone(),
-                        CoverageGap::Observed("newer_gap"),
-                        now + 2,
-                    )
+                d.try_mark_gap(CoverageGap::Observed("newer_gap"), now + 2)
                     .await
             }
         };
         tokio::pin!(rival);
-        let idle_before = store.test_db().connections.idle.lock().len();
+        let idle_before = d.store.test_db().connections.idle.lock().len();
         assert!(idle_before > 0);
         let rival_entered = async {
-            while store.test_db().connections.idle.lock().len() == idle_before {
+            while d.store.test_db().connections.idle.lock().len() == idle_before {
                 tokio::task::yield_now().await;
             }
         };
@@ -8238,48 +5254,34 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         let result = rival.await;
         if mark_first {
             assert!(
-                matches!(
-                    result.unwrap_err().downcast_ref::<MemberSyncError>(),
-                    Some(MemberSyncError::Stale)
-                ),
+                is_sync_err(&result.unwrap_err(), |e| matches!(
+                    e,
+                    MemberSyncError::Stale
+                )),
                 "the old page claim must be stale"
             );
             // Reclaim after the old lease expires; completion of that same run
             // still must not clear the generation recorded by the newer mark.
             let retry_at = now + 90_001;
-            let retry = claim_sync(&store, &scope, retry_at).await;
+            let retry = d.claim(retry_at).await;
             assert_eq!(retry.run_id, reconcile_run);
-            store
-                .commit_member_page(
-                    scope.clone(),
-                    retry.clone(),
-                    page(MemberSyncPhase::Audit, retry.cursor, true),
-                    retry_at + 1,
-                )
-                .await
-                .unwrap();
+            d.commit(
+                retry.clone(),
+                page(MemberSyncPhase::Audit, retry.cursor, true),
+                retry_at + 1,
+            )
+            .await;
         } else {
             result.unwrap();
         }
-        let status = store
-            .member_sync_status(scope.clone(), 42, now + 90_003)
-            .await
-            .unwrap();
+        let status = d.status(now + 90_003).await;
         assert_eq!(status.status, "complete");
         assert_eq!(status.initial_completed_at, Some(2_000));
         assert!(status.reconciliation_needed, "mark_first={mark_first}");
         assert_eq!(status.reconciliation_reason.as_deref(), Some("newer_gap"));
-        let generation = store
-            .test_db()
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT gap_generation FROM guild_member_seed WHERE guild_id=10",
-                    (),
-                    |row| Ok(row.get::<i64>(0)?),
-                )
-            })
-            .await
-            .unwrap();
+        let generation: i64 = d
+            .query_one("SELECT gap_generation FROM guild_member_seed WHERE guild_id=10")
+            .await;
         assert_eq!(generation, 2, "each mark must commit exactly once");
     }
 }
@@ -8288,18 +5290,11 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
 async fn coverage_gap_mark_batches_writes_for_remote_transport() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
-    let (_f, mut store, scope) = ready_with_probe(&probe).await;
-    complete_for_checks(&store, &scope).await;
-    crate::db::test_mark_connection_pool_remote(store.test_db_mut());
+    let mut d = Dir::with_probe(&probe).await;
+    complete_for_checks(&d.store, &d.scope).await;
+    crate::db::test_mark_connection_pool_remote(d.bound.store.test_db_mut());
     let queries = probe.queries();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
-        .await
-        .unwrap();
+    d.mark_observed_gap("gateway_gap", 122_000).await;
     let used = probe.queries() - queries;
     assert!(
         used > 0,
@@ -8309,10 +5304,7 @@ async fn coverage_gap_mark_batches_writes_for_remote_transport() {
         used, 12,
         "coverage-gap mark facade calls (combined identity+scope check, revision snapshot, meta probe, write tx, bounded batch, commit)"
     );
-    let status = store
-        .member_sync_status(scope.clone(), 42, 122_001)
-        .await
-        .unwrap();
+    let status = d.status(122_001).await;
     assert!(status.reconciliation_needed);
     assert_eq!(status.reconciliation_reason.as_deref(), Some("gateway_gap"));
 }
@@ -8320,291 +5312,139 @@ async fn coverage_gap_mark_batches_writes_for_remote_transport() {
 #[tokio::test]
 async fn coverage_gap_mark_skips_audit_recovery_until_initial_completion() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = initialized().await;
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let audit: Option<i64> = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx
-                .query_row(
-                    "SELECT bot_id FROM guild_member_audit_recovery WHERE guild_id=10",
-                    (),
-                    |r| Ok(r.get(0)?),
-                )
-                .optional()?;
-            tx.finish_read()?;
-            Ok(row)
-        })
-        .await
-        .unwrap();
-    assert!(audit.is_none());
-    let status = store
-        .member_sync_status(scope.clone(), 42, 3_001)
-        .await
-        .unwrap();
-    assert!(status.reconciliation_needed);
-}
-
-#[tokio::test]
-async fn coverage_gap_mark_rejects_closed_membership() {
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store.close_membership(scope.clone()).await.unwrap();
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.is::<TenantDataError>());
-    let audit: Option<i64> = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx
-                .query_row(
-                    "SELECT bot_id FROM guild_member_audit_recovery WHERE guild_id=10",
-                    (),
-                    |r| Ok(r.get(0)?),
-                )
-                .optional()?;
-            tx.finish_read()?;
-            Ok(row)
-        })
-        .await
-        .unwrap();
-    assert!(audit.is_none());
+    let d = Dir::init().await;
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    assert!(
+        d.query_opt::<i64>("SELECT bot_id FROM guild_member_audit_recovery WHERE guild_id=10")
+            .await
+            .is_none()
+    );
+    assert!(d.status(3_001).await.reconciliation_needed);
 }
 
 #[tokio::test]
 async fn coverage_gap_mark_rejects_membership_closed_after_scope_check() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let store_for_close = store.clone();
-    let scope_for_close = scope.clone();
+    let d = Dir::completed().await;
+    let close_target = d.bound.clone();
     super::super::member_directory::test_set_coverage_gap_after_scope_verify(
-        store.test_db().path(),
+        d.store.test_db().path(),
         Some(Box::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle
-                    .block_on(store_for_close.close_membership(scope_for_close.clone()))
-                    .unwrap();
+                handle.block_on(close_target.close());
             }
         })),
     );
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
+    let error = d
+        .try_mark_gap(CoverageGap::Observed("gateway_gap"), 122_000)
         .await
         .unwrap_err();
     super::super::member_directory::test_set_coverage_gap_after_scope_verify(
-        store.test_db().path(),
+        d.store.test_db().path(),
         None,
     );
     assert!(error.is::<TenantDataError>());
-    let reconciliation_needed: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx.query_row(
-                "SELECT reconciliation_needed FROM guild_member_seed WHERE guild_id=10",
-                (),
-                |r| Ok(r.get::<bool>(0)?),
-            )?;
-            tx.finish_read()?;
-            Ok(row)
-        })
+    let reconciliation_needed: bool = d
+        .query_opt("SELECT reconciliation_needed FROM guild_member_seed WHERE guild_id=10")
         .await
         .unwrap();
     assert!(!reconciliation_needed);
 }
 
 #[tokio::test]
-async fn coverage_gap_mark_rejects_stale_directory_revision_snapshot() {
+async fn coverage_gap_mark_rejects_concurrent_revision_bump() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let store_for_bump = store.clone();
-    super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.test_db().path(),
-        Some(Box::new(move || {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(async {
-                    store_for_bump
-                        .test_db()
-                        .with_conn(|conn| {
-                            let mut tx = conn.transaction_primary_write()?;
-                            tx.ensure_mutation_receipt()?;
-                            tx.member_execute(
-                                "UPDATE guild_member_seed SET directory_revision=directory_revision+1 WHERE guild_id=10",
-                                (),
-                            )?;
-                            tx.commit()?;
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-            }
-        })),
-    );
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
-        .await
-        .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.test_db().path(),
-        None,
-    );
-    assert!(error.is::<TenantDataError>());
-    let reconciliation_needed: bool = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx.query_row(
-                "SELECT reconciliation_needed FROM guild_member_seed WHERE guild_id=10",
-                (),
-                |r| Ok(r.get::<bool>(0)?),
-            )?;
-            tx.finish_read()?;
-            Ok(row)
-        })
-        .await
-        .unwrap();
-    assert!(!reconciliation_needed);
+    for (bump_sql, expected_needed, expected_reason) in [
+        (
+            "UPDATE guild_member_seed SET directory_revision=directory_revision+1 WHERE guild_id=10",
+            false,
+            None,
+        ),
+        (
+            "UPDATE guild_member_seed SET directory_revision=directory_revision+1,reconciliation_needed=1,reconciliation_reason='foreign_gap' WHERE guild_id=10",
+            true,
+            Some("foreign_gap"),
+        ),
+    ] {
+        let d = Dir::completed().await;
+        let bump_target = d.bound.clone();
+        super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
+            d.store.test_db().path(),
+            Some(Box::new(move || {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(bump_target.member_write(&[bump_sql]));
+                }
+            })),
+        );
+        let error = d
+            .try_mark_gap(CoverageGap::Observed("gateway_gap"), 122_000)
+            .await
+            .unwrap_err();
+        super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
+            d.store.test_db().path(),
+            None,
+        );
+        assert!(error.is::<TenantDataError>());
+        let (needed, reason): (bool, Option<String>) = d
+            .store
+            .test_db()
+            .with_conn(|conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                let row = tx.query_row(
+                    "SELECT reconciliation_needed,reconciliation_reason FROM guild_member_seed WHERE guild_id=10",
+                    (),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                tx.finish_read()?;
+                Ok(row)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (needed, reason.as_deref()),
+            (expected_needed, expected_reason)
+        );
+    }
 }
 
 #[tokio::test]
-async fn coverage_gap_mark_rejects_foreign_gap_reason_at_bumped_revision() {
+async fn coverage_gap_mark_validation_and_idempotency() {
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let store_for_bump = store.clone();
-    super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.test_db().path(),
-        Some(Box::new(move || {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(async {
-                    store_for_bump
-                        .test_db()
-                        .with_conn(|conn| {
-                            let mut tx = conn.transaction_primary_write()?;
-                            tx.ensure_mutation_receipt()?;
-                            tx.member_execute(
-                                "UPDATE guild_member_seed SET directory_revision=directory_revision+1,reconciliation_needed=1,reconciliation_reason='foreign_gap' WHERE guild_id=10",
-                                (),
-                            )?;
-                            tx.commit()?;
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-            }
-        })),
-    );
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            122_000,
-        )
+    let d = Dir::completed().await;
+
+    // 1) NUL byte in reason is rejected before writing.
+    let nul_err = d
+        .try_mark_gap(CoverageGap::Observed("gap\0reason"), 122_000)
         .await
         .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.test_db().path(),
-        None,
-    );
-    assert!(error.is::<TenantDataError>());
-    let reason: Option<String> = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx.query_row(
-                "SELECT reconciliation_reason FROM guild_member_seed WHERE guild_id=10",
-                (),
-                |r| Ok(r.get::<Option<String>>(0)?),
-            )?;
-            tx.finish_read()?;
-            Ok(row)
-        })
-        .await
-        .unwrap();
-    assert_eq!(reason.as_deref(), Some("foreign_gap"));
-}
+    assert!(nul_err.is::<MemberSyncError>());
 
-#[tokio::test]
-async fn coverage_gap_mark_rejects_nul_reason() {
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    let error = store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gap\0reason"),
-            122_000,
-        )
+    // 2) Closed membership is rejected and creates no audit recovery row.
+    d.close().await;
+    let closed_err = d
+        .try_mark_gap(CoverageGap::Observed("gateway_gap"), 122_000)
         .await
         .unwrap_err();
-    assert!(error.is::<MemberSyncError>());
-}
+    assert!(closed_err.is::<TenantDataError>());
+    assert!(
+        d.query_opt::<i64>("SELECT bot_id FROM guild_member_audit_recovery WHERE guild_id=10")
+            .await
+            .is_none()
+    );
 
-#[tokio::test]
-async fn coverage_gap_mark_is_idempotent_across_retries() {
-    let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
-    let (_f, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
-        .await
-        .unwrap();
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("second_gap"),
-            4_000,
-        )
-        .await
-        .unwrap();
-    let generation: i64 = store
-        .test_db()
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let row = tx.query_row(
-                "SELECT gap_generation FROM guild_member_seed WHERE guild_id=10",
-                (),
-                |r| Ok(r.get(0)?),
-            )?;
-            tx.finish_read()?;
-            Ok(row)
-        })
+    // 3) Repeated gap marks are idempotent and advance generation/reason.
+    let d = Dir::completed().await;
+    d.mark_observed_gap("first_gap", 3_000).await;
+    d.mark_observed_gap("second_gap", 4_000).await;
+    let generation: i64 = d
+        .query_opt("SELECT gap_generation FROM guild_member_seed WHERE guild_id=10")
         .await
         .unwrap();
     assert_eq!(generation, 2);
-    let status = store
-        .member_sync_status(scope.clone(), 42, 4_001)
-        .await
-        .unwrap();
-    assert_eq!(status.reconciliation_reason.as_deref(), Some("second_gap"));
+    assert_eq!(
+        d.status(4_001).await.reconciliation_reason.as_deref(),
+        Some("second_gap")
+    );
 }
 
 #[tokio::test]
@@ -8644,30 +5484,25 @@ async fn member_page_statements_scale_by_batch_not_by_member() {
             .unwrap();
         assert_eq!(first.observed_at_ms, 100_001);
         assert_eq!(last.observed_at_ms, 100_000 + members as i64);
-        assert_eq!(first.revision, 1);
-        assert_eq!(last.revision, 1);
+        assert_eq!((first.revision, last.revision), (1, 1));
     }
 }
 
 /// One member page committed through a remote store: Hrana requests and the
 /// data statements the commit sent.
 async fn remote_member_page(
-    fixture: &crate::db::tests::remote_stream::HranaFixture,
-    store: &GuildDataStore,
-    scope: &GuildDataScope,
+    fixture: &HranaFixture,
+    remote: &Bound,
     members: Vec<MemberObservation>,
     now_ms: i64,
 ) -> (usize, Vec<String>, MemberSyncStatus) {
-    let claim = claim_sync(store, scope, now_ms).await;
+    let claim = remote.claim(now_ms).await;
     let mut page = page(MemberSyncPhase::Members, claim.cursor.clone(), false);
     page.next_cursor = Some(format!("{}", members.last().unwrap().user_id));
     page.members = members;
     fixture.take_statements();
     let before = fixture.requests();
-    let status = store
-        .commit_member_page(scope.clone(), claim, page, now_ms)
-        .await
-        .unwrap();
+    let status = remote.commit(claim, page, now_ms).await;
     (
         fixture.requests() - before,
         fixture.take_data_statements(),
@@ -8677,21 +5512,21 @@ async fn remote_member_page(
 
 #[tokio::test]
 async fn remote_member_pages_send_only_statements_that_select_rows() {
-    use crate::db::tests::remote_stream::HranaFixture;
-    use std::time::Duration;
-
     const MEMBERS: i64 = 64;
-    let (f, local, scope) = initialized().await;
+    let d = Dir::init().await;
     // A 20 ms modeled round trip charges latency per request without sleeping.
     let elapsed = std::sync::Arc::new(parking_lot::Mutex::new(Duration::ZERO));
     let (fixture, db) = HranaFixture::modeled_latency_database(
-        &f.store_path,
+        &d.f.store_path,
         Duration::from_millis(20),
         Duration::from_secs(30),
         elapsed.clone(),
     )
     .await;
-    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+    let remote = Bound {
+        store: GuildDataStore::from_parts_for_test(db, d.store.expected.clone(), None),
+        scope: d.scope.clone(),
+    };
     let named = |user_id: i64, observed_at_ms: i64, name: &str| MemberObservation {
         username: Some(Some(format!("{name}{user_id}"))),
         ..observed(user_id, Some(500), observed_at_ms)
@@ -8699,19 +5534,19 @@ async fn remote_member_pages_send_only_statements_that_select_rows() {
 
     let fresh = (1..=MEMBERS).map(|id| named(id, 2_000, "user")).collect();
     let (fresh_requests, fresh_sql, status) =
-        remote_member_page(&fixture, &remote, &scope, fresh, 2_000).await;
+        remote_member_page(&fixture, &remote, fresh, 2_000).await;
     assert_eq!(status.inserted, MEMBERS);
     let refresh = (1..=MEMBERS)
         .map(|id| named(id, 30_000 + id, "user"))
         .collect();
     let (refresh_requests, refresh_sql, status) =
-        remote_member_page(&fixture, &remote, &scope, refresh, 30_000).await;
+        remote_member_page(&fixture, &remote, refresh, 30_000).await;
     assert_eq!(status.unchanged, MEMBERS);
     let renamed = (1..=MEMBERS)
         .map(|id| named(id, 60_000 + id, "renamed"))
         .collect();
     let (rename_requests, rename_sql, status) =
-        remote_member_page(&fixture, &remote, &scope, renamed, 60_000).await;
+        remote_member_page(&fixture, &remote, renamed, 60_000).await;
     assert_eq!(status.updated, MEMBERS);
     // Four 16-member write batches per page. Before statements that select no
     // rows were skipped, fresh and rename pages each took 147 requests.
@@ -8742,14 +5577,17 @@ async fn remote_member_pages_send_only_statements_that_select_rows() {
         assert_eq!(sent(&rename_sql, prefix), rename, "rename {prefix}");
     }
     assert_eq!(sent(&refresh_sql, "INSERT INTO guild_member_directory"), 0);
-    let member = local.get_member(scope, MEMBERS).await.unwrap().unwrap();
-    assert_eq!(member.username.as_deref(), Some("renamed64"));
+    assert_eq!(
+        d.member(MEMBERS).await.username.as_deref(),
+        Some("renamed64")
+    );
 }
 
 #[tokio::test]
 async fn cleanup_candidate_plan_uses_the_existing_scoped_index() {
-    let (_fixture, store, scope) = ready().await;
-    store
+    let d = Dir::ready().await;
+    let scope = d.scope.clone();
+    d.store
         .test_db()
         .with_conn(move |conn| {
             crate::db::tests::assert_index_plan(
@@ -8773,392 +5611,207 @@ async fn cleanup_candidate_plan_uses_the_existing_scoped_index() {
 #[tokio::test]
 async fn member_case_entries_skips_deleted_rows_before_limit() {
     const SUBJECT: i64 = 88;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.backfill().await;
     let mut ids = Vec::new();
     for index in 0..12 {
-        let id = CaseId::new();
-        ids.push(id.clone());
-        store
-            .record_case(
-                scope.clone(),
-                id,
-                app_case_data(
-                    CaseAction::Kick,
-                    SUBJECT,
-                    20_000 - index,
-                    Some(format!("live-{index}")),
-                ),
-                CaseLimits::default(),
+        let (id, _) = d
+            .record_app_case(
+                CaseAction::Kick,
+                CaseOutcome::Succeeded,
+                SUBJECT,
+                20_000 - index,
+                Some(&format!("live-{index}")),
             )
-            .await
-            .unwrap();
+            .await;
+        ids.push(id);
     }
     for removed in &ids[0..4] {
-        store
-            .remove_case(scope.clone(), removed.clone())
+        d.store
+            .remove_case(d.scope.clone(), removed.clone())
             .await
             .unwrap();
     }
-    let (entries, truncated) = store
-        .member_case_entries(scope.clone(), SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
+    let (entries, truncated) = d.case_entries(SUBJECT, 8).await.unwrap();
     assert!(!truncated);
     assert_eq!(entries.len(), 8);
     assert_eq!(entries[0].reason.as_deref(), Some("live-4"));
     assert_eq!(entries[7].reason.as_deref(), Some("live-11"));
 }
 
-#[tokio::test]
-async fn member_case_entries_lookup_is_index_bounded_before_payload_join() {
-    const SUBJECT: i64 = 77;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
-    for index in 0..25 {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::new(),
-                app_case_data(CaseAction::Kick, SUBJECT, 2_000_000 - index, None),
-                CaseLimits::default(),
-            )
-            .await
-            .unwrap();
-    }
-    let (entries, truncated) = store
-        .member_case_entries(scope.clone(), SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
-    assert!(truncated);
-    assert_eq!(entries.len(), 8);
-    assert_eq!(entries[0].occurred_at_ms, Some(2_000_000));
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            let sql = GuildDataStore::member_case_entries_lookup_sql();
-            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-            let plan = stmt
-                .query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        SUBJECT,
-                        9_i64,
-                        CaseLimits::default().max_record_bytes as i64
-                    ],
-                    |row| Ok(row.get::<String>(3)?),
-                )?
-                .collect::<Result<Vec<_>>>()?;
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("guild_member_cases_user")
-                        && line.contains("guild_id=?")
-                        && line.contains("user_id=?")
-                }),
-                "case index lookup must be scoped to the member: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| {
-                    line.contains("SCAN i") || line.contains("SCAN guild_member_case_index")
-                }),
-                "case lookup must not scan the member case index: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| line.contains("TEMP B-TREE")),
-                "case lookup must not sort the full history: {plan:?}"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+fn assert_case_lookup_plan(conn: &Connection, scope: &GuildDataScope, subject: i64) -> Result<()> {
+    let sql = GuildDataStore::member_case_entries_lookup_sql();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let plan = stmt
+        .query_map(
+            params![
+                scope.guild_id(),
+                scope.enrollment.id.as_str(),
+                subject,
+                9_i64,
+                CaseLimits::default().max_record_bytes as i64
+            ],
+            |row| Ok(row.get::<String>(3)?),
+        )?
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        plan.iter().any(|line| {
+            line.contains("guild_member_cases_user")
+                && line.contains("guild_id=?")
+                && line.contains("user_id=?")
+        }),
+        "case index lookup must be scoped to the member: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| {
+            line.contains("SCAN i") || line.contains("SCAN guild_member_case_index")
+        }),
+        "case lookup must not scan the member case index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "case lookup must not sort the full history: {plan:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
-async fn member_subject_case_entries_lookup_is_index_bounded_during_backfill() {
+async fn member_case_entries_lookups_are_index_bounded() {
     const SUBJECT: i64 = 77;
-    let (_fixture, store, scope) = initialized().await;
-    for index in 0..25 {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::new(),
-                app_case_data(CaseAction::Kick, SUBJECT, 3_000_000 - index, None),
-                CaseLimits::default(),
+    for backfilled in [true, false] {
+        let d = Dir::init().await;
+        if backfilled {
+            d.backfill().await;
+        }
+        let base_ts = if backfilled { 2_000_000 } else { 3_000_000 };
+        for index in 0..25 {
+            d.record_app_case(
+                CaseAction::Kick,
+                CaseOutcome::Succeeded,
+                SUBJECT,
+                base_ts - index,
+                None,
             )
+            .await;
+        }
+        let (entries, truncated) = if backfilled {
+            d.case_entries(SUBJECT, 8).await.unwrap()
+        } else {
+            d.store
+                .member_subject_case_entries(d.scope.clone(), SUBJECT, 8)
+                .await
+                .unwrap()
+        };
+        assert!(truncated);
+        assert_eq!(entries.len(), 8);
+        if backfilled {
+            assert_eq!(entries[0].occurred_at_ms, Some(2_000_000));
+        }
+        let scope = d.scope.clone();
+        d.store
+            .test_db()
+            .with_conn(move |conn| assert_case_lookup_plan(conn, &scope, SUBJECT))
             .await
             .unwrap();
     }
-    let (entries, truncated) = store
-        .member_subject_case_entries(scope.clone(), SUBJECT, 8)
-        .await
-        .unwrap();
-    assert!(truncated);
-    assert_eq!(entries.len(), 8);
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            let sql = GuildDataStore::member_case_entries_lookup_sql();
-            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-            let plan = stmt
-                .query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        SUBJECT,
-                        9_i64,
-                        CaseLimits::default().max_record_bytes as i64
-                    ],
-                    |row| Ok(row.get::<String>(3)?),
-                )?
-                .collect::<Result<Vec<_>>>()?;
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("guild_member_cases_user") && line.contains("user_id=?")
-                }),
-                "incomplete-index fallback must stay member-scoped: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| line.contains("TEMP B-TREE")),
-                "incomplete-index fallback must not sort full guild history: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| {
-                    line.contains("SCAN i") || line.contains("SCAN guild_member_case_index")
-                }),
-                "incomplete-index fallback must not scan the member case index: {plan:?}"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
-async fn member_case_entries_reports_stale_while_index_backfill_pending() {
-    const SUBJECT: i64 = 88;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            app_case_data(CaseAction::Ban, SUBJECT, 3_000, Some("legacy".into())),
-            CaseLimits::default(),
+async fn member_case_entries_reports_stale_until_backfill_completes() {
+    let d = Dir::init().await;
+    // 1) Empty index for subject 88 while backfill is pending.
+    d.record_app_case(
+        CaseAction::Ban,
+        CaseOutcome::Succeeded,
+        88,
+        3_000,
+        Some("legacy"),
+    )
+    .await;
+    // 2) Nonempty partial index for subject 77 (one row removed from index).
+    for (at, reason) in [(900, "older"), (950, "newer")] {
+        d.record_app_case(
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            77,
+            at,
+            Some(reason),
         )
-        .await
-        .unwrap();
-    let enrollment_id = scope.enrollment.id.clone();
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2",
-                params![enrollment_id.as_str(), SUBJECT],
-                65_536,
-            )?;
-            conn.execute_bounded(
-                "UPDATE guild_member_seed SET case_backfill_done=0 WHERE guild_id=10 AND enrollment_id=?1",
-                params![enrollment_id.as_str()],
-                65_536,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let err = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap_err();
-    assert!(
-        err.downcast_ref::<MemberSyncError>()
-            .is_some_and(|e| matches!(e, MemberSyncError::Stale)),
-        "expected stale while index backfill is pending, got {err:#}"
-    );
-}
-
-#[tokio::test]
-async fn member_case_entries_reports_stale_for_nonempty_partial_index_during_backfill() {
-    const SUBJECT: i64 = 77;
-    let (_fixture, store, scope) = initialized().await;
-    for (occurred_at_ms, reason) in [(900, "older"), (950, "newer")] {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::new(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::Application {
-                        operation_id: CaseId::new(),
-                    },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: SUBJECT,
-                    actor_id: Some(42),
-                    occurred_at_ms,
-                    reason: Some(reason.into()),
-                    evidence: CaseEvidence::Unavailable,
-                },
-                CaseLimits::default(),
-            )
-            .await
-            .unwrap();
+        .await;
     }
-    let enrollment_id = scope.enrollment.id.clone();
-    let enrollment_for_lookup = enrollment_id.clone();
-    let older_case_id = store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.query_row(
-                "SELECT case_id FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2 ORDER BY occurred_at_ms ASC LIMIT 1",
-                params![enrollment_for_lookup.as_str(), SUBJECT],
-                |row| Ok(row.get::<String>(0)?),
-            )
-        })
-        .await
-        .unwrap();
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2 AND case_id=?3",
-                params![enrollment_id.as_str(), SUBJECT, older_case_id.as_str()],
-                65_536,
-            )?;
-            conn.execute_bounded(
-                "UPDATE guild_member_seed SET case_backfill_done=0, case_backfill_after='' WHERE guild_id=10 AND enrollment_id=?1",
-                params![enrollment_id.as_str()],
-                65_536,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let err = store
-        .member_case_entries(scope.clone(), SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap_err();
-    assert!(
-        err.downcast_ref::<MemberSyncError>()
-            .is_some_and(|e| matches!(e, MemberSyncError::Stale)),
-        "nonempty partial index must not look complete while backfill is unfinished: {err:#}"
-    );
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
-    let (entries, _) = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
+    let older_case_id: String = d
+        .query_one(&format!(
+            "SELECT case_id FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}' AND user_id=77 ORDER BY occurred_at_ms ASC LIMIT 1"
+        ))
+        .await;
+    d.exec_batch(&format!(
+        "DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}' AND user_id=88;
+         DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}' AND user_id=77 AND case_id='{older_case_id}';
+         UPDATE guild_member_seed SET case_backfill_done=0, case_backfill_after='' WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}';"
+    ))
+    .await;
+    for subject in [88, 77] {
+        let err = d.case_entries(subject, 8).await.unwrap_err();
+        assert!(
+            is_sync_err(&err, |e| matches!(e, MemberSyncError::Stale)),
+            "subject {subject} must report Stale while backfill is pending: {err:#}"
+        );
+    }
+    d.backfill().await;
+    let (entries, _) = d.case_entries(77, 8).await.unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].occurred_at_ms, Some(950));
 }
 
 #[tokio::test]
-async fn member_case_entries_after_backfill_includes_newly_recorded_cases() {
-    const SUBJECT: i64 = 91;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            app_case_data(
-                CaseAction::Kick,
-                SUBJECT,
-                5_000,
-                Some("after backfill".into()),
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
-    let (entries, _) = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].occurred_at_ms, Some(5_000));
-}
+async fn member_case_entries_enforces_read_budget() {
+    let d = Dir::init().await;
+    d.backfill().await;
 
-#[tokio::test]
-async fn member_case_entries_honors_default_read_budget_after_large_policy_write() {
-    const SUBJECT: i64 = 77;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
+    // 1) Huge payload written under an expanded policy limit fails default reads.
     let write_limits = CaseLimits {
         max_record_bytes: 1_048_576,
         ..CaseLimits::default()
     };
     let case_id = CaseId::new();
-    let huge_reason = "x".repeat(262_144);
-    store
+    d.store
         .record_case(
-            scope.clone(),
+            d.scope.clone(),
             case_id.clone(),
-            app_case_data(CaseAction::Ban, SUBJECT, 6_000, Some(huge_reason)),
+            app_case_data(CaseAction::Ban, 77, 6_000, Some("x".repeat(262_144))),
             write_limits,
         )
         .await
         .unwrap();
     assert!(
-        store
-            .case(scope.clone(), case_id.clone(), CaseLimits::default())
+        d.store
+            .case(d.scope.clone(), case_id, CaseLimits::default())
             .await
             .is_err()
     );
-    let err = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap_err();
+    let err = d.case_entries(77, 8).await.unwrap_err();
     assert!(
         err.downcast_ref::<CaseError>()
             .is_some_and(|e| matches!(e, CaseError::Limit)),
         "userinfo case lookup must reject payloads beyond the default read budget: {err:#}"
     );
-}
 
-#[tokio::test]
-async fn member_case_entries_rejects_oversized_case_payload() {
-    const SUBJECT: i64 = 55;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            app_case_data(
-                CaseAction::Kick,
-                SUBJECT,
-                4_000,
-                Some("budgeted read".into()),
-            ),
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
+    // 2) Normal case fails when the caller specifies a tiny per-record budget.
+    d.record_app_case(
+        CaseAction::Kick,
+        CaseOutcome::Succeeded,
+        55,
+        4_000,
+        Some("budgeted read"),
+    )
+    .await;
     let tiny = CaseLimits {
         max_record_bytes: 1,
         ..CaseLimits::default()
     };
-    let err = store
-        .member_case_entries(scope, SUBJECT, 8, tiny)
+    let err = d
+        .store
+        .member_case_entries(d.scope.clone(), 55, 8, tiny)
         .await
         .unwrap_err();
     assert!(
@@ -9171,55 +5824,33 @@ async fn member_case_entries_rejects_oversized_case_payload() {
 #[tokio::test]
 async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
     const SUBJECT: i64 = 66;
-    let (_fixture, store, scope) = initialized().await;
-    store
-        .backfill_member_case_index(scope.clone(), 42, 100)
-        .await
-        .unwrap();
+    let d = Dir::init().await;
+    d.backfill().await;
     for index in 0..10 {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::new(),
-                app_case_data(
-                    CaseAction::Kick,
-                    SUBJECT,
-                    10_000 - index,
-                    Some(format!("kept-{index}")),
-                ),
-                CaseLimits::default(),
-            )
-            .await
-            .unwrap();
+        d.record_app_case(
+            CaseAction::Kick,
+            CaseOutcome::Succeeded,
+            SUBJECT,
+            10_000 - index,
+            Some(&format!("kept-{index}")),
+        )
+        .await;
     }
-    let enrollment_id = scope.enrollment.id.clone();
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "INSERT INTO guild_member_case_index(guild_id,enrollment_id,user_id,case_id,action_kind,occurred_at_ms) VALUES(10,?1,?2,'missing-old','kick',1)",
-                params![enrollment_id.as_str(), SUBJECT],
-                65_536,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let (entries, truncated) = store
-        .member_case_entries(scope.clone(), SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
+    d.exec_batch(&format!(
+        "INSERT INTO guild_member_case_index(guild_id,enrollment_id,user_id,case_id,action_kind,occurred_at_ms) VALUES(10,'{ENROLLMENT_A}',{SUBJECT},'missing-old','kick',1)"
+    ))
+    .await;
+    let (entries, truncated) = d.case_entries(SUBJECT, 8).await.unwrap();
     assert!(truncated);
     assert_eq!(entries.len(), 8);
     assert_eq!(entries[0].occurred_at_ms, Some(10_000));
-    let enrollment_id = scope.enrollment.id.clone();
-    let plan_scope = scope.clone();
-    store
+    let plan_scope = d.scope.clone();
+    d.store
         .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "INSERT INTO guild_member_case_index(guild_id,enrollment_id,user_id,case_id,action_kind,occurred_at_ms) VALUES(10,?1,?2,'missing-new','kick',50000)",
-                params![enrollment_id.as_str(), SUBJECT],
+                params![plan_scope.enrollment.id.as_str(), SUBJECT],
                 65_536,
             )?;
             let sql = GuildDataStore::member_case_entries_index_gap_sql();
@@ -9230,12 +5861,7 @@ async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
             let plan = stmt
                 .query_map(
-                    params![
-                        plan_scope.guild_id(),
-                        plan_scope.enrollment.id.as_str(),
-                        SUBJECT,
-                        9_i64
-                    ],
+                    params![plan_scope.guild_id(), plan_scope.enrollment.id.as_str(), SUBJECT, 9_i64],
                     |row| Ok(row.get::<String>(3)?),
                 )?
                 .collect::<Result<Vec<_>>>()?;
@@ -9268,127 +5894,99 @@ async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
         })
         .await
         .unwrap();
-    let err = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap_err();
+    let err = d.case_entries(SUBJECT, 8).await.unwrap_err();
     assert!(
-        err.downcast_ref::<MemberSyncError>()
-            .is_some_and(|e| matches!(e, MemberSyncError::Stale)),
+        is_sync_err(&err, |e| matches!(e, MemberSyncError::Stale)),
         "an orphan in the recent window must fail closed, got {err:#}"
     );
 }
 
 #[tokio::test]
-async fn record_case_commits_when_member_case_trigger_populates_index() {
-    const SUBJECT: i64 = 44;
-    let (_fixture, store, scope) = initialized().await;
+async fn member_case_entries_includes_live_trigger_and_audit_import_cases() {
+    let d = Dir::completed().await;
+    // 1) Live trigger indexes newly recorded case even before backfill.
     let case_id = CaseId::new();
     assert_eq!(
-        store
-            .record_case(
-                scope.clone(),
-                case_id.clone(),
-                app_case_data(CaseAction::Kick, SUBJECT, 8_000, None),
-                CaseLimits::default(),
-            )
-            .await
-            .unwrap(),
+        d.record_case(
+            case_id.clone(),
+            app_case_data(CaseAction::Kick, 44, 8_000, None)
+        )
+        .await,
         RecordCase::Created(case_id)
     );
-    let indexed = store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2",
-                params![scope.enrollment.id.as_str(), SUBJECT],
-                |row| Ok(row.get::<i64>(0)?),
-            )
-        })
-        .await
-        .unwrap();
+    let indexed: i64 = d
+        .query_one(&format!(
+            "SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id='{ENROLLMENT_A}' AND user_id=44"
+        ))
+        .await;
     assert_eq!(indexed, 1);
-}
 
-#[tokio::test]
-async fn member_case_entries_includes_audit_import_after_backfill() {
-    const SUBJECT: i64 = 97;
-    let (_fixture, store, scope) = ready().await;
-    complete_for_checks(&store, &scope).await;
-    assert!(
-        store
-            .backfill_member_case_index(scope.clone(), 42, 100)
-            .await
-            .unwrap()
-    );
-    store
-        .mark_member_reconciliation_needed(
-            scope.clone(),
-            CoverageGap::Observed("gateway_gap"),
-            3_000,
-        )
-        .await
-        .unwrap();
-    let claim = store
-        .claim_member_audit_recovery(scope.clone(), 42, "worker".into(), 3_000, 90_000)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .commit_member_audit_recovery_page(
-            scope.clone(),
-            claim,
-            vec![MemberAuditSnapshot {
-                entry_id: 501,
-                user_id: SUBJECT,
-                executor_id: Some(99),
-                action: MemberAuditAction::Ban,
-                occurred_at_ms: 12_000,
-                reason: Some("imported".into()),
-            }],
-            (None, true),
-            3_001,
-            15_000,
-        )
-        .await
-        .unwrap();
-    let (entries, _) = store
-        .member_case_entries(scope, SUBJECT, 8, CaseLimits::default())
-        .await
-        .unwrap();
+    // 2) After backfill, newly recorded app cases appear in member_case_entries.
+    d.backfill().await;
+    d.record_app_case(
+        CaseAction::Kick,
+        CaseOutcome::Succeeded,
+        91,
+        5_000,
+        Some("after backfill"),
+    )
+    .await;
+    let (entries, _) = d.case_entries(91, 8).await.unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].kind, "ban");
-    assert_eq!(entries[0].occurred_at_ms, Some(12_000));
+    assert_eq!(entries[0].occurred_at_ms, Some(5_000));
+
+    // 3) After backfill, foreign audit imports also appear in member_case_entries.
+    d.mark_observed_gap("gateway_gap", 3_000).await;
+    let claim = d.claim_audit(3_000).await;
+    d.commit_audit(
+        claim,
+        vec![audit_snap(
+            501,
+            97,
+            Some(99),
+            MemberAuditAction::Ban,
+            12_000,
+            Some("imported"),
+        )],
+        None,
+        true,
+        3_001,
+    )
+    .await;
+    let (entries, _) = d.case_entries(97, 8).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].kind.as_str(), entries[0].occurred_at_ms),
+        ("ban", Some(12_000))
+    );
 }
 
 #[tokio::test]
 async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fenced() {
-    let (f, store, scope) = ready().await;
-    let store = store.with_core_write_fence(f.catalog.clone());
-    store
-        .initialize_member_directory(scope.clone(), 42, 1_000)
-        .await
-        .unwrap();
-    store
-        .observe_member(scope.clone(), observed(85, Some(500), 1_000))
-        .await
-        .unwrap();
-    store.depart_member(scope.clone(), 85, 1_100).await.unwrap();
+    let d = Dir::ready().await;
+    let fenced = Bound {
+        store: d.store.clone().with_core_write_fence(d.f.catalog.clone()),
+        scope: d.scope.clone(),
+    };
+    fenced.init(1_000).await;
+    fenced.join(85, Some(500), 1_000).await;
+    fenced.depart(85, 1_100).await;
 
     let destination = StoreId::parse(&format!("{:032x}", 99u128)).unwrap();
     register_store(
-        &f.catalog,
+        &d.f.catalog,
         destination.clone(),
         StorePolicy::Dedicated {
-            guild_id: scope.guild_id(),
+            guild_id: d.scope.guild_id(),
         },
     )
     .await
     .unwrap();
     let generation = format!("{:032x}", 100u128);
-    store
+    fenced
+        .store
         .publish_guild_write_fence(
-            scope.guild_id(),
+            d.scope.guild_id(),
             2_000,
             &generation,
             destination.as_str(),
@@ -9397,8 +5995,9 @@ async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fe
         .await
         .unwrap();
 
-    let error = store
-        .next_member_cleanup_candidate(scope.clone(), 301_101)
+    let error = fenced
+        .store
+        .next_member_cleanup_candidate(d.scope.clone(), 301_101)
         .await
         .unwrap_err();
     assert!(
@@ -9406,16 +6005,12 @@ async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fe
         "expected GuildWriteFenced, got {error:#}"
     );
     assert!(
-        store
-            .next_member_target_check(scope.clone(), 301_101)
-            .await
-            .unwrap()
-            .is_none(),
+        fenced.next_check(301_101).await.is_none(),
         "fenced cleanup lookup must not queue a target check"
     );
 
-    let guild_id = scope.guild_id();
-    f.catalog
+    let guild_id = d.scope.guild_id();
+    d.f.catalog
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "DELETE FROM guild_write_fences WHERE guild_id=?1",
@@ -9430,25 +6025,27 @@ async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fe
     // between authorize_guild_write and BEGIN IMMEDIATE), guild_local_write_fence
     // must still block both ordinary writes and mark_coverage_gap under the guild
     // writer lock.
-    let local_err = store
-        .next_member_cleanup_candidate(scope.clone(), 301_101)
+    let local_err = fenced
+        .store
+        .next_member_cleanup_candidate(d.scope.clone(), 301_101)
         .await
         .unwrap_err();
     assert!(
         local_err.downcast_ref::<GuildWriteFenced>().is_some(),
         "expected GuildWriteFenced from local fence, got {local_err:#}"
     );
-    let gap_err = store
-        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("fenced"), 301_101)
+    let gap_err = fenced
+        .try_mark_gap(CoverageGap::Observed("fenced"), 301_101)
         .await
         .unwrap_err();
     assert!(
         gap_err.downcast_ref::<GuildWriteFenced>().is_some(),
         "expected GuildWriteFenced from mark_coverage_gap local fence, got {gap_err:#}"
     );
-    let snap_err = store
+    let snap_err = fenced
+        .store
         .observe_snapshot(
-            scope.clone(),
+            d.scope.clone(),
             SnapshotObservation {
                 channel_id: 50,
                 message_id: 500,
@@ -9475,29 +6072,15 @@ async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fe
         "expected GuildWriteFenced from capture local fence, got {snap_err:#}"
     );
 
-    store
-        .test_db()
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "DELETE FROM guild_local_write_fence WHERE guild_id=?1",
-                params![guild_id],
-                65_536,
-            )?;
-            Ok(())
-        })
+    fenced
+        .exec_batch(&format!(
+            "DELETE FROM guild_local_write_fence WHERE guild_id={guild_id}"
+        ))
+        .await;
+    assert!(fenced.next_cleanup(301_101).await.is_none());
+    let check = fenced
+        .next_check(301_101)
         .await
-        .unwrap();
-    assert!(
-        store
-            .next_member_cleanup_candidate(scope.clone(), 301_101)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let check = store
-        .next_member_target_check(scope, 301_101)
-        .await
-        .unwrap()
         .expect("unfenced cleanup lookup queues the target check");
     assert_eq!(check.user_id, 85);
     assert_eq!(check.reason, "cleanup_before_initial_coverage");
