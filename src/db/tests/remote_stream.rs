@@ -47,6 +47,8 @@ struct HranaState {
     hang_next_begin: bool,
     stall_reads: &'static [ReadRoute],
     stall_clock: Option<(Arc<ManualClock>, DbRuntime, usize, usize)>,
+    stall_handshake_failed: bool,
+    stall_abort: Arc<Notify>,
     read_begins: usize,
     begin_released: bool,
     begin_release: Arc<Notify>,
@@ -899,22 +901,46 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
             return body(status, "fixture HTTP fault");
         }
         if stall {
+            let abort = Arc::clone(&state.lock().stall_abort);
+            let notified = abort.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some((clock, runtime, batch, clear_after)) = advance_clock {
                 let target = runtime.open_release_count() + u64::try_from(batch).unwrap();
                 clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while runtime.open_release_count() < target {
-                        tokio::task::yield_now().await;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut timed_out = false;
+                while runtime.open_release_count() < target {
+                    if std::time::Instant::now() >= deadline {
+                        timed_out = true;
+                        break;
                     }
-                })
-                .await
-                .expect("stalled read never entered short release");
+                    tokio::task::yield_now().await;
+                }
+                if timed_out {
+                    {
+                        let mut guard = state.lock();
+                        guard.stall_handshake_failed = true;
+                        guard.stall_reads = &[];
+                        guard.stall_clock = None;
+                    }
+                    clock.advance(Duration::from_secs(60));
+                    runtime.install_manual_clock(None);
+                    abort.notify_waiters();
+                    return body(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "stalled read never entered short release",
+                    );
+                }
                 clock.advance(Duration::from_secs(1));
                 if clear_after {
                     runtime.install_manual_clock(None);
                 }
             }
-            std::future::pending::<()>().await;
+            if !state.lock().stall_handshake_failed {
+                notified.await;
+            }
+            return body(StatusCode::INTERNAL_SERVER_ERROR, "stalled read aborted");
         }
     }
     let held_begin = hold_immediate_begin(&path, &input, &state).await;
@@ -2358,6 +2384,10 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
             "{error:#}"
         );
     }
+    assert!(
+        !h.fixture.state.lock().stall_handshake_failed,
+        "stalled read never entered short release"
+    );
     assert_eq!(h.fixture.read_begins(), 2);
 
     for _ in 0..3 {
@@ -2480,6 +2510,10 @@ async fn version_poll_confirms_primary_health_after_ambiguous_read_failure() {
     h.fixture.state.lock().stall_reads = &[];
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(poll_version_state(&h.remote).await.unwrap(), expected);
+    assert!(
+        !h.fixture.state.lock().stall_handshake_failed,
+        "stalled read never entered short release"
+    );
     assert_eq!(h.fixture.read_begins(), 10);
 }
 
