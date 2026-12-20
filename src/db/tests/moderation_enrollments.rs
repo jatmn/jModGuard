@@ -164,10 +164,18 @@ impl<'a> BanScope<'a> {
         assert_eq!(active.len(), 1, "{label}: expected one active ban");
         assert_eq!(active[0].id, expected_id, "{label}: active ban id");
         if let Some(events) = expected_events {
+            let ban_events = self.ban_events(None).await;
             assert_eq!(
-                self.ban_event_count(None).await,
+                member_ban_events(&ban_events),
                 events,
                 "{label}: guild-wide member_ban event count"
+            );
+            assert!(
+                ban_events
+                    .iter()
+                    .filter(|event| event.event_type == "member_ban")
+                    .all(|event| event.user_id == Some(55)),
+                "{label}: unexpected member_ban subject in {ban_events:?}"
             );
         }
         active[0].clone()
