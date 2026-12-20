@@ -828,12 +828,13 @@ impl DbRuntime {
                 _ = deadline => Stop::Deadline,
             };
             #[cfg(test)]
+            let manual_deadline = clock
+                .as_ref()
+                .map(|clock| clock.wait(REMOTE_LOCK_RELEASE_TIMEOUT));
+            #[cfg(test)]
             open_releases.fetch_add(1, Ordering::Release);
             #[cfg(test)]
             let opened = {
-                let manual_deadline = clock
-                    .as_ref()
-                    .map(|clock| clock.wait(REMOTE_LOCK_RELEASE_TIMEOUT));
                 let wait = async {
                     if let Some(deadline) = manual_deadline {
                         deadline.await;
