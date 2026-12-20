@@ -1008,6 +1008,15 @@ async fn run_export_job(
         tracing::error!("failed to clear local restore fence after export: {error:#}");
         resume_warning = Some(format!("failed to clear restore fence: {error:#}"));
     }
+    // Only the bot's confirmed resume of this pause shows that no write
+    // landed during the export. Without it the bot may have resumed by
+    // itself, or another bot may hold the lease, so discard the archive.
+    let export_result = match (export_result, &resume_warning) {
+        (Ok(_), Some(warn)) if paused_via_bot => Err(anyhow::anyhow!(
+            "the bot did not confirm this export's write pause until it finished ({warn})"
+        )),
+        (result, _) => result,
+    };
 
     let finished_at = chrono::Utc::now().timestamp();
     match export_result {

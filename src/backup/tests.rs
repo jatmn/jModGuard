@@ -1600,6 +1600,99 @@ async fn startup_recovery_after_crash_with(
     assert_eq!(restored_ev, ev_bytes);
 }
 
+/// A bot killed mid-export leaves its fence armed with no journal. Startup
+/// releases it only once that bot's writer lease has expired, then the
+/// restarted bot opens the database and claims the lease. Legacy, restore
+/// and API-local fences are never released this way.
+#[tokio::test]
+async fn startup_releases_an_export_fence_once_its_bot_lease_expired() {
+    let dir = TempFixtureDir::new("abandoned-export");
+    let core_path = dir.join("core.db");
+    let recovery_dir = dir.join("recovery");
+    std::fs::create_dir_all(&recovery_dir).unwrap();
+    let killed = "a".repeat(32);
+    let export = export_pause_owner(&killed, "pause");
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A lease that expired long before the wall clock startup recovery reads.
+    let expired_at = 1_733_220_000_000;
+    let claimed_at = expired_at - crate::db::ACTIVE_BOT_LEASE_TTL_MS;
+    let core = Db::open(&core_path, 4).unwrap();
+    assert!(
+        crate::db::claim_active_bot(&core, &killed, claimed_at, refuse.clone())
+            .await
+            .unwrap()
+    );
+    drop(core);
+    let raw = libsql::Builder::new_local(&core_path);
+    let conn = raw.build().await.unwrap().connect().unwrap();
+    let db_cfg = DbConfig {
+        path: core_path.clone(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 4,
+    };
+    let (stores_cfg, evidence_cfg) = (GuildStoresConfig::default(), EvidenceConfig::default());
+    let recover = || {
+        recover_interrupted_restore_before_open(&db_cfg, &stores_cfg, &evidence_cfg, &recovery_dir)
+    };
+    for kept in ["", RESTORE_OWNER, "export:local:pause"] {
+        conn.execute(
+            "INSERT INTO meta (key, value) SELECT 'restore_fence_owner', ?1 WHERE ?1 != ''",
+            [kept],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(!recover().await.unwrap());
+        assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
+        conn.execute("DELETE FROM meta WHERE key LIKE 'restore_fence%'", ())
+            .await
+            .unwrap();
+    }
+
+    // While the pausing bot holds its lease, its pause is left for it to end.
+    crate::db::set_raw_restore_fence(&conn, &export, true)
+        .await
+        .unwrap();
+    let held = super::engine::release_abandoned_export_fence(&conn, expired_at - 1).await;
+    assert_eq!(held.unwrap(), super::engine::ExportFence::Held(expired_at));
+
+    // A finished journal left on disk does not block the release; it is removed.
+    let finished = PendingRestoreJournal {
+        id: "restore:bot:earlier".to_owned(),
+        started_at: 1,
+        pre_restore_path: dir.join("pre.jmgbak"),
+        pre_restore_sha256: "0".repeat(64),
+        status: "finished".to_owned(),
+    };
+    let journal = serde_json::json!({ "finished": finished });
+    let journal_path = recovery_dir.join("pending-restore.json");
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert!(!recover().await.unwrap());
+    assert_eq!(raw_restore_fence(&core_path).await, None);
+    assert!(!journal_path.exists());
+
+    // Without a journal, the restarted bot opens and takes the lease.
+    crate::db::set_raw_restore_fence(&conn, &export, true)
+        .await
+        .unwrap();
+    assert!(!recover().await.unwrap());
+    let restarted = Db::open(&core_path, 4).unwrap();
+    let now = expired_at + 1;
+    let claimed = crate::db::claim_active_bot(&restarted, &"b".repeat(32), now, refuse).await;
+    assert!(claimed.unwrap());
+    // No owner row is left to block the next pause.
+    restarted
+        .set_restore_fence(RESTORE_OWNER, true)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer_past_expiry() {
     let dir = TempFixtureDir::new("lease-during-replay");

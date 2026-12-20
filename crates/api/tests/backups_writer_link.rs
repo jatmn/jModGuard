@@ -85,9 +85,16 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .unwrap(),
         "bot must hold a real claimed writer lease"
     );
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot_state))
-        .unwrap()
-        .expect("bot control listener bound");
+    let pause_deadline_ms = Arc::new(std::sync::atomic::AtomicU64::new(30 * 60 * 1000));
+    let bound = jmodguard_bot::control_server::spawn_with_test_hooks(
+        Arc::clone(&bot_state),
+        jmodguard_bot::control_server::ListenerTestHooks {
+            export_pause_deadline_ms: Some(Arc::clone(&pause_deadline_ms)),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("bot control listener bound");
 
     let open_api_db = || {
         db::Db::open_with(db::DbOpenOptions {
@@ -540,6 +547,33 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     for action in ["restore_started", "restore_succeeded", "restore_failed"] {
         assert!(actions.contains(&action), "audit: {actions:?}");
     }
+
+    // A pause no API resumes ends at its deadline with the lease confirmed.
+    // An export whose pause outlived it is discarded, whichever side ended it.
+    pause_deadline_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    let abandoned = ControlOp::BackupPauseWrites {
+        pause_id: "abandoned".to_owned(),
+    };
+    api_state.commit_json_actor(42, abandoned).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while bot_state.activation.is_backup_paused() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the bot must end an expired export pause by itself");
+    assert!(!bot_db.is_restore_fenced().await.unwrap());
+    assert!(bot_state.activation.may_record());
+    let (export, json) = ("/api/owner/backups/export", "application/json");
+    let (_, body) = send(&router, export, &owner_cookie, json, b"{}".to_vec()).await;
+    let job = serde_json::from_slice::<Value>(&body).unwrap()["job"]["id"].clone();
+    let backups = &api_state.backups;
+    let job = backups.wait_for_job_finished(job.as_str().unwrap()).await;
+    let job = job.unwrap();
+    assert!(job.artifact.is_none(), "{job:?}");
+    assert!(job.error.unwrap().contains("did not confirm"));
+    assert!(!bot_state.activation.is_backup_paused());
+    assert!(!bot_db.is_restore_fenced().await.unwrap());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

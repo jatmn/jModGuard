@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
     ExportArtifactSummary, RestoreApplyError, RestoreOptions, RestorePhase,
     apply_restore_to_deployment, base64_decode, base64_encode, deployment_archive_size_cap,
-    persistent_recovery_dir, sha256_hex,
+    export_pause_owner, persistent_recovery_dir,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -24,6 +24,12 @@ const STAGED_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_ARTIFACTS: usize = 6;
 const MAX_READ_CHUNK: usize = 96 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// An export pause no API resumes by then ends by itself, because the API
+/// that paused writes may have died. Its export then fails, so an export
+/// still running at the deadline fails rather than publish an archive that
+/// may span a write.
+const EXPORT_PAUSE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const EXPORT_PAUSE_RETRY: Duration = Duration::from_secs(30);
 
 struct StagedSession {
     path: PathBuf,
@@ -57,8 +63,16 @@ pub struct BotBackupState {
     jobs: Mutex<HashMap<String, BotRestoreJob>>,
     active_restore: Mutex<Option<String>>,
     // Serialize export transitions with restore admission through lease confirmation.
-    pause_owner: tokio::sync::Mutex<Option<String>>,
+    pause_owner: tokio::sync::Mutex<Option<ExportPause>>,
     artifacts: Mutex<HashMap<String, StoredArtifact>>,
+    /// Replaces [`EXPORT_PAUSE_DEADLINE`] (ms) for pauses taken after a change.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) export_pause_deadline_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+struct ExportPause {
+    owner: String,
+    deadline: tokio::time::Instant,
 }
 
 impl BotBackupState {
@@ -83,7 +97,17 @@ impl BotBackupState {
             active_restore: Mutex::new(None),
             pause_owner: tokio::sync::Mutex::new(None),
             artifacts: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            export_pause_deadline_ms: None,
         }
+    }
+
+    fn export_pause_deadline(&self) -> Duration {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ms) = &self.export_pause_deadline_ms {
+            return Duration::from_millis(ms.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        EXPORT_PAUSE_DEADLINE
     }
 
     fn register_artifact(&self, artifact_id: String, path: PathBuf, size: u64) {
@@ -130,12 +154,7 @@ fn valid_id(raw: &str) -> bool {
 }
 
 fn export_owner(app: &BotState, pause_id: &str) -> String {
-    // Readers of core meta and backup archives must not get the resume token.
-    format!(
-        "export:{}:{}",
-        app.activation.instance(),
-        sha256_hex(pause_id.as_bytes())
-    )
+    export_pause_owner(app.activation.instance(), pause_id)
 }
 
 async fn drain_bot_inflight(app: &BotState) {
@@ -180,6 +199,57 @@ async fn confirm_writer_lease_after_resume(app: &BotState) -> Result<()> {
     Ok(())
 }
 
+/// Clear this pause's fence and confirm the lease before writes resume. A
+/// failure keeps the pause, so a retry can clear the fence again.
+async fn end_export_pause(app: &BotState, paused: &mut Option<ExportPause>) -> Result<()> {
+    if let Some(pause) = paused.as_ref() {
+        app.db
+            .set_restore_fence(&pause.owner, false)
+            .await
+            .context("failed to clear core restore_fence on resume")?;
+        confirm_writer_lease_after_resume(app).await?;
+        *paused = None;
+        app.activation.set_backup_paused(false);
+    }
+    Ok(())
+}
+
+/// End this export pause if no API resumed it by its deadline. A later pause
+/// has its own owner and deadline.
+async fn expire_export_pause(
+    app: Arc<BotState>,
+    state: Arc<BotBackupState>,
+    owner: String,
+    deadline: tokio::time::Instant,
+) {
+    tokio::time::sleep_until(deadline).await;
+    let mut logged = false;
+    loop {
+        let mut paused = state.pause_owner.lock().await;
+        if app.activation.is_shutting_down()
+            || paused.as_ref().is_none_or(|pause| pause.owner != owner)
+        {
+            return;
+        }
+        if !logged {
+            logged = true;
+            tracing::warn!(
+                "no API resumed backup export writes by the pause deadline; the bot resumes them and that export fails"
+            );
+        }
+        match end_export_pause(&app, &mut paused).await {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::error!(
+                    "could not end an expired backup export pause; retrying: {error:#}"
+                );
+            }
+        }
+        drop(paused);
+        tokio::time::sleep(EXPORT_PAUSE_RETRY).await;
+    }
+}
+
 pub async fn handle_backup_control(
     app: &Arc<BotState>,
     state: &Arc<BotBackupState>,
@@ -210,7 +280,17 @@ pub async fn handle_backup_control(
                 app.activation.set_backup_paused(false);
                 return Err(error);
             }
-            *paused = Some(owner);
+            let deadline = tokio::time::Instant::now() + state.export_pause_deadline();
+            *paused = Some(ExportPause {
+                owner: owner.clone(),
+                deadline,
+            });
+            tokio::spawn(expire_export_pause(
+                Arc::clone(app),
+                Arc::clone(state),
+                owner,
+                deadline,
+            ));
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "paused": true }),
             })
@@ -222,17 +302,18 @@ pub async fn handle_backup_control(
                 "database restore is active"
             );
             let owner = export_owner(app, &pause_id);
+            let expired = match paused.as_ref() {
+                Some(pause) if pause.owner == owner => {
+                    tokio::time::Instant::now() >= pause.deadline
+                }
+                _ => bail!("backup pause ownership mismatch"),
+            };
+            end_export_pause(app, &mut paused).await?;
+            // Whichever side wins at the deadline, the export fails.
             ensure!(
-                paused.as_deref() == Some(&owner),
-                "backup pause ownership mismatch"
+                !expired,
+                "backup write pause passed its deadline; writes resumed, discard this export"
             );
-            app.db
-                .set_restore_fence(&owner, false)
-                .await
-                .context("failed to clear core restore_fence on resume")?;
-            confirm_writer_lease_after_resume(app).await?;
-            *paused = None;
-            app.activation.set_backup_paused(false);
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "paused": false }),
             })

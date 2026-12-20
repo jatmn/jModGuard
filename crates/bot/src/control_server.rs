@@ -185,6 +185,8 @@ pub struct ListenerTestHooks {
     pub waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
     /// Replaces the wall clock in the worker's request-expiry checks.
     pub wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
+    /// Replaces the export pause deadline (ms) for later pauses.
+    pub export_pause_deadline_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 fn spawn_listener(
@@ -221,10 +223,17 @@ fn spawn_listener(
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(QUEUE);
     let results: Results = Arc::new(Mutex::new(HashMap::new()));
-    let backup_state = Arc::new(crate::backup_control::BotBackupState::for_deployment(
+    let backup_state = crate::backup_control::BotBackupState::for_deployment(
         &app.cfg.db.path,
         &app.cfg.log.directory,
-    ));
+    );
+    #[cfg(any(test, feature = "test-support"))]
+    let backup_state = {
+        let mut state = backup_state;
+        state.export_pause_deadline_ms = hooks.export_pause_deadline_ms.take();
+        state
+    };
+    let backup_state = Arc::new(backup_state);
     let worker = Arc::clone(&app);
     let worker_results = Arc::clone(&results);
     let worker_backup = Arc::clone(&backup_state);
