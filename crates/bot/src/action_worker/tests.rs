@@ -3132,7 +3132,11 @@ async fn queued_ban_fills_its_gateway_echo_and_binds_its_deadline() {
     .unwrap();
     let enrollment = f.enrollment(10).await;
     let before = now();
-    f.drain(&MockDiscord::default()).await;
+    f.drain(&MockDiscord {
+        forbid_unban: true,
+        ..Default::default()
+    })
+    .await;
     assert_eq!(f.status(&job).await.state, "succeeded");
     let rows = f.bans(10).await;
     assert_eq!(rows.len(), 1);
