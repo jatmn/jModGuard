@@ -467,6 +467,7 @@ struct MockDiscord {
     authorized: bool,
     membership_matches: bool,
     forbid_membership_matches: bool,
+    forbid_unban: bool,
     membership_joined_at_ns: Option<i64>,
     valid_channel: bool,
     outcome: Outcome,
@@ -508,6 +509,7 @@ impl Default for MockDiscord {
             authorized: true,
             membership_matches: true,
             forbid_membership_matches: false,
+            forbid_unban: false,
             membership_joined_at_ns: None,
             valid_channel: true,
             outcome: Outcome::succeeded("unbanned"),
@@ -592,6 +594,7 @@ impl DiscordActions for MockDiscord {
         Ok(self.valid_channel)
     }
     async fn unban(&self, guild: i64, user: i64, reason: &str) -> Outcome {
+        assert!(!self.forbid_unban, "unexpected unban");
         self.unbans.lock().push((guild, user, reason.to_owned()));
         self.calls.fetch_add(1, Ordering::SeqCst);
         match &self.hook {
@@ -2913,6 +2916,7 @@ async fn owner_leave_dispatch_membership_and_retirement() {
             authorized: false,
             membership_matches: membership,
             leave_outcome: outcome,
+            forbid_unban: true,
             ..Default::default()
         };
         f.execute(&discord, &claim).await;
@@ -2951,6 +2955,7 @@ async fn confirmed_owner_leave_handles_retirement_and_receipt_failures() {
         let claim = f.claim().await;
         let discord = MockDiscord {
             authorized: false,
+            forbid_unban: true,
             ..Default::default()
         };
         (f, job, claim, discord)
@@ -3018,6 +3023,7 @@ async fn queued_ban_records_row_case_and_audit_only_after_discord_confirms() {
         tenant.activate(enrollment.clone()).await.unwrap().unwrap();
         let discord = MockDiscord {
             ban_outcome: outcome,
+            forbid_unban: true,
             ..Default::default()
         };
         f.drain_tenant(&tenant, &discord).await;
@@ -3088,6 +3094,7 @@ async fn queued_ban_refusals_and_permission_failures_never_call_discord() {
         let discord = MockDiscord {
             authorized,
             ban_refusal,
+            forbid_unban: true,
             ..Default::default()
         };
         f.drain_tenant(&tenant, &discord).await;
@@ -3305,6 +3312,7 @@ async fn queued_ban_completion_keeps_a_later_unban_or_ban() {
             let job = f.enqueue(10, "race", ban(99, Some(30))).await;
             let discord = MockDiscord {
                 ban_race: Some((f.db.clone(), job.clone(), writes)),
+                forbid_unban: true,
                 ..Default::default()
             };
             f.drain(&discord).await;
@@ -3377,6 +3385,7 @@ async fn queued_ban_completion_keeps_its_own_echo_current_with_its_deadline() {
             let job = f.enqueue(10, "own-echo", ban(99, Some(30))).await;
             let discord = MockDiscord {
                 ban_race: Some((f.db.clone(), job.clone(), race)),
+                forbid_unban: true,
                 ..Default::default()
             };
             let before = now();
@@ -3508,6 +3517,7 @@ async fn queued_ban_late_echo_recovers_after_receipt_pruning_and_never_replays()
             job.clone(),
             vec![BanRace::Unban, BanRace::EchoObserved],
         )),
+        forbid_unban: true,
         ..Default::default()
     };
     let before = now();
@@ -3576,6 +3586,7 @@ async fn queued_ban_late_echo_preserves_a_consumed_deadline_and_its_dispatch() {
         let job = f.enqueue(10, "consumed-late-echo", ban(99, Some(30))).await;
         let ban_discord = MockDiscord {
             ban_race: Some((f.db.clone(), job.clone(), vec![BanRace::EchoObserved])),
+            forbid_unban: true,
             ..Default::default()
         };
         f.drain(&ban_discord).await;
@@ -3618,7 +3629,11 @@ async fn queued_ban_completion_replaces_a_ban_recorded_before_its_request() {
     )
     .await;
     let job = f.enqueue(10, "older", ban(99, Some(30))).await;
-    f.drain(&MockDiscord::default()).await;
+    f.drain(&MockDiscord {
+        forbid_unban: true,
+        ..Default::default()
+    })
+    .await;
     assert_eq!(f.status(&job).await.state, "succeeded");
     let rows = f.bans(10).await;
     assert_eq!(rows.len(), 2);
