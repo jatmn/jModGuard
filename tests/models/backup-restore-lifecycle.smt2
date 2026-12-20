@@ -35,15 +35,13 @@
              (< t_clear_fence t_done)))
 
 ; restore_fence is '1' from a successful arm until bootstrap deletes it.
-; Scope: the fence is modelled as owned by this restore. Nothing else clears
-; it before bootstrap. Restore/export exclusion is per process (`active_job`
-; in the API, `active_restore` in the bot); an export in another process that
-; resumes mid-restore can still clear it, since the fence carries no owner.
-; Items 1-2 hold under that single-owner assumption only.
+; Items 1-2 assume a single owner. The bot excludes export pause/resume
+; during a restore. The database checks restore_fence_owner on release
+; and preserves that reservation across bootstrap.
 (define-fun fenced ((t Int)) Bool
   (and arm_ok (<= t_arm t) (< t t_clear_fence)))
 
-; The engine confirms the fence (is_restore_fenced) before any live mutation.
+; The engine confirms the fence (owns_restore_fence) before any live mutation.
 (define-fun engine_confirms () Bool (fenced t_check))
 
 ; A receipt-gated writer in another process (mutation receipts and the lease
@@ -61,9 +59,8 @@
 (check-sat)
 (pop)
 
-; 2. Counterexample when the arm fails and the failure is ignored (sat): the
-;    callers discard set_restore_fence errors, so without the engine check a
-;    replay can run with an outside writer mixing rows into it.
+; 2. Counterexample if the caller ignored an arm failure and the engine
+;    skipped its ownership check (sat): an outside writer could mix in rows.
 (push)
 (assert (not arm_ok))
 (assert (mid_replay t_write))
@@ -171,7 +168,7 @@
 
 ; Writer generation and guild epoch across a restore. Replay keeps the live
 ; core meta rows `active_bot_generation`, `active_bot_lease` and
-; `restore_fence` (PRESERVED_CORE_META_KEYS in src/backup/sql.rs) and skips
+; both fence keys (PRESERVED_CORE_META_KEYS in src/backup/sql.rs) and skips
 ; archived `guild_writer_epoch` rows; afterwards the store is stamped with the
 ; core's live generation. A guild commit needs epoch == the generation it
 ; captured at checkout. The archive's values are unconstrained. Work from the

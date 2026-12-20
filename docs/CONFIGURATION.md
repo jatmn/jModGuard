@@ -303,6 +303,8 @@ deployment backups from **Administration → Database backups** (`/administratio
   Passwords are never persisted or logged.
 - **Write pause and maintenance:** exports pause writes briefly so core, guild
   stores, and evidence are consistent without blocking ordinary read traffic.
+  The bot refuses export pauses and resumes during a restore, even if the
+  API restarts. Only the export that paused writes can resume them.
   Restores validate checksums and schema compatibility, require a dry-run
   preview and exact typed confirmation, enter a maintenance window (pausing bot
   writes/action queue and returning `503` on non-backup API routes), confirm the
@@ -357,8 +359,10 @@ deployment backups from **Administration → Database backups** (`/administratio
   that could not be synced (a power loss may remove it), none (nothing was
   changed, but no start can clear the fence, so clear it by hand), or that
   it could not be checked (clear the fence by hand only once the journal is
-  confirmed gone). The
-  journal's creation, finishing and removal are synced to disk (directory fsync) on
+  confirmed gone). When a manual clear is necessary, stop both services,
+  confirm the owner matches the refused restore and remove both
+  `restore_fence` and `restore_fence_owner` together from core `meta`.
+  The journal's creation, finishing and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are
   removed. If any store's restored evidence cannot be listed at that point,

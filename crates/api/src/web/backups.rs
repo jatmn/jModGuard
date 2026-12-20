@@ -898,13 +898,17 @@ async fn run_export_job(
     // Pause writes while exporting so core, guild stores, and evidence are consistent,
     // without setting maintenance_active (ordinary dashboard read traffic stays open).
     // Require a confirmed pause before snapshotting.
+    let pause_id = format!("{:032x}", rand::random::<u128>());
+    let local_owner = format!("export:local:{pause_id}");
     let mut paused_via_bot = false;
     let mut fenced_locally = false;
     let pause_result: Result<(), String> = if app.has_writer() {
         match app
             .commit_actor(
                 actor_i64,
-                ControlOp::BackupPauseWrites { for_restore: false },
+                ControlOp::BackupPauseWrites {
+                    pause_id: pause_id.clone(),
+                },
             )
             .await
         {
@@ -919,7 +923,7 @@ async fn run_export_job(
             Err(error) => Err(format!("could not pause bot writes for export: {error:#}")),
         }
     } else if !app.db.is_read_only() {
-        match app.db.set_restore_fence(true).await {
+        match app.db.set_restore_fence(&local_owner, true).await {
             Ok(()) => {
                 fenced_locally = true;
                 Ok(())
@@ -982,12 +986,7 @@ async fn run_export_job(
     let mut resume_warning: Option<String> = None;
     if paused_via_bot {
         match app
-            .commit_actor(
-                actor_i64,
-                ControlOp::BackupResumeWrites {
-                    reload_after_restore: false,
-                },
-            )
+            .commit_actor(actor_i64, ControlOp::BackupResumeWrites { pause_id })
             .await
         {
             Ok(ControlReply::Saved { .. }) => {}
@@ -1004,7 +1003,8 @@ async fn run_export_job(
                 resume_warning = Some(format!("write resume error: {error:#}"));
             }
         }
-    } else if fenced_locally && let Err(error) = app.db.set_restore_fence(false).await {
+    } else if fenced_locally && let Err(error) = app.db.set_restore_fence(&local_owner, false).await
+    {
         tracing::error!("failed to clear local restore fence after export: {error:#}");
         resume_warning = Some(format!("failed to clear restore fence: {error:#}"));
     }
@@ -1904,45 +1904,6 @@ fn recovery_required_message(has_pre_restore: bool) -> &'static str {
     }
 }
 
-/// Clear `restore_fence` and resume the bot once a direct restore has left
-/// the database consistent (applied, refused or rolled back). Returns why
-/// writes stay blocked, if they do. The bot's resume clears the fence itself
-/// before it leaves its pause, so only a `Saved` resume settles an earlier
-/// clear error here; any other reply leaves the bot paused.
-async fn resume_writes_after_restore(
-    app: &Arc<ApiState>,
-    actor_i64: i64,
-    pause_sent: bool,
-) -> Vec<String> {
-    let mut fence_error = app
-        .db
-        .set_restore_fence(false)
-        .await
-        .err()
-        .map(|error| format!("the restore fence could not be cleared: {error:#}"));
-    let mut resume_error = None;
-    if pause_sent {
-        match app
-            .commit_actor(
-                actor_i64,
-                ControlOp::BackupResumeWrites {
-                    reload_after_restore: true,
-                },
-            )
-            .await
-        {
-            Ok(ControlReply::Saved { .. }) => fence_error = None,
-            Ok(reply) => {
-                resume_error = Some(format!("the bot did not resume writes: {reply:?}"));
-            }
-            Err(error) => {
-                resume_error = Some(format!("the bot did not resume writes: {error:#}"));
-            }
-        }
-    }
-    fence_error.into_iter().chain(resume_error).collect()
-}
-
 async fn run_restore_directly(
     app: &Arc<ApiState>,
     job_id: &str,
@@ -1954,32 +1915,21 @@ async fn run_restore_directly(
     let pre_id = format!("pre-{:016x}", rand::random::<u64>());
     let pre_path = app.backups.root.join(format!("{pre_id}.jmgbak"));
 
-    // Pause bot writer if connected, and arm durable restore_fence. A pause
-    // whose reply is lost or not `Saved` may still have landed, so the bot
-    // is resumed afterwards whenever a pause was sent.
-    let pause_sent = app.has_writer();
-    if pause_sent {
-        match app
-            .commit_actor(
-                actor_i64,
-                ControlOp::BackupPauseWrites { for_restore: true },
-            )
-            .await
-        {
-            Ok(ControlReply::Saved { .. }) => {}
-            Ok(reply) => tracing::warn!("bot pause before a direct restore replied {reply:?}"),
-            Err(error) => {
-                tracing::warn!("bot pause before a direct restore failed: {error:#}");
-            }
-        }
+    // Writable API handles have no writer link. Own the local fence directly.
+    let owner = format!("restore:local:{job_id}");
+    if let Err(error) = app.db.set_restore_fence(&owner, true).await {
+        return RestoreJobOutcome::RolledBack {
+            message: format!("could not arm restore fence: {error:#}"),
+            pre_restore: None,
+        };
     }
-    let _ = app.db.set_restore_fence(true).await;
 
     let terminal_defaults = app.db.read_terminal_defaults().unwrap_or_default();
     let res = apply_restore_to_deployment(
         &app.db,
         &app.tenant,
         jmodguard::backup::RestoreOptions {
+            fence_owner: &owner,
             archive_path: &staged.path,
             pre_restore_path: &pre_path,
             password: staged.password.as_deref(),
@@ -2006,7 +1956,6 @@ async fn run_restore_directly(
 
     match res {
         Ok(outcome) => {
-            let resume_errors = resume_writes_after_restore(app, actor_i64, pause_sent).await;
             let pre_record =
                 format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
             app.backups
@@ -2032,48 +1981,19 @@ async fn run_restore_directly(
                 BackupAuditInsert {
                     created_at: chrono::Utc::now().timestamp(),
                     actor_user_id: actor_i64,
-                    // A restore whose writes could not be resumed did not finish.
-                    action: if resume_errors.is_empty() {
-                        BackupAuditAction::RestoreSucceeded
-                    } else {
-                        BackupAuditAction::RestoreFailed
-                    },
+                    action: BackupAuditAction::RestoreSucceeded,
                     core_schema_version: Some(outcome.restored_core_version),
                     guild_schema_versions: outcome.restored_guild_versions.clone(),
                     archive_checksum: Some(outcome.archive_sha256),
-                    outcome: if resume_errors.is_empty() {
-                        BackupAuditOutcome::Success
-                    } else {
-                        BackupAuditOutcome::Failed
-                    },
-                    detail: Some(if resume_errors.is_empty() {
-                        format!(
-                            "restored core, {} store(s), {} evidence object(s)",
-                            outcome.restored_guild_versions.len(),
-                            outcome.evidence_restored
-                        )
-                    } else {
-                        format!(
-                            "restore applied, but writes could not be resumed: {}",
-                            resume_errors.join("; ")
-                        )
-                    }),
+                    outcome: BackupAuditOutcome::Success,
+                    detail: Some(format!(
+                        "restored core, {} store(s), {} evidence object(s)",
+                        outcome.restored_guild_versions.len(),
+                        outcome.evidence_restored
+                    )),
                 },
             )
             .await;
-            if !resume_errors.is_empty() {
-                // The restore landed, but writes stay blocked: keep
-                // maintenance and say why instead of reporting a success.
-                let message = format!(
-                    "The restore was applied, but writes could not be resumed: {}.",
-                    resume_errors.join("; ")
-                );
-                tracing::error!("{message}");
-                return RestoreJobOutcome::RecoveryRequired {
-                    message,
-                    pre_restore: Some(pre_record),
-                };
-            }
             RestoreJobOutcome::Succeeded {
                 pre_restore: Some(pre_record),
             }
@@ -2088,7 +2008,7 @@ async fn run_restore_directly(
                 rec
             });
             if recovery_required {
-                let message = match app.db.set_restore_fence(true).await {
+                let message = match app.db.set_restore_fence(&owner, true).await {
                     Ok(()) => msg,
                     Err(error) => {
                         tracing::error!(
@@ -2104,7 +2024,19 @@ async fn run_restore_directly(
                     pre_restore: pre_record,
                 }
             } else {
-                let resume_errors = resume_writes_after_restore(app, actor_i64, pause_sent).await;
+                // The engine already released the fence on a completed rollback.
+                if !matches!(
+                    error,
+                    jmodguard::backup::RestoreApplyError::RolledBack { .. }
+                ) && let Err(error) = app.db.set_restore_fence(&owner, false).await
+                {
+                    return RestoreJobOutcome::RecoveryRequired {
+                        message: format!(
+                            "{msg} Writes could not be resumed afterwards: {error:#}."
+                        ),
+                        pre_restore: pre_record,
+                    };
+                }
                 write_audit(
                     app,
                     actor,
@@ -2120,19 +2052,6 @@ async fn run_restore_directly(
                     },
                 )
                 .await;
-                if !resume_errors.is_empty() {
-                    // Live data is intact, but writes stay blocked: keep
-                    // maintenance and say why instead of a plain failure.
-                    let message = format!(
-                        "{msg} Writes could not be resumed afterwards: {}.",
-                        resume_errors.join("; ")
-                    );
-                    tracing::error!("{message}");
-                    return RestoreJobOutcome::RecoveryRequired {
-                        message,
-                        pre_restore: pre_record,
-                    };
-                }
                 RestoreJobOutcome::RolledBack {
                     message: msg,
                     pre_restore: pre_record,

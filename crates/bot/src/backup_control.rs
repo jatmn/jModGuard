@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
     ExportArtifactSummary, RestoreApplyError, RestoreOptions, RestorePhase,
     apply_restore_to_deployment, base64_decode, base64_encode, deployment_archive_size_cap,
-    persistent_recovery_dir,
+    persistent_recovery_dir, sha256_hex,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -56,6 +56,8 @@ pub struct BotBackupState {
     staged: Mutex<HashMap<String, StagedSession>>,
     jobs: Mutex<HashMap<String, BotRestoreJob>>,
     active_restore: Mutex<Option<String>>,
+    // Serialize export transitions with restore admission through lease confirmation.
+    pause_owner: tokio::sync::Mutex<Option<String>>,
     artifacts: Mutex<HashMap<String, StoredArtifact>>,
 }
 
@@ -79,6 +81,7 @@ impl BotBackupState {
             staged: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             active_restore: Mutex::new(None),
+            pause_owner: tokio::sync::Mutex::new(None),
             artifacts: Mutex::new(HashMap::new()),
         }
     }
@@ -124,6 +127,15 @@ fn valid_id(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn export_owner(app: &BotState, pause_id: &str) -> String {
+    // Readers of core meta and backup archives must not get the resume token.
+    format!(
+        "export:{}:{}",
+        app.activation.instance(),
+        sha256_hex(pause_id.as_bytes())
+    )
 }
 
 async fn drain_bot_inflight(app: &BotState) {
@@ -180,37 +192,46 @@ pub async fn handle_backup_control(
                 body: serde_json::json!({ "id": id }),
             })
         }
-        ControlOp::BackupPauseWrites { for_restore } => {
+        ControlOp::BackupPauseWrites { pause_id } => {
+            ensure!(valid_id(&pause_id), "invalid backup pause id");
+            let mut paused = state.pause_owner.lock().await;
+            ensure!(
+                state.active_restore.lock().is_none(),
+                "database restore is active"
+            );
+            ensure!(
+                paused.is_none() && !app.activation.is_backup_paused(),
+                "writes are already paused"
+            );
+            let owner = export_owner(app, &pause_id);
             app.activation.set_backup_paused(true);
             drain_bot_inflight(app).await;
-            if for_restore {
-                jmodguard::set_process_ready(false);
-            }
-            if let Err(error) = app.db.set_restore_fence(true).await {
+            if let Err(error) = app.db.set_restore_fence(&owner, true).await {
                 app.activation.set_backup_paused(false);
-                if for_restore {
-                    jmodguard::set_process_ready(true);
-                }
                 return Err(error);
             }
+            *paused = Some(owner);
             Ok(ControlReply::Saved {
-                body: serde_json::json!({ "paused": true, "for_restore": for_restore }),
+                body: serde_json::json!({ "paused": true }),
             })
         }
-        ControlOp::BackupResumeWrites {
-            reload_after_restore,
-        } => {
+        ControlOp::BackupResumeWrites { pause_id } => {
+            let mut paused = state.pause_owner.lock().await;
+            ensure!(
+                state.active_restore.lock().is_none(),
+                "database restore is active"
+            );
+            let owner = export_owner(app, &pause_id);
+            ensure!(
+                paused.as_deref() == Some(&owner),
+                "backup pause ownership mismatch"
+            );
             app.db
-                .set_restore_fence(false)
+                .set_restore_fence(&owner, false)
                 .await
                 .context("failed to clear core restore_fence on resume")?;
             confirm_writer_lease_after_resume(app).await?;
-            if reload_after_restore {
-                app.tenant.clear_handle_cache().await;
-                let _ = app.tenant.raise_held_writer_epoch().await;
-                app.invalidate_configs();
-                jmodguard::set_process_ready(true);
-            }
+            *paused = None;
             app.activation.set_backup_paused(false);
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "paused": false }),
@@ -305,6 +326,11 @@ pub async fn handle_backup_control(
                 }
                 None => None,
             };
+            let paused = state.pause_owner.lock().await;
+            ensure!(
+                paused.is_none() && !app.activation.is_backup_paused(),
+                "writes are already paused"
+            );
             let staged_path = {
                 let mut staged = state.staged.lock();
                 let entry = staged
@@ -327,6 +353,7 @@ pub async fn handle_backup_control(
                 );
                 *active = Some(job_id.clone());
             }
+            drop(paused);
             {
                 let mut jobs = state.jobs.lock();
                 jobs.insert(
@@ -468,12 +495,23 @@ async fn run_bot_restore_job(
     app.activation.set_backup_paused(true);
     drain_bot_inflight(&app).await;
     jmodguard::set_process_ready(false);
-    let _ = app.db.set_restore_fence(true).await;
+    let owner = format!("restore:{}:{job_id}", app.activation.instance());
+    if let Err(error) = app.db.set_restore_fence(&owner, true).await {
+        let _ = std::fs::remove_file(&staged_path);
+        if let Some(job) = state.jobs.lock().get_mut(&job_id) {
+            job.state = "failed".to_owned();
+            job.phase = "failed".to_owned();
+            job.message = "Restore refused before modifying the database.".to_owned();
+            job.error = Some(format!("could not arm restore fence: {error:#}"));
+        }
+        return;
+    }
 
     let result = apply_restore_to_deployment(
         &app.db,
         &app.tenant,
         RestoreOptions {
+            fence_owner: &owner,
             archive_path: &staged_path,
             pre_restore_path: &pre_restore_path,
             password: password.as_deref(),
@@ -594,7 +632,7 @@ async fn run_bot_restore_job(
             if recovery_required {
                 // Keep bot in maintenance / unready / restore_fence armed!
                 guard.keep_maintenance = true;
-                let fence_note = match app.db.set_restore_fence(true).await {
+                let fence_note = match app.db.set_restore_fence(&owner, true).await {
                     Ok(()) => "",
                     Err(error) => {
                         tracing::error!(
@@ -629,7 +667,7 @@ async fn run_bot_restore_job(
                 let fence_cleared = if matches!(error, RestoreApplyError::RolledBack { .. }) {
                     Ok(())
                 } else {
-                    app.db.set_restore_fence(false).await
+                    app.db.set_restore_fence(&owner, false).await
                 };
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;

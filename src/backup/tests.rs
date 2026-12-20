@@ -45,6 +45,8 @@ impl Drop for TempFixtureDir {
     }
 }
 
+const RESTORE_OWNER: &str = "restore:bot:fixture";
+
 fn open_fixture_deployment(dir: &TempFixtureDir, with_evidence: bool) -> (Db, TenantRuntime) {
     let core_path = dir.join("core.db");
     let db = Db::open(&core_path, 4).unwrap();
@@ -282,13 +284,14 @@ async fn round_trip_preserves_schema_triggers_indexes_blobs_autoincrement_withou
     assert!(preview.warnings.iter().any(|w| w.contains("EVERY hosted")));
     assert_eq!(preview.evidence.object_count, 1);
 
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     // Apply restore with automatic pre-restore backup.
     let pre_restore_path = dir.join("pre-restore.jmgbak");
     let outcome = apply_restore_to_deployment(
         &core,
         &tenant,
         RestoreOptions {
+            fence_owner: RESTORE_OWNER,
             archive_path: &archive_path,
             pre_restore_path: &pre_restore_path,
             password: None,
@@ -571,12 +574,13 @@ async fn cross_version_older_archive_migrates_forward_while_newer_and_foreign_ar
     assert_eq!(preview.guild_stores[0].archive_version, 24);
 
     // Apply restores and runs normal core (33 -> 36) + guild (24 -> 25) migrations!
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre = dir.join("pre-cross.jmgbak");
     let outcome = apply_restore_to_deployment(
         &core,
         &tenant,
         RestoreOptions {
+            fence_owner: RESTORE_OWNER,
             archive_path: &old_archive,
             pre_restore_path: &pre,
             password: None,
@@ -649,6 +653,7 @@ async fn cross_version_older_archive_migrates_forward_while_newer_and_foreign_ar
             &core,
             &tenant,
             RestoreOptions {
+                fence_owner: RESTORE_OWNER,
                 archive_path: &newer_archive,
                 pre_restore_path: &dir.join("never-created.jmgbak"),
                 password: None,
@@ -905,12 +910,13 @@ async fn mid_apply_failure_rolls_back_and_leaves_live_db_and_evidence_untouched(
         writer.finish().unwrap();
     }
 
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre_path = dir.join("rollback-pre.jmgbak");
     let err = apply_restore_to_deployment(
         &core,
         &tenant,
         RestoreOptions {
+            fence_owner: RESTORE_OWNER,
             archive_path: &failing_archive,
             pre_restore_path: &pre_path,
             password: None,
@@ -1088,7 +1094,7 @@ async fn older_restore_orphan_cleanup(listing_fails: bool) {
     .unwrap();
 
     // Restore the older archive.
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre_path = dir.join("pre-orphan.jmgbak");
     let hooks = RestoreTestHooks {
         fail_post_restore_evidence_listing: listing_fails,
@@ -1101,6 +1107,7 @@ async fn older_restore_orphan_cleanup(listing_fails: bool) {
                 &core,
                 &tenant,
                 RestoreOptions {
+                    fence_owner: RESTORE_OWNER,
                     archive_path: &older_archive,
                     pre_restore_path: &pre_path,
                     password: None,
@@ -1616,7 +1623,7 @@ async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer
         .unwrap();
 
     // Arm restore_fence as during maintenance replay.
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
 
     // Even past the original lease TTL, a competing writer B CANNOT claim the lease
     // because restore_fence='1' stays live in `meta` throughout replay!
@@ -1640,6 +1647,7 @@ async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer
         &core,
         &tenant,
         RestoreOptions {
+            fence_owner: RESTORE_OWNER,
             archive_path: &archive,
             pre_restore_path: &pre,
             password: None,
@@ -1715,12 +1723,13 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
 
     // Restore the high-epoch archive onto the generation-1 destination -> must succeed
     // and stamp guild_writer_epoch to the destination's live generation (1)!
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre = dir.join("pre-high-epoch.jmgbak");
     apply_restore_to_deployment(
         &core,
         &tenant,
         RestoreOptions {
+            fence_owner: RESTORE_OWNER,
             archive_path: &archive,
             pre_restore_path: &pre,
             password: None,
@@ -1820,7 +1829,7 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
             .unwrap();
         insert_event(&core, "live-only").await;
         let pre = dir.join("pre-stuck-journal.jmgbak");
-        core.set_restore_fence(true).await.unwrap();
+        core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
         let hooks = RestoreTestHooks {
             fail_journal_finish: mark_fails,
             fail_journal_clear: !mark_fails,
@@ -1877,7 +1886,7 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         insert_event(&core, "after").await;
         if then_restore {
             // A new restore treats the finished journal as done and replaces it.
-            core.set_restore_fence(true).await.unwrap();
+            core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
             apply_restore_to_deployment(
                 &core,
                 &tenant,
@@ -1989,7 +1998,7 @@ async fn rollback_without_the_fence_keeps_the_evidence_the_restore_wrote() {
     hooks
         .fail_after_bootstrap
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre = dir.join("pre-rollback-no-fence-evidence.jmgbak");
     let error = RESTORE_TEST_HOOKS
         .scope(
@@ -2037,7 +2046,7 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
         hooks
             .fail_after_bootstrap
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        core.set_restore_fence(true).await.unwrap();
+        core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
         let error = RESTORE_TEST_HOOKS
             .scope(
                 hooks.clone(),
@@ -2247,7 +2256,7 @@ async fn restore_refuses_while_an_earlier_restore_needs_recovery() {
     })
     .unwrap();
     std::fs::write(&journal_path, &earlier).unwrap();
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
 
     let error =
         apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
@@ -2303,7 +2312,7 @@ async fn restore_keeps_the_live_writer_generation_over_an_older_archive() {
     assert_eq!(core.leased_generation(), Some(2));
     tenant.raise_held_writer_epoch().await.unwrap();
 
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre = dir.join("pre-older-generation.jmgbak");
     apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
         .await
@@ -2428,6 +2437,7 @@ async fn event_data(core: &Db) -> String {
 
 fn restore_options<'a>(archive: &'a Path, pre: &'a Path) -> RestoreOptions<'a> {
     RestoreOptions {
+        fence_owner: RESTORE_OWNER,
         archive_path: archive,
         pre_restore_path: pre,
         password: None,
@@ -2477,7 +2487,15 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
     assert_eq!(event_data(&core).await, "archived,live-only");
 
     // (3) Fenced: the journal names the verified pre-restore backup throughout.
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
+    for arm in [true, false] {
+        assert!(
+            core.set_restore_fence("export:other:pause", arm)
+                .await
+                .is_err()
+        );
+        assert!(core.owns_restore_fence(RESTORE_OWNER).await.unwrap());
+    }
     let mut observed = Vec::new();
     let hooks = super::engine::RestoreTestHooks {
         journal_path: Some(journal_path.clone()),
@@ -2527,6 +2545,8 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
     assert_eq!(observed.last(), Some(&RestorePhase::Complete));
     assert!(!journal_path.exists());
     assert!(!core.is_restore_fenced().await.unwrap());
+    // A retried clear whose first attempt committed still succeeds.
+    core.set_restore_fence(RESTORE_OWNER, false).await.unwrap();
     assert_eq!(event_data(&core).await, "archived");
 
     // (5) A journal that does not match its pre-restore backup is refused and kept.
@@ -2608,7 +2628,7 @@ async fn evidence_listing_fails(archive_has_evidence: bool, evidence_here: bool)
         .unwrap();
 
     let pre = dir.join("pre-evidence-list-fails.jmgbak");
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let result =
         apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
             .await;
@@ -2687,7 +2707,7 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
         hooks
             .fail_journal_write_sync_once
             .store(sync_once, std::sync::atomic::Ordering::SeqCst);
-        core.set_restore_fence(true).await.unwrap();
+        core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
         let error = RESTORE_TEST_HOOKS
             .scope(
                 hooks,
@@ -2754,8 +2774,8 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
 }
 
 /// A refused restore that cannot remove or replace an earlier restore's
-/// leftover finished journal says the next start only clears the fence for
-/// it, not that it replays this restore's pre-restore backup.
+/// leftover finished journal must release its own fence. Startup cannot
+/// use the old journal to clear a different owner's fence.
 #[tokio::test]
 async fn refused_restore_reports_a_leftover_finished_journal() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
@@ -2783,7 +2803,7 @@ async fn refused_restore_reports_a_leftover_finished_journal() {
         fail_journal_clear: true,
         ..RestoreTestHooks::default()
     };
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(RESTORE_OWNER, true).await.unwrap();
     let pre = dir.join("pre-leftover-finished.jmgbak");
     let error = RESTORE_TEST_HOOKS
         .scope(
@@ -2794,7 +2814,7 @@ async fn refused_restore_reports_a_leftover_finished_journal() {
         .unwrap_err();
     let message = format!("{error}");
     assert!(
-        matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+        matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
         "{message}"
     );
     assert!(
@@ -2803,8 +2823,13 @@ async fn refused_restore_reports_a_leftover_finished_journal() {
     );
     assert!(!message.contains("next start replays"), "{message}");
     assert_eq!(std::fs::read(&journal_path).unwrap(), earlier);
-    // The next start clears the fence and removes the journal, replaying
-    // nothing.
+    assert!(
+        recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+            .await
+            .is_err()
+    );
+    assert!(core.owns_restore_fence(RESTORE_OWNER).await.unwrap());
+    core.set_restore_fence(RESTORE_OWNER, false).await.unwrap();
     recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
         .await
         .unwrap();
@@ -2856,7 +2881,7 @@ async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
     assert_eq!(kept.status, "finished");
     assert_eq!(event_data(&core).await, "archived");
     insert_event(&core, "after").await;
-    core.set_restore_fence(true).await.unwrap();
+    core.set_restore_fence(&journal.id, true).await.unwrap();
     assert!(
         !recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
             .await
@@ -2952,7 +2977,12 @@ async fn corrupt_journal_is_refused_with_the_fence_armed() {
     assert!(format!("{error:#}").contains("corrupt"), "{error:#}");
     assert!(core.is_restore_fenced().await.unwrap());
 
-    core.set_restore_fence(false).await.unwrap();
+    core.raw_database()
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key='restore_fence'", ())
+        .await
+        .unwrap();
     let core_path = core.path().to_path_buf();
     drop(tenant);
     drop(core);
