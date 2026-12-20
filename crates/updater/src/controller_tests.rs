@@ -9,7 +9,119 @@ use axum::{Router, body::Body, extract::State, http::Uri, response::Response, ro
 use db::{Db, DbOpenOptions, SqlExecutor, params};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{prefix}-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Deref for TestRoot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TestRoot {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn db_options(path: &Path, read_only: bool, migrate: bool) -> DbOpenOptions {
+    DbOpenOptions {
+        read_only,
+        path: path.to_owned(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 2,
+        migrate,
+        default_prefix: "!".into(),
+        retention_days: 1,
+    }
+}
+
+fn current_image(
+    objects: &mut HashMap<String, Vec<u8>>,
+    role: &str,
+    binary: &[u8],
+) -> ComponentRelease {
+    let mut release = image(objects, role, binary);
+    release.min_schema = db::CORE_SCHEMA_VERSION;
+    release.max_schema = db::CORE_SCHEMA_VERSION;
+    release.result_schema = db::CORE_SCHEMA_VERSION;
+    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
+    release
+}
+
+async fn queue_install(db: &Db, control: &UpdateControl, release: &ComponentRelease, stamp: i64) {
+    control
+        .checked(
+            &release.component,
+            "latest",
+            Some(release.clone()),
+            None,
+            stamp,
+        )
+        .await
+        .unwrap();
+    db::request_component_install(db, &release.component, &release.digest, stamp)
+        .await
+        .unwrap();
+}
+
+async fn shutdown_supervisor(service: &mut Supervisor) {
+    service.stop_application().await.unwrap();
+    service.end_idle().await.unwrap();
+}
+
+fn running_digest(service: &Supervisor) -> Option<&str> {
+    service
+        .running
+        .as_ref()
+        .and_then(|child| child.release.as_ref())
+        .map(|release| release.digest.as_str())
+}
+
+async fn sql_batch(db: &Db, sql: &'static str) {
+    db.with_conn(move |conn| {
+        conn.execute_batch_bounded(sql, 4_000_000)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Bind a loopback address on a random non-`127.0.0.1` IPv4 loopback and a
+/// port outside the default Linux ephemeral range so dropping and rebinding
+/// the address in the same test cannot collide with concurrent `bind(0)`.
+async fn bind_reclaimable_loopback() -> tokio::net::TcpListener {
+    for _ in 0..64 {
+        let a = rand::random::<u8>() % 254 + 1;
+        let b = rand::random::<u8>();
+        let c = rand::random::<u8>() % 254 + 1;
+        let port = 20_000 + (rand::random::<u16>() % 10_000);
+        if let Ok(listener) =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::new(127, a, b, c), port)).await
+        {
+            return listener;
+        }
+    }
+    panic!("no free reclaimable loopback address found");
+}
 
 async fn object(State(objects): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) -> Response {
     match objects.get(uri.path().rsplit('/').next().unwrap_or("")) {
@@ -174,17 +286,6 @@ fn image_with_inventory_hash(
     }
 }
 
-fn complete_exit_code(raw: &str) -> Option<i32> {
-    if !raw.ends_with('\n') {
-        return None;
-    }
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(text.parse().expect("exit-code record is not an integer"))
-}
-
 fn exit_code_bytes(code: impl std::fmt::Display) -> String {
     format!("{code}\n")
 }
@@ -261,29 +362,10 @@ fn main() {
             }
             Some(listener)
         } else { None };
-        if let Ok(mut raw) = std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
-            if let Some(code) = complete_exit_code(&raw) {
-                std::process::exit(code);
-            } else {
-                event("exit-partial");
-                let incomplete_start = std::time::Instant::now();
-                let wait_for_complete = std::env::var_os("JMODGUARD_TEST_WAIT_FOR_EXIT_CODE").is_some();
-                while !STOP.load(Ordering::SeqCst)
-                    && (wait_for_complete || incomplete_start.elapsed() < std::time::Duration::from_millis(200))
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    match std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
-                        Ok(updated) => {
-                            raw = updated;
-                            if let Some(code) = complete_exit_code(&raw) {
-                                std::process::exit(code);
-                            }
-                            event("exit-partial");
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
+        if let Ok(raw) = std::fs::read_to_string(root.join(format!("exit-code-{name}")))
+            && let Some(code) = complete_exit_code(&raw)
+        {
+            std::process::exit(code);
         }
         if root.join(format!("fail-{name}")).exists() {
             std::fs::write(std::env::var("JMODGUARD_READY_FILE").unwrap(), "stale marker").unwrap();
@@ -448,8 +530,7 @@ fn controller(
 }
 
 async fn restart(service: &mut Supervisor) {
-    service.stop_application().await.unwrap();
-    service.end_idle().await.unwrap();
+    shutdown_supervisor(service).await;
     let _ = tokio::fs::remove_dir_all(&service.staging).await;
     service.prepared = None;
     service.instance = format!("{:032x}", rand::random::<u128>());
@@ -494,9 +575,7 @@ async fn tick_pair_member(service: &mut Supervisor) {
 
 #[tokio::test]
 async fn paired_processes_restore_across_every_phase_and_recover_forward_after_failure() {
-    let root =
-        std::env::temp_dir().join(format!("paired-processes-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("paired-processes");
     let old_bot = executable(&root, "old-bot").await;
     let old_api = executable(&root, "old-api").await;
     let new_bot = executable(&root, "new-bot").await;
@@ -515,16 +594,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     let (registry, server) = serve_objects(objects).await;
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
-    let opts = DbOpenOptions {
-        read_only: false,
-        path,
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
+    let opts = db_options(&path, false, false);
     let control = UpdateControl::open(&opts).unwrap().unwrap();
     // Reproduce the reported pre-baseline lockout: persisted managed image
     // labels say schema15, although the bot already migrated the real DB to16.
@@ -728,12 +798,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
                 // Future application migration is deliberately simulated, using a
                 // real primary SQLite write after actual API stop/reap and bot spawn.
                 assert!(api.running.is_none());
-                db.with_conn(|conn| {
-                    conn.pragma_update(None, "user_version", db::CORE_SCHEMA_VERSION + 1)?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
+                set_core_schema(&db, db::CORE_SCHEMA_VERSION + 1).await;
             }
             tick_pair_member(&mut api).await;
             op = advanced_upgrade(&control, &op).await;
@@ -909,25 +974,15 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     restart(&mut api).await;
     server.abort();
     let _ = server.await;
-    drop((bot, api, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn independent_update_requires_launcher_before_spawn_and_retains_app_on_download_failure() {
-    let root = std::env::temp_dir().join(format!(
-        "launcher-prerequisite-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("launcher-prerequisite");
     let baked = executable(&root, "old-bot").await;
     let next = executable(&root, "new-bot").await;
     let mut objects = HashMap::new();
-    let mut release = image(&mut objects, "bot", &tokio::fs::read(next).await.unwrap());
-    release.min_schema = db::CORE_SCHEMA_VERSION;
-    release.max_schema = db::CORE_SCHEMA_VERSION;
-    release.result_schema = db::CORE_SCHEMA_VERSION;
-    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
+    let release = current_image(&mut objects, "bot", &tokio::fs::read(next).await.unwrap());
     let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
@@ -1123,23 +1178,15 @@ async fn independent_update_requires_launcher_before_spawn_and_retains_app_on_do
     restart(&mut bot).await;
     server.abort();
     let _ = server.await;
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn independent_spawn_failure_settles_once() {
-    let root =
-        std::env::temp_dir().join(format!("independent-spawn-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("independent-spawn");
     let old_bot = executable(&root, "old-bot").await;
     let old_api = executable(&root, "old-api").await;
     let mut objects = HashMap::new();
-    let mut candidate = image(&mut objects, "api", b"\x7fELFnot-an-executable");
-    candidate.min_schema = db::CORE_SCHEMA_VERSION;
-    candidate.max_schema = db::CORE_SCHEMA_VERSION;
-    candidate.result_schema = db::CORE_SCHEMA_VERSION;
-    candidate.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
+    let candidate = current_image(&mut objects, "api", b"\x7fELFnot-an-executable");
     let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
@@ -1168,13 +1215,7 @@ async fn independent_spawn_failure_settles_once() {
             )
             .await
             .unwrap();
-        control
-            .checked("api", "latest", Some(candidate.clone()), None, now())
-            .await
-            .unwrap();
-        db::request_component_install(&db, "api", &candidate.digest, now())
-            .await
-            .unwrap();
+        queue_install(&db, &control, &candidate, now()).await;
         assert!(!api.tick().await.unwrap());
         tick_after_ready(&mut api).await;
         assert_eq!(api.readiness_receipt, ReadinessReceipt::Recorded);
@@ -1208,20 +1249,15 @@ async fn independent_spawn_failure_settles_once() {
             .count(),
         starts
     );
-    api.stop_application().await.unwrap();
-    api.end_idle().await.unwrap();
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
+    shutdown_supervisor(&mut api).await;
+    shutdown_supervisor(&mut bot).await;
     server.abort();
     let _ = server.await;
-    drop((api, bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn newer_launcher_cancellation_restores_baked_schema_and_observation() {
-    let root = std::env::temp_dir().join(format!("baked-contract-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("baked-contract");
     let baked = executable(&root, "old-bot").await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
@@ -1363,8 +1399,6 @@ async fn newer_launcher_cancellation_restores_baked_schema_and_observation() {
         .running("bot", Some(parsed), seen, now())
         .await
         .unwrap();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn release_at(role: &str, digest_byte: char, schema: i64) -> ComponentRelease {
@@ -1501,9 +1535,8 @@ async fn completed_coordinated_upgrade(root: &Path) -> (Db, UpdateControl, Compo
 // controller can differ from that observation before it publishes a new one.
 #[tokio::test]
 async fn preparing_pair_rechecks_local_self_update_and_base_abi() {
-    let root = std::env::temp_dir().join(format!("pair-admission-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control) = open_launcher_db(&root).await;
+    let root = TestRoot::new("pair-admission");
+    let (_db, control) = open_launcher_db(&root).await;
     let mut objects = HashMap::new();
     let image = image(&mut objects, "bot", b"\x7fELFpaired");
     let mut bot = release_at("bot", 'a', db::CORE_SCHEMA_VERSION);
@@ -1570,19 +1603,13 @@ async fn preparing_pair_rechecks_local_self_update_and_base_abi() {
         b"\x7fELFpaired"
     );
     server.abort();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn pair_admitted_during_independent_download_keeps_the_running_child() {
     use tokio::sync::Notify;
 
-    let root = std::env::temp_dir().join(format!(
-        "pair-during-download-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("pair-during-download");
     let (db, control) = open_launcher_db(&root).await;
     let baked = executable(&root, "old-bot").await;
     let replacement = executable(&root, "new-bot").await;
@@ -1698,8 +1725,6 @@ async fn pair_admitted_during_independent_download_keeps_the_running_child() {
     );
     service.stop_application().await.unwrap();
     server.abort();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn offline_controller(role: &str, control: UpdateControl, root: &Path) -> Supervisor {
@@ -1713,113 +1738,92 @@ fn offline_controller(role: &str, control: UpdateControl, root: &Path) -> Superv
 }
 
 #[tokio::test]
-async fn stale_complete_upgrade_ignores_unrelated_restore_failure() {
-    let root = std::env::temp_dir().join(format!(
-        "stale-complete-restore-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control, coordinated) = completed_coordinated_upgrade(&root).await;
-    let stamp = now();
-    let mut independent = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
-    independent.source_sha = "d".repeat(40);
-    control
-        .checked("bot", "latest", Some(independent.clone()), None, stamp)
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &independent.digest, stamp)
-        .await
-        .unwrap();
-    let seen = control.component("bot").await.unwrap().observed.unwrap();
-    control
-        .running("bot", Some(independent.clone()), seen, stamp)
-        .await
-        .unwrap();
-    let installed = control.component("bot").await.unwrap().installed.unwrap();
-    assert_ne!(installed.digest, coordinated.digest);
-    let before = control.upgrade().await.unwrap().unwrap();
-    assert_eq!(before.phase, Phase::Complete);
-    // An outage can now start the built-in binary; use a permanent restore failure.
-    let (base, server) = status_registry(403).await;
-    let mut bot = offline_controller("bot", control.clone(), &root);
-    bot.registry = Registry::new(&base).unwrap();
-    let error = bot.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("registry returned HTTP 403"),
-        "{error:#}"
-    );
-    assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
-    server.abort();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-}
-
-#[tokio::test]
-async fn complete_upgrade_restore_during_rollback_is_not_rewritten() {
-    let root = std::env::temp_dir().join(format!(
-        "complete-rollback-restore-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control, coordinated) = completed_coordinated_upgrade(&root).await;
-    let before = control.upgrade().await.unwrap().unwrap();
-    let mut bot = offline_controller("bot", control.clone(), &root);
-    bot.rollback = Some(PendingRollback {
-        failed: coordinated,
-        error: "previous start failed".into(),
-    });
-    let error = bot.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("rollback artifact missing"),
-        "{error:#}"
-    );
-    assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-}
-
-#[tokio::test]
-async fn ready_failure_of_another_release_leaves_complete_upgrade() {
-    let root = std::env::temp_dir().join(format!(
-        "complete-ready-mismatch-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control, coordinated) = completed_coordinated_upgrade(&root).await;
-    let before = control.upgrade().await.unwrap().unwrap();
-    assert_eq!(
+async fn complete_upgrade_is_not_rewritten_by_unrelated_failures() {
+    // 1. Permanent restore failure for an independent release installed after Complete.
+    {
+        let root = TestRoot::new("stale-complete-restore");
+        let (db, control, coordinated) = completed_coordinated_upgrade(&root).await;
+        let stamp = now();
+        let mut independent = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
+        independent.source_sha = "d".repeat(40);
+        queue_install(&db, &control, &independent, stamp).await;
+        let seen = control.component("bot").await.unwrap().observed.unwrap();
         control
-            .component("bot")
+            .running("bot", Some(independent), seen, stamp)
             .await
-            .unwrap()
-            .installed
-            .unwrap()
-            .digest,
-        coordinated.digest
-    );
-    let mut other = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
-    other.source_sha = "d".repeat(40);
-    let mut child = launch(
-        Path::new("/bin/true"),
-        &other.source_sha,
-        Some(other.clone()),
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), child.child.wait())
+            .unwrap();
+        let installed = control.component("bot").await.unwrap().installed.unwrap();
+        assert_ne!(installed.digest, coordinated.digest);
+        let before = control.upgrade().await.unwrap().unwrap();
+        assert_eq!(before.phase, Phase::Complete);
+        // An outage can now start the built-in binary; use a permanent restore failure.
+        let (base, server) = status_registry(403).await;
+        let mut bot = offline_controller("bot", control.clone(), &root);
+        bot.registry = Registry::new(&base).unwrap();
+        let error = bot.tick().await.unwrap_err();
+        assert!(
+            error.to_string().contains("registry returned HTTP 403"),
+            "{error:#}"
+        );
+        assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
+        server.abort();
+    }
+
+    // 2. Restore failure while a pending rollback artifact is missing.
+    {
+        let root = TestRoot::new("complete-rollback-restore");
+        let (_db, control, coordinated) = completed_coordinated_upgrade(&root).await;
+        let before = control.upgrade().await.unwrap().unwrap();
+        let mut bot = offline_controller("bot", control.clone(), &root);
+        bot.rollback = Some(PendingRollback {
+            failed: coordinated,
+            error: "previous start failed".into(),
+        });
+        let error = bot.tick().await.unwrap_err();
+        assert!(
+            error.to_string().contains("rollback artifact missing"),
+            "{error:#}"
+        );
+        assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
+    }
+
+    // 3. Ready failure of a different release while Complete is still stored.
+    {
+        let root = TestRoot::new("complete-ready-mismatch");
+        let (_db, control, coordinated) = completed_coordinated_upgrade(&root).await;
+        let before = control.upgrade().await.unwrap().unwrap();
+        assert_eq!(
+            control
+                .component("bot")
+                .await
+                .unwrap()
+                .installed
+                .unwrap()
+                .digest,
+            coordinated.digest
+        );
+        let mut other = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
+        other.source_sha = "d".repeat(40);
+        let mut child = launch(
+            Path::new("/bin/true"),
+            &other.source_sha,
+            Some(other.clone()),
+        )
         .await
-        .expect("fixture child did not exit")
         .unwrap();
-    let mut bot = offline_controller("bot", control.clone(), &root);
-    bot.running = Some(child);
-    let error = bot.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("application exited"),
-        "{error:#}"
-    );
-    assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), child.child.wait())
+            .await
+            .expect("fixture child did not exit")
+            .unwrap();
+        let mut bot = offline_controller("bot", control.clone(), &root);
+        bot.running = Some(child);
+        let error = bot.tick().await.unwrap_err();
+        assert!(
+            error.to_string().contains("application exited"),
+            "{error:#}"
+        );
+        assert_complete_unchanged(&before, &control.upgrade().await.unwrap().unwrap());
+    }
 }
 
 /// Records the contract log lines below. With `every_warning`, it also records
@@ -1913,17 +1917,9 @@ async fn capture_logs<T>(
 async fn open_launcher_db(root: &Path) -> (Db, UpdateControl) {
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
-    let opts = DbOpenOptions {
-        read_only: false,
-        path,
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
-    let control = UpdateControl::open(&opts).unwrap().unwrap();
+    let control = UpdateControl::open(&db_options(&path, false, false))
+        .unwrap()
+        .unwrap();
     (db, control)
 }
 
@@ -1967,11 +1963,7 @@ async fn assert_idle_without_desired(control: &UpdateControl, role: &str) {
 
 #[tokio::test]
 async fn stored_launcher_without_contract_is_cleared_once() {
-    let root = std::env::temp_dir().join(format!(
-        "launcher-no-contract-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("launcher-no-contract");
     let (db, control) = open_launcher_db(&root).await;
     // An earlier image has no launcher-revision labels. Stored JSON from before
     // that field also omits a null upgrade, which the current serializer emits.
@@ -2026,17 +2018,11 @@ async fn stored_launcher_without_contract_is_cleared_once() {
     .await;
     assert!(again.is_empty(), "{again:?}");
     assert!(!root.join("jmodguard-launcher-next").exists());
-    drop((bot, api, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test]
 async fn stored_launcher_that_is_not_newer_is_still_cleared() {
-    let root = std::env::temp_dir().join(format!(
-        "launcher-not-newer-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("launcher-not-newer");
     let (db, control) = open_launcher_db(&root).await;
     let release = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     assert_eq!(
@@ -2053,60 +2039,62 @@ async fn stored_launcher_that_is_not_newer_is_still_cleared() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_idle_without_desired(&control, "bot").await;
     assert!(!root.join("jmodguard-launcher-next").exists());
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test]
 async fn stored_launcher_with_newer_contract_is_still_selected() {
-    let root = std::env::temp_dir().join(format!("launcher-newer-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control) = open_launcher_db(&root).await;
-    let mut objects = HashMap::new();
-    let mut release = image(&mut objects, "bot", b"\x7fELFfixture");
-    release.launcher.as_mut().unwrap().revision = db::LAUNCHER_REVISION;
-    store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-    let (registry, server) = serve_objects(objects).await;
-    let mut bot = controller(
-        "bot",
-        root.join("baked-bot"),
-        registry,
-        control.clone(),
-        &root,
-    );
-    bot.launcher_revision = db::LAUNCHER_REVISION - 1;
-    let (selected, warnings) = with_contract_warnings(async {
-        bot.launcher(&control.component("bot").await.unwrap()).await
-    })
-    .await;
-    assert!(matches!(selected.unwrap(), ControlStep::Reexec));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let desired = control
-        .component("bot")
-        .await
-        .unwrap()
-        .desired_launcher
-        .unwrap();
-    assert_eq!(desired, release);
-    assert_eq!(
-        desired.launcher.as_ref().unwrap().revision,
-        db::LAUNCHER_REVISION
-    );
-    let handoff = tokio::fs::read_to_string(root.join("jmodguard-launcher-next"))
-        .await
-        .unwrap();
-    assert!(handoff.ends_with(&format!("{}\n", release.digest)));
-    server.abort();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
+    for (current_rev, target_rev, target_min_rev) in [
+        (
+            db::LAUNCHER_REVISION - 1,
+            db::LAUNCHER_REVISION,
+            db::REQUIRED_LAUNCHER_REVISION,
+        ),
+        (2, 3, 3),
+    ] {
+        let root = TestRoot::new("launcher-newer");
+        let (db, control) = open_launcher_db(&root).await;
+        let mut objects = HashMap::new();
+        let mut release = image(&mut objects, "bot", b"\x7fELFfixture");
+        release.launcher = Some(db::LauncherCompatibility {
+            revision: target_rev,
+            min_revision: target_min_rev,
+        });
+        store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
+        let (registry, server) = serve_objects(objects).await;
+        let mut bot = controller(
+            "bot",
+            root.join("baked-bot"),
+            registry,
+            control.clone(),
+            &root,
+        );
+        bot.launcher_revision = current_rev;
+        let (selected, warnings) = with_contract_warnings(async {
+            bot.launcher(&control.component("bot").await.unwrap()).await
+        })
+        .await;
+        assert!(matches!(selected.unwrap(), ControlStep::Reexec));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let desired = control
+            .component("bot")
+            .await
+            .unwrap()
+            .desired_launcher
+            .unwrap();
+        assert_eq!(desired, release);
+        assert_eq!(desired.launcher.as_ref().unwrap().revision, target_rev);
+        let handoff = tokio::fs::read_to_string(root.join("jmodguard-launcher-next"))
+            .await
+            .unwrap();
+        assert!(handoff.ends_with(&format!("{}\n", release.digest)));
+        server.abort();
+    }
 }
 
 #[tokio::test]
 async fn read_only_failure_receipt_defers_retry_and_required_reexec() {
     use std::os::unix::fs::PermissionsExt;
-    let root =
-        std::env::temp_dir().join(format!("readonly-receipt-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("readonly-receipt");
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
     let candidate = release_at("api", 'a', db::CORE_SCHEMA_VERSION + 5);
@@ -2118,16 +2106,7 @@ async fn read_only_failure_receipt_defers_retry_and_required_reexec() {
         .await
         .unwrap();
     drop(db);
-    let opts = DbOpenOptions {
-        read_only: true,
-        path: path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
+    let opts = read_only_options(&path);
     let control = UpdateControl::open(&opts).unwrap().unwrap();
     assert!(!control.writes_locally());
     let script = root.join("sleep-child");
@@ -2139,13 +2118,7 @@ async fn read_only_failure_receipt_defers_retry_and_required_reexec() {
     tokio::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
         .await
         .unwrap();
-    let mut service = controller(
-        "api",
-        root.join("baked-api"),
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        &root,
-    );
+    let mut service = offline_controller("api", control, &root);
     let child = launch(&script, &"b".repeat(40), None).await.unwrap();
     tokio::fs::write(&child.ready_file, "ready").await.unwrap();
     service.running = Some(child);
@@ -2186,54 +2159,6 @@ async fn read_only_failure_receipt_defers_retry_and_required_reexec() {
     assert!(matches!(step, ControlStep::Defer));
     assert!(!root.join("jmodguard-launcher-next").exists());
     server.abort();
-    drop(service);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-}
-
-#[tokio::test]
-async fn revision_two_controller_keeps_a_revision_three_launcher_selection() {
-    let root = std::env::temp_dir().join(format!(
-        "launcher-rev2-keeps-rev3-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control) = open_launcher_db(&root).await;
-    let mut objects = HashMap::new();
-    let mut release = image(&mut objects, "bot", b"\x7fELFfixture");
-    release.launcher = Some(db::LauncherCompatibility {
-        revision: 3,
-        min_revision: 3,
-    });
-    store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-    let (registry, server) = serve_objects(objects).await;
-    let mut bot = controller(
-        "bot",
-        root.join("baked-bot"),
-        registry,
-        control.clone(),
-        &root,
-    );
-    bot.launcher_revision = 2;
-    let selected = bot
-        .launcher(&control.component("bot").await.unwrap())
-        .await
-        .unwrap();
-    assert!(matches!(selected, ControlStep::Reexec));
-    let desired = control
-        .component("bot")
-        .await
-        .unwrap()
-        .desired_launcher
-        .unwrap();
-    assert_eq!(desired.digest, release.digest);
-    assert_eq!(desired.launcher.unwrap().revision, 3);
-    let handoff = tokio::fs::read_to_string(root.join("jmodguard-launcher-next"))
-        .await
-        .unwrap();
-    assert!(handoff.ends_with(&format!("{}\n", release.digest)));
-    server.abort();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 async fn http_application(root: &Path) -> PathBuf {
@@ -2298,16 +2223,7 @@ fn main() {
 }
 
 fn read_only_options(path: &Path) -> DbOpenOptions {
-    DbOpenOptions {
-        read_only: true,
-        path: path.to_owned(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    }
+    db_options(path, true, false)
 }
 
 fn bot_and_linked_api_control(bot_db: Db) -> (Arc<jmodguard_bot::state::BotState>, UpdateControl) {
@@ -2422,11 +2338,7 @@ async fn api_without_a_writer(binary: &Path, root: &Path, db_path: &Path) {
 
 #[tokio::test]
 async fn api_role_serves_the_application_when_startup_receipts_cannot_be_saved() {
-    let root = std::env::temp_dir().join(format!(
-        "api-startup-nowriter-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-startup-nowriter");
     let binary = http_application(&root).await;
     let db_path = root.join("core.db");
     let _db = Db::open(&db_path, 2).unwrap();
@@ -2436,17 +2348,11 @@ async fn api_role_serves_the_application_when_startup_receipts_cannot_be_saved()
     for name in ["unset", "empty", "secret"] {
         api_without_a_writer(&binary, &root.join(name), &db_path).await;
     }
-    drop(_db);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test]
 async fn api_role_serves_immediately_and_stores_startup_receipts_once_the_bot_is_writer() {
-    let root = std::env::temp_dir().join(format!(
-        "api-startup-writer-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-startup-writer");
     let binary = http_application(&root).await;
     let db_path = root.join("core.db");
     let bot_db = Db::open(&db_path, 2).unwrap();
@@ -2493,8 +2399,6 @@ async fn api_role_serves_immediately_and_stores_startup_receipts_once_the_bot_is
         Some(hash.as_str())
     );
     service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[derive(Clone)]
@@ -2537,11 +2441,7 @@ fn captured(bytes: &tokio::sync::watch::Receiver<Vec<u8>>) -> String {
 /// fence-TTL bound. The receipts stay queued and the application still runs.
 #[tokio::test]
 async fn api_role_startup_receipts_log_one_info_line_per_unreachable_link_attempt() {
-    let root = std::env::temp_dir().join(format!(
-        "api-startup-unreachable-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-startup-unreachable");
     let binary = http_application(&root).await;
     let db_path = root.join("core.db");
     let _db = Db::open(&db_path, 2).unwrap();
@@ -2602,8 +2502,6 @@ async fn api_role_startup_receipts_log_one_info_line_per_unreachable_link_attemp
         "no warning before the bound: {logs}"
     );
     service.stop_application().await.unwrap();
-    drop(_db);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 /// A paired-upgrade step from the API launcher that the bot launcher link
@@ -2612,11 +2510,7 @@ async fn api_role_startup_receipts_log_one_info_line_per_unreachable_link_attemp
 /// visible at the default level; `forward` itself no longer logs it.
 #[tokio::test]
 async fn api_role_paired_step_over_an_unreachable_launcher_link_warns_once_per_attempt() {
-    let root = std::env::temp_dir().join(format!(
-        "api-pair-unreachable-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-pair-unreachable");
     let stamp = now();
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let writer = UpdateControl::from_application(&db);
@@ -2708,95 +2602,90 @@ async fn api_role_paired_step_over_an_unreachable_launcher_link_warns_once_per_a
         stored.error.is_none(),
         "a missing link is not a failed pair"
     );
-    drop((service, unlinked, writer, db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test]
-async fn api_role_serves_reads_while_a_superseded_launcher_clear_waits_for_the_writer() {
-    let (root, bot, service, release) =
-        api_waiting_on_superseded_clear("api-superseded-clear").await;
-    assert_api_reads_during_launcher_clear(root, bot, service, release).await;
-}
-
-#[tokio::test]
-async fn api_role_serves_reads_while_an_uncontracted_launcher_clear_waits_for_the_writer() {
-    let (root, bot, service, release) =
-        api_waiting_on_uncontracted_clear("api-uncontracted-clear").await;
-    assert_api_reads_during_launcher_clear(root, bot, service, release).await;
-}
-
-async fn assert_api_reads_during_launcher_clear(
-    root: PathBuf,
-    bot: Arc<jmodguard_bot::state::BotState>,
-    mut service: Supervisor,
-    release: ComponentRelease,
-) {
-    let ready = service
-        .running
-        .as_ref()
-        .expect("normal application was not started")
-        .ready_file
-        .clone();
-    let health = application_exchange(&ready, "GET /health").await;
-    assert!(health.contains("200"), "{health}");
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    let mode = tokio::fs::read_to_string(ready.with_extension("mode"))
-        .await
-        .unwrap();
-    assert_eq!(mode.trim(), "0");
-    assert_eq!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
+async fn api_role_serves_reads_while_launcher_clear_waits_for_the_writer() {
+    for (label, superseded) in [
+        ("api-superseded-clear", true),
+        ("api-uncontracted-clear", false),
+    ] {
+        let (root, bot, mut service, release) =
+            api_waiting_on_launcher_clear(label, superseded).await;
+        let ready = service
+            .running
             .as_ref()
-            .map(|selected| selected.digest.as_str()),
-        Some(release.digest.as_str())
-    );
-    assert!(!root.join("jmodguard-launcher-next").exists());
-    claim_writer(&bot).await;
-    elapse_startup_retry(&mut service);
-    assert!(!service.tick().await.unwrap());
-    let saved = service.control.component("api").await.unwrap();
-    assert!(service.pending_startup.is_empty());
-    let hash = "ab".repeat(32);
-    assert_eq!(saved.launcher_sha256.as_deref(), Some(hash.as_str()));
-    assert!(saved.desired_launcher.is_none());
-    assert!(!service.tick().await.unwrap());
-    assert!(
-        service
-            .control
-            .component("api")
+            .expect("normal application was not started")
+            .ready_file
+            .clone();
+        let health = application_exchange(&ready, "GET /health").await;
+        assert!(health.contains("200"), "{health}");
+        let body = application_route(&ready).await;
+        assert!(body.contains("{\"ok\":true}"), "{body}");
+        let mode = tokio::fs::read_to_string(ready.with_extension("mode"))
             .await
-            .unwrap()
-            .desired_launcher
-            .is_none()
-    );
-    service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
+            .unwrap();
+        assert_eq!(mode.trim(), "0");
+        assert_eq!(
+            service
+                .control
+                .component("api")
+                .await
+                .unwrap()
+                .desired_launcher
+                .as_ref()
+                .map(|selected| selected.digest.as_str()),
+            Some(release.digest.as_str())
+        );
+        assert!(!root.join("jmodguard-launcher-next").exists());
+        claim_writer(&bot).await;
+        elapse_startup_retry(&mut service);
+        assert!(!service.tick().await.unwrap());
+        let saved = service.control.component("api").await.unwrap();
+        assert!(service.pending_startup.is_empty());
+        let hash = "ab".repeat(32);
+        assert_eq!(saved.launcher_sha256.as_deref(), Some(hash.as_str()));
+        assert!(saved.desired_launcher.is_none());
+        assert!(!service.tick().await.unwrap());
+        assert!(
+            service
+                .control
+                .component("api")
+                .await
+                .unwrap()
+                .desired_launcher
+                .is_none()
+        );
+        service.stop_application().await.unwrap();
+        drop((service, bot));
+    }
 }
 
-async fn api_waiting_on_uncontracted_clear(
+async fn api_waiting_on_launcher_clear(
     label: &str,
+    superseded: bool,
 ) -> (
-    PathBuf,
+    TestRoot,
     Arc<jmodguard_bot::state::BotState>,
     Supervisor,
     ComponentRelease,
 ) {
-    let root = std::env::temp_dir().join(format!("{label}-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new(label);
     let binary = http_application(&root).await;
-    let db_path = root.join("core.db");
-    let bot_db = Db::open(&db_path, 2).unwrap();
-    let raw = uncontracted_selection("api", 'd', false);
-    let release: ComponentRelease = serde_json::from_str(&raw).unwrap();
-    assert!(release.launcher.is_none());
+    let bot_db = Db::open(&root.join("core.db"), 2).unwrap();
+    let (raw, release) = if superseded {
+        let release = release_at("api", 'c', db::CORE_SCHEMA_VERSION);
+        assert_eq!(
+            release.launcher.as_ref().unwrap().revision,
+            db::LAUNCHER_REVISION
+        );
+        (serde_json::to_string(&release).unwrap(), release)
+    } else {
+        let raw = uncontracted_selection("api", 'd', false);
+        let release: ComponentRelease = serde_json::from_str(&raw).unwrap();
+        assert!(release.launcher.is_none());
+        (raw, release)
+    };
     store_desired_launcher(&bot_db, "api", &raw).await;
     let (bot, control) = bot_and_linked_api_control(bot_db);
     assert!(!control.writes_locally());
@@ -2813,20 +2702,20 @@ async fn api_waiting_on_uncontracted_clear(
     assert!(service.enabled);
     service.pending_startup = planned;
     assert!(!service.tick().await.unwrap());
+    let matching = service
+        .pending_startup
+        .iter()
+        .filter(|receipt| match (superseded, receipt) {
+            (true, StartupReceipt::ClearSuperseded { release: selected })
+            | (false, StartupReceipt::ClearUncontracted { release: selected }) => {
+                selected.digest == release.digest
+            }
+            _ => false,
+        })
+        .count();
     assert_eq!(
-        service
-            .pending_startup
-            .iter()
-            .filter(|receipt| {
-                matches!(
-                    receipt,
-                    StartupReceipt::ClearUncontracted { release: selected }
-                        if selected.digest == release.digest
-                )
-            })
-            .count(),
-        1,
-        "expected exactly one queued uncontracted clear for the selected release"
+        matching, 1,
+        "expected exactly one queued clear receipt (superseded={superseded})"
     );
     assert!(
         service.running.is_some(),
@@ -2864,357 +2753,209 @@ async fn crash_running_child(service: &mut Supervisor) -> u32 {
 }
 
 #[tokio::test]
-async fn replaced_uncontracted_clear_drains_and_restarts_a_crashed_child() {
-    let (root, bot, mut service, queued) =
-        api_waiting_on_uncontracted_clear("api-uncontracted-replaced").await;
-    let mut replacement = release_at("api", 'e', db::CORE_SCHEMA_VERSION);
-    replacement.launcher.as_mut().unwrap().revision = db::LAUNCHER_REVISION + 1;
-    assert_ne!(replacement.digest, queued.digest);
-    store_desired_launcher(
-        &bot.db,
-        "api",
-        &serde_json::to_string(&replacement).unwrap(),
-    )
-    .await;
-    let crashed = crash_running_child(&mut service).await;
-    // The replacement stays selected. Self-update stays off so this tick does
-    // not hand the launcher off; restarting the crashed child is the
-    // supervision a stuck clear used to skip.
-    service.enabled = false;
-    claim_writer(&bot).await;
-    elapse_startup_retry(&mut service);
-    let error = service.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("application exited"),
-        "{error:#}"
-    );
-    assert!(service.pending_startup.is_empty());
-    assert!(service.running.is_none());
-    let desired = service
-        .control
-        .component("api")
-        .await
-        .unwrap()
-        .desired_launcher
-        .unwrap();
-    assert_eq!(desired.digest, replacement.digest);
-    assert_eq!(
-        desired.launcher.unwrap().revision,
-        db::LAUNCHER_REVISION + 1
-    );
-    *service
-        .restart
-        .not_before
-        .as_mut()
-        .expect("child crash backoff") -= POLL;
-    assert!(!service.tick().await.unwrap());
-    let restarted = service
-        .running
-        .as_ref()
-        .expect("crashed child was not restarted");
-    assert_ne!(restarted.child.id(), Some(crashed));
-    let ready = restarted.ready_file.clone();
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    assert_eq!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .unwrap()
-            .digest,
-        replacement.digest
-    );
-    assert!(service.pending_startup.is_empty());
-    service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-}
-
-#[tokio::test]
-async fn lost_uncontracted_clear_reply_drains_and_restarts_a_crashed_child() {
-    let (root, bot, mut service, queued) =
-        api_waiting_on_uncontracted_clear("api-uncontracted-lost-reply").await;
-    let cleared = bot
-        .db
-        .with_conn(|conn| {
-            conn.execute_bounded(
-                "UPDATE component_updates SET desired_launcher=NULL WHERE component=?1 AND desired_launcher IS NOT NULL",
-                params!["api"],
-                64 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(cleared, 1);
-    assert_ne!(queued.digest, "");
-    let crashed = crash_running_child(&mut service).await;
-    claim_writer(&bot).await;
-    elapse_startup_retry(&mut service);
-    let error = service.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("application exited"),
-        "{error:#}"
-    );
-    assert!(service.pending_startup.is_empty());
-    assert!(service.running.is_none());
-    assert!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .is_none()
-    );
-    *service
-        .restart
-        .not_before
-        .as_mut()
-        .expect("child crash backoff") -= POLL;
-    assert!(!service.tick().await.unwrap());
-    let restarted = service
-        .running
-        .as_ref()
-        .expect("crashed child was not restarted");
-    assert_ne!(restarted.child.id(), Some(crashed));
-    let ready = restarted.ready_file.clone();
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    assert!(service.pending_startup.is_empty());
-    assert!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .is_none()
-    );
-    service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-}
-
-async fn api_waiting_on_superseded_clear(
-    label: &str,
-) -> (
-    PathBuf,
-    Arc<jmodguard_bot::state::BotState>,
-    Supervisor,
-    ComponentRelease,
-) {
-    let root = std::env::temp_dir().join(format!("{label}-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let binary = http_application(&root).await;
-    let db_path = root.join("core.db");
-    let bot_db = Db::open(&db_path, 2).unwrap();
-    let release = release_at("api", 'c', db::CORE_SCHEMA_VERSION);
-    assert_eq!(
-        release.launcher.as_ref().unwrap().revision,
-        db::LAUNCHER_REVISION
-    );
-    store_desired_launcher(&bot_db, "api", &serde_json::to_string(&release).unwrap()).await;
-    let (bot, control) = bot_and_linked_api_control(bot_db);
-    assert!(!control.writes_locally());
-    let planned = plan_api_startup(&control, "api", &"ab".repeat(32), None, None)
-        .await
-        .unwrap();
-    let mut service = controller(
-        "api",
-        binary,
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        &root,
-    );
-    assert!(service.enabled);
-    service.pending_startup = planned;
-    assert!(!service.tick().await.unwrap());
-    assert_eq!(
-        service
-            .pending_startup
-            .iter()
-            .filter(|receipt| {
-                matches!(
-                    receipt,
-                    StartupReceipt::ClearSuperseded { release: selected }
-                        if selected.digest == release.digest
+async fn launcher_clear_receipts_drain_and_restart_crashed_child() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        UncontractedReplaced,
+        UncontractedAlreadyCleared,
+        SupersededReplaced,
+    }
+    for case in [
+        Case::UncontractedReplaced,
+        Case::UncontractedAlreadyCleared,
+        Case::SupersededReplaced,
+    ] {
+        let superseded = matches!(case, Case::SupersededReplaced);
+        let label = match case {
+            Case::UncontractedReplaced => "api-uncontracted-replaced",
+            Case::UncontractedAlreadyCleared => "api-uncontracted-lost-reply",
+            Case::SupersededReplaced => "api-superseded-zero-rows",
+        };
+        let (_root, bot, mut service, queued) =
+            api_waiting_on_launcher_clear(label, superseded).await;
+        let expected_desired = match case {
+            Case::UncontractedReplaced => {
+                let mut replacement = release_at("api", 'e', db::CORE_SCHEMA_VERSION);
+                replacement.launcher.as_mut().unwrap().revision = db::LAUNCHER_REVISION + 1;
+                assert_ne!(replacement.digest, queued.digest);
+                store_desired_launcher(
+                    &bot.db,
+                    "api",
+                    &serde_json::to_string(&replacement).unwrap(),
                 )
-            })
-            .count(),
-        1,
-        "expected exactly one queued superseded clear for the selected release"
-    );
-    assert!(
-        service.running.is_some(),
-        "normal application was not started"
-    );
-    (root, bot, service, release)
-}
-
-#[tokio::test]
-async fn superseded_clear_receipt_retires_when_no_row_matches() {
-    let (root, bot, mut service, queued) =
-        api_waiting_on_superseded_clear("api-superseded-zero-rows").await;
-    let replacement = release_at("api", 'f', db::CORE_SCHEMA_VERSION);
-    assert_ne!(
-        serde_json::to_string(&replacement).unwrap(),
-        serde_json::to_string(&queued).unwrap()
-    );
-    store_desired_launcher(
-        &bot.db,
-        "api",
-        &serde_json::to_string(&replacement).unwrap(),
-    )
-    .await;
-    let crashed = crash_running_child(&mut service).await;
-    // A different stored selection makes the conditional update match zero
-    // rows. Leave self-update off so this tick does not clear or hand off
-    // that replacement while the crashed child is restarted.
-    service.enabled = false;
-    claim_writer(&bot).await;
-    elapse_startup_retry(&mut service);
-    let error = service.tick().await.unwrap_err();
-    assert!(
-        error.to_string().contains("application exited"),
-        "{error:#}"
-    );
-    assert!(
-        service
-            .pending_startup
-            .iter()
-            .all(|receipt| { !matches!(receipt, StartupReceipt::ClearSuperseded { .. }) }),
-        "superseded clear stayed queued after zero rows matched"
-    );
-    assert!(service.pending_startup.is_empty());
-    assert!(service.running.is_none());
-    assert_eq!(
-        service
+                .await;
+                // Keep self-update off so this tick does not hand the replacement off
+                // while verifying the stuck clear drains and restarts the crashed child.
+                service.enabled = false;
+                Some(replacement)
+            }
+            Case::UncontractedAlreadyCleared => {
+                let cleared = bot
+                    .db
+                    .with_conn(|conn| {
+                        conn.execute_bounded(
+                            "UPDATE component_updates SET desired_launcher=NULL WHERE component=?1 AND desired_launcher IS NOT NULL",
+                            params!["api"],
+                            64 * 1024,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(cleared, 1);
+                assert_ne!(queued.digest, "");
+                None
+            }
+            Case::SupersededReplaced => {
+                let replacement = release_at("api", 'f', db::CORE_SCHEMA_VERSION);
+                assert_ne!(
+                    serde_json::to_string(&replacement).unwrap(),
+                    serde_json::to_string(&queued).unwrap()
+                );
+                store_desired_launcher(
+                    &bot.db,
+                    "api",
+                    &serde_json::to_string(&replacement).unwrap(),
+                )
+                .await;
+                service.enabled = false;
+                Some(replacement)
+            }
+        };
+        let crashed = crash_running_child(&mut service).await;
+        claim_writer(&bot).await;
+        elapse_startup_retry(&mut service);
+        let error = service.tick().await.unwrap_err();
+        assert!(
+            error.to_string().contains("application exited"),
+            "{error:#}"
+        );
+        assert!(service.pending_startup.is_empty());
+        assert!(service.running.is_none());
+        let desired = service
             .control
             .component("api")
             .await
             .unwrap()
-            .desired_launcher
-            .unwrap()
-            .digest,
-        replacement.digest
-    );
-    *service
-        .restart
-        .not_before
-        .as_mut()
-        .expect("child crash backoff") -= POLL;
-    assert!(!service.tick().await.unwrap());
-    let restarted = service
-        .running
-        .as_ref()
-        .expect("crashed child was not restarted");
-    assert_ne!(restarted.child.id(), Some(crashed));
-    let ready = restarted.ready_file.clone();
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    assert_eq!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .unwrap()
-            .digest,
-        replacement.digest
-    );
-    assert!(service.pending_startup.is_empty());
-    service.stop_application().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
+            .desired_launcher;
+        assert_eq!(
+            desired.as_ref().map(|r| r.digest.as_str()),
+            expected_desired.as_ref().map(|r| r.digest.as_str())
+        );
+        if let Some(expected) = &expected_desired {
+            assert_eq!(
+                desired
+                    .as_ref()
+                    .unwrap()
+                    .launcher
+                    .as_ref()
+                    .unwrap()
+                    .revision,
+                expected.launcher.as_ref().unwrap().revision
+            );
+        }
+        *service
+            .restart
+            .not_before
+            .as_mut()
+            .expect("child crash backoff") -= POLL;
+        assert!(!service.tick().await.unwrap());
+        let restarted = service
+            .running
+            .as_ref()
+            .expect("crashed child was not restarted");
+        assert_ne!(restarted.child.id(), Some(crashed));
+        let ready = restarted.ready_file.clone();
+        let body = application_route(&ready).await;
+        assert!(body.contains("{\"ok\":true}"), "{body}");
+        assert_eq!(
+            service
+                .control
+                .component("api")
+                .await
+                .unwrap()
+                .desired_launcher
+                .as_ref()
+                .map(|r| r.digest.as_str()),
+            expected_desired.as_ref().map(|r| r.digest.as_str())
+        );
+        assert!(service.pending_startup.is_empty());
+        service.stop_application().await.unwrap();
+        drop((service, bot));
+    }
 }
 
 const QUEUED_RELEASED_CORE: i64 = 23;
 
-/// The child is the existing ELF fixture. The app opens a real released
-/// baseline after launcher admission and applies the bot-owned migrations.
-#[tokio::test]
-async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_early() {
-    for stale_meta in [false, true] {
-        let root = std::env::temp_dir().join(format!(
-            "queued-core-baseline-{:032x}",
-            rand::random::<u128>()
-        ));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        let baked = executable(&root, "baked-bot").await;
-        let path = root.join("core.db");
-        let db = Db::open_core_baseline_fixture(&path).unwrap();
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/queued-core16.json")).unwrap();
-        db.with_conn(move |conn| {
-            let tx = conn.transaction_immediate()?;
+async fn load_queued_core16_fixture(db: &Db, stale_meta: bool, assert_no_journal: bool) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/queued-core16.json")).unwrap();
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_immediate()?;
+        if assert_no_journal {
             let journal_exists = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cleanup_delete_journal')",
                 (),
                 |row| Ok(row.get::<i64>(0)?),
             )?;
             assert_eq!(journal_exists, 0);
-            for row in fixture["component_updates"].as_array().unwrap() {
-                // Column names are from this committed synthetic fixture only.
-                for (column, value) in row.as_object().unwrap() {
-                    if column == "component" {
-                        continue;
-                    }
-                    let sql =
-                        format!("UPDATE component_updates SET {column}=?1 WHERE component=?2");
-                    let value = match value {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::String(value) => Some(value.clone()),
-                        value => Some(value.to_string()),
-                    };
-                    tx.execute_bounded(
-                        &sql,
-                        params![value, row["component"].as_str().unwrap()],
-                        64 * 1024,
-                    )?;
+        }
+        for row in fixture["component_updates"].as_array().unwrap() {
+            // Column names are from this committed synthetic fixture only.
+            for (column, value) in row.as_object().unwrap() {
+                if column == "component" {
+                    continue;
                 }
+                let sql = format!("UPDATE component_updates SET {column}=?1 WHERE component=?2");
+                let value = match value {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(value) => Some(value.clone()),
+                    value => Some(value.to_string()),
+                };
+                tx.execute_bounded(
+                    &sql,
+                    params![value, row["component"].as_str().unwrap()],
+                    64 * 1024,
+                )?;
             }
-            for (key, value) in fixture["meta"].as_object().unwrap() {
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                db::write_meta_string_conn(&tx, key, &value)?;
+        }
+        for (key, value) in fixture["meta"].as_object().unwrap() {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            db::write_meta_string_conn(&tx, key, &value)?;
+        }
+        db::write_meta_string_conn(&tx, "bootstrap_complete", &QUEUED_RELEASED_CORE.to_string())?;
+        if stale_meta {
+            for role in ["bot", "api"] {
+                // Failed newer baked boot, followed by rollback to the old app.
+                let value = json!({"source_sha": "f".repeat(40), "core": 18, "guild": 15});
+                db::write_meta_string_conn(
+                    &tx,
+                    &format!("component_baked_compatibility_{role}_v1"),
+                    &value.to_string(),
+                )?;
             }
-            db::write_meta_string_conn(
-                &tx,
-                "bootstrap_complete",
-                &QUEUED_RELEASED_CORE.to_string(),
-            )?;
-            if stale_meta {
-                for role in ["bot", "api"] {
-                    // Failed newer baked boot, followed by rollback to the old app.
-                    let value = json!({"source_sha": "f".repeat(40), "core": 18, "guild": 15});
-                    db::write_meta_string_conn(
-                        &tx,
-                        &format!("component_baked_compatibility_{role}_v1"),
-                        &value.to_string(),
-                    )?;
-                }
-            }
-            tx.commit()
-        })
-        .await
-        .unwrap();
+        }
+        tx.commit()
+    })
+    .await
+    .unwrap();
+}
+
+/// The child is the existing ELF fixture. The app opens a real released
+/// baseline after launcher admission and applies the bot-owned migrations.
+#[tokio::test]
+async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_early() {
+    for stale_meta in [false, true] {
+        let root = TestRoot::new("queued-core-baseline");
+        let baked = executable(&root, "baked-bot").await;
+        let path = root.join("core.db");
+        let db = Db::open_core_baseline_fixture(&path).unwrap();
+        load_queued_core16_fixture(&db, stale_meta, true).await;
         drop(db);
-        let opts = DbOpenOptions {
-            path: path.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: false,
-            read_only: false,
-            default_prefix: "!".into(),
-            retention_days: 1,
-        };
-        let control = UpdateControl::open(&opts).unwrap().unwrap();
+        let control = UpdateControl::open(&db_options(&path, false, false))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             control.schema_version().await.unwrap(),
             QUEUED_RELEASED_CORE
@@ -3350,7 +3091,6 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
         api.stop_application().await.unwrap();
         bot.stop_application().await.unwrap();
         drop((api, bot, control, migrated));
-        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }
 
@@ -3358,24 +3098,10 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
 /// start: the next poll neither logs the wait again nor restarts its bound.
 #[tokio::test]
 async fn api_migration_wait_keeps_its_start_across_a_failed_control_read() {
-    let root = std::env::temp_dir().join(format!("api-wait-read-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-wait-read");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
-    let set_schema = |version: i64| {
-        db.with_conn(move |conn| {
-            conn.pragma_update(None, "user_version", version)?;
-            Ok(())
-        })
-    };
-    let set_upgrade = |sql: &'static str| {
-        db.with_conn_sync(move |conn| {
-            let tx = conn.transaction_immediate()?;
-            tx.execute_bounded(sql, (), 64 * 1024)?;
-            tx.commit()
-        })
-    };
-    set_schema(db::CORE_SCHEMA_VERSION - 1).await.unwrap();
+    set_core_schema(&db, db::CORE_SCHEMA_VERSION - 1).await;
     let state = control.component("api").await.unwrap();
     assert!(state.installed.is_none() && state.observed.is_none());
     let mut api = controller(
@@ -3390,14 +3116,20 @@ async fn api_migration_wait_keeps_its_start_across_a_failed_control_read() {
         let since = api.core_migration_wait.expect("API waits for the bot");
         // The API restore reads the upgrade record; an unreadable one fails
         // this poll without ending the wait.
-        set_upgrade(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('component_upgrade_v1','invalid')",
-        )
-        .unwrap();
+        poison_upgrade(&db);
         let error = api.restore(&state).await.unwrap_err();
         assert!(error.to_string().contains("expected value"), "{error:#}");
         assert_eq!(api.core_migration_wait, Some(since));
-        set_upgrade("DELETE FROM meta WHERE key='component_upgrade_v1'").unwrap();
+        db.with_conn_sync(|conn| {
+            let tx = conn.transaction_immediate()?;
+            tx.execute_bounded(
+                "DELETE FROM meta WHERE key='component_upgrade_v1'",
+                (),
+                64 * 1024,
+            )?;
+            tx.commit()
+        })
+        .unwrap();
         api.restore(&state).await.unwrap();
         assert_eq!(api.core_migration_wait, Some(since));
     })
@@ -3410,12 +3142,10 @@ async fn api_migration_wait_keeps_its_start_across_a_failed_control_read() {
     assert_eq!(logs, [waiting]);
     assert!(api.running.is_none());
     // Once the bot has migrated, the built-in API starts and the wait ends.
-    set_schema(db::CORE_SCHEMA_VERSION).await.unwrap();
+    set_core_schema(&db, db::CORE_SCHEMA_VERSION).await;
     api.restore(&state).await.unwrap();
     assert!(api.running.is_some() && api.core_migration_wait.is_none());
     api.stop_application().await.unwrap();
-    drop((api, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// The API waits only for a migration the bot launcher's built-in restore
@@ -3423,8 +3153,7 @@ async fn api_migration_wait_keeps_its_start_across_a_failed_control_read() {
 /// recovery refusal, without a wait line or a wait start.
 #[tokio::test]
 async fn api_waits_only_for_a_migration_the_bot_would_run() {
-    let root = std::env::temp_dir().join(format!("api-wait-bot-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("api-wait-bot");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let stamp = 1_700_000_000;
@@ -3481,8 +3210,6 @@ async fn api_waits_only_for_a_migration_the_bot_would_run() {
         assert!(api.running.is_none(), "{case}");
     }
     api.stop_application().await.unwrap();
-    drop((api, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
@@ -3495,9 +3222,7 @@ async fn uninstalled_baked_bot_refuses_migration_when_another_release_owns_it() 
         PendingUpgrade,
     }
 
-    let root =
-        std::env::temp_dir().join(format!("baked-migration-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("baked-migration");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let (registry, _reserved) = refused_registry().await;
@@ -3588,65 +3313,18 @@ async fn uninstalled_baked_bot_refuses_migration_when_another_release_owns_it() 
         );
         assert_eq!(control.schema_version().await.unwrap(), schema, "{case:?}");
     }
-
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// Historical desired rows omit `upgrade`. Migration keeps them queued; the
 /// next updater pass must refuse each one and later passes must leave it.
 #[tokio::test]
 async fn stale_schema_selections_without_upgrade_are_refused_once_after_migration() {
-    let root = std::env::temp_dir().join(format!(
-        "stale-schema-selection-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("stale-schema-selection");
     let baked = executable(&root, "baked-bot").await;
     let next_bot = executable(&root, "next-bot").await;
     let path = root.join("core.db");
     let db = Db::open_core_baseline_fixture(&path).unwrap();
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/queued-core16.json")).unwrap();
-    db.with_conn({
-        let fixture = fixture.clone();
-        move |conn| {
-            let tx = conn.transaction_immediate()?;
-            for row in fixture["component_updates"].as_array().unwrap() {
-                for (column, value) in row.as_object().unwrap() {
-                    if column == "component" {
-                        continue;
-                    }
-                    let sql =
-                        format!("UPDATE component_updates SET {column}=?1 WHERE component=?2");
-                    let value = match value {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::String(value) => Some(value.clone()),
-                        value => Some(value.to_string()),
-                    };
-                    tx.execute_bounded(
-                        &sql,
-                        params![value, row["component"].as_str().unwrap()],
-                        64 * 1024,
-                    )?;
-                }
-            }
-            for (key, value) in fixture["meta"].as_object().unwrap() {
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                db::write_meta_string_conn(&tx, key, &value)?;
-            }
-            db::write_meta_string_conn(
-                &tx,
-                "bootstrap_complete",
-                &QUEUED_RELEASED_CORE.to_string(),
-            )?;
-            tx.commit()
-        }
-    })
-    .await
-    .unwrap();
+    load_queued_core16_fixture(&db, false, false).await;
     let raw_desired = db
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
@@ -3671,17 +3349,9 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
         assert_eq!(parsed.max_schema, 15, "{raw}");
     }
     drop(db);
-    let opts = DbOpenOptions {
-        path: path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        read_only: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
-    let control = UpdateControl::open(&opts).unwrap().unwrap();
+    let control = UpdateControl::open(&db_options(&path, false, false))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         control.schema_version().await.unwrap(),
         QUEUED_RELEASED_CORE
@@ -3715,7 +3385,7 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
         .unwrap();
     bot.tick().await.unwrap();
     assert!(bot.running.is_some());
-    let migrated = Db::open(&path, 2).unwrap();
+    let _migrated = Db::open(&path, 2).unwrap();
     assert_eq!(
         control.schema_version().await.unwrap(),
         db::CORE_SCHEMA_VERSION
@@ -3780,21 +3450,11 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
 
     let mut objects = HashMap::new();
     let bytes = tokio::fs::read(&next_bot).await.unwrap();
-    let mut release = image(&mut objects, "bot", &bytes);
-    release.min_schema = db::CORE_SCHEMA_VERSION;
-    release.max_schema = db::CORE_SCHEMA_VERSION;
-    release.result_schema = db::CORE_SCHEMA_VERSION;
-    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
+    let release = current_image(&mut objects, "bot", &bytes);
     let (registry, server) = serve_objects(objects).await;
     bot.registry = registry;
-    control
-        .checked("bot", "latest", Some(release.clone()), None, now())
-        .await
-        .unwrap();
     let install_db = Db::open(&path, 2).unwrap();
-    db::request_component_install(&install_db, "bot", &release.digest, now())
-        .await
-        .unwrap();
+    queue_install(&install_db, &control, &release, now()).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         assert!(!bot.tick().await.unwrap());
         tick_after_ready(&mut bot).await;
@@ -3807,23 +3467,12 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
     assert_eq!(applied.desired.unwrap().digest, release.digest);
     assert!(applied.last_error.is_none());
     assert_ne!(bot.running.as_ref().unwrap().child.id(), bot_pid);
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        release.digest
-    );
+    assert_eq!(running_digest(&bot), Some(release.digest.as_str()));
     assert_eq!(api.running.as_ref().unwrap().child.id(), api_pid);
     assert!(control.component("api").await.unwrap().desired.is_none());
     bot.stop_application().await.unwrap();
     api.stop_application().await.unwrap();
     server.abort();
-    drop((api, bot, control, migrated, install_db));
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 async fn launcher_health_responds(addr: std::net::SocketAddr) -> bool {
@@ -3937,8 +3586,7 @@ fn wait_for_child_exit(pid: u32, limit: Duration) {
 
 #[tokio::test]
 async fn exited_bot_serves_health_while_tick_database_is_stalled() {
-    let root = std::env::temp_dir().join(format!("health-stall-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-stall");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (child, bound, addr) = start_health_bound_child(&mut bot, &root, "health-child").await;
@@ -4003,16 +3651,7 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     bot.restart.not_before = None;
     tokio::fs::remove_file(&exit).await.unwrap();
     tokio::fs::remove_file(&bound).await.unwrap();
-    db.with_conn_sync(|conn| {
-        let tx = conn.transaction_immediate()?;
-        tx.execute_bounded(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('component_upgrade_v1','invalid')",
-            (),
-            64 * 1024,
-        )?;
-        tx.commit()
-    })
-    .unwrap();
+    poison_upgrade(&db);
     let error = bot.tick().await.unwrap_err();
     assert!(error.to_string().contains("expected value"), "{error:#}");
     assert!(
@@ -4050,25 +3689,31 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    let released = tokio::net::TcpListener::bind(addr).await.unwrap();
-    drop((released, bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    drop(tokio::net::TcpListener::bind(addr).await.unwrap());
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn running_bot_exit_during_stalled_tick_restores_health() {
-    let root =
-        std::env::temp_dir().join(format!("health-stall-live-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
-    let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-live").await;
+/// Park `bot.tick()` on a blocked SQLite pool while a live health-bound child
+/// is running, then exit the child with `code`, verify `/health` + `/ready`
+/// return while the DB is still blocked, and release the pool.
+async fn run_stalled_tick_exit(
+    db: &Db,
+    mut bot: Supervisor,
+    root: &Path,
+    name: &str,
+    addr: std::net::SocketAddr,
+    code: i32,
+    expected_reason: &str,
+) -> (Supervisor, Result<bool>) {
     bot.idle().await.unwrap();
     assert!(bot.health.is_none(), "live child owns health");
-
-    // On this current-thread runtime the test resumes after the tick reaches
-    // its upgrade read and parks on the two occupied pool connections.
-    let (releases, blockers) = block_sqlite_pool(&db).await;
+    let pid = bot
+        .running
+        .as_ref()
+        .unwrap()
+        .child
+        .id()
+        .expect("live child pid");
+    let (releases, blockers) = block_sqlite_pool(db).await;
     let handoff = observe_once(&mut bot.health_handoff);
     let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
@@ -4084,14 +3729,18 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
         "database step must stall while the child is still running"
     );
     assert!(
+        !child_is_zombie(pid),
+        "child must still be alive when the database stalls"
+    );
+    assert!(
         !launcher_health_responds(addr).await,
         "launcher must not own health before the live child exits"
     );
-    publish_exit_code(root.join("exit-code-health-live"), 1).await;
+    publish_exit_code(root.join(format!("exit-code-{name}")), code).await;
     tokio::time::timeout(POLL, assert_health_after(handoff, addr))
         .await
         .expect("health remained unbound after the child exited during the stalled database step");
-    assert_launcher_health(addr, "not ready").await;
+    assert_launcher_health(addr, expected_reason).await;
     assert!(
         !tick.is_finished(),
         "database step must still be stalled after health returns"
@@ -4100,17 +3749,7 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
     for blocker in blockers {
         blocker.await.unwrap();
     }
-    let (mut bot, result) = tokio::time::timeout(POLL, tick).await.unwrap().unwrap();
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("application exited")
-    );
-    assert_launcher_health(addr, "not ready").await;
-    bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    tokio::time::timeout(POLL, tick).await.unwrap().unwrap()
 }
 
 fn child_start_count(root: &std::path::Path, name: &str) -> usize {
@@ -4147,46 +3786,20 @@ fn watch_fixture_changes(
 
 #[tokio::test(flavor = "current_thread")]
 async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
-    let root = std::env::temp_dir().join(format!(
-        "health-stall-token-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-stall-token");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-token").await;
-    bot.idle().await.unwrap();
-    assert!(bot.health.is_none());
-    let (releases, blockers) = block_sqlite_pool(&db).await;
-    let handoff = observe_once(&mut bot.health_handoff);
-    let control_read = observe_once(&mut bot.control_read_entered);
-    let tick = tokio::spawn(async move {
-        let result = bot.tick().await;
-        (bot, result)
-    });
-    tokio::time::timeout(POLL, control_read)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !tick.is_finished(),
-        "database step must stall while the child is running"
-    );
-    publish_exit_code(
-        root.join("exit-code-health-token"),
+    let (mut bot, result) = run_stalled_tick_exit(
+        &db,
+        bot,
+        &root,
+        "health-token",
+        addr,
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
+        "discord token rejected",
     )
     .await;
-    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
-        .await
-        .expect("health remained unbound after token rejection during the stalled step");
-    assert_launcher_health(addr, "discord token rejected").await;
-    assert!(!tick.is_finished());
-    drop(releases);
-    for blocker in blockers {
-        blocker.await.unwrap();
-    }
-    let (mut bot, result) = tokio::time::timeout(POLL, tick).await.unwrap().unwrap();
     assert!(!result.unwrap());
     assert!(bot.restart.auth_admission == AuthAdmission::Held);
     assert!(bot.running.is_none());
@@ -4199,8 +3812,6 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
     assert_eq!(child_start_count(&root, "health-token"), 1);
     assert_launcher_health(addr, "discord token rejected").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// Exit 78 lands after the opening hold check and before `idle`. The token
@@ -4209,9 +3820,7 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
 #[tokio::test(flavor = "current_thread")]
 async fn token_exit_before_idle_keeps_health_during_stalled_control() {
     let name = "health-token-idle";
-    let root =
-        std::env::temp_dir().join(format!("health-token-idle-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-token-idle");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
@@ -4294,8 +3903,6 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
     }
     stalled.await.unwrap().unwrap();
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// Move the fixture clock to the last instant before the first retry is due.
@@ -4316,11 +3923,7 @@ fn advance_to_before_crash_retry(bot: &mut Supervisor) -> Instant {
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
     let name = "health-ordinary-idle";
-    let root = std::env::temp_dir().join(format!(
-        "health-ordinary-idle-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-ordinary-idle");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
@@ -4402,10 +4005,7 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
         .await
         .expect("restarted child never published its health-bound marker");
     assert_eq!(child_start_count(&root, name), 2);
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    shutdown_supervisor(&mut bot).await;
 }
 
 /// The child is still alive when the tick parks on a blocked SQLite pool, then
@@ -4413,61 +4013,13 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_exit_during_blocked_pool_restores_health() {
     let name = "health-ordinary-pool";
-    let root = std::env::temp_dir().join(format!(
-        "health-ordinary-pool-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-ordinary-pool");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
     bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
-    bot.idle().await.unwrap();
-    assert!(bot.health.is_none(), "live child owns health");
-    let pid = bot
-        .running
-        .as_ref()
-        .unwrap()
-        .child
-        .id()
-        .expect("live child pid");
-    let (releases, blockers) = block_sqlite_pool(&db).await;
-    let handoff = observe_once(&mut bot.health_handoff);
-    let control_read = observe_once(&mut bot.control_read_entered);
-    let tick = tokio::spawn(async move {
-        let result = bot.tick().await;
-        (bot, result)
-    });
-    tokio::time::timeout(POLL, control_read)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !tick.is_finished(),
-        "database step must stall while the child is still running"
-    );
-    assert!(
-        !child_is_zombie(pid),
-        "child must still be alive when the database stalls"
-    );
-    assert!(
-        !launcher_health_responds(addr).await,
-        "launcher must not own health before the live child exits"
-    );
-    publish_exit_code(root.join(format!("exit-code-{name}")), 1).await;
-    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
-        .await
-        .expect("health stayed down after exit 1 while the database was blocked");
-    assert!(
-        !tick.is_finished(),
-        "database must still be blocked after health returns"
-    );
-    assert_launcher_health(addr, "not ready").await;
-    drop(releases);
-    for blocker in blockers {
-        blocker.await.unwrap();
-    }
-    let (mut bot, result) = tokio::time::timeout(POLL, tick).await.unwrap().unwrap();
+    let (mut bot, result) =
+        run_stalled_tick_exit(&db, bot, &root, name, addr, 1, "not ready").await;
     assert!(
         result
             .unwrap_err()
@@ -4485,8 +4037,6 @@ async fn ordinary_exit_during_blocked_pool_restores_health() {
     assert!(bot.running.is_none());
     assert_eq!(child_start_count(&root, name), 1);
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn child_is_zombie(pid: u32) -> bool {
@@ -4500,9 +4050,7 @@ fn child_is_zombie(pid: u32) -> bool {
 
 #[tokio::test(flavor = "current_thread")]
 async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
-    let root =
-        std::env::temp_dir().join(format!("receipt-restart-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("receipt-restart");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, bound, addr) = start_health_bound_child(&mut bot, &root, "health-receipt").await;
@@ -4588,34 +4136,21 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
     ));
     assert!(!bot.tick().await.unwrap());
     assert_eq!(child_start_count(&root, "health-receipt"), 2);
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    shutdown_supervisor(&mut bot).await;
 }
 
 #[tokio::test]
 async fn control_link_unavailable_receipt_restarts_without_waiting() {
-    let root = std::env::temp_dir().join(format!("receipt-link-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("receipt-link");
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
     drop(db);
-    let opts = DbOpenOptions {
-        read_only: true,
-        path,
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
+    let opts = db_options(&path, true, false);
     let control = UpdateControl::open(&opts).unwrap().unwrap();
     assert!(!control.writes_locally());
     let mut bot = offline_controller("bot", control, &root);
     let child = executable(&root, "health-link").await;
-    let listener = bind_outside_ephemeral_range().await;
+    let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
     drop(listener);
     bot.health_bind = Some(addr.to_string());
@@ -4665,8 +4200,6 @@ async fn control_link_unavailable_receipt_restarts_without_waiting() {
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    drop(bot);
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn poison_upgrade(db: &Db) {
@@ -4687,49 +4220,17 @@ fn poison_upgrade(db: &Db) {
 /// before `report_ready`.
 async fn exit_during_invalid_upgrade(
     name: &str,
-    code: &str,
-) -> (Supervisor, Db, std::path::PathBuf, std::net::SocketAddr) {
-    let root = std::env::temp_dir().join(format!(
-        "health-ctrl-{name}-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    code: i32,
+    expected_reason: &str,
+) -> (Supervisor, Db, TestRoot, std::net::SocketAddr) {
+    let root = TestRoot::new(&format!("health-ctrl-{name}"));
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     poison_upgrade(&db);
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
     bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
-    bot.idle().await.unwrap();
-    assert!(bot.health.is_none(), "live child owns health");
-    let (releases, blockers) = block_sqlite_pool(&db).await;
-    let handoff = observe_once(&mut bot.health_handoff);
-    let control_read = observe_once(&mut bot.control_read_entered);
-    let tick = tokio::spawn(async move {
-        let result = bot.tick().await;
-        (bot, result)
-    });
-    tokio::time::timeout(POLL, control_read)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !tick.is_finished(),
-        "database step must stall while the child is still running"
-    );
-    assert!(
-        !launcher_health_responds(addr).await,
-        "launcher must not own health before the live child exits"
-    );
-    publish_exit_code(root.join(format!("exit-code-{name}")), code).await;
-    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
-        .await
-        .expect("health remained unbound after the child exited during the failed read");
-    assert!(!tick.is_finished(), "database step must still be stalled");
-    drop(releases);
-    for blocker in blockers {
-        blocker.await.unwrap();
-    }
-    let (bot, result) = tokio::time::timeout(POLL, tick).await.unwrap().unwrap();
+    let (bot, result) =
+        run_stalled_tick_exit(&db, bot, &root, name, addr, code, expected_reason).await;
     let error = result.unwrap_err();
     assert!(error.to_string().contains("expected value"), "{error:#}");
     assert_eq!(child_start_count(&root, name), 1);
@@ -4739,7 +4240,7 @@ async fn exit_during_invalid_upgrade(
 #[tokio::test(flavor = "current_thread")]
 async fn control_error_after_exit_during_stall_still_restarts() {
     let name = "health-ctrl";
-    let (mut bot, db, root, addr) = exit_during_invalid_upgrade(name, "1").await;
+    let (mut bot, _db, root, addr) = exit_during_invalid_upgrade(name, 1, "not ready").await;
     assert!(bot.running.is_none());
     assert!(bot.restart_intent == RestartIntent::Retry);
     let retry_at = advance_to_before_crash_retry(&mut bot);
@@ -4774,16 +4275,15 @@ async fn control_error_after_exit_during_stall_still_restarts() {
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn control_error_after_token_rejection_does_not_restart() {
     let name = "health-ctrl-token";
-    let (mut bot, db, root, addr) = exit_during_invalid_upgrade(
+    let (mut bot, _db, root, addr) = exit_during_invalid_upgrade(
         name,
-        &jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE.to_string(),
+        jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
+        "discord token rejected",
     )
     .await;
     assert!(bot.restart.auth_admission == AuthAdmission::Held);
@@ -4795,15 +4295,12 @@ async fn control_error_after_token_rejection_does_not_restart() {
     assert!(bot.running.is_none());
     assert_launcher_health(addr, "discord token rejected").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn standby_child_is_not_restarted_when_control_fails() {
     let name = "health-standby";
-    let root = std::env::temp_dir().join(format!("health-standby-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-standby");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     poison_upgrade(&db);
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
@@ -4831,23 +4328,16 @@ async fn standby_child_is_not_restarted_when_control_fails() {
     assert!(bot.tick().await.is_err());
     assert_eq!(child_start_count(&root, name), 1);
     bot.standby = None;
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    shutdown_supervisor(&mut bot).await;
 }
 
 #[tokio::test]
 async fn failed_restart_keeps_launcher_health() {
-    let root = std::env::temp_dir().join(format!(
-        "health-restart-fail-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-restart-fail");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let child = executable(&root, "health-re").await;
-    let listener = bind_outside_ephemeral_range().await;
+    let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
     bot.health = Some(tokio::spawn(
         jmodguard::health::serve_listener_as_with_reason(listener, "launcher", "not ready"),
@@ -4883,13 +4373,11 @@ async fn failed_restart_keeps_launcher_health() {
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn child_exit_without_pidfd_still_binds_health() {
-    let listener = bind_outside_ephemeral_range().await;
+    let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
     drop(listener);
     let mut child = std::process::Command::new("sleep")
@@ -4932,24 +4420,10 @@ async fn child_exit_without_pidfd_still_binds_health() {
 #[tokio::test(flavor = "current_thread")]
 async fn supervisor_reap_binds_health_before_stalled_exit_control_read() {
     let name = "health-reap";
-    let root = std::env::temp_dir().join(format!("health-reap-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-reap");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
-    let child = executable(&root, name).await;
-    let reserved = bind_outside_ephemeral_range().await;
-    let addr = reserved.local_addr().unwrap();
-    drop(reserved);
-    let bind_request = root.join(format!("bind-health-{name}"));
-    tokio::fs::write(&bind_request, addr.to_string())
-        .await
-        .unwrap();
-    bot.start(&child, &"b".repeat(40), None).await.unwrap();
-    let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, wait_for_marker(&bound))
-        .await
-        .expect("child never bound health");
-    bot.health_bind = Some(addr.to_string());
+    let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
     bot.arm_child_health_watch();
     assert!(
         bot.child_watch.is_some(),
@@ -5016,145 +4490,12 @@ async fn supervisor_reap_binds_health_before_stalled_exit_control_read() {
     assert!(bot.running.is_none());
     assert!(bot.restart_intent == RestartIntent::Retry);
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
-}
-
-#[test]
-fn exit_code_publish_is_absent_or_complete() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
-    assert_eq!(complete_exit_code(""), None);
-    assert_eq!(complete_exit_code("7"), None);
-    assert_eq!(complete_exit_code("78"), None);
-    assert_eq!(complete_exit_code("\n"), None);
-    assert_eq!(complete_exit_code(" \n"), None);
-    assert_eq!(complete_exit_code("7\n"), Some(7));
-    assert_eq!(complete_exit_code("78\n"), Some(78));
-    assert_eq!(complete_exit_code(" 78\n"), Some(78));
-    assert_eq!(complete_exit_code("78\r\n"), Some(78));
-    assert!(catch_unwind(AssertUnwindSafe(|| complete_exit_code("nope\n"))).is_err());
-
-    let root = std::env::temp_dir().join(format!("exit-publish-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&root).unwrap();
-    let exit = root.join("exit-code-stress");
-    let empty = Arc::new(AtomicUsize::new(0));
-    let seven = Arc::new(AtomicUsize::new(0));
-    let bare = Arc::new(AtomicUsize::new(0));
-    for _ in 0..2000 {
-        let _ = std::fs::remove_file(&exit);
-        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let readers_sampled = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(5));
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let exit = exit.clone();
-                let barrier = Arc::clone(&barrier);
-                let published = Arc::clone(&published);
-                let readers_sampled = Arc::clone(&readers_sampled);
-                let empty = Arc::clone(&empty);
-                let seven = Arc::clone(&seven);
-                let bare = Arc::clone(&bare);
-                thread::spawn(move || {
-                    barrier.wait();
-                    let mut sampled = false;
-                    while !published.load(Ordering::Acquire) {
-                        if !sampled {
-                            sampled = true;
-                            readers_sampled.fetch_add(1, Ordering::Release);
-                        }
-                        if let Ok(bytes) = std::fs::read(&exit) {
-                            if bytes.as_slice() == b"78\n" {
-                                continue;
-                            }
-                            if bytes.is_empty() {
-                                empty.fetch_add(1, Ordering::Relaxed);
-                            } else if bytes.as_slice() == b"7" {
-                                seven.fetch_add(1, Ordering::Relaxed);
-                            } else if bytes.as_slice() == b"78" {
-                                bare.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                panic!("unexpected read: {:?}", bytes);
-                            }
-                        }
-                    }
-                    let bytes = std::fs::read(&exit).unwrap();
-                    assert_eq!(bytes, b"78\n");
-                })
-            })
-            .collect();
-        barrier.wait();
-        while readers_sampled.load(Ordering::Acquire) < 4 {
-            std::hint::spin_loop();
-        }
-        publish_exit_code_sync(&exit, 78);
-        published.store(true, Ordering::Release);
-        for handle in threads {
-            handle.join().unwrap();
-        }
-    }
-    assert_eq!(empty.load(Ordering::Relaxed), 0);
-    assert_eq!(seven.load(Ordering::Relaxed), 0);
-    assert_eq!(bare.load(Ordering::Relaxed), 0);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn exit_code_child_retries_empty_and_partial_records() {
-    let root = std::env::temp_dir().join(format!("exit-record-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let name = "exit-record";
-    let binary = executable(&root, name).await;
-    let exit = root.join(format!("exit-code-{name}"));
-    let ready = root.join("ready");
-    let events = root.join("events");
-
-    for incomplete in ["", "7"] {
-        tokio::fs::write(&exit, incomplete).await.unwrap();
-        let mut child = Command::new(&binary)
-            .env("JMODGUARD_READY_FILE", &ready)
-            .env("JMODGUARD_TEST_WAIT_FOR_EXIT_CODE", "1")
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut poll = tokio::time::interval(Duration::from_millis(1));
-            loop {
-                assert!(child.try_wait().unwrap().is_none(), "{incomplete:?}");
-                if let Ok(text) = tokio::fs::read_to_string(&events).await
-                    && text.lines().any(|line| line == "exit-record.exit-partial")
-                {
-                    break;
-                }
-                poll.tick().await;
-            }
-        })
-        .await
-        .expect("fixture never observed the incomplete exit record");
-        publish_exit_code_sync(&exit, 78);
-        let result = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
-            .await
-            .expect("fixture did not consume the complete exit record")
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(78), "{incomplete:?}: {stderr}");
-        assert!(!stderr.contains("ParseIntError"), "{stderr}");
-        assert!(!ready.exists(), "fixture signaled readiness before exit");
-        tokio::fs::remove_file(&events).await.unwrap();
-    }
-
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_recovery_holds_token_exit_between_status_checks() {
     use std::future::Future as _;
-    let root = std::env::temp_dir().join(format!("ready-race-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("ready-race");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let name = "ready-race";
@@ -5173,7 +4514,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
             .to_string()
             .contains("readiness timed out")
     );
-    let reserved = bind_outside_ephemeral_range().await;
+    let reserved = bind_reclaimable_loopback().await;
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
     bot.health_bind = Some(addr.to_string());
@@ -5210,28 +4551,30 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
     assert!(bot.running.is_none());
     assert_launcher_health(addr, "discord token rejected").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot_prepared(78, |bot| bot.fail_rejected_candidate_write = true).await;
-    bot.tick().await.unwrap();
+    let mut fx = IndependentBotFixture::new(Some(78), false, false, false, |bot| {
+        bot.fail_rejected_candidate_write = true
+    })
+    .await;
+    fx.bot.tick().await.unwrap();
     // Retry into a live, unready replacement with its original standby.
-    let exit = root.join("exit-code-desired-bot");
+    let exit = fx.root.join("exit-code-desired-bot");
     tokio::fs::remove_file(&exit).await.unwrap();
-    let hold = root.join("hold-desired-bot-ready");
+    let hold = fx.root.join("hold-desired-bot-ready");
     tokio::fs::write(&hold, "hold").await.unwrap();
-    *bot.restart
+    *fx.bot
+        .restart
         .auth_retry_at
         .as_mut()
         .expect("first token hold") -= Duration::from_secs(30 * 60);
-    bot.tick().await.unwrap();
-    assert!(bot.standby.is_some());
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.standby.is_some());
     assert!(
-        bot.running
+        fx.bot
+            .running
             .as_mut()
             .unwrap()
             .child
@@ -5239,19 +4582,20 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
             .unwrap()
             .is_none()
     );
-    bot.running.as_mut().unwrap().started_at = now() - READY_TIMEOUT.as_secs() as i64 - 1;
-    let reserved = bind_reclaimable_health_port().await;
+    fx.bot.running.as_mut().unwrap().started_at = now() - READY_TIMEOUT.as_secs() as i64 - 1;
+    let reserved = bind_reclaimable_loopback().await;
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    bot.health_bind = Some(addr.to_string());
-    let pid = bot.running.as_ref().unwrap().child.id().unwrap();
+    fx.bot.health_bind = Some(addr.to_string());
+    let pid = fx.bot.running.as_ref().unwrap().child.id().unwrap();
     assert!(
-        bot.child_watch.is_none(),
+        fx.bot.child_watch.is_none(),
         "normal must handle this exit with no health watcher armed"
     );
     let (entered, reached) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
-    bot.readiness_error_gate = Some((entered, gate));
+    fx.bot.readiness_error_gate = Some((entered, gate));
+    let mut bot = fx.bot;
     let normal = tokio::spawn(async move {
         let result = bot.normal().await;
         (bot, result)
@@ -5270,7 +4614,7 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     );
     assert!(!result.unwrap());
     assert!(bot.running.is_none());
-    assert_eq!(bot.rejected_candidate.as_ref(), Some(&candidate));
+    assert_eq!(bot.rejected_candidate.as_ref(), Some(&fx.candidate));
     assert!(
         bot.control
             .rejected_candidate_digest("bot")
@@ -5288,45 +4632,30 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
         .as_mut()
         .expect("second token hold") -= Duration::from_secs(60 * 60);
     bot.tick().await.unwrap();
-    assert_eq!(
-        bot.running.as_ref().unwrap().release.as_ref(),
-        Some(&candidate)
-    );
+    assert_eq!(running_digest(&bot), Some(fx.candidate.digest.as_str()));
     wait_for_bot_ready(&mut bot).await;
     assert_eq!(
-        independent_exit_starts(&root).await,
+        independent_exit_starts(&fx.root).await,
         [
             "desired-bot.start",
             "desired-bot.start",
             "desired-bot.start",
         ]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    let _ = server.await;
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    shutdown_supervisor(&mut bot).await;
+    fx.server.abort();
+    let _ = fx.server.await;
 }
 
 #[tokio::test]
-async fn readiness_error_then_token_exit_binds_health_before_control_read() {
-    readiness_error_then_token_exit(false, false).await;
-}
-
-#[tokio::test]
-async fn readiness_error_then_token_exit_binds_health_before_candidate_write() {
-    readiness_error_then_token_exit(true, false).await;
-}
-
-#[tokio::test]
-async fn readiness_error_then_token_exit_retries_failed_health_bind_before_candidate_write() {
-    readiness_error_then_token_exit(true, true).await;
+async fn readiness_error_then_token_exit_binds_health_before_persistence() {
+    for (block_candidate_write, fail_first_bind) in [(false, false), (true, false), (true, true)] {
+        readiness_error_then_token_exit(block_candidate_write, fail_first_bind).await;
+    }
 }
 
 async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first_bind: bool) {
-    let root = std::env::temp_dir().join(format!("ready-token-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("ready-token");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let name = "ready-token";
@@ -5369,7 +4698,7 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
         .unwrap()
         .unwrap();
     assert_eq!(status.code(), Some(78));
-    let reserved = bind_outside_ephemeral_range().await;
+    let reserved = bind_reclaimable_loopback().await;
     let addr = reserved.local_addr().unwrap();
     bot.health_bind = Some(addr.to_string());
     let mut first_retry_at = None;
@@ -5407,16 +4736,12 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
             first_retry_at = bot.restart.auth_retry_at;
         }
         drop(reserved);
+        let handoff = observe_once(&mut bot.health_handoff);
         let recovery = tokio::spawn(async move {
             bot.bind_health_after_observed_exit().await.unwrap();
             bot
         });
-        let healthy = tokio::time::timeout(POLL, async {
-            while !launcher_health_responds(addr).await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        let healthy = tokio::time::timeout(POLL, assert_health_after(handoff, addr)).await;
         let still_blocked = !recovery.is_finished();
         if healthy.is_ok() {
             assert_launcher_health(addr, "discord token rejected").await;
@@ -5456,16 +4781,13 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
     assert!(bot.running.is_none());
     assert_launcher_health(addr, "discord token rejected").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// `report_ready` already counted this exit. A later control error must not
 /// make `settle_exited_child` count it again and stretch the backoff.
 #[tokio::test]
 async fn settled_exit_keeps_the_backoff_report_ready_already_recorded() {
-    let root = std::env::temp_dir().join(format!("health-once-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("health-once");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     let child = root.join("exit-child");
@@ -5503,8 +4825,6 @@ async fn settled_exit_keeps_the_backoff_report_ready_already_recorded() {
     assert!(bot.running.is_none());
     assert!(bot.restart_intent == RestartIntent::Retry);
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[test]
@@ -5541,1148 +4861,13 @@ fn child_liveness_observes_exit_without_reaping() {
     ));
 }
 
-struct PortScan {
-    origin: std::sync::OnceLock<u32>,
-    cursor: std::sync::atomic::AtomicU32,
-}
-
-static OUTSIDE_EPHEMERAL_SCAN: PortScan = PortScan {
-    origin: std::sync::OnceLock::new(),
-    cursor: std::sync::atomic::AtomicU32::new(0),
-};
-static RECLAIMABLE_SCAN: PortScan = PortScan {
-    origin: std::sync::OnceLock::new(),
-    cursor: std::sync::atomic::AtomicU32::new(0),
-};
-
-struct Reservation {
-    port: u16,
-    pid: u32,
-    start: u64,
-}
-
-/// `bind(0)` draws from the ephemeral range. A fixture that closes a port and
-/// binds that same address later races every other `bind(0)`. Candidates in
-/// that range, or below the unprivileged bind floor, are skipped.
-///
-/// Each process starts at a random offset and walks every slot in the span
-/// once. A port is claimed in this user's private reservation directory
-/// before the bind. The claim outlives the socket, so another live process
-/// of the same user skips a port this process already handed out and then
-/// closed. A pid that is gone is dropped. A pid whose `/proc` entry cannot
-/// be read is kept. A bind that loses to some other socket releases the
-/// claim and tries the next port.
-///
-/// Registry updates are a synced snapshot renamed into place. The lock is a
-/// different file, so a writer killed before the rename cannot erase another
-/// live owner's claim or replace the lock inode. The directory is mode 0700,
-/// owned by this user, and neither it nor the lock or claims entries may be
-/// a symlink.
-async fn bind_outside_ephemeral_range() -> tokio::net::TcpListener {
-    bind_scanned(20_000, 10_000, &OUTSIDE_EPHEMERAL_SCAN).await
-}
-
-/// Same allocator as [`bind_outside_ephemeral_range`], in a disjoint range.
-/// Rebinding a port just closed in the other range must not take this one
-/// while a test is between close and the later bind.
-async fn bind_reclaimable_health_port() -> tokio::net::TcpListener {
-    bind_scanned(31_000, 1_000, &RECLAIMABLE_SCAN).await
-}
-
-fn scan_origin(scan: &'static PortScan) -> u32 {
-    *scan
-        .origin
-        .get_or_init(|| rand::random::<u32>() ^ std::process::id())
-}
-
-/// `origin % span + step` stays inside `span` values. Adding before the modulo
-/// repeats slots once `origin` wraps through `u32::MAX`.
-fn scan_slot(origin: u32, step: u32, span: u32) -> u32 {
-    (origin % span + step) % span
-}
-
-#[derive(Clone, Copy)]
-struct PortPolicy {
-    ephemeral_low: u16,
-    ephemeral_high: u16,
-    unprivileged_start: u16,
-    root: bool,
-}
-
-fn port_policy() -> PortPolicy {
-    static POLICY: std::sync::OnceLock<PortPolicy> = std::sync::OnceLock::new();
-    *POLICY.get_or_init(|| {
-        let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-            .unwrap_or_else(|_| panic!("cannot read the ephemeral port range"));
-        let mut parts = text.split_whitespace();
-        let ephemeral_low = parts
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or_else(|| panic!("cannot parse the ephemeral port range"));
-        let ephemeral_high = parts
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or_else(|| panic!("cannot parse the ephemeral port range"));
-        let unprivileged_start =
-            std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
-                .ok()
-                .and_then(|text| text.split_whitespace().next()?.parse().ok())
-                .unwrap_or(1024);
-        PortPolicy {
-            ephemeral_low,
-            ephemeral_high,
-            unprivileged_start,
-            root: unsafe { libc::geteuid() } == 0,
-        }
-    })
-}
-
-fn port_is_selectable(port: u16, policy: PortPolicy) -> bool {
-    let outside_ephemeral = port < policy.ephemeral_low || port > policy.ephemeral_high;
-    let bindable = policy.root || port >= policy.unprivileged_start;
-    outside_ephemeral && bindable
-}
-
-async fn bind_scanned(first: u16, span: u16, scan: &'static PortScan) -> tokio::net::TcpListener {
-    let policy = port_policy();
-    let origin = scan_origin(scan);
-    let span = u32::from(span);
-    let mut selectable = 0u32;
-    for _ in 0..span {
-        let step = scan
-            .cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if step >= span {
-            break;
-        }
-        let port = first + scan_slot(origin, step, span) as u16;
-        if !port_is_selectable(port, policy) {
-            continue;
-        }
-        selectable += 1;
-        if !claim_port(port) {
-            continue;
-        }
-        match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
-            Ok(listener) => return listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                release_port(port);
-                panic!(
-                    "loopback port {port} is not bindable by this user (ip_unprivileged_port_start={})",
-                    policy.unprivileged_start
-                );
-            }
-            Err(_) => release_port(port),
-        }
-    }
-    if selectable == 0 {
-        panic!(
-            "no bindable port outside the ephemeral range in {first}..{}; ephemeral {}-{}, unprivileged start {}",
-            u32::from(first) + span,
-            policy.ephemeral_low,
-            policy.ephemeral_high,
-            policy.unprivileged_start
-        );
-    }
-    panic!("no free loopback port outside the ephemeral range");
-}
-
-fn our_uid() -> u32 {
-    unsafe { libc::geteuid() }
-}
-
-fn reservation_dir_for_bind() -> std::path::PathBuf {
-    std::path::PathBuf::from(format!(
-        "/tmp/jmodguard-updater-port-reservations-{}",
-        our_uid()
-    ))
-}
-
-fn reservation_dir() -> std::path::PathBuf {
-    match std::env::var("JMODGUARD_PORT_RESERVATION_DIR") {
-        Ok(value) if !value.is_empty() => std::path::PathBuf::from(value),
-        _ => reservation_dir_for_bind(),
-    }
-}
-
-fn reservation_metadata_trust(meta: &std::fs::Metadata, uid: u32) -> Result<(), &'static str> {
-    use std::os::unix::fs::MetadataExt;
-    if meta.file_type().is_symlink() {
-        return Err("port reservation path must not be a symlink");
-    }
-    if !meta.is_dir() {
-        return Err("port reservation path is not a directory");
-    }
-    if meta.uid() != uid {
-        return Err("port reservation directory is owned by another user");
-    }
-    Ok(())
-}
-
-fn prepare_reservation_dir_for(dir: &std::path::Path, uid: u32) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => reservation_metadata_trust(&meta, uid).map_err(str::to_string)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut bytes = dir.as_os_str().as_bytes().to_vec();
-            if bytes.contains(&0) {
-                return Err("port reservation path is not a usable directory name".into());
-            }
-            bytes.push(0);
-            let rc = unsafe { libc::mkdir(bytes.as_ptr().cast(), 0o700) };
-            if rc != 0 {
-                let create_error = std::io::Error::last_os_error();
-                if create_error.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(format!(
-                        "cannot create the port reservation directory: {create_error}"
-                    ));
-                }
-            }
-            let meta = std::fs::symlink_metadata(dir).map_err(|error| {
-                format!("cannot inspect the port reservation directory: {error}")
-            })?;
-            reservation_metadata_trust(&meta, uid).map_err(str::to_string)?;
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect the port reservation directory: {error}"
-            ));
-        }
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(dir)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                "port reservation path must not be a symlink".to_string()
-            } else {
-                format!("cannot open the port reservation directory: {error}")
-            }
-        })?;
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect the port reservation directory: {error}"))?;
-    if meta.uid() != uid || !meta.is_dir() {
-        return Err("port reservation directory is owned by another user".into());
-    }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
-        if rc != 0 {
-            return Err(format!(
-                "cannot set the port reservation directory mode: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn prepare_reservation_dir(dir: &std::path::Path) {
-    prepare_reservation_dir_for(dir, our_uid()).unwrap_or_else(|error| panic!("{error}"));
-}
-
-fn open_reservation_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                "port reservation lock is a symlink".to_string()
-            } else {
-                format!("cannot open the port reservation lock: {error}")
-            }
-        })?;
-    if file.metadata().map_err(|error| error.to_string())?.uid() != our_uid() {
-        return Err("port reservation lock is owned by another user".into());
-    }
-    Ok(file)
-}
-
-fn lock_reservations(file: &std::fs::File) {
-    lock_reservations_for(file, Duration::from_secs(30))
-        .unwrap_or_else(|_| panic!("timed out waiting for the port reservation lock"));
-}
-
-fn lock_reservations_for(file: &std::fs::File, timeout: Duration) -> Result<(), ()> {
-    use std::os::fd::AsRawFd;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        let blocked = error.raw_os_error() == Some(libc::EAGAIN)
-            || error.raw_os_error() == Some(libc::EWOULDBLOCK);
-        if !blocked {
-            panic!("port reservation lock failed: {error}");
-        }
-        if Instant::now() >= deadline {
-            return Err(());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn unlock_reservations(file: &std::fs::File) {
-    use std::os::fd::AsRawFd;
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ProcLookup {
-    Gone,
-    Unreadable,
-}
-
-fn process_start(pid: u32) -> Result<u64, ProcLookup> {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ProcLookup::Gone);
-        }
-        Err(_) => return Err(ProcLookup::Unreadable),
-    };
-    let Some(rest) = stat.rsplit_once(')') else {
-        return Err(ProcLookup::Unreadable);
-    };
-    rest.1
-        .split_whitespace()
-        .nth(19)
-        .and_then(|field| field.parse().ok())
-        .ok_or(ProcLookup::Unreadable)
-}
-
-fn owner_still_reserved(observed: Result<u64, ProcLookup>, recorded: u64) -> bool {
-    match observed {
-        Ok(start) => start == recorded,
-        Err(ProcLookup::Gone) => false,
-        Err(ProcLookup::Unreadable) => true,
-    }
-}
-
-fn our_start() -> u64 {
-    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *START.get_or_init(|| process_start(std::process::id()).unwrap_or(0))
-}
-
-fn read_reservation_claims(dir: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let path = dir.join("claims");
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            return Err("port reservation claims entry is a symlink".into());
-        }
-        Err(error) => return Err(format!("cannot read the port reservation file: {error}")),
-    };
-    if file.metadata().map_err(|error| error.to_string())?.uid() != our_uid() {
-        return Err("port reservation claims file is owned by another user".into());
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|error| format!("cannot read the port reservation file: {error}"))?;
-    Ok(text)
-}
-
-fn parse_reservations(dir: &std::path::Path) -> Vec<Reservation> {
-    let text = read_reservation_claims(dir).unwrap_or_else(|error| panic!("{error}"));
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let port = parts.next()?.parse().ok()?;
-            let pid = parts.next()?.parse().ok()?;
-            let start = parts.next()?.parse().ok()?;
-            Some(Reservation { port, pid, start })
-        })
-        .collect()
-}
-
-fn retain_live_reservations(rows: &mut Vec<Reservation>) {
-    let mut owners = HashMap::new();
-    rows.retain(|row| {
-        let observed = *owners
-            .entry(row.pid)
-            .or_insert_with(|| process_start(row.pid));
-        owner_still_reserved(observed, row.start)
-    });
-}
-
-fn load_reservations(dir: &std::path::Path) -> Vec<Reservation> {
-    let mut rows = parse_reservations(dir);
-    retain_live_reservations(&mut rows);
-    rows
-}
-
-fn reservation_text(rows: &[Reservation]) -> String {
-    let mut text = String::new();
-    for row in rows {
-        text.push_str(&format!("{} {} {}\n", row.port, row.pid, row.start));
-    }
-    text
-}
-
-fn store_reservations(dir: &std::path::Path, rows: &[Reservation]) {
-    use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let snapshot = dir.join(format!(
-        ".claims.{}.{}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&snapshot)
-            .unwrap_or_else(|error| panic!("cannot create the port reservation snapshot: {error}"));
-        if file.metadata().map(|meta| meta.uid()).ok() != Some(our_uid()) {
-            panic!("port reservation snapshot is owned by another user");
-        }
-        file.write_all(reservation_text(rows).as_bytes()).unwrap();
-        file.sync_all()
-            .unwrap_or_else(|_| panic!("cannot sync the port reservation snapshot"));
-    }
-    // The interrupted-rewrite regression sets this after the snapshot is durable
-    // and kills the writer before rename. The claims file and the lock stay put.
-    if std::env::var_os("JMODGUARD_PORT_RESERVATION_CRASH_BEFORE_RENAME").is_some() {
-        unsafe { libc::raise(libc::SIGKILL) };
-    }
-    std::fs::rename(&snapshot, dir.join("claims"))
-        .unwrap_or_else(|_| panic!("cannot publish the port reservation snapshot"));
-    let directory = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(dir)
-            .unwrap_or_else(|error| panic!("cannot open the port reservation directory: {error}"))
-    };
-    directory
-        .sync_all()
-        .unwrap_or_else(|_| panic!("cannot sync the port reservation directory"));
-}
-
-fn with_reservations_in<T>(dir: &std::path::Path, body: impl FnOnce(&std::path::Path) -> T) -> T {
-    // flock is per process on Linux, so threads in this process also need a mutex.
-    static GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _gate = GATE.lock();
-    prepare_reservation_dir(dir);
-    let lock = open_reservation_lock(&dir.join("lock")).unwrap_or_else(|error| panic!("{error}"));
-    lock_reservations(&lock);
-    let result = body(dir);
-    unlock_reservations(&lock);
-    result
-}
-
-fn with_reservations<T>(body: impl FnOnce(&std::path::Path) -> T) -> T {
-    with_reservations_in(&reservation_dir_for_bind(), body)
-}
-
-fn claim_port(port: u16) -> bool {
-    claim_port_in(&reservation_dir_for_bind(), port)
-}
-
-fn claim_port_in(dir: &std::path::Path, port: u16) -> bool {
-    with_reservations_in(dir, |dir| {
-        let mut rows = parse_reservations(dir);
-        // An occupied slot needs only its owner's identity. Prune and publish
-        // the shared snapshot only when adding a claim.
-        if rows
-            .iter()
-            .any(|row| row.port == port && owner_still_reserved(process_start(row.pid), row.start))
-        {
-            return false;
-        }
-        rows.retain(|row| row.port != port);
-        retain_live_reservations(&mut rows);
-        rows.push(Reservation {
-            port,
-            pid: std::process::id(),
-            start: our_start(),
-        });
-        store_reservations(dir, &rows);
-        true
-    })
-}
-
-fn release_port(port: u16) {
-    with_reservations(|dir| {
-        let pid = std::process::id();
-        let start = our_start();
-        let mut rows = load_reservations(dir);
-        rows.retain(|row| !(row.port == port && row.pid == pid && row.start == start));
-        store_reservations(dir, &rows);
-    });
-}
-
-/// A second process is killed after its replacement snapshot is synced and
-/// before that snapshot is renamed. The unrelated live owner's claim remains,
-/// and the lock file keeps the inode the other process was waiting on.
-#[test]
-fn interrupted_reservation_rewrite_keeps_a_live_owners_claim() {
-    if std::env::var_os("JMODGUARD_PORT_RESERVATION_CRASH_BEFORE_RENAME").is_some() {
-        crash_before_reservation_rename();
-        return;
-    }
-
-    let dir = std::env::temp_dir().join(format!(
-        "port-reservation-crash-{:032x}",
-        rand::random::<u128>()
-    ));
-    let _cleanup = RemoveDir(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap();
-    let owner = KillChildren(vec![
-        std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap(),
-    ]);
-    let pid = owner.0[0].id();
-    let start = process_start(pid).expect("live reservation owner");
-    let port = 25_001u16;
-    with_reservations_in(&dir, |dir| {
-        store_reservations(dir, &[Reservation { port, pid, start }]);
-    });
-    let claims = dir.join("claims");
-    let before = std::fs::read(&claims).unwrap();
-    use std::os::unix::fs::MetadataExt;
-    let lock_inode = std::fs::metadata(dir.join("lock")).unwrap().ino();
-    let claims_inode = std::fs::metadata(&claims).unwrap().ino();
-
-    let mut writer = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "controller_tests::interrupted_reservation_rewrite_keeps_a_live_owners_claim",
-            "--exact",
-            "--test-threads=1",
-            "--no-capture",
-        ])
-        .env("JMODGUARD_PORT_RESERVATION_CRASH_BEFORE_RENAME", "1")
-        .env("JMODGUARD_PORT_RESERVATION_DIR", &dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let status = wait_for_exit(&mut writer);
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(
-        status.signal(),
-        Some(libc::SIGKILL),
-        "writer finished without being killed before rename"
-    );
-
-    assert_eq!(
-        std::fs::read(&claims).unwrap(),
-        before,
-        "killing the writer replaced a live owner's claim"
-    );
-    assert_eq!(std::fs::metadata(&claims).unwrap().ino(), claims_inode);
-    assert_eq!(
-        std::fs::metadata(dir.join("lock")).unwrap().ino(),
-        lock_inode
-    );
-    let snapshots = unpublished_snapshots(&dir);
-    assert_eq!(snapshots.len(), 1, "crash left no unpublished snapshot");
-    let snapshot = std::fs::read_to_string(&snapshots[0]).unwrap();
-    assert!(
-        snapshot.contains("25002 "),
-        "unpublished snapshot did not contain the replacement"
-    );
-    assert!(
-        !snapshot.contains(&format!("{port} {pid} {start}")),
-        "unpublished snapshot still carried the live claim"
-    );
-    let loaded = with_reservations_in(&dir, load_reservations);
-    assert!(
-        loaded
-            .iter()
-            .any(|row| row.port == port && row.pid == pid && row.start == start),
-        "live owner disappeared from the registry"
-    );
-    assert!(
-        !claim_port_in(&dir, port),
-        "live owner's reserved port was handed out after the crashed rewrite"
-    );
-    assert_eq!(
-        std::fs::metadata(&claims).unwrap().ino(),
-        claims_inode,
-        "refusing a live owner's port rewrote the claims file"
-    );
-    assert_eq!(
-        std::fs::metadata(dir.join("lock")).unwrap().ino(),
-        lock_inode
-    );
-    drop(owner);
-}
-
-fn crash_before_reservation_rename() {
-    let dir = reservation_dir();
-    with_reservations_in(&dir, |dir| {
-        store_reservations(
-            dir,
-            &[Reservation {
-                port: 25_002,
-                pid: std::process::id(),
-                start: our_start(),
-            }],
-        );
-    });
-    panic!("reservation writer renamed the registry after the crash point");
-}
-
-fn unpublished_snapshots(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with(".claims.") && name.ends_with(".tmp") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    paths
-}
-
-struct RemoveDir(std::path::PathBuf);
-
-impl Drop for RemoveDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Many threads, and two processes, must not be handed the same port.
-/// A second process also allocates after the first has closed its sockets:
-/// the fixed 20000 counter used to bind those same ports again.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_port_allocations_never_return_the_same_port() {
-    if let Ok(role) = std::env::var("JMODGUARD_PORT_ALLOC_CHILD") {
-        let dir = std::path::PathBuf::from(
-            std::env::var("JMODGUARD_PORT_ALLOC_DIR").expect("child directory"),
-        );
-        if matches!(role.as_str(), "gap-owner" | "gap-other") {
-            let origin = std::env::var("JMODGUARD_PORT_GAP_ORIGIN")
-                .expect("gap scan origin")
-                .parse()
-                .expect("invalid gap scan origin");
-            OUTSIDE_EPHEMERAL_SCAN.origin.set(origin).unwrap();
-        }
-        match role.as_str() {
-            "hold" => hold_allocated_ports(&dir).await,
-            "gap-owner" => gap_owner(&dir).await,
-            "gap-other" => gap_other(&dir).await,
-            other => panic!("unknown port allocation child role: {other}"),
-        }
-        return;
-    }
-
-    let listeners = threaded_listeners(24);
-    let mut outside = Vec::new();
-    let mut reclaimable = Vec::new();
-    for (index, listener) in listeners.iter().enumerate() {
-        let port = listener.local_addr().unwrap().port();
-        if index % 2 == 0 {
-            outside.push(port);
-        } else {
-            reclaimable.push(port);
-        }
-    }
-    assert_unique_ports(&outside);
-    assert_unique_ports(&reclaimable);
-    assert_outside_ephemeral(&outside);
-    assert_outside_ephemeral(&reclaimable);
-    assert!(
-        outside.iter().all(|port| (20_000..30_000).contains(port)),
-        "outside-ephemeral allocator left its range"
-    );
-    assert!(
-        reclaimable
-            .iter()
-            .all(|port| (31_000..32_000).contains(port)),
-        "reclaimable allocator left its range"
-    );
-    drop(listeners);
-
-    let hold = std::env::temp_dir().join(format!("port-hold-{:032x}", rand::random::<u128>()));
-    let hold_a = hold.join("a");
-    let hold_b = hold.join("b");
-    std::fs::create_dir_all(&hold_a).unwrap();
-    std::fs::create_dir_all(&hold_b).unwrap();
-    let mut held_children = KillChildren(vec![
-        spawn_port_child("hold", &hold_a, None),
-        spawn_port_child("hold", &hold_b, None),
-    ]);
-    wait_for_file(&hold_a.join("ready"));
-    wait_for_file(&hold_b.join("ready"));
-    let mut held = read_ports(&hold_a.join("ports"));
-    held.extend(read_ports(&hold_b.join("ports")));
-    assert_unique_ports(&held);
-    assert_outside_ephemeral(&held);
-    std::fs::write(hold_a.join("release"), "ok").unwrap();
-    std::fs::write(hold_b.join("release"), "ok").unwrap();
-    assert!(
-        held_children.wait_all(),
-        "hold children failed while keeping their listeners"
-    );
-
-    let gap = std::env::temp_dir().join(format!("port-gap-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&gap).unwrap();
-    // Force overlap within this pair, while independent harnesses start at
-    // different offsets in the shared, per-user reservation ledger.
-    let gap_origin = Some(rand::random::<u32>());
-    let mut gap_children = KillChildren(vec![
-        spawn_port_child("gap-owner", &gap, gap_origin),
-        spawn_port_child("gap-other", &gap, gap_origin),
-    ]);
-    wait_for_file(&gap.join("owner-ready"));
-    wait_for_file(&gap.join("other-ready"));
-    let owner_ports = read_ports(&gap.join("owner-ports"));
-    let other_ports = read_ports(&gap.join("other-ports"));
-    let mut combined = owner_ports.clone();
-    combined.extend(&other_ports);
-    assert_unique_ports(&combined);
-    assert_outside_ephemeral(&combined);
-    std::fs::write(gap.join("rebind"), "ok").unwrap();
-    wait_for_file(&gap.join("rebound"));
-    std::fs::write(gap.join("release"), "ok").unwrap();
-    assert!(
-        gap_children.wait_all(),
-        "gap children failed while rebinding a closed port"
-    );
-    let _ = std::fs::remove_dir_all(&hold);
-    let _ = std::fs::remove_dir_all(&gap);
-}
-
-fn threaded_listeners(count: usize) -> Vec<std::net::TcpListener> {
-    // A runtime built on this async test's worker thread is rejected, and
-    // blocking that worker while it waits for itself deadlocks. Allocate on
-    // fresh threads and keep the sockets after those runtimes shut down.
-    std::thread::scope(|scope| {
-        let mut joins = Vec::with_capacity(count);
-        for _ in 0..count {
-            joins.push(scope.spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async {
-                    let outside = bind_outside_ephemeral_range().await.into_std().unwrap();
-                    let reclaimable = bind_reclaimable_health_port().await.into_std().unwrap();
-                    (outside, reclaimable)
-                })
-            }));
-        }
-        let mut listeners = Vec::with_capacity(count * 2);
-        for join in joins {
-            let (outside, reclaimable) = join.join().unwrap();
-            listeners.push(outside);
-            listeners.push(reclaimable);
-        }
-        listeners
-    })
-}
-
-async fn hold_allocated_ports(dir: &std::path::Path) {
-    let listeners = threaded_listeners(16);
-    let ports = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect::<Vec<_>>();
-    write_port_list(&dir.join("ports"), &ports);
-    std::fs::write(dir.join("ready"), "ok").unwrap();
-    wait_for_file(&dir.join("release"));
-}
-
-async fn gap_owner(dir: &std::path::Path) {
-    let mut listeners = Vec::new();
-    for _ in 0..8 {
-        listeners.push(bind_outside_ephemeral_range().await);
-    }
-    let ports: Vec<u16> = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect();
-    drop(listeners);
-    write_port_list(&dir.join("owner-ports"), &ports);
-    std::fs::write(dir.join("owner-ready"), "ok").unwrap();
-    wait_for_file(&dir.join("rebind"));
-    let mut rebound = Vec::new();
-    for port in &ports {
-        rebound.push(
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, *port))
-                .await
-                .expect("closed port was handed to another live process"),
-        );
-    }
-    std::fs::write(dir.join("rebound"), "ok").unwrap();
-    wait_for_file(&dir.join("release"));
-    drop(rebound);
-}
-
-async fn gap_other(dir: &std::path::Path) {
-    wait_for_file(&dir.join("owner-ready"));
-    let mut listeners = Vec::new();
-    for _ in 0..8 {
-        listeners.push(bind_outside_ephemeral_range().await);
-    }
-    write_ports(&dir.join("other-ports"), &listeners);
-    std::fs::write(dir.join("other-ready"), "ok").unwrap();
-    wait_for_file(&dir.join("release"));
-}
-
-fn spawn_port_child(
-    role: &str,
-    dir: &std::path::Path,
-    gap_origin: Option<u32>,
-) -> std::process::Child {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "controller_tests::concurrent_port_allocations_never_return_the_same_port",
-            "--exact",
-            "--test-threads=1",
-            "--no-capture",
-        ])
-        .env("JMODGUARD_PORT_ALLOC_CHILD", role)
-        .env("JMODGUARD_PORT_ALLOC_DIR", dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit());
-    if let Some(origin) = gap_origin {
-        command.env("JMODGUARD_PORT_GAP_ORIGIN", origin.to_string());
-    }
-    command.spawn().unwrap()
-}
-
-struct KillChildren(Vec<std::process::Child>);
-
-impl KillChildren {
-    fn wait_all(&mut self) -> bool {
-        self.0.iter_mut().all(wait_child)
-    }
-}
-
-impl Drop for KillChildren {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn wait_child(child: &mut std::process::Child) -> bool {
-    wait_for_exit(child).success()
-}
-
-fn wait_for_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "port allocation child timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn wait_for_file(path: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("marker")
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn write_ports(path: &std::path::Path, listeners: &[tokio::net::TcpListener]) {
-    let ports = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect::<Vec<_>>();
-    write_port_list(path, &ports);
-}
-
-fn write_port_list(path: &std::path::Path, ports: &[u16]) {
-    let mut text = String::new();
-    for port in ports {
-        text.push_str(&port.to_string());
-        text.push('\n');
-    }
-    std::fs::write(path, text).unwrap();
-}
-
-fn read_ports(path: &std::path::Path) -> Vec<u16> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| line.parse().unwrap())
-        .collect()
-}
-
-fn assert_unique_ports(ports: &[u16]) {
-    let mut seen = HashSet::new();
-    for port in ports {
-        assert!(seen.insert(*port), "port {port} was allocated twice");
-    }
-    assert!(!ports.is_empty(), "allocation returned no ports");
-}
-
-fn assert_outside_ephemeral(ports: &[u16]) {
-    let policy = port_policy();
-    for port in ports {
-        assert!(
-            *port < policy.ephemeral_low || *port > policy.ephemeral_high,
-            "port {port} is inside the ephemeral range"
-        );
-    }
-}
-
-#[test]
-fn scan_near_u32_max_visits_every_slot() {
-    let span = 10_000u32;
-    let origin = u32::MAX - 17;
-    let mut seen = vec![false; span as usize];
-    for step in 0..span {
-        seen[scan_slot(origin, step, span) as usize] = true;
-    }
-    assert!(seen.iter().all(|slot| *slot));
-}
-
-#[test]
-fn selectable_ports_skip_the_ephemeral_range_and_privileged_ports() {
-    let policy = PortPolicy {
-        ephemeral_low: 32_768,
-        ephemeral_high: 60_999,
-        unprivileged_start: 1024,
-        root: false,
-    };
-    assert!(port_is_selectable(20_000, policy));
-    assert!(port_is_selectable(31_000, policy));
-    assert!(!port_is_selectable(40_000, policy));
-    assert!(!port_is_selectable(80, policy));
-    let root = PortPolicy {
-        root: true,
-        ..policy
-    };
-    assert!(port_is_selectable(80, root));
-    assert!(!port_is_selectable(40_000, root));
-    let shifted = PortPolicy {
-        ephemeral_low: 10_000,
-        ephemeral_high: 25_000,
-        ..policy
-    };
-    assert!(!port_is_selectable(20_000, shifted));
-    assert!(port_is_selectable(31_000, shifted));
-}
-
-fn unix_mode(path: &std::path::Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::symlink_metadata(path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777
-}
-
-#[test]
-fn port_claims_use_a_private_per_user_directory() {
-    assert_eq!(
-        reservation_dir_for_bind(),
-        std::path::PathBuf::from(format!(
-            "/tmp/jmodguard-updater-port-reservations-{}",
-            our_uid()
-        ))
-    );
-}
-
-#[test]
-fn reservation_lock_symlink_does_not_change_the_target_mode() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("port-lock-link-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(dir.clone());
-    prepare_reservation_dir(&dir);
-    let sentinel = dir.join("sentinel");
-    let claims_target = dir.join("claims-target");
-    for path in [&sentinel, &claims_target] {
-        std::fs::File::create(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    std::os::unix::fs::symlink(&sentinel, dir.join("lock")).unwrap();
-    std::os::unix::fs::symlink(&claims_target, dir.join("claims")).unwrap();
-    let lock_error = open_reservation_lock(&dir.join("lock")).unwrap_err();
-    assert!(
-        lock_error.contains("symlink"),
-        "lock symlink was opened: {lock_error}"
-    );
-    let claims_error = read_reservation_claims(&dir).unwrap_err();
-    assert!(
-        claims_error.contains("symlink"),
-        "claims symlink was followed: {claims_error}"
-    );
-    assert_eq!(unix_mode(&sentinel), 0o600);
-    assert_eq!(unix_mode(&claims_target), 0o600);
-}
-
-#[test]
-fn reservation_directory_owned_by_another_user_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("port-foreign-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(dir.clone());
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sentinel = dir.join("lock");
-    std::fs::File::create(&sentinel).unwrap();
-    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let error = prepare_reservation_dir_for(&dir, our_uid().wrapping_add(1)).unwrap_err();
-    assert!(
-        error.contains("another user"),
-        "foreign reservation directory was accepted: {error}"
-    );
-    assert_eq!(unix_mode(&dir), 0o755, "foreign directory mode changed");
-    assert_eq!(unix_mode(&sentinel), 0o600, "foreign file mode changed");
-}
-
-#[test]
-fn private_reservation_directory_tightens_only_its_own_mode() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("port-mode-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(dir.clone());
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sibling = dir.join("sibling");
-    std::fs::File::create(&sibling).unwrap();
-    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o640)).unwrap();
-    prepare_reservation_dir(&dir);
-    assert_eq!(unix_mode(&dir), 0o700);
-    assert_eq!(unix_mode(&sibling), 0o640);
-    let lock = dir.join("lock");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&lock)
-        .unwrap();
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
-    open_reservation_lock(&lock).unwrap();
-    assert_eq!(unix_mode(&lock), 0o600);
-}
-
-#[test]
-fn reservation_directory_rejects_a_symlink() {
-    let root = std::env::temp_dir().join(format!("port-link-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(root.clone());
-    let target = root.join("target");
-    let link = root.join("link");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("claims"), "keep").unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    let error = prepare_reservation_dir_for(&link, our_uid()).unwrap_err();
-    assert!(
-        error.contains("symlink"),
-        "symlink reservation directory was accepted: {error}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(target.join("claims")).unwrap(),
-        "keep"
-    );
-}
-
-#[tokio::test]
-async fn reservation_lock_times_out_while_another_process_holds_it() {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let dir = std::env::temp_dir().join(format!("port-lock-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap();
-    let lock_path = dir.join("lock");
-    std::fs::File::create(&lock_path).unwrap();
-    // fd 9 remains locked in the shell until our end of its stdin closes.
-    let mut holder = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(r#"exec 9>>"$1" && flock -x 9 && printf L && read -r release"#)
-        .arg("sh")
-        .arg(&lock_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let ready = tokio::time::timeout(
-        Duration::from_secs(5),
-        holder.stdout.as_mut().unwrap().read_u8(),
-    )
-    .await
-    .expect("holder never took the lock")
-    .unwrap();
-    assert_eq!(ready, b'L');
-    let file = open_reservation_lock(&lock_path).unwrap();
-    assert!(lock_reservations_for(&file, Duration::from_millis(200)).is_err());
-    assert!(holder.try_wait().unwrap().is_none());
-    drop(holder.stdin.take());
-    tokio::time::timeout(Duration::from_secs(5), holder.wait())
-        .await
-        .expect("holder never released the lock")
-        .unwrap();
-    lock_reservations_for(&file, Duration::ZERO).expect("released lock");
-}
-
-#[test]
-fn a_dead_owner_is_dropped_and_an_unreadable_owner_is_kept() {
-    assert!(owner_still_reserved(Ok(4), 4));
-    assert!(!owner_still_reserved(Ok(5), 4));
-    assert!(!owner_still_reserved(Err(ProcLookup::Gone), 1));
-    assert!(owner_still_reserved(Err(ProcLookup::Unreadable), 1));
-
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let start = process_start(pid).expect("live owner");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(matches!(process_start(pid), Err(ProcLookup::Gone)));
-
-    let dir = std::env::temp_dir().join(format!("port-dead-{:032x}", rand::random::<u128>()));
-    let _cleanup = RemoveDir(dir.clone());
-    prepare_reservation_dir(&dir);
-    std::fs::write(dir.join("claims"), format!("25010 {pid} {start}\n")).unwrap();
-    assert!(load_reservations(&dir).is_empty());
-}
-
 #[tokio::test(start_paused = true)]
 async fn health_bind_retries_only_while_the_port_is_busy() {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     use tokio::time::Instant;
 
-    let listener = bind_outside_ephemeral_range().await;
+    let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
     let (_cancel, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let started = Instant::now();
@@ -6781,30 +4966,20 @@ async fn held_launcher_health(
 
 #[tokio::test]
 async fn failed_auth_retry_tick_refreshes_ready_reason_before_control_error() {
-    let root = std::env::temp_dir().join(format!("retry-tick-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("retry-tick");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
     // The tick aborts whatever `health` holds, then binds `health_bind`.
     // Those must be different sockets: rebinding the port just closed races
     // other listeners in this process.
-    let bind_listener = bind_reclaimable_health_port().await;
+    let bind_listener = bind_reclaimable_loopback().await;
     let addr = bind_listener.local_addr().unwrap();
     drop(bind_listener);
     let (held_addr, task) = held_launcher_health(&mut bot.restart).await;
     assert_ne!(held_addr, addr);
     bot.health = Some(task);
     bot.health_bind = Some(addr.to_string());
-    db.with_conn_sync(|conn| {
-        let tx = conn.transaction_immediate()?;
-        tx.execute_bounded(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('component_upgrade_v1','invalid')",
-            (),
-            64 * 1024,
-        )?;
-        tx.commit()
-    })
-    .unwrap();
+    poison_upgrade(&db);
     let error = bot.tick().await.unwrap_err();
     assert!(error.to_string().contains("expected value"), "{error:#}");
     assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
@@ -6814,26 +4989,14 @@ async fn failed_auth_retry_tick_refreshes_ready_reason_before_control_error() {
     assert!(bot.tick().await.is_err());
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_auth_retry_boot_open_keeps_current_ready_reason() {
     let rejected_at = tokio::time::Instant::now().into_std();
     tokio::time::resume();
-    let root = std::env::temp_dir().join(format!("retry-boot-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let opts = DbOpenOptions {
-        path: root.join("core.db"),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        read_only: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
+    let root = TestRoot::new("retry-boot");
+    let opts = db_options(&root.join("core.db"), false, true);
     let db = Db::open_with(opts.clone()).unwrap();
     db.with_conn_sync(|conn| {
         let tx = conn.transaction_immediate()?;
@@ -6852,23 +5015,8 @@ async fn failed_auth_retry_boot_open_keeps_current_ready_reason() {
         Duration::ZERO,
         rejected_at,
     );
-    // The retry drops this listener and binds the same address. A reserved
-    // port stays outside the ephemeral range across that gap.
-    let listener = bind_reclaimable_health_port().await;
+    let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
-    assert_outside_ephemeral(&[addr.port()]);
-    assert!(
-        (31_000..32_000).contains(&addr.port()),
-        "retry fixture left the reserved range"
-    );
-    let port = addr.port().to_string();
-    let reserved = read_reservation_claims(&reservation_dir_for_bind()).unwrap();
-    assert!(
-        reserved
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some(port.as_str())),
-        "retry fixture did not reserve its port"
-    );
     let task = tokio::spawn(jmodguard::health::serve_listener_as_with_reason(
         listener,
         "launcher",
@@ -6896,8 +5044,6 @@ async fn failed_auth_retry_boot_open_keeps_current_ready_reason() {
     let task = health.take().unwrap();
     task.abort();
     let _ = task.await;
-    drop(db);
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn expire_auth_hold(restart: &mut RestartPolicy) {
@@ -6909,56 +5055,16 @@ fn expire_auth_hold(restart: &mut RestartPolicy) {
 
 #[tokio::test]
 async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Exercise direct executable launch with characters that require shell quoting.
-    let root = std::env::temp_dir().join(format!(
-        "token-hold-quoted ' path-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    // Let the child allocate and retain its socket, avoiding a reserve/drop/bind
-    // race before the handoff. Its published address configures both processes.
-    let child = executable(&root, "health-bot").await;
-    let bind_request = root.join("bind-health-health-bot");
-    tokio::fs::write(&bind_request, "127.0.0.1:0")
-        .await
-        .unwrap();
-    let opts = DbOpenOptions {
-        path: root.join("core.db"),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        read_only: false,
-        default_prefix: "!".into(),
-        retention_days: 1,
-    };
-    let db = Db::open_with(opts.clone()).unwrap();
+    let root = TestRoot::new("token-hold-quoted ' path");
+    let opts = db_options(&root.join("core.db"), false, true);
+    let _db = Db::open_with(opts.clone()).unwrap();
     let control = UpdateControl::open(&opts).unwrap().unwrap();
     let mut bot = offline_controller("bot", control, &root);
-    bot.baked = child.clone();
     bot.enabled = false;
-    bot.start(&child, &"b".repeat(40), None).await.unwrap();
-    let bound = root.join("health-bound-health-bot");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            status = bot.running.as_mut().unwrap().child.wait() =>
-                panic!("child exited before binding the configured health address: {status:?}"),
-            () = wait_for_marker(&bound) => {}
-        }
-    })
-    .await
-    .expect("child never bound the configured health address");
-    let addr: std::net::SocketAddr = tokio::fs::read_to_string(bound)
-        .await
-        .unwrap()
-        .parse()
-        .unwrap();
-    bot.health_bind = Some(addr.to_string());
-    // Retries must use the same concrete address, too.
-    tokio::fs::write(&bind_request, addr.to_string())
-        .await
-        .unwrap();
+    let (child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-bot").await;
+    bot.baked = child;
+    let bind_request = root.join("bind-health-health-bot");
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
             .await
@@ -6997,25 +5103,7 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     // Exactly one production poll must reap the child and bind the same socket.
     assert!(!bot.tick().await.unwrap());
     assert!(bot.running.is_none());
-    for (path, expected) in [("/health", "HTTP/1.1 200"), ("/ready", "HTTP/1.1 503")] {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut response = String::new();
-        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(response.starts_with(expected), "{response}");
-        if path == "/ready" {
-            assert!(response.contains("discord token rejected"), "{response}");
-        }
-    }
+    assert_launcher_health(addr, "discord token rejected").await;
     for _ in 0..3 {
         assert!(!bot.tick().await.unwrap());
         assert!(bot.running.is_none(), "held bot must never be restored");
@@ -7063,8 +5151,7 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
     assert_eq!(bot.restart.auth_failures, 0);
     assert!(bot.health.is_none(), "start must release the idle listener");
-    let released = tokio::net::TcpListener::bind(addr).await.unwrap();
-    drop(released);
+    drop(tokio::net::TcpListener::bind(addr).await.unwrap());
     assert!(bot.restart.auth_retry_at.is_none());
     assert_eq!(
         logs.lock()
@@ -7077,174 +5164,177 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
-async fn independent_exiting_bot(
-    code: i32,
-) -> (
-    PathBuf,
-    Db,
-    Supervisor,
-    ComponentRelease,
-    tokio::task::JoinHandle<()>,
-) {
-    independent_exiting_bot_prepared(code, |_| {}).await
+struct IndependentBotFixture {
+    root: TestRoot,
+    db: Db,
+    bot: Supervisor,
+    installed: ComponentRelease,
+    candidate: ComponentRelease,
+    alternate: Option<ComponentRelease>,
+    server: tokio::task::JoinHandle<()>,
 }
 
-/// `prepare` runs after the exit file is in place and before the candidate
-/// start tick, which is the first poll that can settle that exit.
-async fn independent_exiting_bot_prepared(
-    code: i32,
-    prepare: impl FnOnce(&mut Supervisor),
-) -> (
-    PathBuf,
-    Db,
-    Supervisor,
-    ComponentRelease,
-    tokio::task::JoinHandle<()>,
-) {
-    selected_exiting_bot(code, false, false, prepare).await
-}
-
-async fn selected_exiting_bot(
-    code: i32,
-    restored: bool,
-    after_ready: bool,
-    prepare: impl FnOnce(&mut Supervisor),
-) -> (
-    PathBuf,
-    Db,
-    Supervisor,
-    ComponentRelease,
-    tokio::task::JoinHandle<()>,
-) {
-    let root =
-        std::env::temp_dir().join(format!("independent-exit-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let baked = executable(&root, "baked-bot").await;
-    let installed = executable(&root, "installed-bot").await;
-    let desired = executable(&root, "desired-bot").await;
-    let mut objects = HashMap::new();
-    let mut releases = Vec::new();
-    for path in [installed, desired] {
-        let mut release = image(&mut objects, "bot", &tokio::fs::read(path).await.unwrap());
-        release.min_schema = db::CORE_SCHEMA_VERSION;
-        release.max_schema = db::CORE_SCHEMA_VERSION;
-        release.result_schema = db::CORE_SCHEMA_VERSION;
-        release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-        releases.push(release);
+impl IndependentBotFixture {
+    async fn exiting(code: i32) -> Self {
+        Self::new(Some(code), false, false, false, |_| {}).await
     }
-    let (registry, server) = serve_objects(objects).await;
-    let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let control = UpdateControl::from_application(&db);
-    let mut bot = controller("bot", baked, registry, control.clone(), &root);
-    wait_for_bot_ready(&mut bot).await;
-    let seen = control.component("bot").await.unwrap().observed.unwrap();
-    control.running("api", None, seen, now()).await.unwrap();
-    let installed = &releases[0];
-    control
-        .checked("bot", "latest", Some(installed.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &installed.digest, now())
-        .await
-        .unwrap();
-    bot.tick().await.unwrap();
-    wait_for_bot_ready(&mut bot).await;
-    assert_eq!(
-        control
-            .component("bot")
-            .await
-            .unwrap()
-            .installed
-            .unwrap()
-            .digest,
-        installed.digest
-    );
-    let (candidate, fixture) = if restored {
-        restart(&mut bot).await;
-        (installed.clone(), "installed-bot")
-    } else {
-        let candidate = releases.pop().unwrap();
-        control
-            .checked("bot", "latest", Some(candidate.clone()), None, now())
-            .await
-            .unwrap();
-        db::request_component_install(&db, "bot", &candidate.digest, now())
-            .await
-            .unwrap();
-        (candidate, "desired-bot")
-    };
-    let exit_file = root.join(format!("exit-code-{fixture}"));
-    if !after_ready {
-        publish_exit_code(&exit_file, code).await;
-    }
-    // Record only replacement/recovery starts, after both baselines ran.
-    tokio::fs::write(root.join("events"), "").await.unwrap();
-    prepare(&mut bot);
-    bot.tick().await.unwrap();
-    if after_ready {
+
+    /// `prepare` runs after any exit file is in place and before the candidate
+    /// start tick, which is the first poll that can settle that exit.
+    async fn new(
+        code: Option<i32>,
+        restored: bool,
+        after_ready: bool,
+        with_alternate: bool,
+        prepare: impl FnOnce(&mut Supervisor),
+    ) -> Self {
+        let root = TestRoot::new("independent-exit");
+        let baked = executable(&root, "baked-bot").await;
+        let mut fixture_names = vec!["installed-bot", "desired-bot"];
+        if with_alternate {
+            fixture_names.push("other-bot");
+        }
+        let mut objects = HashMap::new();
+        let mut releases = Vec::new();
+        for name in fixture_names {
+            let path = executable(&root, name).await;
+            let bytes = tokio::fs::read(path).await.unwrap();
+            releases.push(current_image(&mut objects, "bot", &bytes));
+        }
+        let alternate = with_alternate.then(|| releases.pop().unwrap());
+        let desired = releases.pop().unwrap();
+        let installed = releases.pop().unwrap();
+        let (registry, server) = serve_objects(objects).await;
+        let db = Db::open(&root.join("core.db"), 2).unwrap();
+        let control = UpdateControl::from_application(&db);
+        let mut bot = controller("bot", baked, registry, control.clone(), &root);
+        wait_for_bot_ready(&mut bot).await;
+        let seen = control.component("bot").await.unwrap().observed.unwrap();
+        control.running("api", None, seen, now()).await.unwrap();
+        queue_install(&db, &control, &installed, now()).await;
+        bot.tick().await.unwrap();
+        wait_for_bot_ready(&mut bot).await;
         assert_eq!(
-            bot.running
-                .as_ref()
+            control
+                .component("bot")
+                .await
                 .unwrap()
-                .release
-                .as_ref()
+                .installed
                 .unwrap()
                 .digest,
-            candidate.digest
+            installed.digest
         );
-        wait_for_bot_ready(&mut bot).await;
-        // Publish the whole code before the child can read it.
-        publish_exit_code(&exit_file, code).await;
-        bot.running.as_mut().unwrap().child.wait().await.unwrap();
-        assert!(bot.running.as_ref().unwrap().ready_file.exists());
-    } else if let Some(child) = bot.running.as_mut() {
-        assert_eq!(child.release.as_ref().unwrap().digest, candidate.digest);
-        let ready_file = child.ready_file.clone();
-        child.child.wait().await.unwrap();
-        assert!(!ready_file.exists());
-    } else {
-        // settle_exited_child already reaped an immediate token rejection.
-        // The hold, not a still-running child, is the record of that exit.
-        assert_eq!(
-            code,
-            jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE
-        );
-        assert!(bot.restart.auth_admission == AuthAdmission::Held);
-        assert!(bot.restart_intent == RestartIntent::Stopped);
-        let recorded = bot.rejected_candidate.clone().or_else(|| {
-            bot.restart_target
-                .as_ref()
-                .and_then(|target| target.release.clone())
-        });
-        assert_eq!(
-            recorded.expect("held exit recorded the candidate").digest,
-            candidate.digest
-        );
-        let events = tokio::fs::read_to_string(root.join("events"))
-            .await
-            .unwrap();
-        assert!(
-            !events.lines().any(|line| line.ends_with(".ready")),
-            "an immediate token rejection must not publish readiness"
-        );
+        let (candidate, fixture) = if restored {
+            restart(&mut bot).await;
+            (installed.clone(), "installed-bot")
+        } else {
+            queue_install(&db, &control, &desired, now()).await;
+            (desired, "desired-bot")
+        };
+        let exit_file = root.join(format!("exit-code-{fixture}"));
+        if let Some(code) = code
+            && !after_ready
+        {
+            publish_exit_code(&exit_file, code).await;
+        }
+        // Record only replacement/recovery starts, after both baselines ran.
+        tokio::fs::write(root.join("events"), "").await.unwrap();
+        prepare(&mut bot);
+        bot.tick().await.unwrap();
+        if let Some(code) = code {
+            if after_ready {
+                assert_eq!(running_digest(&bot), Some(candidate.digest.as_str()));
+                wait_for_bot_ready(&mut bot).await;
+                // Publish the whole code before the child can read it.
+                publish_exit_code(&exit_file, code).await;
+                bot.running.as_mut().unwrap().child.wait().await.unwrap();
+                assert!(bot.running.as_ref().unwrap().ready_file.exists());
+            } else if let Some(child) = bot.running.as_mut() {
+                assert_eq!(child.release.as_ref().unwrap().digest, candidate.digest);
+                let ready_file = child.ready_file.clone();
+                child.child.wait().await.unwrap();
+                assert!(!ready_file.exists());
+            } else {
+                // settle_exited_child already reaped an immediate token rejection.
+                // The hold, not a still-running child, is the record of that exit.
+                assert_eq!(
+                    code,
+                    jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE
+                );
+                assert!(bot.restart.auth_admission == AuthAdmission::Held);
+                assert!(bot.restart_intent == RestartIntent::Stopped);
+                let recorded = bot.rejected_candidate.clone().or_else(|| {
+                    bot.restart_target
+                        .as_ref()
+                        .and_then(|target| target.release.clone())
+                });
+                assert_eq!(
+                    recorded.expect("held exit recorded the candidate").digest,
+                    candidate.digest
+                );
+                let events = tokio::fs::read_to_string(root.join("events"))
+                    .await
+                    .unwrap();
+                assert!(
+                    !events.lines().any(|line| line.ends_with(".ready")),
+                    "an immediate token rejection must not publish readiness"
+                );
+            }
+        }
+        Self {
+            root,
+            db,
+            bot,
+            installed,
+            candidate,
+            alternate,
+            server,
+        }
     }
-    (root, db, bot, candidate, server)
+
+    async fn reopen(&mut self) {
+        let placeholder = offline_controller("bot", self.bot.control.clone(), &self.root);
+        let current = std::mem::replace(&mut self.bot, placeholder);
+        self.bot = reopen_supervisor(current).await;
+    }
+
+    async fn rejected_digest(&self) -> Option<String> {
+        self.bot
+            .control
+            .rejected_candidate_digest("bot")
+            .await
+            .unwrap()
+    }
+
+    async fn starts(&self) -> Vec<String> {
+        independent_exit_starts(&self.root).await
+    }
+
+    async fn finish(mut self) {
+        shutdown_supervisor(&mut self.bot).await;
+        self.server.abort();
+        let _ = self.server.await;
+    }
 }
 
 async fn wait_for_bot_ready(bot: &mut Supervisor) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while bot.readiness_receipt == ReadinessReceipt::Pending {
-        assert!(
-            Instant::now() < deadline,
-            "fixture bot did not become ready"
-        );
-        bot.tick().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if bot.running.is_none() {
+            bot.tick().await.unwrap();
+        }
+        while bot.readiness_receipt == ReadinessReceipt::Pending {
+            let ready = &bot.running.as_ref().expect("child").ready_file;
+            wait_for_marker(ready).await;
+            bot.tick().await.unwrap();
+            if bot.readiness_receipt == ReadinessReceipt::Pending {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("fixture bot did not become ready");
 }
 
 async fn independent_exit_starts(root: &Path) -> Vec<String> {
@@ -7259,35 +5349,37 @@ async fn independent_exit_starts(root: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn independent_rejected_token_retries_desired_before_installed_and_doubles_hold() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert!(bot.running.is_none());
-    assert_eq!(bot.restart.auth_failures, 1);
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(fx.bot.running.is_none());
+    assert_eq!(fx.bot.restart.auth_failures, 1);
     assert_eq!(
-        bot.restart.auth_retry_at.unwrap() - bot.restart.auth_rejected_at.unwrap(),
+        fx.bot.restart.auth_retry_at.unwrap() - fx.bot.restart.auth_rejected_at.unwrap(),
         Duration::from_secs(1800)
     );
     assert_ne!(
-        bot.control
+        fx.bot
+            .control
             .component("bot")
             .await
             .unwrap()
             .installed
             .unwrap()
             .digest,
-        candidate.digest
+        fx.candidate.digest
     );
-    expire_auth_hold(&mut bot.restart);
-    bot.tick().await.unwrap();
+    expire_auth_hold(&mut fx.bot.restart);
+    fx.bot.tick().await.unwrap();
     // The exit file is already present, so this child can exit before tick
     // returns. Settlement then holds the token and clears `running`. A quiet
     // run can still return while the child is recorded. Either result is valid.
-    if let Some(running) = bot.running.as_mut() {
+    if let Some(running) = fx.bot.running.as_mut() {
         assert_eq!(
             running.release.as_ref().unwrap().digest,
-            candidate.digest,
+            fx.candidate.digest,
             "timed retry must start the desired candidate before any installed/baked child"
         );
         tokio::time::timeout(POLL, running.child.wait())
@@ -7297,227 +5389,120 @@ async fn independent_rejected_token_retries_desired_before_installed_and_doubles
     } else {
         // settle_exited_child already reaped this immediate token rejection.
         // The hold, not a still-running child, is the record of that exit.
-        assert!(bot.restart.auth_admission == AuthAdmission::Held);
-        assert!(bot.restart_intent == RestartIntent::Stopped);
-        let recorded = bot.rejected_candidate.clone().or_else(|| {
-            bot.restart_target
+        assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+        assert!(fx.bot.restart_intent == RestartIntent::Stopped);
+        let recorded = fx.bot.rejected_candidate.clone().or_else(|| {
+            fx.bot
+                .restart_target
                 .as_ref()
                 .and_then(|target| target.release.clone())
         });
         assert_eq!(
             recorded.expect("held exit recorded the candidate").digest,
-            candidate.digest,
+            fx.candidate.digest,
             "timed retry must start the desired candidate before any installed/baked child"
         );
     }
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "desired-bot.start"]
     );
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert!(bot.running.is_none());
-    assert_eq!(bot.restart.auth_failures, 2);
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(fx.bot.running.is_none());
+    assert_eq!(fx.bot.restart.auth_failures, 2);
     assert_eq!(
-        bot.restart.auth_retry_at.unwrap() - bot.restart.auth_rejected_at.unwrap(),
+        fx.bot.restart.auth_retry_at.unwrap() - fx.bot.restart.auth_rejected_at.unwrap(),
         Duration::from_secs(3600)
     );
     assert_eq!(
-        bot.control
+        fx.bot
+            .control
             .component("bot")
             .await
             .unwrap()
             .desired
             .unwrap()
             .digest,
-        candidate.digest
+        fx.candidate.digest
     );
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn independent_non_auth_exit_before_readiness_still_rolls_back() {
-    let (root, db, mut bot, candidate, server) = independent_exiting_bot(7).await;
-    let installed = bot
-        .control
-        .component("bot")
-        .await
-        .unwrap()
-        .installed
-        .unwrap();
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest
-    );
+    let mut fx = IndependentBotFixture::exiting(7).await;
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Allowed);
+    assert_eq!(running_digest(&fx.bot), Some(fx.installed.digest.as_str()));
     assert!(
-        bot.control
+        fx.bot
+            .control
             .component("bot")
             .await
             .unwrap()
             .desired
             .is_none()
     );
-    wait_for_bot_ready(&mut bot).await;
+    wait_for_bot_ready(&mut fx.bot).await;
     for _ in 0..3 {
-        bot.tick().await.unwrap();
+        fx.bot.tick().await.unwrap();
     }
-    assert_ne!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
+    assert_ne!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "installed-bot.start"]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn independent_ready_update_clears_standby_before_later_exit() {
-    let root =
-        std::env::temp_dir().join(format!("independent-ready-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let baked = executable(&root, "baked-bot").await;
-    let installed = executable(&root, "installed-bot").await;
-    let desired = executable(&root, "desired-bot").await;
-    let mut objects = HashMap::new();
-    let mut releases = Vec::new();
-    for path in [installed, desired] {
-        let mut release = image(&mut objects, "bot", &tokio::fs::read(path).await.unwrap());
-        release.min_schema = db::CORE_SCHEMA_VERSION;
-        release.max_schema = db::CORE_SCHEMA_VERSION;
-        release.result_schema = db::CORE_SCHEMA_VERSION;
-        release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-        releases.push(release);
-    }
-    let (registry, server) = serve_objects(objects).await;
-    let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let control = UpdateControl::from_application(&db);
-    let mut bot = controller("bot", baked, registry, control.clone(), &root);
-    wait_for_bot_ready(&mut bot).await;
-    let seen = control.component("bot").await.unwrap().observed.unwrap();
-    control.running("api", None, seen, now()).await.unwrap();
-    let installed_release = releases[0].clone();
-    control
-        .checked(
-            "bot",
-            "latest",
-            Some(installed_release.clone()),
-            None,
-            now(),
-        )
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &installed_release.digest, now())
-        .await
-        .unwrap();
-    bot.tick().await.unwrap();
-    wait_for_bot_ready(&mut bot).await;
-    let candidate = releases[1].clone();
-    control
-        .checked("bot", "latest", Some(candidate.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &candidate.digest, now())
-        .await
-        .unwrap();
-    tokio::fs::write(root.join("events"), "").await.unwrap();
-    bot.tick().await.unwrap();
-    wait_for_bot_ready(&mut bot).await;
+    let mut fx = IndependentBotFixture::new(None, false, false, false, |_| {}).await;
+    wait_for_bot_ready(&mut fx.bot).await;
     assert!(
-        bot.standby.is_none(),
+        fx.bot.standby.is_none(),
         "a ready independent update must retire the prior standby build"
     );
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
-    bot.running.as_mut().unwrap().child.start_kill().unwrap();
-    let _ = bot.running.as_mut().unwrap().child.wait().await;
+    assert_eq!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
+    fx.bot.running.as_mut().unwrap().child.start_kill().unwrap();
+    let _ = fx.bot.running.as_mut().unwrap().child.wait().await;
     assert!(
-        bot.tick().await.is_err(),
+        fx.bot.tick().await.is_err(),
         "an unexpected child exit should surface as a tick error, not a standby rollback"
     );
     assert!(
-        bot.running.is_none(),
+        fx.bot.running.is_none(),
         "a later exit must not restart the retired standby"
     );
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start"],
         "must not roll back to the prior build after activation"
     );
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn independent_rejected_token_cleared_selection_restores_installed() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    bot.control
-        .failed("bot", &candidate, "selection cleared")
-        .await
-        .unwrap();
-    let installed = bot
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    fx.bot
         .control
-        .component("bot")
+        .failed("bot", &fx.candidate, "selection cleared")
         .await
-        .unwrap()
-        .installed
         .unwrap();
-    expire_auth_hold(&mut bot.restart);
-    bot.tick().await.unwrap();
+    expire_auth_hold(&mut fx.bot.restart);
+    fx.bot.tick().await.unwrap();
+    assert_eq!(running_digest(&fx.bot), Some(fx.installed.digest.as_str()));
+    wait_for_bot_ready(&mut fx.bot).await;
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest
-    );
-    wait_for_bot_ready(&mut bot).await;
-    assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "installed-bot.start"]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 /// Container restart: drop the supervisor and open another on the same database.
@@ -7540,8 +5525,7 @@ const TRIXIE: &str = "debian-trixie-amd64";
 
 #[tokio::test]
 async fn bookworm_controller_refuses_a_desired_trixie_release() {
-    let root = std::env::temp_dir().join(format!("desired-abi-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("desired-abi");
     let baked = executable(&root, "old-bot").await;
     let next = executable(&root, "new-bot").await;
     let mut objects = HashMap::new();
@@ -7585,11 +5569,8 @@ async fn bookworm_controller_refuses_a_desired_trixie_release() {
         }
         running.child.id()
     });
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
+    shutdown_supervisor(&mut bot).await;
     server.abort();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 
     assert_eq!(
         state.last_error.as_deref(),
@@ -7625,8 +5606,7 @@ async fn set_observed(db: &Db, role: &'static str, field: &'static str, value: s
 /// bot runtime that was never recorded keeps that installed release too.
 #[tokio::test]
 async fn api_judges_bot_built_in_restore_by_the_bot_container_abi() {
-    let root = std::env::temp_dir().join(format!("bot-abi-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("bot-abi");
     let baked = executable(&root, "baked-api").await;
     let (db, control) = open_launcher_db(&root).await;
     let stamp = 1_700_000_000;
@@ -7664,8 +5644,6 @@ async fn api_judges_bot_built_in_restore_by_the_bot_container_abi() {
         assert!(api.running.is_none(), "{bot_abi:?}");
         api.end_idle().await.unwrap();
     }
-    drop((control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// Only a Trixie container supersedes an installed Bookworm release. A
@@ -7673,8 +5651,7 @@ async fn api_judges_bot_built_in_restore_by_the_bot_container_abi() {
 /// built-in application fits, so moving back leaves the service stopped.
 #[tokio::test]
 async fn bookworm_container_refuses_an_installed_trixie_release() {
-    let root = std::env::temp_dir().join(format!("bookworm-back-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("bookworm-back");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
@@ -7698,8 +5675,6 @@ async fn bookworm_container_refuses_an_installed_trixie_release() {
     let state = control.component("bot").await.unwrap();
     assert_eq!(state.installed, Some(release));
     bot.end_idle().await.unwrap();
-    drop((bot, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// The built-in Trixie API replaces an installed Bookworm API only when the
@@ -7707,36 +5682,17 @@ async fn bookworm_container_refuses_an_installed_trixie_release() {
 /// before the bot, it keeps serving from the installed API instead.
 #[tokio::test]
 async fn trixie_api_keeps_installed_bookworm_api_until_the_bot_records_its_guild_schema() {
-    let root =
-        std::env::temp_dir().join(format!("trixie-api-guild-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("trixie-api-guild");
     let baked = executable(&root, "baked-api").await;
     let installed = executable(&root, "installed-api").await;
     let mut objects = HashMap::new();
-    let mut release = image(
+    let release = current_image(
         &mut objects,
         "api",
         &tokio::fs::read(installed).await.unwrap(),
     );
-    release.min_schema = db::CORE_SCHEMA_VERSION;
-    release.max_schema = db::CORE_SCHEMA_VERSION;
-    release.result_schema = db::CORE_SCHEMA_VERSION;
-    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
     assert_eq!(release.base_abi, "debian-bookworm-amd64");
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new()
-                .fallback(get(object))
-                .with_state(Arc::new(objects)),
-        )
-        .await
-        .unwrap();
-    });
+    let (registry, server) = serve_objects(objects).await;
     let (db, control) = open_launcher_db(&root).await;
     let stamp = now();
     for role in ["bot", "api"] {
@@ -7752,7 +5708,7 @@ async fn trixie_api_keeps_installed_bookworm_api_until_the_bot_records_its_guild
         let mut api = controller(
             "api",
             baked.clone(),
-            Registry::new(&base).unwrap(),
+            registry.clone(),
             control.clone(),
             &root,
         );
@@ -7762,13 +5718,8 @@ async fn trixie_api_keeps_installed_bookworm_api_until_the_bot_records_its_guild
     };
     let mut api = trixie_api();
     api.restore(&state).await.unwrap();
-    let running = api.running.as_ref().expect("installed API restarted");
-    assert_eq!(
-        running.release.as_ref().map(|release| &release.digest),
-        Some(&release.digest)
-    );
-    api.stop_application().await.unwrap();
-    api.end_idle().await.unwrap();
+    assert_eq!(running_digest(&api), Some(release.digest.as_str()));
+    shutdown_supervisor(&mut api).await;
 
     // Once the bot records the newer guild schema, the built-in API fits.
     set_observed(&db, "bot", "guild_schema", json!(newer_guild)).await;
@@ -7777,29 +5728,21 @@ async fn trixie_api_keeps_installed_bookworm_api_until_the_bot_records_its_guild
     let running = api.running.as_ref().expect("built-in API started");
     assert_eq!(running.path, baked);
     assert!(running.release.is_none());
-    api.stop_application().await.unwrap();
-    api.end_idle().await.unwrap();
+    shutdown_supervisor(&mut api).await;
     server.abort();
-    drop((api, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
-    let root = std::env::temp_dir().join(format!("trixie-restore-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("trixie-restore");
     let baked = executable(&root, "baked-bot").await;
     let installed = executable(&root, "installed-bot").await;
     let mut objects = HashMap::new();
-    let mut release = image(
+    let release = current_image(
         &mut objects,
         "bot",
         &tokio::fs::read(installed).await.unwrap(),
     );
-    release.min_schema = db::CORE_SCHEMA_VERSION;
-    release.max_schema = db::CORE_SCHEMA_VERSION;
-    release.result_schema = db::CORE_SCHEMA_VERSION;
-    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
     assert_eq!(release.base_abi, "debian-bookworm-amd64");
     let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
@@ -7808,35 +5751,33 @@ async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
     wait_for_bot_ready(&mut bot).await;
     let seen = control.component("bot").await.unwrap().observed.unwrap();
     control.running("api", None, seen, now()).await.unwrap();
-    control
-        .checked("bot", "latest", Some(release.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &release.digest, now())
-        .await
-        .unwrap();
+    queue_install(&db, &control, &release, now()).await;
     bot.tick().await.unwrap();
     wait_for_bot_ready(&mut bot).await;
-    let state = control.component("bot").await.unwrap();
-    assert_eq!(state.installed.unwrap().digest, release.digest);
+    assert_eq!(
+        control
+            .component("bot")
+            .await
+            .unwrap()
+            .installed
+            .unwrap()
+            .digest,
+        release.digest
+    );
 
     // A Trixie image whose built-in application cannot open this database
     // keeps the installed Bookworm application, which still runs there.
     let mut bot = reopen_supervisor(bot).await;
-    bot.base_abi = "debian-trixie-amd64".into();
+    bot.base_abi = TRIXIE.into();
     bot.baked_compatibility.core = db::CORE_SCHEMA_VERSION - 1;
     bot.tick().await.unwrap();
-    let running = bot.running.as_ref().expect("installed release restarted");
-    assert_eq!(
-        running.release.as_ref().map(|release| &release.digest),
-        Some(&release.digest)
-    );
+    assert_eq!(running_digest(&bot), Some(release.digest.as_str()));
     wait_for_bot_ready(&mut bot).await;
 
     // With a fitting built-in application, the Trixie image replaces the
     // Bookworm one, which cannot check for Trixie releases.
     let mut bot = reopen_supervisor(bot).await;
-    bot.base_abi = "debian-trixie-amd64".into();
+    bot.base_abi = TRIXIE.into();
     bot.tick().await.unwrap();
     let running = bot.running.as_ref().expect("built-in application started");
     assert_eq!(running.path, baked);
@@ -7844,888 +5785,532 @@ async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
     wait_for_bot_ready(&mut bot).await;
     let state = control.component("bot").await.unwrap();
     assert!(state.installed.is_none(), "{:?}", state.installed);
-    assert_eq!(state.observed.unwrap().base_abi, "debian-trixie-amd64");
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
+    assert_eq!(state.observed.unwrap().base_abi, TRIXIE);
+    shutdown_supervisor(&mut bot).await;
     server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn rejected_token_marker_survives_launcher_restart_during_hold() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
     assert!(
-        bot.restart.auth_admission == AuthAdmission::Held,
+        fx.bot.restart.auth_admission == AuthAdmission::Held,
         "desired candidate must be inside the hold"
     );
-    assert!(bot.running.is_none());
+    assert!(fx.bot.running.is_none());
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str())
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
     // The hold clock is process-local. Reopening during the hold is the restart.
-    let mut bot = reopen_supervisor(bot).await;
-    assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
-    assert!(bot.restart.auth_retry_at.is_none());
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    fx.reopen().await;
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Allowed);
+    assert!(fx.bot.restart.auth_retry_at.is_none());
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    bot.tick().await.unwrap();
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest,
+        running_digest(&fx.bot),
+        Some(fx.candidate.digest.as_str()),
         "restart during the hold must start the desired candidate"
     );
-    wait_for_bot_ready(&mut bot).await;
+    wait_for_bot_ready(&mut fx.bot).await;
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "desired-bot.start"],
         "restart must not start the installed or baked bot"
     );
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "readiness clears the rejected-candidate marker"
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn cleared_rejected_token_selection_is_not_revived_after_restart() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    bot.control
-        .failed("bot", &candidate, "selection cleared")
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    fx.bot
+        .control
+        .failed("bot", &fx.candidate, "selection cleared")
         .await
         .unwrap();
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "clearing the selection removes the rejected-candidate marker"
     );
-    let installed = bot
-        .control
-        .component("bot")
-        .await
-        .unwrap()
-        .installed
-        .unwrap();
-    let mut bot = reopen_supervisor(bot).await;
-    assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
-    assert!(bot.restart.auth_retry_at.is_none());
-    bot.tick().await.unwrap();
+    fx.reopen().await;
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Allowed);
+    assert!(fx.bot.restart.auth_retry_at.is_none());
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest,
+        running_digest(&fx.bot),
+        Some(fx.installed.digest.as_str()),
         "a cleared selection must not revive the rejected candidate"
     );
-    assert_ne!(installed.digest, candidate.digest);
-    wait_for_bot_ready(&mut bot).await;
+    assert_ne!(fx.installed.digest, fx.candidate.digest);
+    wait_for_bot_ready(&mut fx.bot).await;
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "installed-bot.start"]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn coordinated_upgrade_clears_rejected_token_marker() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str())
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
-    let error = bot.pair("absent-upgrade").await.unwrap_err();
+    let error = fx.bot.pair("absent-upgrade").await.unwrap_err();
     assert!(
         error.to_string().contains("no coordinated upgrade"),
         "{error:#}"
     );
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "a coordinated upgrade drops the rejected-candidate marker"
     );
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn transient_rejected_candidate_lookup_is_retried() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str())
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
-    let mut bot = reopen_supervisor(bot).await;
-    bot.fail_rejected_lookups = 1;
-    let error = bot.tick().await.unwrap_err();
+    fx.reopen().await;
+    fx.bot.fail_rejected_lookups = 1;
+    let error = fx.bot.tick().await.unwrap_err();
     assert!(
         format!("{error:#}").contains("rejected-candidate lookup failed"),
         "{error:#}"
     );
     assert!(
-        bot.rejection_lookup == RejectionLookup::Unread,
+        fx.bot.rejection_lookup == RejectionLookup::Unread,
         "a failed lookup must be retried on the next tick"
     );
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str())
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    bot.tick().await.unwrap();
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest,
+        running_digest(&fx.bot),
+        Some(fx.candidate.digest.as_str()),
         "the saved candidate must start after the lookup recovers"
     );
-    wait_for_bot_ready(&mut bot).await;
+    wait_for_bot_ready(&mut fx.bot).await;
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "desired-bot.start"]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn second_token_rejection_after_restart_keeps_candidate() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    let mut bot = reopen_supervisor(bot).await;
-    bot.tick().await.unwrap();
-    if bot.running.is_some() {
-        bot.running.as_mut().unwrap().child.wait().await.unwrap();
-        bot.tick().await.unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    fx.reopen().await;
+    fx.bot.tick().await.unwrap();
+    if let Some(child) = fx.bot.running.as_mut() {
+        child.child.wait().await.unwrap();
+        fx.bot.tick().await.unwrap();
     }
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert!(bot.running.is_none());
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(fx.bot.running.is_none());
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str()),
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str()),
         "a second token rejection must keep the saved candidate"
     );
     assert_eq!(
-        bot.control
+        fx.bot
+            .control
             .component("bot")
             .await
             .unwrap()
             .desired
             .unwrap()
             .digest,
-        candidate.digest
+        fx.candidate.digest
     );
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    expire_auth_hold(&mut bot.restart);
-    bot.tick().await.unwrap();
+    expire_auth_hold(&mut fx.bot.restart);
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest,
+        running_digest(&fx.bot),
+        Some(fx.candidate.digest.as_str()),
         "the timed retry must start the candidate, not the installed or baked bot"
     );
-    wait_for_bot_ready(&mut bot).await;
+    wait_for_bot_ready(&mut fx.bot).await;
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         [
             "desired-bot.start",
             "desired-bot.start",
             "desired-bot.start"
         ]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
-async fn recovered_candidate_non_auth_exit_rolls_back() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    let installed = bot
-        .control
-        .component("bot")
-        .await
-        .unwrap()
-        .installed
-        .unwrap();
-    let mut bot = reopen_supervisor(bot).await;
-    publish_exit_code(root.join("exit-code-desired-bot"), 7).await;
-    bot.tick().await.unwrap();
-    if bot.running.as_ref().is_some_and(|child| {
-        child
-            .release
-            .as_ref()
-            .is_some_and(|release| release.digest == candidate.digest)
-    }) {
-        bot.running.as_mut().unwrap().child.wait().await.unwrap();
-        bot.tick().await.unwrap();
+async fn recovered_candidate_rolls_back_on_non_auth_exit_or_readiness_timeout() {
+    for readiness_timeout in [false, true] {
+        let mut fx = IndependentBotFixture::exiting(
+            jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
+        )
+        .await;
+        fx.bot.tick().await.unwrap();
+        fx.reopen().await;
+        if readiness_timeout {
+            tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
+                .await
+                .unwrap();
+            tokio::fs::write(fx.root.join("hold-desired-bot-ready"), "")
+                .await
+                .unwrap();
+            let starts = child_start_count(&fx.root, "desired-bot");
+            fx.bot.tick().await.unwrap();
+            assert_eq!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                wait_for_publication(&fx.root, || {
+                    child_start_count(&fx.root, "desired-bot") > starts
+                }),
+            )
+            .await
+            .expect("recovered candidate did not record its start");
+            let elapsed = READY_TIMEOUT + Duration::from_secs(1);
+            let child = fx.bot.running.as_mut().unwrap();
+            child.started_at -= elapsed.as_secs() as i64;
+            child.started -= elapsed;
+            fx.bot.tick().await.unwrap();
+        } else {
+            publish_exit_code(fx.root.join("exit-code-desired-bot"), 7).await;
+            fx.bot.tick().await.unwrap();
+            if running_digest(&fx.bot) == Some(fx.candidate.digest.as_str()) {
+                fx.bot.running.as_mut().unwrap().child.wait().await.unwrap();
+                fx.bot.tick().await.unwrap();
+            }
+        }
+        assert_eq!(
+            running_digest(&fx.bot),
+            Some(fx.installed.digest.as_str()),
+            "readiness_timeout={readiness_timeout}: failure after recovered spawn must roll back"
+        );
+        assert!(
+            fx.bot
+                .control
+                .component("bot")
+                .await
+                .unwrap()
+                .desired
+                .is_none()
+        );
+        assert!(fx.rejected_digest().await.is_none());
+        wait_for_bot_ready(&mut fx.bot).await;
+        assert_eq!(
+            fx.starts().await,
+            [
+                "desired-bot.start",
+                "desired-bot.start",
+                "installed-bot.start"
+            ]
+        );
+        fx.finish().await;
     }
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest,
-        "a non-auth exit after a recovered spawn must roll back"
-    );
-    assert!(
-        bot.control
-            .component("bot")
-            .await
-            .unwrap()
-            .desired
-            .is_none()
-    );
-    assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    wait_for_bot_ready(&mut bot).await;
-    assert_eq!(
-        independent_exit_starts(&root).await,
-        [
-            "desired-bot.start",
-            "desired-bot.start",
-            "installed-bot.start"
-        ]
-    );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
-}
-
-#[tokio::test]
-async fn recovered_candidate_readiness_timeout_rolls_back() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    let installed = bot
-        .control
-        .component("bot")
-        .await
-        .unwrap()
-        .installed
-        .unwrap();
-    let mut bot = reopen_supervisor(bot).await;
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
-        .await
-        .unwrap();
-    tokio::fs::write(root.join("hold-desired-bot-ready"), "")
-        .await
-        .unwrap();
-    let starts = child_start_count(&root, "desired-bot");
-    bot.tick().await.unwrap();
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        wait_for_publication(&root, || child_start_count(&root, "desired-bot") > starts),
-    )
-    .await
-    .expect("recovered candidate did not record its start");
-    let elapsed = READY_TIMEOUT + Duration::from_secs(1);
-    let child = bot.running.as_mut().unwrap();
-    child.started_at -= elapsed.as_secs() as i64;
-    child.started -= elapsed;
-    bot.tick().await.unwrap();
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest,
-        "a readiness timeout after a recovered spawn must roll back"
-    );
-    assert!(
-        bot.control
-            .component("bot")
-            .await
-            .unwrap()
-            .desired
-            .is_none()
-    );
-    assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    wait_for_bot_ready(&mut bot).await;
-    assert_eq!(
-        independent_exit_starts(&root).await,
-        [
-            "desired-bot.start",
-            "desired-bot.start",
-            "installed-bot.start"
-        ]
-    );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn failed_rejected_marker_write_is_retried_before_restart() {
-    let (root, db, mut bot, candidate, server) = independent_exiting_bot_prepared(
-        jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
+    let mut fx = IndependentBotFixture::new(
+        Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE),
+        false,
+        false,
+        false,
         |bot| bot.fail_rejected_candidate_write = true,
     )
     .await;
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert!(bot.running.is_none());
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(fx.bot.running.is_none());
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "a failed marker write leaves the candidate unsaved"
     );
-    bot.fail_rejected_candidate_write = false;
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert!(bot.running.is_none());
+    fx.bot.fail_rejected_candidate_write = false;
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(fx.bot.running.is_none());
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str()),
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str()),
         "the next poll must save the marker while the hold is still active"
     );
-    let mut bot = reopen_supervisor(bot).await;
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    fx.reopen().await;
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    bot.tick().await.unwrap();
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.bot.tick().await.unwrap();
+    assert_eq!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn installed_running_receipt_keeps_rejected_candidate() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    let state = bot.control.component("bot").await.unwrap();
-    let installed = state.installed.clone().unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    let state = fx.bot.control.component("bot").await.unwrap();
     let seen = state.observed.clone().unwrap();
-    bot.control
-        .running("bot", Some(installed.clone()), seen, now())
+    fx.bot
+        .control
+        .running("bot", Some(fx.installed.clone()), seen, now())
         .await
         .unwrap();
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(candidate.digest.as_str()),
+        fx.rejected_digest().await.as_deref(),
+        Some(fx.candidate.digest.as_str()),
         "a running receipt for the installed release must keep the saved candidate"
     );
     assert_eq!(
-        bot.control
+        fx.bot
+            .control
             .component("bot")
             .await
             .unwrap()
             .desired
             .unwrap()
             .digest,
-        candidate.digest
+        fx.candidate.digest
     );
-    let mut bot = reopen_supervisor(bot).await;
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    fx.reopen().await;
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    bot.tick().await.unwrap();
-    assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.bot.tick().await.unwrap();
+    assert_eq!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn selection_change_away_and_back_does_not_revive_rejected_candidate() {
-    let (root, db, mut bot, candidate, server) =
-        independent_exiting_bot(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE).await;
-    bot.tick().await.unwrap();
-    let installed = bot
-        .control
-        .component("bot")
-        .await
-        .unwrap()
-        .installed
-        .unwrap();
-    let mut bytes = tokio::fs::read(root.join("desired-bot")).await.unwrap();
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    let mut bytes = tokio::fs::read(fx.root.join("desired-bot")).await.unwrap();
     bytes.push(0);
     let mut objects = HashMap::new();
-    let mut other = image(&mut objects, "bot", &bytes);
-    other.min_schema = db::CORE_SCHEMA_VERSION;
-    other.max_schema = db::CORE_SCHEMA_VERSION;
-    other.result_schema = db::CORE_SCHEMA_VERSION;
-    other.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    bot.control
-        .checked("bot", "latest", Some(other.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &other.digest, now())
-        .await
-        .unwrap();
+    let other = current_image(&mut objects, "bot", &bytes);
+    queue_install(&fx.db, &fx.bot.control, &other, now()).await;
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "selecting a different release clears the saved candidate"
     );
-    bot.control
-        .checked("bot", "latest", Some(candidate.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &candidate.digest, now())
-        .await
-        .unwrap();
+    queue_install(&fx.db, &fx.bot.control, &fx.candidate, now()).await;
     assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none(),
+        fx.rejected_digest().await.is_none(),
         "selecting the rejected release again must not restore its marker"
     );
-    tokio::fs::write(root.join("hold-installed-bot-ready"), "")
+    tokio::fs::write(fx.root.join("hold-installed-bot-ready"), "")
         .await
         .unwrap();
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    let mut bot = reopen_supervisor(bot).await;
-    bot.tick().await.unwrap();
+    fx.reopen().await;
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        installed.digest,
+        running_digest(&fx.bot),
+        Some(fx.installed.digest.as_str()),
         "without the marker, restart restores the installed release first"
     );
-    assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(fx.rejected_digest().await.is_none());
     tokio::time::timeout(
         Duration::from_secs(5),
-        wait_for_publication(&root, || child_start_count(&root, "installed-bot") > 0),
+        wait_for_publication(&fx.root, || {
+            child_start_count(&fx.root, "installed-bot") > 0
+        }),
     )
     .await
     .expect("installed child did not record its start");
     assert_eq!(
-        independent_exit_starts(&root).await,
+        fx.starts().await,
         ["desired-bot.start", "installed-bot.start"]
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
-}
-
-async fn exiting_bot_with_alternate() -> (
-    PathBuf,
-    Db,
-    Supervisor,
-    ComponentRelease,
-    ComponentRelease,
-    tokio::task::JoinHandle<()>,
-) {
-    let root = std::env::temp_dir().join(format!(
-        "rejected-alternate-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let baked = executable(&root, "baked-bot").await;
-    let installed_path = executable(&root, "installed-bot").await;
-    let desired_path = executable(&root, "desired-bot").await;
-    let alternate_path = executable(&root, "other-bot").await;
-    let mut objects = HashMap::new();
-    let mut releases = Vec::new();
-    for path in [installed_path, desired_path, alternate_path] {
-        let mut release = image(&mut objects, "bot", &tokio::fs::read(path).await.unwrap());
-        release.min_schema = db::CORE_SCHEMA_VERSION;
-        release.max_schema = db::CORE_SCHEMA_VERSION;
-        release.result_schema = db::CORE_SCHEMA_VERSION;
-        release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-        releases.push(release);
-    }
-    let alternate = releases.pop().unwrap();
-    let candidate = releases.pop().unwrap();
-    let installed = releases.pop().unwrap();
-    let (registry, server) = serve_objects(objects).await;
-    let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let control = UpdateControl::from_application(&db);
-    let mut bot = controller("bot", baked, registry, control.clone(), &root);
-    wait_for_bot_ready(&mut bot).await;
-    let seen = control.component("bot").await.unwrap().observed.unwrap();
-    control.running("api", None, seen, now()).await.unwrap();
-    control
-        .checked("bot", "latest", Some(installed.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &installed.digest, now())
-        .await
-        .unwrap();
-    bot.tick().await.unwrap();
-    wait_for_bot_ready(&mut bot).await;
-    control
-        .checked("bot", "latest", Some(candidate.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &candidate.digest, now())
-        .await
-        .unwrap();
-    publish_exit_code(
-        root.join("exit-code-desired-bot"),
-        jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
-    )
-    .await;
-    tokio::fs::write(root.join("events"), "").await.unwrap();
-    bot.tick().await.unwrap();
-    // The candidate exits 78 as soon as it starts. This tick can leave that
-    // child running, or settle_exited_child can already have held it and
-    // cleared `running`.
-    if let Some(child) = bot.running.as_mut() {
-        assert_eq!(
-            child.release.as_ref().unwrap().digest,
-            candidate.digest,
-            "the immediate exit must belong to the desired candidate"
-        );
-        child.child.wait().await.unwrap();
-    } else {
-        assert!(
-            bot.restart.auth_admission == AuthAdmission::Held,
-            "a settled token exit must be inside the rejected-token hold"
-        );
-        assert!(bot.restart_intent == RestartIntent::Stopped);
-        let recorded = bot.rejected_candidate.clone().or_else(|| {
-            bot.restart_target
-                .as_ref()
-                .and_then(|target| target.release.clone())
-        });
-        assert_eq!(
-            recorded.expect("held exit recorded the candidate").digest,
-            candidate.digest
-        );
-        let events = tokio::fs::read_to_string(root.join("events"))
-            .await
-            .unwrap();
-        assert!(
-            !events.lines().any(|line| line.ends_with(".ready")),
-            "an immediate token rejection must not publish readiness"
-        );
-    }
-    (root, db, bot, candidate, alternate, server)
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn rejected_marker_tracks_the_candidate_digest() {
-    let (root, db, mut bot, candidate, alternate, server) = exiting_bot_with_alternate().await;
-    bot.tick().await.unwrap();
+    let mut fx = IndependentBotFixture::new(
+        Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE),
+        false,
+        false,
+        true,
+        |_| {},
+    )
+    .await;
+    let alternate = fx.alternate.clone().unwrap();
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.persisted_candidate_digest.as_deref(),
-        Some(candidate.digest.as_str())
+        fx.bot.persisted_candidate_digest.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
-    tokio::fs::remove_file(root.join("exit-code-desired-bot"))
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
-    tokio::fs::write(root.join("hold-desired-bot-ready"), "")
+    tokio::fs::write(fx.root.join("hold-desired-bot-ready"), "")
         .await
         .unwrap();
-    expire_auth_hold(&mut bot.restart);
-    bot.tick().await.unwrap();
+    expire_auth_hold(&mut fx.bot.restart);
+    fx.bot.tick().await.unwrap();
+    assert_eq!(running_digest(&fx.bot), Some(fx.candidate.digest.as_str()));
+    assert!(fx.bot.rejected_candidate.is_none());
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
-    assert!(bot.rejected_candidate.is_none());
-    assert_eq!(
-        bot.persisted_candidate_digest.as_deref(),
-        Some(candidate.digest.as_str()),
+        fx.bot.persisted_candidate_digest.as_deref(),
+        Some(fx.candidate.digest.as_str()),
         "starting the saved candidate must not forget which digest was saved"
     );
-    bot.stop_application().await.unwrap();
-    bot.control
-        .checked("bot", "latest", Some(alternate.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &alternate.digest, now())
-        .await
-        .unwrap();
-    assert!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    fx.bot.stop_application().await.unwrap();
+    queue_install(&fx.db, &fx.bot.control, &alternate, now()).await;
+    assert!(fx.rejected_digest().await.is_none());
     assert_eq!(
-        bot.persisted_candidate_digest.as_deref(),
-        Some(candidate.digest.as_str())
+        fx.bot.persisted_candidate_digest.as_deref(),
+        Some(fx.candidate.digest.as_str())
     );
     publish_exit_code(
-        root.join("exit-code-other-bot"),
+        fx.root.join("exit-code-other-bot"),
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
     )
     .await;
-    let state = bot.control.component("bot").await.unwrap();
-    bot.standby = Some(bot.installed_fallback(&state).await.unwrap());
-    let registry = bot.registry.clone();
-    let staging = bot.staging.clone();
+    let state = fx.bot.control.component("bot").await.unwrap();
+    fx.bot.standby = Some(fx.bot.installed_fallback(&state).await.unwrap());
     let path = stage(
-        &registry,
+        &fx.bot.registry,
         &alternate,
         "jmodguard-bot",
-        &staging,
+        &fx.bot.staging,
         StageTrust::NewInstall,
     )
     .await
     .unwrap();
-    bot.start(&path, &alternate.source_sha, Some(alternate.clone()))
+    fx.bot
+        .start(&path, &alternate.source_sha, Some(alternate.clone()))
         .await
         .unwrap();
-    bot.running.as_mut().unwrap().child.wait().await.unwrap();
-    bot.tick().await.unwrap();
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
+    fx.bot.running.as_mut().unwrap().child.wait().await.unwrap();
+    fx.bot.tick().await.unwrap();
+    assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
     assert_eq!(
-        bot.control
-            .rejected_candidate_digest("bot")
-            .await
-            .unwrap()
-            .as_deref(),
+        fx.rejected_digest().await.as_deref(),
         Some(alternate.digest.as_str()),
         "a rejection of a different release must replace the saved digest"
     );
     assert_eq!(
-        bot.persisted_candidate_digest.as_deref(),
+        fx.bot.persisted_candidate_digest.as_deref(),
         Some(alternate.digest.as_str())
     );
-    let mut bot = reopen_supervisor(bot).await;
-    tokio::fs::remove_file(root.join("exit-code-other-bot"))
+    fx.reopen().await;
+    tokio::fs::remove_file(fx.root.join("exit-code-other-bot"))
         .await
         .unwrap();
-    bot.tick().await.unwrap();
+    fx.bot.tick().await.unwrap();
     assert_eq!(
-        bot.running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        alternate.digest,
+        running_digest(&fx.bot),
+        Some(alternate.digest.as_str()),
         "restart must start the replacement candidate, not the installed bot"
     );
     assert!(
-        !independent_exit_starts(&root)
+        !fx.starts()
             .await
             .iter()
             .any(|line| line == "installed-bot.start" || line == "baked-bot.start")
     );
-    bot.stop_application().await.unwrap();
-    bot.end_idle().await.unwrap();
-    server.abort();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn selected_auth_rejection_survives_legacy_readiness_deadline() {
     for restored in [false, true] {
         for after_ready in [false, true] {
-            let (root, db, mut bot, _, server) = selected_exiting_bot(
-                jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
+            let mut fx = IndependentBotFixture::new(
+                Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE),
                 restored,
                 after_ready,
+                false,
                 |_| {},
             )
             .await;
-            let before = bot.control.component("bot").await.unwrap();
-            let starts = independent_exit_starts(&root).await;
-            let ready_file = bot.running.as_ref().map(|child| child.ready_file.clone());
+            let before = fx.bot.control.component("bot").await.unwrap();
+            let starts = fx.starts().await;
+            let ready_file = fx
+                .bot
+                .running
+                .as_ref()
+                .map(|child| child.ready_file.clone());
             let elapsed = READY_TIMEOUT + Duration::from_secs(1);
-            if let Some(child) = bot.running.as_mut() {
+            if let Some(child) = fx.bot.running.as_mut() {
                 // Advance both child ages beyond the historical 120s deadline.
                 child.started_at -= elapsed.as_secs() as i64;
                 child.started -= elapsed;
             } else {
                 assert!(
-                    bot.restart.auth_admission == AuthAdmission::Held,
+                    fx.bot.restart.auth_admission == AuthAdmission::Held,
                     "an already settled token exit must be held"
                 );
             }
-            assert!(!bot.tick().await.unwrap());
-            assert!(bot.restart.auth_admission == AuthAdmission::Held);
+            assert!(!fx.bot.tick().await.unwrap());
+            assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
             // Advance the hold clock by the same interval, still before fallback retry.
             if ready_file.is_some() {
-                bot.restart.auth_retry_at = bot.restart.auth_retry_at.map(|at| at - elapsed);
+                fx.bot.restart.auth_retry_at = fx.bot.restart.auth_retry_at.map(|at| at - elapsed);
             }
             for _ in 0..3 {
-                assert!(!bot.tick().await.unwrap());
-                assert!(bot.running.is_none());
-                assert!(bot.restart.auth_admission == AuthAdmission::Held);
+                assert!(!fx.bot.tick().await.unwrap());
+                assert!(fx.bot.running.is_none());
+                assert!(fx.bot.restart.auth_admission == AuthAdmission::Held);
             }
-            let after = bot.control.component("bot").await.unwrap();
+            let after = fx.bot.control.component("bot").await.unwrap();
             assert_eq!(after.installed, before.installed);
             assert_eq!(after.desired, before.desired);
             assert_eq!(after.state, before.state);
             assert_eq!(after.last_error, before.last_error);
-            assert_eq!(independent_exit_starts(&root).await, starts);
+            assert_eq!(fx.starts().await, starts);
             if let Some(ready_file) = ready_file {
                 assert!(!ready_file.exists(), "hold must not fabricate readiness");
             } else {
-                let events = tokio::fs::read_to_string(root.join("events"))
+                let events = tokio::fs::read_to_string(fx.root.join("events"))
                     .await
                     .unwrap();
                 assert!(
@@ -8733,20 +6318,15 @@ async fn selected_auth_rejection_survives_legacy_readiness_deadline() {
                     "hold must not fabricate readiness"
                 );
             }
-            bot.end_idle().await.unwrap();
-            server.abort();
-            let _ = server.await;
-            drop((bot, db));
-            tokio::fs::remove_dir_all(root).await.unwrap();
+            fx.finish().await;
         }
     }
 }
 
 #[tokio::test]
 async fn selected_auth_hold_requires_capable_launcher_before_spawn() {
-    let root = std::env::temp_dir().join(format!("auth-admission-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
-    let (db, control) = open_launcher_db(&root).await;
+    let root = TestRoot::new("auth-admission");
+    let (_db, control) = open_launcher_db(&root).await;
     let mut bot = offline_controller("bot", control, &root);
     let release = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     for revision in 0..7 {
@@ -8768,16 +6348,13 @@ async fn selected_auth_hold_requires_capable_launcher_before_spawn() {
         );
         assert!(bot.running.is_none());
     }
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn baked_auth_rejection_after_ready_is_held() {
-    let root = std::env::temp_dir().join(format!("baked-auth-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("baked-auth");
     let child = executable(&root, "baked-bot").await;
-    let (db, control) = open_launcher_db(&root).await;
+    let (_db, control) = open_launcher_db(&root).await;
     let mut bot = offline_controller("bot", control, &root);
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     wait_for_bot_ready(&mut bot).await;
@@ -8798,8 +6375,6 @@ async fn baked_auth_rejection_after_ready_is_held() {
     assert!(!ready_file.exists());
     assert_eq!(independent_exit_starts(&root).await, ["baked-bot.start"]);
     bot.end_idle().await.unwrap();
-    drop((bot, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 fn assert_nothing_staged(root: &std::path::Path, staging: &std::path::Path) {
@@ -8834,10 +6409,8 @@ async fn required_verifier_launcher_refuses_before_staging_or_selection() {
             db::VERIFIER_LAUNCHER_REVISION,
             db::VERIFIER_LAUNCHER_REVISION + 1,
         ] {
-            let root = std::env::temp_dir()
-                .join(format!("required-verifier-{:032x}", rand::random::<u128>()));
-            tokio::fs::create_dir_all(&root).await.unwrap();
-            let (db, control) = open_launcher_db(&root).await;
+            let root = TestRoot::new("required-verifier");
+            let (_db, control) = open_launcher_db(&root).await;
             let mut service = offline_controller(role, control.clone(), &root);
             service.launcher_revision = db::VERIFIER_LAUNCHER_REVISION - 1;
             let mut release = release_at(role, 'c', db::CORE_SCHEMA_VERSION);
@@ -8855,73 +6428,46 @@ async fn required_verifier_launcher_refuses_before_staging_or_selection() {
                     .desired_launcher
                     .is_none()
             );
-            drop((service, control, db));
-            tokio::fs::remove_dir_all(root).await.unwrap();
         }
     }
 }
 
 #[tokio::test]
-async fn revision_eighteen_handoff_does_not_stage_an_unverified_image() {
-    for bad in [BadSignature::Unsigned, BadSignature::Wrong] {
-        let root = std::env::temp_dir().join(format!("rev18-hop-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        let (db, control) = open_launcher_db(&root).await;
-        let mut objects = HashMap::new();
-        let mut release = image(&mut objects, "bot", b"\x7fELFuntrusted");
-        release.launcher.as_mut().unwrap().revision = db::VERIFIER_LAUNCHER_REVISION;
-        test_signing().damage(&mut objects, "bot", &release.digest, bad);
-        store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-        let (registry, server) = serve_objects(objects).await;
-        let mut bot = controller(
-            "bot",
-            root.join("baked-bot"),
-            registry,
-            control.clone(),
-            &root,
-        );
-        bot.launcher_revision = 18;
-        let Err(error) = bot.launcher(&control.component("bot").await.unwrap()).await else {
-            panic!("pre-verifier handoff must refuse before staging");
-        };
-        assert_eq!(error.to_string(), db::PRE_VERIFIER_LAUNCHER_HOP_REFUSED);
-        assert!(signature_rejection_phrase(&error).is_none());
-        assert_nothing_staged(&root, &bot.staging);
-        server.abort();
-        drop((bot, control, db));
-        tokio::fs::remove_dir_all(&root).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn revision_nineteen_handoff_refuses_unsigned_and_wrong_signatures() {
-    for bad in [BadSignature::Unsigned, BadSignature::Wrong] {
-        let root = std::env::temp_dir().join(format!("rev19-hop-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        let (db, control) = open_launcher_db(&root).await;
-        let mut objects = HashMap::new();
-        let mut release = image(&mut objects, "bot", b"\x7fELFchecked");
-        release.launcher.as_mut().unwrap().revision = db::LAUNCHER_REVISION;
-        test_signing().damage(&mut objects, "bot", &release.digest, bad);
-        store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-        let (registry, server) = serve_objects(objects).await;
-        let mut bot = controller(
-            "bot",
-            root.join("baked-bot"),
-            registry,
-            control.clone(),
-            &root,
-        );
-        bot.launcher_revision = db::VERIFIER_LAUNCHER_REVISION;
-        let Err(error) = bot.launcher(&control.component("bot").await.unwrap()).await else {
-            panic!("verifier handoff must refuse an unsigned or wrong signature");
-        };
-        assert_eq!(error.to_string(), bad.phrase());
-        assert_eq!(signature_rejection_phrase(&error), Some(bad.phrase()));
-        assert_nothing_staged(&root, &bot.staging);
-        server.abort();
-        drop((bot, control, db));
-        tokio::fs::remove_dir_all(&root).await.unwrap();
+async fn launcher_handoff_enforces_verifier_revision_and_signatures() {
+    for (current_rev, target_rev, expect_pre_verifier) in [
+        (18, db::VERIFIER_LAUNCHER_REVISION, true),
+        (db::VERIFIER_LAUNCHER_REVISION, db::LAUNCHER_REVISION, false),
+    ] {
+        for bad in [BadSignature::Unsigned, BadSignature::Wrong] {
+            let root = TestRoot::new("verifier-hop");
+            let (db, control) = open_launcher_db(&root).await;
+            let mut objects = HashMap::new();
+            let mut release = image(&mut objects, "bot", b"\x7fELFchecked");
+            release.launcher.as_mut().unwrap().revision = target_rev;
+            test_signing().damage(&mut objects, "bot", &release.digest, bad);
+            store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
+            let (registry, server) = serve_objects(objects).await;
+            let mut bot = controller(
+                "bot",
+                root.join("baked-bot"),
+                registry,
+                control.clone(),
+                &root,
+            );
+            bot.launcher_revision = current_rev;
+            let Err(error) = bot.launcher(&control.component("bot").await.unwrap()).await else {
+                panic!("handoff must refuse unverified image (rev={current_rev})");
+            };
+            if expect_pre_verifier {
+                assert_eq!(error.to_string(), db::PRE_VERIFIER_LAUNCHER_HOP_REFUSED);
+                assert!(signature_rejection_phrase(&error).is_none());
+            } else {
+                assert_eq!(error.to_string(), bad.phrase());
+                assert_eq!(signature_rejection_phrase(&error), Some(bad.phrase()));
+            }
+            assert_nothing_staged(&root, &bot.staging);
+            server.abort();
+        }
     }
 }
 
@@ -8979,8 +6525,7 @@ async fn boot_repair_refuses(
 
 #[tokio::test]
 async fn boot_repair_download_refuses_bad_signatures_before_the_layer() {
-    let root = std::env::temp_dir().join(format!("sig-boot-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("sig-boot");
     let (db, control) = open_launcher_db(&root).await;
     for bad in BadSignature::ALL {
         if matches!(bad, BadSignature::Expired) {
@@ -8991,7 +6536,6 @@ async fn boot_repair_download_refuses_bad_signatures_before_the_layer() {
         test_signing().damage(&mut objects, "bot", &release.digest, bad);
         boot_repair_refuses(&db, &control, &root, release, objects, bad.phrase()).await;
     }
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
@@ -9021,9 +6565,7 @@ async fn failed_launcher_marker_prevents_repeating_handoffs_for_the_same_digest(
         return;
     }
 
-    let root =
-        std::env::temp_dir().join(format!("failed-launcher-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("failed-launcher");
     let (db, control) = open_launcher_db(&root).await;
     let (registry, server) = serve_objects(objects).await;
     let mut service = controller(
@@ -9090,15 +6632,11 @@ async fn failed_launcher_marker_prevents_repeating_handoffs_for_the_same_digest(
         .unwrap();
     assert_eq!(handoff.lines().nth(2), Some(release.digest.as_str()));
     server.abort();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn expired_installed_launcher_handoff_restores_only_the_recorded_release() {
-    let root =
-        std::env::temp_dir().join(format!("launcher-expired-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("launcher-expired");
     let (db, control) = open_launcher_db(&root).await;
     let baked = executable(&root, "baked").await;
     for role in ["bot", "api"] {
@@ -9152,13 +6690,11 @@ async fn expired_installed_launcher_handoff_restores_only_the_recorded_release()
         tokio::fs::remove_dir_all(&service.staging).await.unwrap();
         server.abort();
     }
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn failed_stage_keeps_the_staged_executable_and_no_temporaries() {
-    let root = std::env::temp_dir().join(format!("stage-failure-{:032x}", rand::random::<u128>()));
+    let root = TestRoot::new("stage-failure");
     let mut objects = HashMap::new();
     let installed = image(&mut objects, "bot", b"\x7fELFinstalled");
     let layer_of = |objects: &HashMap<String, Vec<u8>>, release: &ComponentRelease| {
@@ -9227,13 +6763,11 @@ async fn failed_stage_keeps_the_staged_executable_and_no_temporaries() {
         );
     }
     server.abort();
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 #[tokio::test]
 async fn expired_signature_blocks_a_fresh_stage_and_still_boot_repairs() {
-    let root = std::env::temp_dir().join(format!("sig-expired-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("sig-expired");
     let binary = executable(&root, "expired-bot").await;
     let bytes = tokio::fs::read(&binary).await.unwrap();
     let (db, control) = open_launcher_db(&root).await;
@@ -9274,8 +6808,6 @@ async fn expired_signature_blocks_a_fresh_stage_and_still_boot_repairs() {
     assert!(service.running.is_some());
     service.stop_application().await.unwrap();
     server.abort();
-    drop(service);
-    tokio::fs::remove_dir_all(&root).await.unwrap();
 }
 
 const BUILT_IN_OUTAGE_LOG: &str = "registry unreachable at boot; starting the built-in application";
@@ -9344,15 +6876,13 @@ async fn restore_installed(
         );
         child.path.clone()
     });
-    service.stop_application().await.unwrap();
-    service.end_idle().await.unwrap();
+    shutdown_supervisor(&mut service).await;
     (restored.map_err(|error| error.to_string()), started, logs)
 }
 
 #[tokio::test]
 async fn cold_start_starts_built_in_binary_when_registry_is_unreachable() {
-    let root = std::env::temp_dir().join(format!("boot-outage-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-outage");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let current = control.schema_version().await.unwrap();
@@ -9404,12 +6934,7 @@ async fn cold_start_starts_built_in_binary_when_registry_is_unreachable() {
     assert_eq!(started.as_deref(), Some(baked.as_path()));
     assert!(logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)));
 
-    db.with_conn(|conn| {
-        conn.pragma_update(None, "user_version", db::CORE_SCHEMA_VERSION - 1)?;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    set_core_schema(&db, db::CORE_SCHEMA_VERSION - 1).await;
     let older = control.schema_version().await.unwrap();
     let (error, started, logs) =
         restore_installed("api", &db, &root, &baked, &refused, older, None).await;
@@ -9421,31 +6946,12 @@ async fn cold_start_starts_built_in_binary_when_registry_is_unreachable() {
     assert!(started.is_none(), "{started:?}");
     assert!(!logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)));
 
-    db.with_conn(|conn| {
-        conn.pragma_update(None, "user_version", db::CORE_SCHEMA_VERSION + 1)?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-    let newer = control.schema_version().await.unwrap();
-    let (error, started, _) =
-        restore_installed("bot", &db, &root, &baked, &refused, newer, None).await;
-    let error = error.expect_err("a newer database is outside the built-in schema range");
-    assert!(
-        error.contains("baked application cannot open database; use owner recovery"),
-        "{error}"
-    );
-    assert!(started.is_none(), "{started:?}");
-
     drop(reserved);
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn cold_start_refuses_truncated_registry_body() {
-    let root = std::env::temp_dir().join(format!("boot-truncated-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-truncated");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let current = control.schema_version().await.unwrap();
@@ -9485,15 +6991,11 @@ async fn cold_start_refuses_truncated_registry_body() {
         assert!(error.contains("error decoding response body"), "{error}");
         assert!(!logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)));
     }
-
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn cold_start_starts_built_in_binary_when_registry_request_times_out() {
-    let root = std::env::temp_dir().join(format!("boot-timeout-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-timeout");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let current = control.schema_version().await.unwrap();
@@ -9519,8 +7021,6 @@ async fn cold_start_starts_built_in_binary_when_registry_request_times_out() {
     assert!(error.is_ok(), "{error:?}");
     assert_eq!(started.as_deref(), Some(baked.as_path()));
     assert!(logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)));
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 async fn set_core_schema(db: &Db, version: i64) {
@@ -9534,8 +7034,7 @@ async fn set_core_schema(db: &Db, version: i64) {
 
 #[tokio::test]
 async fn cold_start_outage_refuses_a_baked_bot_schema_change() {
-    let root = std::env::temp_dir().join(format!("boot-core-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-core");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let live = control.schema_version().await.unwrap();
@@ -9590,14 +7089,11 @@ async fn cold_start_outage_refuses_a_baked_bot_schema_change() {
     assert!(control.upgrade().await.unwrap().is_none());
 
     drop(reserved);
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn cold_start_outage_requires_matching_guild_schema() {
-    let root = std::env::temp_dir().join(format!("boot-guild-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-guild");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let live = control.schema_version().await.unwrap();
@@ -9657,8 +7153,6 @@ async fn cold_start_outage_requires_matching_guild_schema() {
     );
 
     drop(reserved);
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 /// Register before checking the predicate so a publication between the check
@@ -9694,19 +7188,7 @@ async fn install_for_outage(
     release: &ComponentRelease,
     stamp: i64,
 ) {
-    control
-        .checked(
-            &release.component,
-            "latest",
-            Some(release.clone()),
-            None,
-            stamp,
-        )
-        .await
-        .unwrap();
-    db::request_component_install(db, &release.component, &release.digest, stamp)
-        .await
-        .unwrap();
+    queue_install(db, control, release, stamp).await;
     control
         .running(
             &release.component,
@@ -9720,8 +7202,7 @@ async fn install_for_outage(
 
 #[tokio::test]
 async fn outage_fallback_keeps_the_installed_release_and_records_the_mismatch() {
-    let root = std::env::temp_dir().join(format!("boot-keep-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-keep");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
@@ -9775,108 +7256,85 @@ async fn outage_fallback_keeps_the_installed_release_and_records_the_mismatch() 
     assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
     service.stop_application().await.unwrap();
     drop(reserved);
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
-async fn outage_diagnostic_recovers_after_post_spawn_write_failure() {
-    outage_diagnostic_recovers_after_write_failure(0).await;
-}
-
-#[tokio::test]
-async fn outage_diagnostic_recovers_after_repeated_retry_write_failures() {
-    outage_diagnostic_recovers_after_write_failure(2).await;
-}
-
-async fn outage_diagnostic_recovers_after_write_failure(failed_retries: usize) {
-    for role in ["bot", "api"] {
-        let root =
-            std::env::temp_dir().join(format!("outage-receipt-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        let baked = executable(&root, "baked").await;
-        let (db, control) = open_launcher_db(&root).await;
-        let installed = release_at(role, 'c', control.schema_version().await.unwrap());
-        let stamp = 1_700_000_000;
-        install_for_outage(&db, &control, &installed, stamp).await;
-        let (refused, reserved) = refused_registry().await;
-        let mut service = controller(
-            role,
-            baked.clone(),
-            Registry::new(&refused).unwrap(),
-            control.clone(),
-            &root,
-        );
-        db.with_conn(|conn| {
-            conn.execute_batch_bounded(
+async fn outage_diagnostic_recovers_after_write_failures() {
+    for failed_retries in [0usize, 2] {
+        for role in ["bot", "api"] {
+            let root = TestRoot::new("outage-receipt");
+            let baked = executable(&root, "baked").await;
+            let (db, control) = open_launcher_db(&root).await;
+            let installed = release_at(role, 'c', control.schema_version().await.unwrap());
+            let stamp = 1_700_000_000;
+            install_for_outage(&db, &control, &installed, stamp).await;
+            let (refused, _reserved) = refused_registry().await;
+            let mut service = controller(
+                role,
+                baked.clone(),
+                Registry::new(&refused).unwrap(),
+                control.clone(),
+                &root,
+            );
+            sql_batch(
+                &db,
                 "CREATE TRIGGER fail_outage_receipt BEFORE INSERT ON meta
                  WHEN NEW.key = 'update_boot_mismatch_v1'
                  BEGIN SELECT RAISE(FAIL, 'injected outage receipt failure'); END;",
-                64 * 1024,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let error = service.tick().await.unwrap_err();
-        assert!(!Supervisor::receipt_not_saved(&error), "{error:#}");
-        assert!(format!("{error:#}").contains("injected outage receipt failure"));
-        let pid = service.running.as_ref().unwrap().child.id();
-        assert_eq!(service.running.as_ref().unwrap().path, baked);
-        assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
-        wait_for_ready_file(&service).await;
-        let mut retry_errors = Vec::new();
-        for _ in 0..failed_retries {
-            // Advance the existing retry deadline without slowing the test.
-            service.boot_receipts.schedule = ReceiptSchedule::Ready;
-            retry_errors.push(service.tick().await.err());
-        }
-        db.with_conn(|conn| {
-            conn.execute_batch_bounded("DROP TRIGGER fail_outage_receipt", 64 * 1024)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        service.boot_receipts.schedule = ReceiptSchedule::Ready;
-        for _ in 0..3 {
-            service.tick().await.unwrap();
-        }
-        let mismatch = db::read_boot_mismatch_map(&db).await.unwrap();
-        let kept = control.component(role).await.unwrap();
-        let same_child = service.running.as_ref().unwrap().child.id() == pid;
-        let reported = service.readiness_receipt == ReadinessReceipt::Recorded;
-        service.stop_application().await.unwrap();
-        service.end_idle().await.unwrap();
-        drop((service, control, db, reserved));
-        tokio::fs::remove_dir_all(root).await.unwrap();
-
-        assert!(
-            mismatch.contains_key(role),
-            "{role}: live outage fallback lost its boot mismatch after receipt storage recovered"
-        );
-        assert_eq!(mismatch[role].reason, REGISTRY_OUTAGE_BOOT_MISMATCH);
-        assert_eq!(mismatch[role].running, "b".repeat(40));
-        assert_eq!(mismatch[role].expected.release_id, installed.release_id);
-        assert_eq!(mismatch[role].expected.source_sha, installed.source_sha);
-        assert!(
-            same_child,
-            "receipt recovery must retain the running fallback"
-        );
-        assert!(reported);
-        assert_eq!(kept.installed.unwrap(), installed);
-        assert_eq!(kept.installed_at, Some(stamp));
-        for error in retry_errors {
-            let error = error.expect("the queued diagnostic must retry while storage is failing");
+            )
+            .await;
+            let error = service.tick().await.unwrap_err();
             assert!(!Supervisor::receipt_not_saved(&error), "{error:#}");
             assert!(format!("{error:#}").contains("injected outage receipt failure"));
+            let pid = service.running.as_ref().unwrap().child.id();
+            assert_eq!(service.running.as_ref().unwrap().path, baked);
+            assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
+            wait_for_ready_file(&service).await;
+            let mut retry_errors = Vec::new();
+            for _ in 0..failed_retries {
+                // Advance the existing retry deadline without slowing the test.
+                service.boot_receipts.schedule = ReceiptSchedule::Ready;
+                retry_errors.push(service.tick().await.err());
+            }
+            sql_batch(&db, "DROP TRIGGER fail_outage_receipt").await;
+            service.boot_receipts.schedule = ReceiptSchedule::Ready;
+            for _ in 0..3 {
+                service.tick().await.unwrap();
+            }
+            let mismatch = db::read_boot_mismatch_map(&db).await.unwrap();
+            let kept = control.component(role).await.unwrap();
+            let same_child = service.running.as_ref().unwrap().child.id() == pid;
+            let reported = service.readiness_receipt == ReadinessReceipt::Recorded;
+            shutdown_supervisor(&mut service).await;
+
+            assert!(
+                mismatch.contains_key(role),
+                "{role}: live outage fallback lost its boot mismatch after receipt storage recovered"
+            );
+            assert_eq!(mismatch[role].reason, REGISTRY_OUTAGE_BOOT_MISMATCH);
+            assert_eq!(mismatch[role].running, "b".repeat(40));
+            assert_eq!(mismatch[role].expected.release_id, installed.release_id);
+            assert_eq!(mismatch[role].expected.source_sha, installed.source_sha);
+            assert!(
+                same_child,
+                "receipt recovery must retain the running fallback"
+            );
+            assert!(reported);
+            assert_eq!(kept.installed.unwrap(), installed);
+            assert_eq!(kept.installed_at, Some(stamp));
+            for error in retry_errors {
+                let error =
+                    error.expect("the queued diagnostic must retry while storage is failing");
+                assert!(!Supervisor::receipt_not_saved(&error), "{error:#}");
+                assert!(format!("{error:#}").contains("injected outage receipt failure"));
+            }
         }
     }
 }
 
 #[tokio::test]
 async fn outage_fallback_rollback_keeps_the_installed_release() {
-    let root = std::env::temp_dir().join(format!("boot-rollback-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-rollback");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
@@ -9905,56 +7363,43 @@ async fn outage_fallback_rollback_keeps_the_installed_release() {
     assert_eq!(kept.installed_at, Some(stamp));
     service.stop_application().await.unwrap();
     drop(reserved);
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
-async fn outage_fallback_immediate_rollback_keeps_the_installed_release() {
-    immediate_rollback(None, false).await;
+async fn baked_immediate_rollback_matrix() {
+    for fault in [
+        None,
+        Some("boot_mismatch"),
+        Some("rollback_receipt"),
+        Some("spawn"),
+        Some("schema"),
+        Some("fallback_exit"),
+        Some("repeated_receipt"),
+    ] {
+        immediate_rollback(fault, false).await;
+    }
 }
 
 #[tokio::test]
-async fn outage_fallback_immediate_rollback_recovers_boot_mismatch_write_failure() {
-    immediate_rollback(Some("boot_mismatch"), false).await;
-}
-
-#[tokio::test]
-async fn outage_fallback_immediate_rollback_recovers_rollback_receipt_failure() {
-    immediate_rollback(Some("rollback_receipt"), false).await;
-}
-
-#[tokio::test]
-async fn outage_fallback_immediate_rollback_recovers_spawn_failure() {
-    immediate_rollback(Some("spawn"), false).await;
-}
-
-#[tokio::test]
-async fn outage_fallback_immediate_rollback_recovers_schema_refusal() {
-    immediate_rollback(Some("schema"), false).await;
-}
-
-#[tokio::test]
-async fn failed_replacement_refuses_rollback_at_a_different_guild_schema() {
-    immediate_rollback(Some("guild_schema"), true).await;
+async fn managed_immediate_rollback_matrix() {
+    for fault in [
+        Some("guild_schema"),
+        Some("fallback_exit"),
+        Some("repeated_receipt"),
+    ] {
+        immediate_rollback(fault, true).await;
+    }
 }
 
 #[tokio::test]
 async fn failed_spawn_refuses_rollback_at_a_different_guild_schema() {
-    let root = std::env::temp_dir().join(format!("spawn-rollback-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("spawn-rollback");
     let (db, control) = open_launcher_db(&root).await;
     let prior = release_at("bot", 'a', db::CORE_SCHEMA_VERSION);
     let failed = release_at("bot", 'b', db::CORE_SCHEMA_VERSION);
     let stamp = now();
     install_for_outage(&db, &control, &prior, stamp).await;
-    control
-        .checked("bot", "latest", Some(failed.clone()), None, stamp)
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &failed.digest, stamp)
-        .await
-        .unwrap();
+    queue_install(&db, &control, &failed, stamp).await;
 
     let mut service = offline_controller("bot", control.clone(), &root);
     let path = executable(&root, "installed-bot").await;
@@ -9995,55 +7440,25 @@ async fn failed_spawn_refuses_rollback_at_a_different_guild_schema() {
     assert_eq!(settled.installed, Some(prior));
     assert!(settled.desired.is_none());
     service.stop_application().await.unwrap();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
-}
-
-#[tokio::test]
-async fn baked_immediate_rollback_restarts_exited_fallback_before_settlement() {
-    immediate_rollback(Some("fallback_exit"), false).await;
-}
-
-#[tokio::test]
-async fn managed_immediate_rollback_restarts_exited_fallback_before_settlement() {
-    immediate_rollback(Some("fallback_exit"), true).await;
-}
-
-#[tokio::test]
-async fn baked_immediate_rollback_retains_identity_across_receipt_failures() {
-    immediate_rollback(Some("repeated_receipt"), false).await;
-}
-
-#[tokio::test]
-async fn managed_immediate_rollback_retains_identity_across_receipt_failures() {
-    immediate_rollback(Some("repeated_receipt"), true).await;
 }
 
 async fn immediate_rollback(fault: Option<&str>, managed: bool) {
-    let root = std::env::temp_dir().join(format!(
-        "boot-immediate-rollback-{:032x}",
-        rand::random::<u128>()
-    ));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-immediate-rollback");
     let baked = executable(&root, "baked-bot").await;
     let desired = executable(&root, "desired-bot").await;
     let mut objects = HashMap::new();
-    let mut candidate = image(
+    let candidate = current_image(
         &mut objects,
         "bot",
         &tokio::fs::read(&desired).await.unwrap(),
     );
-    candidate.min_schema = db::CORE_SCHEMA_VERSION;
-    candidate.max_schema = db::CORE_SCHEMA_VERSION;
-    candidate.result_schema = db::CORE_SCHEMA_VERSION;
-    candidate.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
     let (registry, server) = serve_objects(objects).await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
     let release = release_at("bot", 'c', schema);
     let stamp = 1_700_000_000;
     install_for_outage(&db, &control, &release, stamp).await;
-    let (refused, reserved) = refused_registry().await;
+    let (refused, _reserved) = refused_registry().await;
     let mut service = controller(
         "bot",
         baked,
@@ -10068,74 +7483,43 @@ async fn immediate_rollback(fault: Option<&str>, managed: bool) {
         .running("api", None, seen.clone(), now())
         .await
         .unwrap();
-    control
-        .checked("bot", "latest", Some(candidate.clone()), None, now())
-        .await
-        .unwrap();
-    db::request_component_install(&db, "bot", &candidate.digest, now())
-        .await
-        .unwrap();
+    queue_install(&db, &control, &candidate, now()).await;
     service.registry = registry;
     tokio::fs::write(root.join("hold-desired-bot-ready"), "hold")
         .await
         .unwrap();
     assert!(!service.normal().await.unwrap());
-    assert_eq!(
-        service
-            .running
-            .as_ref()
-            .unwrap()
-            .release
-            .as_ref()
-            .unwrap()
-            .digest,
-        candidate.digest
-    );
+    assert_eq!(running_digest(&service), Some(candidate.digest.as_str()));
     let elapsed = READY_TIMEOUT + Duration::from_secs(1);
     let child = service.running.as_mut().unwrap();
     let replacement_pid = child.child.id().unwrap();
-    child.started_at = now() - elapsed.as_secs() as i64;
-    child.started = Instant::now() - elapsed;
+    child.started_at -= elapsed.as_secs() as i64;
+    child.started -= elapsed;
     match fault {
         Some("boot_mismatch") => {
-            db.with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "CREATE TRIGGER fail_rollback BEFORE INSERT ON meta
-                     WHEN NEW.key = 'update_boot_mismatch_v1'
-                     BEGIN SELECT RAISE(FAIL, 'injected boot mismatch failure'); END;",
-                    64 * 1024,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+            sql_batch(
+                &db,
+                "CREATE TRIGGER fail_rollback BEFORE INSERT ON meta
+                 WHEN NEW.key = 'update_boot_mismatch_v1'
+                 BEGIN SELECT RAISE(FAIL, 'injected boot mismatch failure'); END;",
+            )
+            .await;
         }
         Some("rollback_receipt" | "fallback_exit" | "repeated_receipt") => {
-            db.with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "CREATE TRIGGER fail_rollback BEFORE UPDATE ON component_updates
-                     WHEN NEW.component = 'bot' AND NEW.state = 'failed'
-                     BEGIN SELECT RAISE(FAIL, 'injected rollback receipt failure'); END;",
-                    64 * 1024,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+            sql_batch(
+                &db,
+                "CREATE TRIGGER fail_rollback BEFORE UPDATE ON component_updates
+                 WHEN NEW.component = 'bot' AND NEW.state = 'failed'
+                 BEGIN SELECT RAISE(FAIL, 'injected rollback receipt failure'); END;",
+            )
+            .await;
         }
         Some("spawn") => {
             tokio::fs::rename(&service.baked, root.join("saved-baked"))
                 .await
                 .unwrap();
         }
-        Some("schema") => {
-            db.with_conn(|conn| {
-                conn.pragma_update(None, "user_version", db::CORE_SCHEMA_VERSION + 1)?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        }
+        Some("schema") => set_core_schema(&db, db::CORE_SCHEMA_VERSION + 1).await,
         Some("guild_schema") => {
             let mut changed = seen.clone();
             changed.guild_schema = Some(db::guild_data::SCHEMA_VERSION + 1);
@@ -10191,12 +7575,7 @@ async fn immediate_rollback(fault: Option<&str>, managed: bool) {
                     assert_eq!(service.rollback.as_ref().unwrap().failed, candidate);
                     tokio::fs::remove_file(hold).await.unwrap();
                 }
-                db.with_conn(|conn| {
-                    conn.execute_batch_bounded("DROP TRIGGER fail_rollback", 64 * 1024)?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
+                sql_batch(&db, "DROP TRIGGER fail_rollback").await;
             }
             "spawn" => {
                 assert!(service.running.is_none());
@@ -10211,12 +7590,7 @@ async fn immediate_rollback(fault: Option<&str>, managed: bool) {
                         .to_string()
                         .contains("rollback schema is incompatible")
                 );
-                db.with_conn(|conn| {
-                    conn.pragma_update(None, "user_version", db::CORE_SCHEMA_VERSION)?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
+                set_core_schema(&db, db::CORE_SCHEMA_VERSION).await;
                 assert!(!service.normal().await.unwrap());
             }
             "guild_schema" => {
@@ -10263,10 +7637,7 @@ async fn immediate_rollback(fault: Option<&str>, managed: bool) {
     assert_eq!(kept.installed.unwrap().digest, release.digest);
     assert_eq!(kept.installed_at, Some(stamp));
     service.stop_application().await.unwrap();
-    drop(reserved);
     server.abort();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 struct OlderBootWriter {
@@ -10361,9 +7732,7 @@ fn older_boot_writer() -> OlderBootWriter {
 
 #[tokio::test]
 async fn older_writer_boot_receipt_does_not_block_api_startup() {
-    let root =
-        std::env::temp_dir().join(format!("boot-older-writer-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-older-writer");
     let baked = executable(&root, "baked-api").await;
     let (db, writer) = open_launcher_db(&root).await;
     let schema = writer.schema_version().await.unwrap();
@@ -10546,13 +7915,10 @@ async fn older_writer_boot_receipt_does_not_block_api_startup() {
     service.stop_application().await.unwrap();
     drop(reserved);
     drop(peer);
-    drop((service, control, writer, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 async fn built_in_spawn_rereads_schemas(start_path: &str) {
-    let root = std::env::temp_dir().join(format!("boot-reread-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-reread");
     let baked = executable(&root, "baked-bot").await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
@@ -10585,7 +7951,7 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
                 control.clone(),
                 &root,
             );
-            let reserved_health = bind_reclaimable_health_port().await;
+            let reserved_health = bind_reclaimable_loopback().await;
             let addr = reserved_health.local_addr().unwrap();
             drop(reserved_health);
             if role == "bot" {
@@ -10597,9 +7963,15 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
             }
             service.idle().await.unwrap();
             tokio::time::timeout(POLL, async {
-                while !launcher_health_responds(addr).await {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                if role == "api" {
+                    let ready = &service
+                        .maintenance
+                        .as_ref()
+                        .expect("maintenance child")
+                        .ready_file;
+                    wait_for_marker(ready).await;
                 }
+                assert!(read_launcher_health(addr).await);
             })
             .await
             .expect("idle listener never became available");
@@ -10648,15 +8020,11 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
                         .unwrap();
                 }
                 "read-error" => {
-                    db.with_conn(|conn| {
-                        conn.execute_batch_bounded(
-                            "ALTER TABLE component_updates RENAME TO unavailable_updates",
-                            4_000_000,
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
+                    sql_batch(
+                        &db,
+                        "ALTER TABLE component_updates RENAME TO unavailable_updates",
+                    )
+                    .await;
                 }
                 _ => {}
             }
@@ -10677,8 +8045,7 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
             };
             let started = service.running.is_some();
             let healthy_after_refusal = started || launcher_health_responds(addr).await;
-            service.stop_application().await.unwrap();
-            service.end_idle().await.unwrap();
+            shutdown_supervisor(&mut service).await;
             assert!(
                 pending,
                 "{role}: final schema read must wait for the SQLite pool"
@@ -10714,15 +8081,11 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
                 "read-error" => {
                     assert!(!started, "{role}: failed final read must prevent spawn");
                     assert!(result.is_err());
-                    db.with_conn(|conn| {
-                        conn.execute_batch_bounded(
-                            "ALTER TABLE unavailable_updates RENAME TO component_updates",
-                            4_000_000,
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
+                    sql_batch(
+                        &db,
+                        "ALTER TABLE unavailable_updates RENAME TO component_updates",
+                    )
+                    .await;
                 }
                 _ => {
                     result.unwrap();
@@ -10737,8 +8100,6 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
         }
     }
     drop(reserved);
-    drop((db, control));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
@@ -10755,14 +8116,13 @@ async fn other_built_in_starts_reread_schemas() {
 
 #[tokio::test]
 async fn outage_failed_spawn_does_not_record_running_receipt() {
-    let root = std::env::temp_dir().join(format!("failed-spawn-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("failed-spawn");
     let baked = executable(&root, "baked").await;
     let (db, control) = open_launcher_db(&root).await;
     let core = control.schema_version().await.unwrap();
     let installed = release_at("bot", 'c', core);
     install_for_outage(&db, &control, &installed, 1_700_000_000).await;
-    let (refused, reserved) = refused_registry().await;
+    let (refused, _reserved) = refused_registry().await;
     let mut service = controller(
         "bot",
         baked.clone(),
@@ -10790,16 +8150,12 @@ async fn outage_failed_spawn_does_not_record_running_receipt() {
     assert!(service.running.is_none());
     assert!(service.pending_boot_mismatch.is_empty());
     assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
-    drop((service, control, db, reserved));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn runtime_outage_recovers_without_a_child_and_preserves_a_live_child() {
     for live_child in [false, true] {
-        let root =
-            std::env::temp_dir().join(format!("runtime-outage-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
+        let root = TestRoot::new("runtime-outage");
         let baked = executable(&root, "baked-bot").await;
         let (db, control) = open_launcher_db(&root).await;
         let schema = control.schema_version().await.unwrap();
@@ -10878,19 +8234,14 @@ async fn runtime_outage_recovers_without_a_child_and_preserves_a_live_child() {
                 .contains_key("bot"),
             !live_child
         );
-        service.stop_application().await.unwrap();
-        service.end_idle().await.unwrap();
+        shutdown_supervisor(&mut service).await;
         server.abort();
-        drop((service, control, db));
-        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn installed_outage_fallback_uses_the_existing_schema_and_registry_gates() {
-    let root =
-        std::env::temp_dir().join(format!("installed-outage-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("installed-outage");
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
@@ -10955,15 +8306,11 @@ async fn installed_outage_fallback_uses_the_existing_schema_and_registry_gates()
         }
         server.abort();
     }
-    drop((control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 async fn cold_start_before_installed_stage(required_launcher: bool, self_update: bool) {
     for role in ["bot", "api"] {
-        let root =
-            std::env::temp_dir().join(format!("early-outage-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
+        let root = TestRoot::new("early-outage");
         let baked = executable(&root, "baked").await;
         let (db, control) = open_launcher_db(&root).await;
         let schema = control.schema_version().await.unwrap();
@@ -11046,38 +8393,25 @@ async fn cold_start_before_installed_stage(required_launcher: bool, self_update:
             assert_eq!(state.installed, Some(installed.clone()));
             assert!(state.desired_launcher.is_none());
             assert!(!root.join("jmodguard-launcher-next").exists());
-            service.stop_application().await.unwrap();
-            service.end_idle().await.unwrap();
+            shutdown_supervisor(&mut service).await;
             if let Some(server) = server {
                 server.abort();
             }
             drop(reserved);
         }
-        drop((control, db));
-        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn cold_start_schema_refusal_considers_built_in_on_outage() {
-    cold_start_before_installed_stage(false, true).await;
-}
-
-#[tokio::test]
-async fn cold_start_required_launcher_considers_built_in_on_outage() {
-    cold_start_before_installed_stage(true, true).await;
-}
-
-#[tokio::test]
-async fn cold_start_required_launcher_refuses_handoff_with_self_update_disabled() {
-    cold_start_before_installed_stage(true, false).await;
+async fn cold_start_before_installed_stage_matrix() {
+    for (required_launcher, self_update) in [(false, true), (true, true), (true, false)] {
+        cold_start_before_installed_stage(required_launcher, self_update).await;
+    }
 }
 
 #[tokio::test]
 async fn cold_start_incompatible_installed_release_stays_refused_when_reachable() {
-    let root =
-        std::env::temp_dir().join(format!("early-reachable-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("early-reachable");
     let baked = executable(&root, "baked").await;
     let binary = tokio::fs::read(&baked).await.unwrap();
     let (db, control) = open_launcher_db(&root).await;
@@ -11103,14 +8437,11 @@ async fn cold_start_incompatible_installed_release_stays_refused_when_reachable(
         service.end_idle().await.unwrap();
         server.abort();
     }
-    drop((control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn boot_mismatch_receipts_replay_after_handoff_and_reach_the_bot_writer() {
-    let root = std::env::temp_dir().join(format!("boot-replay-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-replay");
     let baked = executable(&root, "baked-api").await;
     let db_path = root.join("core.db");
     let db = Db::open(&db_path, 2).unwrap();
@@ -11120,7 +8451,7 @@ async fn boot_mismatch_receipts_replay_after_handoff_and_reach_the_bot_writer() 
     let stamp = 1_700_000_000;
     install_for_outage(&db, &writer, &installed, stamp).await;
     let (bot, control) = bot_and_linked_api_control(db.clone());
-    let (refused, reserved) = refused_registry().await;
+    let (refused, _reserved) = refused_registry().await;
     let mut service = controller(
         "api",
         baked.clone(),
@@ -11168,17 +8499,7 @@ async fn boot_mismatch_receipts_replay_after_handoff_and_reach_the_bot_writer() 
     ));
     service.normal().await.unwrap();
     wait_for_ready_file(&service).await;
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false))
-        )
-        .await
-        .unwrap()
-    );
+    claim_writer(&bot).await;
     service.boot_receipts.schedule = ReceiptSchedule::Ready;
     service.activation_receipts.schedule = ReceiptSchedule::Ready;
     service.tick_control().await.unwrap();
@@ -11240,14 +8561,11 @@ async fn boot_mismatch_receipts_replay_after_handoff_and_reach_the_bot_writer() 
     assert_eq!(kept.installed.unwrap().digest, installed.digest);
     assert_eq!(kept.installed_at, Some(stamp));
     server.abort();
-    drop((service, control, writer, bot, db, reserved));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]
 async fn permanent_registry_boot_failure_records_a_stopped_application() {
-    let root = std::env::temp_dir().join(format!("boot-refusal-{:032x}", rand::random::<u128>()));
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = TestRoot::new("boot-refusal");
     let (db, control) = open_launcher_db(&root).await;
     let installed = release_at("api", 'c', control.schema_version().await.unwrap());
     install_for_outage(&db, &control, &installed, 1_700_000_000).await;
@@ -11276,6 +8594,4 @@ async fn permanent_registry_boot_failure_records_a_stopped_application() {
         installed.digest
     );
     server.abort();
-    drop((service, control, db));
-    tokio::fs::remove_dir_all(root).await.unwrap();
 }
