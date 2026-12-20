@@ -3135,15 +3135,6 @@ async fn command_bootstrap_upgrades_and_legacy_duration_rendering() {
         params![legacy_kick],
     )
     .await;
-    exec_sql(
-        &db,
-        "UPDATE commands SET data = ?1 WHERE guild_id = ?2 AND name = 'setname'",
-        params![
-            serde_json::to_string(&legacy_setname).unwrap(),
-            GLOBAL_SCOPE
-        ],
-    )
-    .await;
     let slash_before = get_slash_registry_version(&db).await.unwrap();
 
     db = reopen_db(db, &tmp);
@@ -3155,7 +3146,21 @@ async fn command_bootstrap_upgrades_and_legacy_duration_rendering() {
     )
     .await;
     assert_eq!(usage, "!kick <user> [--dm] [reason]");
-    assert!(get_slash_registry_version(&db).await.unwrap() > slash_before);
+    assert_eq!(
+        get_slash_registry_version(&db).await.unwrap(),
+        slash_before + 1
+    );
+
+    exec_sql(
+        &db,
+        "UPDATE commands SET data = ?1 WHERE guild_id = ?2 AND name = 'setname'",
+        params![
+            serde_json::to_string(&legacy_setname).unwrap(),
+            GLOBAL_SCOPE
+        ],
+    )
+    .await;
+    db = reopen_db(db, &tmp);
     let upgraded_setname = cmd_req(&db, GLOBAL_SCOPE, "setname").await;
     assert_eq!(upgraded_setname.response, "Bot nickname queued: {name}");
     assert!(upgraded_setname.description.starts_with("Queue "));
