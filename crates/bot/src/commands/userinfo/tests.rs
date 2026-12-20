@@ -354,6 +354,7 @@ struct StatusDmFixture {
 
 #[derive(Default)]
 struct ProxyConfig {
+    reject_all: bool,
     reject_embeds: bool,
     reject_user_lookup: bool,
     deleted: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -410,14 +411,17 @@ async fn capturing_proxy_with(
             let request = String::from_utf8_lossy(&request).into_owned();
             let route = request.lines().next().unwrap_or_default();
             let is_callback = route.contains("/interactions/1/token/callback");
-            if !config.reject_user_lookup
+            if !config.reject_all
+                && !config.reject_user_lookup
                 && let Some(response) =
                     crate::commands::mod_reason_dm::fixture_owned_guild_response(route, ACTOR)
             {
                 let _ = stream.write_all(response.as_bytes()).await;
                 continue;
             }
-            let (status, body) = if config.reject_user_lookup {
+            let (status, body) = if config.reject_all {
+                ("403 Forbidden", "{}".into())
+            } else if config.reject_user_lookup {
                 (
                     "404 Not Found",
                     r#"{"code":10013,"message":"fixture"}"#.into(),
@@ -555,7 +559,6 @@ struct StatsDispatch {
     captured: Arc<parking_lot::Mutex<Vec<String>>>,
     deleted: tokio::sync::mpsc::UnboundedReceiver<String>,
     status_dm: Arc<StatusDmFixture>,
-    banned: Arc<AtomicBool>,
     cfg: Arc<crate::state::CachedGuildConfig>,
     temp: TempApp,
 }
@@ -604,12 +607,11 @@ impl StatsDispatch {
         let cache = Arc::new(Cache::new());
         let (deletions, deleted) = tokio::sync::mpsc::unbounded_channel();
         let status_dm = Arc::new(StatusDmFixture::default());
-        let banned = Arc::new(AtomicBool::new(false));
         let (http, captured, server) = capturing_proxy_with(ProxyConfig {
             reject_embeds,
             deleted: Some(deletions),
             status_dm: Some(Arc::clone(&status_dm)),
-            banned: Arc::clone(&banned),
+            banned: Arc::new(AtomicBool::new(false)),
             ..Default::default()
         })
         .await;
@@ -642,7 +644,6 @@ impl StatsDispatch {
             captured,
             deleted,
             status_dm,
-            banned,
             cfg,
             temp,
         }
@@ -975,8 +976,8 @@ impl StatsDispatch {
         .await;
     }
 
-    async fn for_command_logs() -> Self {
-        let fx = Self::open(None, false, vec![]).await;
+    async fn for_command_logs(core: &CoreTemplate) -> Self {
+        let fx = Self::open(Some(core), false, vec![]).await;
         let _ = fx.temp.enroll_active().await;
         fx.install_with(
             Permissions::VIEW_CHANNEL,
@@ -1006,7 +1007,7 @@ impl StatsDispatch {
     // Real behavior execution, SQLite enrollment and REST serialization; only the
     // Discord service is a local HTTP fixture. Prefix and slash share log_outcome.
     async fn assert_command_reports(
-        &self,
+        core: &CoreTemplate,
         cmd: CommandDef,
         args: &str,
         targeted: bool,
@@ -1014,48 +1015,32 @@ impl StatsDispatch {
         event: &str,
         custom: Option<(&str, &[&str])>,
     ) {
-        use crate::db::SqlExecutor;
-        self.captured.lock().clear();
-        self.banned.store(false, Ordering::SeqCst);
-        self.app()
-            .db
-            .with_conn(|conn| {
-                for table in ["log_channels", "templates", "warns"] {
-                    conn.execute_bounded(
-                        &format!("DELETE FROM {table}"),
-                        crate::db::params![],
-                        64 * 1024 * 1024,
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        crate::db::upsert_log_channel(&self.app().db, GUILD as i64, event, 999)
+        let fx = Self::for_command_logs(core).await;
+        crate::db::upsert_log_channel(&fx.app().db, GUILD as i64, event, 999)
             .await
             .unwrap();
         if let Some((template, _)) = custom {
-            crate::db::upsert_template(&self.app().db, GUILD as i64, event, template)
+            crate::db::upsert_template(&fx.app().db, GUILD as i64, event, template)
                 .await
                 .unwrap();
         }
-        self.app().configs.invalidate();
+        fx.app().configs.invalidate();
 
         let per_inv = custom.map_or(1, |(_, expected)| expected.len());
         let name = &cmd.name;
         let mut actor = target_member(GUILD, ACTOR, Some("Moderator"));
         actor.user.name = "Moderator".into();
         for invocation in 1..=invocations {
-            let env = cmd_env(self.app(), &self.ctx, &cmd, ACTOR, actor.clone(), args);
+            let env = cmd_env(fx.app(), &fx.ctx, &cmd, ACTOR, actor.clone(), args);
             let outcome = crate::commands::behaviors::run(&env).await.unwrap();
             assert_eq!(
                 outcome.vars["user"], "Moderator",
                 "{name}: reply user must remain the actor"
             );
             crate::commands::log_outcome(
-                self.app(),
-                self.ctx.http.as_ref(),
-                &self.ctx.cache,
+                fx.app(),
+                fx.ctx.http.as_ref(),
+                &fx.ctx.cache,
                 crate::commands::OutcomeContext {
                     cmd: &cmd,
                     guild_id: GuildId::new(GUILD),
@@ -1066,12 +1051,12 @@ impl StatsDispatch {
             )
             .await;
             assert_eq!(
-                self.log_posts().len(),
+                fx.log_posts().len(),
                 invocation * per_inv,
                 "{name}: expected reports without extra outcome/automatic duplicates"
             );
         }
-        let payloads = self.log_posts();
+        let payloads = fx.log_posts();
         assert_eq!(
             payloads.len(),
             invocations * per_inv,
@@ -1381,8 +1366,10 @@ async fn userinfo_store_case_loading_handles_noise_and_oversize_budget() {
     let temp = TempApp::open(None, "userinfo_store_cases");
     let (enrollment, store, scope) = temp.enroll_ready().await;
 
-    // 1. Indexed case remains visible past 12 join/depart stay rounds (> CASE_LINE_LIMIT).
+    // 1. Indexed cases remain visible past 12 join/depart stay rounds (> CASE_LINE_LIMIT).
     temp.record_case(&enrollment, CaseAction::Ban, TARGET, "indexed ban")
+        .await;
+    temp.record_case(&enrollment, CaseAction::Warning, TARGET, "indexed warn")
         .await;
     for round in 0..12_i64 {
         store
@@ -1410,9 +1397,15 @@ async fn userinfo_store_case_loading_handles_noise_and_oversize_budget() {
     else {
         panic!("expected case lines");
     };
+    assert_eq!(
+        lines.len(),
+        2,
+        "both indexed cases must survive join/depart noise: {lines:?}"
+    );
     assert!(
-        lines.iter().any(|line| line.contains("`ban`")),
-        "ban case must appear despite join/depart history: {lines:?}"
+        lines.iter().any(|line| line.contains("`ban`"))
+            && lines.iter().any(|line| line.contains("`warning`")),
+        "both ban and warning cases must appear despite join/depart history: {lines:?}"
     );
     let body = render_userinfo_message(
         jmodguard::defaults::USER_INFO_TEMPLATE,
@@ -1420,7 +1413,10 @@ async fn userinfo_store_case_loading_handles_noise_and_oversize_budget() {
         &WarnsField::Count(0),
         lines,
     );
-    assert!(!body.contains(CASES_NONE) && body.contains("`ban`"));
+    assert!(
+        !body.contains(CASES_NONE) && body.contains("`ban`") && body.contains("`warning`"),
+        "{body}"
+    );
 
     // 2. Oversize indexed payload is rejected under CaseLimits::default().
     const OVERSIZE_TARGET: u64 = 92;
@@ -1597,7 +1593,14 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         &WarnsField::Count(1),
         vec![line],
     );
-    let fx = StatsDispatch::open(None, false, vec![]).await;
+    let temp = TempApp::open(None, "userinfo_mentions");
+    let cache = Cache::new();
+    let (http, captured, server) = capturing_proxy_with(ProxyConfig {
+        reject_all: true,
+        ..Default::default()
+    })
+    .await;
+    let http = Arc::new(http);
     let mut userinfo = default_cmd("userinfo");
     userinfo.log_event.clear();
     let outcome = simple_outcome(Some(body), None);
@@ -1607,8 +1610,8 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         super::super::SlashResponseState::Initial,
     ] {
         super::super::deliver_slash_success(
-            &fx.app().activation,
-            fx.http.as_ref(),
+            &temp.app.activation,
+            http.as_ref(),
             &slash,
             state,
             &userinfo,
@@ -1618,9 +1621,9 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         .await;
     }
     super::super::send_outcome(
-        fx.app(),
-        fx.http.as_ref(),
-        &fx.cache,
+        &temp.app,
+        http.as_ref(),
+        &cache,
         outcome_ctx(&userinfo),
         outcome,
         None,
@@ -1630,16 +1633,17 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
     say.response.clear();
     say.log_event.clear();
     super::super::send_outcome(
-        fx.app(),
-        fx.http.as_ref(),
-        &fx.cache,
+        &temp.app,
+        http.as_ref(),
+        &cache,
         outcome_ctx(&say),
         simple_outcome(Some(format!("{USER_MENTION} @everyone")), None),
         None,
     )
     .await;
 
-    let requests = fx.captured.lock().clone();
+    let requests = captured.lock().clone();
+    server.abort();
     assert_eq!(
         requests.len(),
         4,
@@ -2055,7 +2059,7 @@ async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
 
 #[tokio::test]
 async fn command_mod_action_shipped_and_plan_matrix() {
-    let fx = StatsDispatch::for_command_logs().await;
+    let core = CoreTemplate::new();
     for (name, args, targeted, invocations) in [
         ("warn", "91 test reason", true, 1),
         ("kick", "91 test reason", true, 1),
@@ -2070,7 +2074,8 @@ async fn command_mod_action_shipped_and_plan_matrix() {
         ("warnclear", "91", true, 1),
         ("ban", "91 test reason", true, 2),
     ] {
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             default_cmd(name),
             args,
             targeted,
@@ -2088,7 +2093,8 @@ async fn command_mod_action_shipped_and_plan_matrix() {
                 template: "custom {user}".into(),
             });
         }
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             custom_plan_cmd("custom-plan", "mod", "mod_action", steps),
             "91",
             true,
@@ -2098,7 +2104,8 @@ async fn command_mod_action_shipped_and_plan_matrix() {
         )
         .await;
     }
-    fx.assert_command_reports(
+    StatsDispatch::assert_command_reports(
+        &core,
         custom_plan_cmd(
             "review-plan",
             "mod",
@@ -2118,7 +2125,7 @@ async fn command_mod_action_shipped_and_plan_matrix() {
 
 #[tokio::test]
 async fn command_log_context_custom_and_plan_matrix() {
-    let fx = StatsDispatch::for_command_logs().await;
+    let core = CoreTemplate::new();
     const STD_TPL: &str = "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{action}|{reason}";
     const PLAN_TPL: &str =
         "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{content}|{response}";
@@ -2138,7 +2145,8 @@ async fn command_log_context_custom_and_plan_matrix() {
         let expected = format!(
             "review-{name}|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{name}|test reason"
         );
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             cmd,
             args,
             true,
@@ -2177,7 +2185,8 @@ async fn command_log_context_custom_and_plan_matrix() {
     ] {
         let mut cmd = default_cmd(name);
         cmd.name = alias.into();
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             cmd,
             args,
             targeted,
@@ -2200,7 +2209,8 @@ async fn command_log_context_custom_and_plan_matrix() {
         let expected = format!(
             "review-timeout|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{minutes}|{duration}|test reason"
         );
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             cmd,
             &format!("91 {minutes} test reason"),
             true,
@@ -2236,7 +2246,8 @@ async fn command_log_context_custom_and_plan_matrix() {
         );
         let first = format!("{PLAN_HEAD}|step review-plan: targetuser|hello Moderator");
         let second = format!("{PLAN_HEAD}|duplicate|hello Moderator");
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             cmd,
             "91",
             true,
@@ -2266,7 +2277,8 @@ async fn command_log_context_custom_and_plan_matrix() {
                 },
             ],
         );
-        fx.assert_command_reports(
+        StatsDispatch::assert_command_reports(
+            &core,
             cmd,
             "",
             false,
@@ -2284,7 +2296,8 @@ async fn command_log_context_custom_and_plan_matrix() {
     }
 
     let auto_expected = format!("{PLAN_HEAD}|hello Moderator|hello Moderator");
-    fx.assert_command_reports(
+    StatsDispatch::assert_command_reports(
+        &core,
         custom_plan_cmd(
             "review-plan",
             "mod",
