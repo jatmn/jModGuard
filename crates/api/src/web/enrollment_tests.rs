@@ -4,6 +4,7 @@ use crate::db;
 use axum::body::Body;
 use axum::http::Request;
 use jmodguard_updater::http_client_builder;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tower::ServiceExt;
 
@@ -451,36 +452,187 @@ impl Fixture {
         self.use_writer_link(target);
         bot
     }
+    async fn send_request(
+        &self,
+        request: Request<Body>,
+        check_uncacheable: bool,
+        max_bytes: usize,
+    ) -> (StatusCode, Value) {
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        if check_uncacheable {
+            super::assert_uncacheable_headers(response.headers());
+        }
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), max_bytes)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, body)
+    }
+    fn origin(&self) -> String {
+        reqwest::Url::parse(&self.app.cfg.web.base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization()
+    }
+    async fn enrolled(operator: bool, guilds: &[i64]) -> Self {
+        let f = Self::new(operator).await;
+        for &guild in guilds {
+            f.enroll(guild).await;
+        }
+        f
+    }
+    async fn activated(operator: bool, guilds: &[i64]) -> Self {
+        let f = Self::new(operator).await;
+        f.activate_all(guilds).await;
+        f
+    }
+    async fn activate_all(&self, guilds: &[i64]) {
+        for &guild in guilds {
+            self.enroll_and_activate(guild).await;
+        }
+    }
+    async fn enrollment(&self, guild: i64) -> db::GuildEnrollment {
+        db::guild_enrollment(&self.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn live(
+        &self,
+        guild: i64,
+    ) -> (
+        db::guild_data::GuildDataStore,
+        db::guild_data::GuildDataScope,
+    ) {
+        self.app
+            .tenant
+            .live(self.enrollment(guild).await)
+            .await
+            .unwrap()
+    }
+    fn session_id(&self) -> tower_sessions::session::Id {
+        self.cookie.split_once('=').unwrap().1.parse().unwrap()
+    }
+    async fn session_cookie(
+        &self,
+        user_id: u64,
+        token: Option<&str>,
+        refresh: Option<&str>,
+    ) -> String {
+        let session = Session::new(None, Arc::new(self.store.clone()), None);
+        session.insert(SESSION_USER, user_id).await.unwrap();
+        if let Some(token) = token {
+            session.insert(SESSION_TOKEN, token).await.unwrap();
+        }
+        if let Some(refresh) = refresh {
+            session.insert(SESSION_REFRESH, refresh).await.unwrap();
+        }
+        session.save().await.unwrap();
+        format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap())
+    }
+    fn set_guilds(&self, guilds: Vec<oauth::DiscordGuild>) {
+        *self.discord.guilds.lock() = guilds.clone();
+        tests::seed_auth_caches(&self.app, 42, guilds);
+    }
+    fn set_guild_perms(&self, guilds: &[i64], permissions: u64) {
+        let list = guilds
+            .iter()
+            .map(|&id| oauth::DiscordGuild {
+                permissions: Some(oauth::PermissionsField::Number(permissions)),
+                ..managed_guild(id as u64)
+            })
+            .collect();
+        self.set_guilds(list);
+    }
+    async fn exec_guild_sql(&self, sql: &str, params: impl libsql::params::IntoParams) {
+        let mut guild_path = self.path.as_os_str().to_owned();
+        guild_path.push(".guild.db");
+        let guild_db = libsql::Builder::new_local(std::path::PathBuf::from(guild_path))
+            .build()
+            .await
+            .unwrap();
+        guild_db
+            .connect()
+            .unwrap()
+            .execute(sql, params)
+            .await
+            .unwrap();
+    }
+    async fn place_unreadable_store(&self, guild: i64) {
+        use crate::db::guild_stores::{
+            StoreId, StorePolicy, assign_initial_placement, register_store,
+        };
+        let store = StoreId::new();
+        register_store(&self.app.db, store.clone(), StorePolicy::Shared)
+            .await
+            .unwrap();
+        assign_initial_placement(&self.app.db, guild, store)
+            .await
+            .unwrap();
+    }
+    fn calls(&self) -> usize {
+        self.discord.calls.load(Ordering::SeqCst)
+    }
+    fn token_calls(&self) -> usize {
+        self.discord.token_calls.load(Ordering::SeqCst)
+    }
+    fn me_calls(&self) -> usize {
+        self.discord.me_calls.load(Ordering::SeqCst)
+    }
+    fn member_calls(&self) -> usize {
+        self.discord.member_calls.load(Ordering::SeqCst)
+    }
+    async fn resolve_guild_token(&self, path: &str) -> Option<String> {
+        let guild = path
+            .split('/')
+            .nth(3)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if guild > 0 {
+            db::guild_enrollment(&self.app.db, guild)
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.id)
+        } else {
+            None
+        }
+    }
     async fn request_save(
         &self,
         method: &str,
         path: &str,
-        body: &serde_json::Value,
+        body: &Value,
         save: (&str, bool),
         enrollment: &str,
-    ) -> (StatusCode, serde_json::Value) {
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("cookie", &self.cookie)
-                    .header("content-type", "application/json")
-                    .header("x-jmodguard-enrollment", enrollment)
-                    .header("x-jmodguard-save", save.0)
-                    .header("x-jmodguard-save-lookup", if save.1 { "1" } else { "0" })
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", &self.cookie)
+            .header("content-type", "application/json")
+            .header("x-jmodguard-enrollment", enrollment)
+            .header("x-jmodguard-save", save.0)
+            .header("x-jmodguard-save-lookup", if save.1 { "1" } else { "0" })
+            .body(Body::from(body.to_string()))
             .unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        self.send_request(req, false, 4096).await
+    }
+    async fn save_ok(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        save: (&str, bool),
+        enrollment: &str,
+    ) -> Value {
+        let (status, reply) = self
+            .request_save(method, path, body, save, enrollment)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {reply}");
+        reply
     }
     fn use_writer_link(&mut self, target: std::net::SocketAddr) {
         let mut cfg = (*self.app.cfg).clone();
@@ -499,31 +651,12 @@ impl Fixture {
         self.router = router_with_store(Arc::clone(&app), self.store.clone());
         self.app = app;
     }
-    async fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: &str,
-    ) -> (StatusCode, serde_json::Value) {
-        let guild = path
-            .split('/')
-            .nth(3)
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        let token = if guild > 0 {
-            db::guild_enrollment(&self.app.db, guild)
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.id)
-        } else {
-            None
-        };
-        let mut value: serde_json::Value =
-            serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    async fn request(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
+        let token = self.resolve_guild_token(path).await;
+        let mut value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if path.ends_with("/copy") {
             let source = value["from_guild_id"].as_i64().unwrap_or(0);
-            value["from_enrollment_id"] = serde_json::json!(
+            value["from_enrollment_id"] = json!(
                 db::guild_enrollment(&self.app.db, source)
                     .await
                     .ok()
@@ -539,53 +672,98 @@ impl Fixture {
         self.request_token(method, path, &owned, token.as_deref())
             .await
     }
+    async fn req_is(&self, method: &str, path: &str, body: &str, expected: u16) -> Value {
+        let (status, value) = self.request(method, path, body).await;
+        assert_eq!(status.as_u16(), expected, "{method} {path}: {value}");
+        value
+    }
+    async fn req_err(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        expected: u16,
+        code: &str,
+    ) -> Value {
+        let value = self.req_is(method, path, body, expected).await;
+        assert_eq!(value["code"], code, "{method} {path}: {value}");
+        value
+    }
+    async fn get_ok(&self, path: &str) -> Value {
+        self.req_is("GET", path, "", 200).await
+    }
+    async fn get_is(&self, path: &str, expected: u16) -> Value {
+        self.req_is("GET", path, "", expected).await
+    }
+    async fn post_ok(&self, path: &str, body: &str) -> Value {
+        self.req_is("POST", path, body, 200).await
+    }
+    async fn post_is(&self, path: &str, body: &str, expected: u16) -> Value {
+        self.req_is("POST", path, body, expected).await
+    }
+    async fn put_ok(&self, path: &str, body: &str) -> Value {
+        self.req_is("PUT", path, body, 200).await
+    }
+    async fn del_ok(&self, path: &str, body: &str) -> Value {
+        self.req_is("DELETE", path, body, 200).await
+    }
+    async fn json_is(&self, method: &str, path: &str, body: &Value, expected: u16) -> Value {
+        self.req_is(method, path, &body.to_string(), expected).await
+    }
+    async fn json_ok(&self, method: &str, path: &str, body: &Value) -> Value {
+        self.req_is(method, path, &body.to_string(), 200).await
+    }
+    async fn json_err(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        expected: u16,
+        code: &str,
+    ) -> Value {
+        self.req_err(method, path, &body.to_string(), expected, code)
+            .await
+    }
+    async fn me_ok(&self) -> Value {
+        self.post_ok("/api/me", "").await
+    }
     async fn request_preview(
         &self,
         method: &str,
         path: &str,
         body: &str,
         preview: &str,
-    ) -> (StatusCode, serde_json::Value) {
-        let guild = path
-            .split('/')
-            .nth(3)
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        let token = if guild > 0 {
-            db::guild_enrollment(&self.app.db, guild)
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.id)
-        } else {
-            None
-        };
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("cookie", &self.cookie)
-                    .header("content-type", "application/json")
-                    .header("x-jmodguard-enrollment", token.as_deref().unwrap_or(""))
-                    .header("x-jmodguard-preview", preview)
-                    .body(Body::from(body.to_owned()))
-                    .unwrap(),
-            )
-            .await
+    ) -> (StatusCode, Value) {
+        let token = self.resolve_guild_token(path).await;
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", &self.cookie)
+            .header("content-type", "application/json")
+            .header("x-jmodguard-enrollment", token.as_deref().unwrap_or(""))
+            .header("x-jmodguard-preview", preview)
+            .body(Body::from(body.to_owned()))
             .unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                serde_json::Value::String(String::from_utf8(bytes.to_vec()).unwrap())
-            }),
-        )
+        self.send_request(req, false, 512 * 1024).await
+    }
+    async fn preview_ok(&self, method: &str, path: &str, body: &str, preview: &str) -> Value {
+        let (status, value) = self.request_preview(method, path, body, preview).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {value}");
+        value
+    }
+    async fn preview_err(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        preview: &str,
+        expected: u16,
+        code: &str,
+    ) -> Value {
+        let (status, value) = self.request_preview(method, path, body, preview).await;
+        assert_eq!(status.as_u16(), expected, "{method} {path}: {value}");
+        assert_eq!(value["code"], code, "{method} {path}: {value}");
+        value
     }
     async fn request_token(
         &self,
@@ -593,33 +771,111 @@ impl Fixture {
         path: &str,
         body: &str,
         token: Option<&str>,
-    ) -> (StatusCode, serde_json::Value) {
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("cookie", &self.cookie)
-                    .header("content-type", "application/json")
-                    .header("x-jmodguard-enrollment", token.unwrap_or(""))
-                    .body(Body::from(body.to_owned()))
-                    .unwrap(),
-            )
-            .await
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", &self.cookie)
+            .header("content-type", "application/json")
+            .header("x-jmodguard-enrollment", token.unwrap_or(""))
+            .body(Body::from(body.to_owned()))
             .unwrap();
-        super::assert_uncacheable_headers(response.headers());
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                serde_json::Value::String(String::from_utf8(bytes.to_vec()).unwrap())
-            }),
+        self.send_request(req, true, 512 * 1024).await
+    }
+    async fn token_is(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        expected: u16,
+    ) -> Value {
+        let (status, value) = self.request_token(method, path, body, token).await;
+        assert_eq!(status.as_u16(), expected, "{method} {path}: {value}");
+        value
+    }
+    async fn token_err(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        expected: u16,
+        code: &str,
+    ) -> Value {
+        let value = self.token_is(method, path, body, token, expected).await;
+        assert_eq!(value["code"], code, "{method} {path}: {value}");
+        value
+    }
+    async fn owner_for(
+        &self,
+        cookie: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+        enrollment: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .header("origin", self.origin());
+        if let Some(enrollment) = enrollment {
+            req = req.header("x-jmodguard-enrollment", enrollment);
+        }
+        self.send_request(
+            req.body(Body::from(body.to_owned())).unwrap(),
+            false,
+            512 * 1024,
         )
+        .await
+    }
+    async fn owner_as_is(
+        &self,
+        cookie: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+        expected: u16,
+    ) -> Value {
+        let (status, value) = self.owner_for(cookie, method, path, body, None).await;
+        assert_eq!(status.as_u16(), expected, "{method} {path}: {value}");
+        value
+    }
+    async fn owner_as_ok(&self, cookie: &str, method: &str, path: &str, body: &str) -> Value {
+        self.owner_as_is(cookie, method, path, body, 200).await
+    }
+    async fn as_post_ok(&self, cookie: &str, path: &str, body: &str) -> Value {
+        self.owner_as_is(cookie, "POST", path, body, 200).await
+    }
+    async fn as_post_is(&self, cookie: &str, path: &str, body: &str, expected: u16) -> Value {
+        self.owner_as_is(cookie, "POST", path, body, expected).await
+    }
+    async fn owner_is(&self, method: &str, path: &str, body: &str, expected: u16) -> Value {
+        self.owner_as_is(&self.cookie, method, path, body, expected)
+            .await
+    }
+    async fn owner_ok(&self, method: &str, path: &str, body: &str) -> Value {
+        self.owner_is(method, path, body, 200).await
+    }
+    async fn owner_post(&self, path: &str, body: &str) -> Value {
+        self.owner_is("POST", path, body, 200).await
+    }
+    async fn owner_post_is(&self, path: &str, body: &str, expected: u16) -> Value {
+        self.owner_is("POST", path, body, expected).await
+    }
+    async fn owner_err(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        expected: u16,
+        code: &str,
+    ) -> Value {
+        let value = self.owner_is(method, path, body, expected).await;
+        assert_eq!(value["code"], code, "{method} {path}: {value}");
+        value
     }
     async fn enroll(&self, guild: i64) {
         db::enroll_test_dashboard_guild(&self.app.db, guild, 100)
@@ -627,10 +883,7 @@ impl Fixture {
             .unwrap();
     }
     async fn activate(&self, guild: i64) -> db::GuildEnrollment {
-        let enrollment = db::guild_enrollment(&self.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
+        let enrollment = self.enrollment(guild).await;
         self.app
             .tenant
             .activate(enrollment.clone())
@@ -643,6 +896,26 @@ impl Fixture {
         self.enroll(guild).await;
         self.activate(guild).await
     }
+    async fn retire(&self, guild: i64, joined_at_ns: i64) {
+        db::retire_guild_enrollment(&self.app.db, guild, joined_at_ns)
+            .await
+            .unwrap();
+    }
+    async fn prefix(&self, guild: i64) -> String {
+        db::get_settings(&self.app.db, guild).await.unwrap().prefix
+    }
+    async fn exec_batch(&self, sql: impl Into<String>) {
+        let sql = sql.into();
+        self.app
+            .db
+            .with_conn(move |conn| conn.execute_batch_bounded(&sql, 64 * 1024 * 1024))
+            .await
+            .unwrap();
+    }
+}
+
+fn set_flag(flag: &AtomicBool, value: bool) {
+    flag.store(value, Ordering::SeqCst);
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -657,6 +930,221 @@ impl Drop for Fixture {
     }
 }
 
+struct TestDiscordActions {
+    bot_user_id: Option<i64>,
+    bans: parking_lot::Mutex<Vec<(i64, i64, u8, String)>>,
+}
+
+impl TestDiscordActions {
+    fn allowed(bot_user_id: Option<i64>) -> Self {
+        Self {
+            bot_user_id,
+            bans: Default::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl jmodguard_bot::action_worker::DiscordActions for TestDiscordActions {
+    fn bot_user_id(&self) -> Option<i64> {
+        self.bot_user_id
+    }
+    async fn membership_matches(&self, _: &db::BotAction) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn authorized(&self, _: &db::BotAction) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn valid_log_channel(&self, _: i64, _: i64) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn unban(&self, _: i64, _: i64, _: &str) -> jmodguard_bot::action_worker::Outcome {
+        panic!("not an unban")
+    }
+    async fn ban_refusal(&self, _: &db::BotAction, _: i64) -> anyhow::Result<Option<&'static str>> {
+        Ok(None)
+    }
+    async fn ban(
+        &self,
+        guild: i64,
+        user: i64,
+        days: u8,
+        reason: &str,
+    ) -> jmodguard_bot::action_worker::Outcome {
+        self.bans
+            .lock()
+            .push((guild, user, days, reason.to_owned()));
+        jmodguard_bot::action_worker::Outcome {
+            state: "succeeded",
+            code: "banned",
+        }
+    }
+}
+
+fn probe_statements(probe: &db::StartupProbe, prefix: &str) -> u64 {
+    probe
+        .primary_labels()
+        .iter()
+        .filter(|label| label.starts_with(prefix))
+        .map(|label| probe.primary_statements(label))
+        .sum()
+}
+
+fn test_case_data(
+    entry_id: i64,
+    action: db::guild_data::CaseAction,
+    outcome: db::guild_data::CaseOutcome,
+    subject_id: i64,
+    actor_id: Option<i64>,
+    occurred_at_ms: i64,
+    reason: Option<&str>,
+) -> db::guild_data::CaseData {
+    db::guild_data::CaseData {
+        redacted: Default::default(),
+        ban_attempt_tag: None,
+        source: db::guild_data::CaseSource::DiscordAudit { entry_id },
+        action,
+        outcome,
+        subject_id,
+        actor_id,
+        occurred_at_ms,
+        reason: reason.map(str::to_owned),
+        evidence: db::guild_data::CaseEvidence::Unavailable,
+    }
+}
+
+async fn record_case_seq(
+    store: &db::guild_data::GuildDataStore,
+    scope: &db::guild_data::GuildDataScope,
+    id: i64,
+    action: db::guild_data::CaseAction,
+    outcome: db::guild_data::CaseOutcome,
+    (subject_id, actor_id): (i64, Option<i64>),
+    (occurred_at_ms, reason): (i64, Option<&str>),
+) -> db::guild_data::CaseId {
+    let case_id = db::guild_data::CaseId::try_from(format!("{id:032x}")).unwrap();
+    store
+        .record_case(
+            scope.clone(),
+            case_id.clone(),
+            test_case_data(
+                id,
+                action,
+                outcome,
+                subject_id,
+                actor_id,
+                occurred_at_ms,
+                reason,
+            ),
+            crate::tenant::case_limits(),
+        )
+        .await
+        .unwrap();
+    case_id
+}
+
+async fn seed_operator_deletion(f: &Fixture, guild: i64, id: &str, subject: i64, now: i64) {
+    let (store, scope) = f.live(guild).await;
+    store
+        .create_deletion_request(
+            scope,
+            db::guild_data::DeletionOrigin::Operator,
+            db::guild_data::DeletionRequestId::try_from(id.to_owned()).unwrap(),
+            subject,
+            1,
+            now,
+        )
+        .await
+        .unwrap();
+}
+
+async fn observe_test_member(
+    store: &db::guild_data::GuildDataStore,
+    scope: &db::guild_data::GuildDataScope,
+    user_id: i64,
+    (username, global_name, nickname): (Option<&str>, Option<&str>, Option<&str>),
+    (joined_at_ms, observed_at_ms): (i64, i64),
+) {
+    store
+        .observe_member(
+            scope.clone(),
+            db::guild_data::MemberObservation {
+                user_id,
+                username: Some(username.map(str::to_owned)),
+                global_name: Some(global_name.map(str::to_owned)),
+                nickname: Some(nickname.map(str::to_owned)),
+                joined_at_ms: Some(joined_at_ms),
+                observed_at_ms,
+                is_join: true,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+fn access_role(role_id: i64, level: db::guild_data::AccessLevel) -> db::guild_data::AccessRole {
+    db::guild_data::AccessRole { role_id, level }
+}
+
+async fn open_control_op(
+    listener: &tokio::net::TcpListener,
+    nonces: &parking_lot::Mutex<jmodguard::control::NonceWindow>,
+) -> (tokio::net::TcpStream, db::ControlOp, i64, String) {
+    use tokio::io::AsyncReadExt;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let length = stream.read_u32().await.unwrap();
+    let mut frame = vec![0; length as usize];
+    stream.read_exact(&mut frame).await.unwrap();
+    let (op, actor, _, id) = jmodguard::control::open_frame(&[b'x'; 32], &frame, nonces).unwrap();
+    (stream, op, actor, id)
+}
+
+async fn write_control_reply(stream: &mut tokio::net::TcpStream, reply: &impl serde::Serialize) {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(reply).unwrap();
+    stream.write_u32(bytes.len() as u32).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+}
+
+async fn seed_delegated_enrollment(
+    db: &db::Db,
+    user_id: i64,
+    guild_id: i64,
+    guild_name: &str,
+    approve_at: Option<i64>,
+    finish: bool,
+) -> (String, String) {
+    db::grant_server_admin(db, user_id).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(db, user_id).await.unwrap();
+    db::request_server_enrollment(
+        db,
+        user_id,
+        grant.grant_id.clone(),
+        guild_id,
+        guild_name.into(),
+    )
+    .await
+    .unwrap();
+    let (_, requests) = db::server_admin_enrollments(db, user_id).await.unwrap();
+    let request_id = requests
+        .iter()
+        .find(|r| r.guild_id == guild_id)
+        .unwrap()
+        .request_id
+        .clone();
+    if let Some(at) = approve_at {
+        db::approve_server_enrollment(db, guild_id, request_id.clone(), at)
+            .await
+            .unwrap();
+    }
+    if finish {
+        db::finish_server_enrollment(db, guild_id, user_id, request_id.clone())
+            .await
+            .unwrap();
+    }
+    (grant.grant_id, request_id)
+}
+
 #[tokio::test]
 async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
     for operator in [false, true] {
@@ -666,9 +1154,7 @@ async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
         db::patch_settings(&f.app.db, 10, Some(Some("private".into())), None, None)
             .await
             .unwrap();
-        db::retire_guild_enrollment(&f.app.db, 10, 100)
-            .await
-            .unwrap();
+        f.retire(10, 100).await;
         for guild in [10, 20] {
             for suffix in [
                 "config",
@@ -686,19 +1172,26 @@ async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
                 "cases",
                 "case-delete-roles",
             ] {
-                let (status, body) = f
-                    .request("GET", &format!("/api/guilds/{guild}/{suffix}"), "")
+                let body = f
+                    .req_err(
+                        "GET",
+                        &format!("/api/guilds/{guild}/{suffix}"),
+                        "",
+                        409,
+                        "guild_enrollment_inactive",
+                    )
                     .await;
-                assert_eq!(status, StatusCode::CONFLICT, "{suffix}: {body}");
-                assert_eq!(body["code"], "guild_enrollment_inactive");
                 assert!(!body.to_string().contains("private"));
             }
             for suffix in ["config", "case-delete-roles"] {
-                let (status, body) = f
-                    .request("POST", &format!("/api/guilds/{guild}/{suffix}"), "")
-                    .await;
-                assert_eq!(status, StatusCode::CONFLICT, "POST {suffix}: {body}");
-                assert_eq!(body["code"], "guild_enrollment_inactive");
+                f.req_err(
+                    "POST",
+                    &format!("/api/guilds/{guild}/{suffix}"),
+                    "",
+                    409,
+                    "guild_enrollment_inactive",
+                )
+                .await;
             }
         }
         for (method, suffix, body) in [
@@ -736,16 +1229,16 @@ async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
                 r#"{"roles":[],"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
             ),
         ] {
-            let (status, value) = f
-                .request(method, &format!("/api/guilds/10/{suffix}"), body)
-                .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{method} {suffix}: {value}");
-            assert_eq!(value["code"], "guild_enrollment_inactive");
+            f.req_err(
+                method,
+                &format!("/api/guilds/10/{suffix}"),
+                body,
+                409,
+                "guild_enrollment_inactive",
+            )
+            .await;
         }
-        assert_eq!(
-            db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-            "private"
-        );
+        assert_eq!(f.prefix(10).await, "private");
         assert!(
             db::nickname_reconcile_status(&f.app.db, 10)
                 .await
@@ -757,82 +1250,51 @@ async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
 
 #[tokio::test]
 async fn current_enrollment_allows_access_but_live_permission_revocation_wins_over_cache() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let (status, _) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"current"}"#)
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.put_ok("/api/guilds/10/settings", r#"{"prefix":"current"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    f.get_ok("/api/guilds/10/config").await;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
-    let (status, body) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"revoked"}"#)
+    let body = f
+        .req_is(
+            "PUT",
+            "/api/guilds/10/settings",
+            r#"{"prefix":"revoked"}"#,
+            400,
+        )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap().contains("cannot manage"));
-    assert_eq!(
-        db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-        "current"
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.prefix(10).await, "current");
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
-async fn copy_requires_both_enrollments_even_with_global_destination() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+async fn copy_enforces_enrollments_source_permission_and_destination_fencing() {
+    // Both enrollments are required, even when copying into global config.
+    let f = Fixture::enrolled(true, &[10, 20]).await;
     db::patch_settings(&f.app.db, 10, Some(Some("source".into())), None, None)
         .await
         .unwrap();
-    assert_eq!(
-        f.request(
-            "POST",
-            "/api/guilds/20/copy",
-            r#"{"from_guild_id":10,"sections":["settings"]}"#
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    db::retire_guild_enrollment(&f.app.db, 10, 100)
-        .await
-        .unwrap();
-    for destination in [0, 20] {
-        let (status, body) = f
-            .request(
-                "POST",
-                &format!("/api/guilds/{destination}/copy"),
-                r#"{"from_guild_id":10,"sections":["settings"]}"#,
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    }
-    let (status, _) = f
-        .request(
-            "POST",
-            "/api/guilds/10/copy",
-            r#"{"from_guild_id":20,"sections":["settings"]}"#,
+    f.post_ok(
+        "/api/guilds/20/copy",
+        r#"{"from_guild_id":10,"sections":["settings"]}"#,
+    )
+    .await;
+    f.retire(10, 100).await;
+    for (dest, from) in [(0, 10), (20, 10), (10, 20)] {
+        f.post_is(
+            &format!("/api/guilds/{dest}/copy"),
+            &format!(r#"{{"from_guild_id":{from},"sections":["settings"]}}"#),
+            409,
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_ne!(
-        db::get_settings(&f.app.db, 0).await.unwrap().prefix,
-        "source"
-    );
-}
+    }
+    assert_ne!(f.prefix(0).await, "source");
 
-#[tokio::test]
-async fn copy_requires_manage_permission_on_source_for_guild_and_global_destinations() {
-    let f = Fixture::new(true).await;
+    // Manage permission on source is required for both guild and global destinations.
+    let f = Fixture::enrolled(true, &[10, 20]).await;
     for (guild, prefix) in [(0, "global"), (10, "source"), (20, "destination")] {
-        if guild != 0 {
-            f.enroll(guild).await;
-        }
         db::patch_settings(&f.app.db, guild, Some(Some(prefix.into())), None, None)
             .await
             .unwrap();
@@ -840,72 +1302,67 @@ async fn copy_requires_manage_permission_on_source_for_guild_and_global_destinat
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
     for (destination, prefix) in [(20, "destination"), (0, "global")] {
-        let (status, body) = f
-            .request(
-                "POST",
+        let body = f
+            .post_is(
                 &format!("/api/guilds/{destination}/copy"),
                 r#"{"from_guild_id":10,"sections":["settings"]}"#,
+                400,
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "you cannot manage the source server");
-        assert_eq!(
-            db::get_settings(&f.app.db, destination)
-                .await
-                .unwrap()
-                .prefix,
-            prefix
-        );
+        assert_eq!(f.prefix(destination).await, prefix);
     }
+
+    // Destination replacement during authorization fences the copy write.
+    let f = Fixture::enrolled(true, &[10, 20]).await;
+    db::patch_settings(&f.app.db, 10, Some(Some("source".into())), None, None)
+        .await
+        .unwrap();
+    *f.discord.replace_destination_during_lookup.lock() = Some(f.app.db.clone());
+    f.req_err(
+        "POST",
+        "/api/guilds/20/copy",
+        r#"{"from_guild_id":10,"sections":["settings"]}"#,
+        409,
+        "guild_enrollment_changed",
+    )
+    .await;
+    assert_ne!(f.prefix(20).await, "source");
 }
 
 #[tokio::test]
 async fn unavailable_membership_database_fails_closed_without_leaking_details() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "ALTER TABLE guild_enrollments RENAME TO private_fixture_table",
-                64 * 1024 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "guild_access_unverified");
+    let f = Fixture::enrolled(true, &[10]).await;
+    let rename = |sql: &'static str| {
+        let db = f.app.db.clone();
+        async move {
+            db.with_conn(move |c| c.execute_batch_bounded(sql, 64 * 1024 * 1024))
+                .await
+                .unwrap()
+        }
+    };
+    rename("ALTER TABLE guild_enrollments RENAME TO private_fixture_table").await;
+    let body = f
+        .req_err(
+            "GET",
+            "/api/guilds/10/config",
+            "",
+            503,
+            "guild_access_unverified",
+        )
+        .await;
     assert!(!body.to_string().contains("table"));
-    assert_eq!(
-        f.request("GET", "/api/guilds/0/config", "").await.0,
-        StatusCode::OK,
-        "global owner scope needs no guild enrollment"
-    );
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "ALTER TABLE private_fixture_table RENAME TO guild_enrollments",
-                64 * 1024 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    f.get_ok("/api/guilds/0/config").await;
+    rename("ALTER TABLE private_fixture_table RENAME TO guild_enrollments").await;
+    f.get_ok("/api/guilds/10/config").await;
 }
 
 #[tokio::test]
 async fn discord_failure_never_uses_cached_authority_or_retires_membership() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord.failed.store(true, Ordering::SeqCst);
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.failed, true);
     let (status, _) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert!(!status.is_success());
-    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!status.is_success() && status != StatusCode::TOO_MANY_REQUESTS);
     assert!(
         !f.request("GET", "/api/guilds/10/config", "")
             .await
@@ -913,19 +1370,18 @@ async fn discord_failure_never_uses_cached_authority_or_retires_membership() {
             .is_success()
     );
     assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
+        f.calls(),
         2,
         "failed fetch must not populate the authorization cache"
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.token_calls(), 0);
     assert!(db::guild_enrollment(&f.app.db, 10).await.unwrap().is_some());
 }
 
 #[tokio::test]
-async fn guild_list_rate_limit_is_temporary_and_does_not_refresh() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
+async fn guild_list_rate_limit_is_temporary_coalesced_and_enforced_across_pages() {
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.rate_limited, true);
     *f.discord.body_retry_after.lock() = Some(4.5);
     let response = f
         .router
@@ -936,14 +1392,7 @@ async fn guild_list_rate_limit_is_temporary_and_does_not_refresh() {
                 .uri("/api/guilds/10/cases/case-1")
                 .header("cookie", &f.cookie)
                 .header("content-type", "application/json")
-                .header(
-                    "x-jmodguard-enrollment",
-                    db::guild_enrollment(&f.app.db, 10)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .id,
-                )
+                .header("x-jmodguard-enrollment", f.enrollment(10).await.id)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -957,7 +1406,7 @@ async fn guild_list_rate_limit_is_temporary_and_does_not_refresh() {
             .unwrap(),
         "5"
     );
-    let body: serde_json::Value = serde_json::from_slice(
+    let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap(),
@@ -966,56 +1415,73 @@ async fn guild_list_rate_limit_is_temporary_and_does_not_refresh() {
     assert_eq!(body["code"], "discord_rate_limited");
     assert_eq!(body["retry_after"], 5);
     assert!(!body["error"].as_str().unwrap().contains("400"));
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    let (status, _) = f.request("POST", "/api/guilds/10/cases/case-1", "{}").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!((f.calls(), f.token_calls()), (1, 0));
+    f.post_is("/api/guilds/10/cases/case-1", "{}", 429).await;
     assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
-        1,
-        "cooldown must not send another guild-list request"
+        (f.calls(), f.token_calls()),
+        (1, 0),
+        "cooldown must not resend guild-list"
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
     assert!(db::guild_enrollment(&f.app.db, 10).await.unwrap().is_some());
+
+    // Rate limit on a later page does not authorize.
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.limit_on_next_page, true);
+    f.req_err(
+        "POST",
+        "/api/guilds/10/cases/case-1",
+        "{}",
+        429,
+        "discord_rate_limited",
+    )
+    .await;
+    assert_eq!((f.calls(), f.token_calls()), (2, 0));
+    f.post_is("/api/guilds/10/cases/case-1", "{}", 429).await;
+    assert_eq!(f.calls(), 2);
+
+    // Concurrent guild checks share one rate-limited request.
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.rate_limited, true);
+    let ((left, _), (right, _)) = tokio::join!(
+        f.request("POST", "/api/guilds/10/cases/case-1", "{}"),
+        f.request("GET", "/api/guilds/10/config", "")
+    );
+    assert_eq!(
+        (left, right),
+        (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!((f.calls(), f.token_calls()), (1, 0));
 }
 
 #[tokio::test]
-async fn guild_list_rate_limit_on_later_page_does_not_authorize() {
+async fn display_handles_rate_limited_and_cold_profile_cache_states() {
+    // Cached guild list is kept while Discord is rate-limited.
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord.limit_on_next_page.store(true, Ordering::SeqCst);
-    let (status, body) = f.request("POST", "/api/guilds/10/cases/case-1", "{}").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert_eq!(body["code"], "discord_rate_limited");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-    let (again, _) = f.request("POST", "/api/guilds/10/cases/case-1", "{}").await;
-    assert_eq!(again, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
-}
+    set_flag(&f.discord.rate_limited, true);
+    assert!(!f.me_ok().await["guilds"].as_array().unwrap().is_empty());
+    assert_eq!(f.calls(), 0);
 
-#[tokio::test]
-async fn concurrent_guild_checks_share_one_rate_limit() {
+    // Global rate limit blocking profile refresh still serves cached guilds.
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    let first = f.request("POST", "/api/guilds/10/cases/case-1", "{}");
-    let second = f.request("GET", "/api/guilds/10/config", "");
-    let ((left, _), (right, _)) = tokio::join!(first, second);
-    assert_eq!(left, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(right, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn display_keeps_the_last_guild_list_while_discord_is_rate_limited() {
-    let f = Fixture::new(false).await;
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    *f.discord.retry_after.lock() = "120".into();
+    set_flag(&f.discord.rate_limited, true);
+    set_flag(&f.discord.global_scope, true);
+    age_user_cache(&f.app, 42);
+    age_guild_cache(&f.app, 42);
+    let body = f.me_ok().await;
     assert!(!body["guilds"].as_array().unwrap().is_empty());
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(body["user"]["id"], "42");
+    assert_eq!(body["guilds"][0]["id"], "10");
+    assert_eq!((f.calls(), f.me_calls()), (1, 0));
+
+    // Cold user refreshes live when Discord is not rate-limited.
+    let f = Fixture::new(false).await;
+    age_user_cache(&f.app, 42);
+    let body = f.me_ok().await;
+    assert!(!body["guilds"].as_array().unwrap().is_empty());
+    assert_eq!(body["user"]["username"], "live-profile");
+    assert_eq!(body["role_discovery_incomplete"], false);
+    assert_eq!((f.calls(), f.me_calls()), (0, 1));
 }
 
 fn profile_older_than_user_ttl() -> std::time::Instant {
@@ -1114,8 +1580,8 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
     );
 
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    f.discord.global_scope.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, true);
+    set_flag(&f.discord.global_scope, true);
     assert!(matches!(
         f.app.oauth.my_guilds(42, "fixture-token").await,
         Err(oauth::GuildListError::RateLimited { fresh: true, .. })
@@ -1171,16 +1637,14 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
 async fn display_keeps_cached_guilds_when_the_user_cache_is_cold_during_a_global_cooldown() {
     let f = Fixture::new(false).await;
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    f.discord.global_scope.store(true, Ordering::SeqCst);
-    let limited = f
-        .app
-        .oauth
-        .my_guilds(42, "fixture-token")
-        .await
-        .unwrap_err();
+    set_flag(&f.discord.rate_limited, true);
+    set_flag(&f.discord.global_scope, true);
     assert!(matches!(
-        limited,
+        f.app
+            .oauth
+            .my_guilds(42, "fixture-token")
+            .await
+            .unwrap_err(),
         oauth::GuildListError::RateLimited { fresh: true, .. }
     ));
     age_user_cache(&f.app, 42);
@@ -1194,55 +1658,20 @@ async fn display_keeps_cached_guilds_when_the_user_cache_is_cold_during_a_global
             < GUILD_DISPLAY_CACHE_TTL
     );
 
-    let guild_calls = f.discord.calls.load(Ordering::SeqCst);
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let guild_calls = f.calls();
+    let body = f.me_ok().await;
     assert!(!body["guilds"].as_array().unwrap().is_empty());
     assert_eq!(body["user"]["id"], "42");
     assert_eq!(body["user"]["username"], "tester");
     assert_eq!(body["role_discovery_incomplete"], true);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), guild_calls);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
+    assert_eq!((f.calls(), f.me_calls()), (guild_calls, 0));
 
     f.app.user_cache.remove(&42);
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.me_ok().await;
     assert!(!body["guilds"].as_array().unwrap().is_empty());
     assert_eq!(body["user"]["id"], "42");
     assert_eq!(body["user"]["username"], "");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), guild_calls);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn display_keeps_cached_guilds_when_a_global_limit_blocks_the_profile_refresh() {
-    let f = Fixture::new(false).await;
-    *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    f.discord.global_scope.store(true, Ordering::SeqCst);
-    age_user_cache(&f.app, 42);
-    age_guild_cache(&f.app, 42);
-
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!body["guilds"].as_array().unwrap().is_empty());
-    assert_eq!(body["user"]["id"], "42");
-    assert_eq!(body["guilds"][0]["id"], "10");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn display_refreshes_a_cold_user_when_discord_is_not_rate_limited() {
-    let f = Fixture::new(false).await;
-    age_user_cache(&f.app, 42);
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!body["guilds"].as_array().unwrap().is_empty());
-    assert_eq!(body["user"]["username"], "live-profile");
-    assert_eq!(body["role_discovery_incomplete"], false);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((f.calls(), f.me_calls()), (guild_calls, 0));
 }
 
 #[tokio::test]
@@ -1251,52 +1680,44 @@ async fn stale_display_discovery_stays_incomplete_until_cooldown_expires() {
     let received = f.app.oauth.freeze_test_time();
     age_guild_cache(&f.app, 42);
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, true);
 
     for attempt in 1..=2 {
-        let (status, me) = f.request("POST", "/api/me", "").await;
-        assert_eq!(status, StatusCode::OK, "{me}");
+        let me = f.me_ok().await;
         assert_eq!(me["guilds"][0]["id"], "10");
-        assert_eq!(
-            me["role_discovery_incomplete"], true,
-            "stale cooldown response on discovery attempt {attempt}"
-        );
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(me["role_discovery_incomplete"], true, "attempt {attempt}");
+        assert_eq!(f.calls(), 1);
     }
 
     // Cross the original cooldown boundary so the next request must evict it.
-    f.discord.rate_limited.store(false, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, false);
     *f.discord.guilds.lock() = vec![managed_guild(20)];
     f.app.oauth.set_test_time(
         received + std::time::Duration::from_secs(120),
         oauth::TEST_RECEIVED_MS + 120_000,
     );
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], false);
     assert_eq!(me["guilds"][0]["id"], "20");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn guild_list_cooldown_survives_a_new_api_process() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let received = f.app.oauth.freeze_test_time();
-    f.enroll(10).await;
     f.app.guild_cache.clear();
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    let (status, _) = f.request("POST", "/api/guilds/10/cases/case-1", "{}").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
+    set_flag(&f.discord.rate_limited, true);
+    f.post_is("/api/guilds/10/cases/case-1", "{}", 429).await;
+    assert_eq!((f.calls(), f.token_calls()), (1, 0));
     assert!(db::guild_enrollment(&f.app.db, 10).await.unwrap().is_some());
 
     let deadlines = super::discord_retry::load_deadlines(&f.app.db).unwrap();
-    let g42 = deadlines
-        .get("g:42")
-        .expect("expected g:42 deadline after first 429");
-    assert_eq!(*g42, oauth::TEST_RECEIVED_MS + 120_000);
+    assert_eq!(
+        deadlines.get("g:42"),
+        Some(&(oauth::TEST_RECEIVED_MS + 120_000))
+    );
 
     let new_api = |db, elapsed: u64| {
         let mut oauth = oauth::OAuthClient::from_config(&f.app.cfg).unwrap();
@@ -1307,67 +1728,48 @@ async fn guild_list_cooldown_survives_a_new_api_process() {
         );
         ApiState::with_oauth((*f.app.cfg).clone(), db, oauth).unwrap()
     };
-    let db = db::Db::open(&f.path, 2).unwrap();
-    let restarted = new_api(db, 60_000);
-    let err = restarted
-        .oauth
-        .my_guilds(42, "fixture-token")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, oauth::GuildListError::RateLimited { fresh: false, .. }),
-        "restart saw {err:?} calls={}",
-        f.discord.calls.load(Ordering::SeqCst)
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-
-    let err = restarted
-        .oauth
-        .my_guilds(99, "fixture-token")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, oauth::GuildListError::RateLimited { fresh: true, .. }),
-        "other user saw {err:?} calls={}",
-        f.discord.calls.load(Ordering::SeqCst)
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    let restarted = new_api(db::Db::open(&f.path, 2).unwrap(), 60_000);
+    for (user, expect_fresh, expected_calls) in [(42, false, 1), (99, true, 2)] {
+        let err = restarted
+            .oauth
+            .my_guilds(user, "fixture-token")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, oauth::GuildListError::RateLimited { fresh, .. } if fresh == expect_fresh)
+        );
+        assert_eq!(f.calls(), expected_calls);
+    }
 
     let other_path = std::env::temp_dir().join(format!(
         "jmodguard_api_enrollment_{:032x}.db",
         rand::random::<u128>()
     ));
-    let other_db = db::Db::open(&other_path, 2).unwrap();
-    let other_state = new_api(other_db, 60_000);
-    let err = other_state
-        .oauth
-        .my_guilds(42, "fixture-token")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, oauth::GuildListError::RateLimited { fresh: true, .. }),
-        "other file saw {err:?} calls={}",
-        f.discord.calls.load(Ordering::SeqCst)
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 3);
+    let other_state = new_api(db::Db::open(&other_path, 2).unwrap(), 60_000);
+    assert!(matches!(
+        other_state
+            .oauth
+            .my_guilds(42, "fixture-token")
+            .await
+            .unwrap_err(),
+        oauth::GuildListError::RateLimited { fresh: true, .. }
+    ));
+    assert_eq!(f.calls(), 3);
     crate::tenant::remove_sidecars(&other_path);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", other_path.display()));
     }
 
-    let expired_db = db::Db::open(&f.path, 2).unwrap();
-    let expired_state = new_api(expired_db, 120_000);
-    let err = expired_state
-        .oauth
-        .my_guilds(42, "fixture-token")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, oauth::GuildListError::RateLimited { fresh: true, .. }),
-        "expired row saw {err:?} calls={}",
-        f.discord.calls.load(Ordering::SeqCst)
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 4);
+    let expired_state = new_api(db::Db::open(&f.path, 2).unwrap(), 120_000);
+    assert!(matches!(
+        expired_state
+            .oauth
+            .my_guilds(42, "fixture-token")
+            .await
+            .unwrap_err(),
+        oauth::GuildListError::RateLimited { fresh: true, .. }
+    ));
+    assert_eq!(f.calls(), 4);
 }
 
 #[tokio::test]
@@ -1375,7 +1777,7 @@ async fn owner_administration_does_not_fetch_guilds_while_rate_limited() {
     let f = Fixture::new(true).await;
     f.app.guild_cache.clear();
     f.app.user_cache.clear();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, true);
     let mismatch = db::BootMismatchRecord {
         component: "api".into(),
         running: String::new(),
@@ -1393,203 +1795,153 @@ async fn owner_administration_does_not_fetch_guilds_while_rate_limited() {
         body["boot_mismatches"]["api"],
         serde_json::to_value(mismatch).unwrap()
     );
-    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{status} {body}"
+    );
+    assert_eq!(f.calls(), 0);
 
     let blocked = Fixture::new(false).await;
     blocked.app.guild_cache.clear();
     blocked.app.user_cache.clear();
-    blocked.discord.rate_limited.store(true, Ordering::SeqCst);
-    let (status, _) = blocked.request("POST", "/api/updates", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(blocked.discord.calls.load(Ordering::SeqCst), 0);
+    set_flag(&blocked.discord.rate_limited, true);
+    blocked.post_is("/api/updates", "", 403).await;
+    assert_eq!(blocked.calls(), 0);
 }
 
 #[tokio::test]
-async fn expired_guild_token_refreshes_once_and_server_errors_do_not() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    let (status, _) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+async fn expired_guild_token_refreshes_once_enforces_revocation_and_skips_server_errors() {
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!((f.token_calls(), f.calls()), (1, 2));
 
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.failed.store(true, Ordering::SeqCst);
-    f.discord
-        .unauthorized_until_refresh
-        .store(false, Ordering::SeqCst);
-    let (status, _) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert!(!status.is_success());
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-}
+    set_flag(&f.discord.failed, true);
+    set_flag(&f.discord.unauthorized_until_refresh, false);
+    assert!(
+        !f.request("GET", "/api/guilds/10/config", "")
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(f.token_calls(), 1);
 
-#[tokio::test]
-async fn revoked_permission_stays_denied_after_token_refresh() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
+    // Revoked permission stays denied after token refresh.
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
-    let (status, _) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"nope"}"#)
-        .await;
-    assert!(!status.is_success());
-    assert_ne!(
-        db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-        "nope"
+    assert!(
+        !f.request("PUT", "/api/guilds/10/settings", r#"{"prefix":"nope"}"#)
+            .await
+            .0
+            .is_success()
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+    assert_ne!(f.prefix(10).await, "nope");
+    assert_eq!(f.token_calls(), 1);
 }
 
 #[tokio::test]
 async fn retirement_during_discord_authorization_blocks_the_settings_write() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     *f.discord.retire_during_lookup.lock() = Some(f.app.db.clone());
-    let (status, body) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"too late"}"#)
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_ne!(
-        db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-        "too late"
-    );
+    f.req_is(
+        "PUT",
+        "/api/guilds/10/settings",
+        r#"{"prefix":"too late"}"#,
+        409,
+    )
+    .await;
+    assert_ne!(f.prefix(10).await, "too late");
 }
 
 #[tokio::test]
 async fn out_of_range_guild_ids_cannot_wrap_into_database_scopes() {
     let f = Fixture::new(true).await;
     f.discord.guilds.lock().push(managed_guild(u64::MAX));
-    let (status, body) = f
-        .request(
+    let body = f
+        .req_is(
             "PUT",
             &format!("/api/guilds/{}/settings", u64::MAX),
             r#"{"prefix":"overflow"}"#,
+            400,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid guild id");
-    assert_ne!(
-        db::get_settings(&f.app.db, -1).await.unwrap().prefix,
-        "overflow"
-    );
-}
-
-#[tokio::test]
-async fn copy_cannot_write_destination_replaced_after_its_authorization() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    db::patch_settings(&f.app.db, 10, Some(Some("source".into())), None, None)
-        .await
-        .unwrap();
-    *f.discord.replace_destination_during_lookup.lock() = Some(f.app.db.clone());
-    let (status, body) = f
-        .request(
-            "POST",
-            "/api/guilds/20/copy",
-            r#"{"from_guild_id":10,"sections":["settings"]}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "guild_enrollment_changed");
-    assert_ne!(
-        db::get_settings(&f.app.db, 20).await.unwrap().prefix,
-        "source"
-    );
+    assert_ne!(f.prefix(-1).await, "overflow");
 }
 
 #[tokio::test]
 async fn configuration_crud_routes_use_scoped_writes_for_current_guild_and_global() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     let rule = crate::defaults::default_rules().remove(0);
     let command = crate::defaults::custom_command_fixture("fixture");
     for (guild, scope) in [(10, "guild"), (10, "global"), (0, "global")] {
         let base = format!("/api/guilds/{guild}");
         let rule_path = format!("{base}/rules/{}", crate::types::RULE_IDS[0]);
         for (method, path, body) in [
-            (
-                "PUT",
-                rule_path.clone(),
-                serde_json::json!({"scope":scope,"data":rule}).to_string(),
-            ),
+            ("PUT", rule_path.clone(), json!({"scope":scope,"data":rule})),
             (
                 "POST",
                 format!("{base}/commands"),
-                serde_json::json!({"scope":scope,"data":command}).to_string(),
+                json!({"scope":scope,"data":command}),
             ),
             (
                 "PUT",
                 format!("{base}/commands/fixture"),
-                serde_json::json!({"scope":scope,"data":command}).to_string(),
+                json!({"scope":scope,"data":command}),
             ),
             (
                 "PUT",
                 format!("{base}/templates/message_edit"),
-                serde_json::json!({"scope":scope,"template":"fixture"}).to_string(),
+                json!({"scope":scope,"template":"fixture"}),
             ),
         ] {
-            let (status, body) = f.request(method, &path, &body).await;
-            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+            f.json_ok(method, &path, &body).await;
         }
-        let (status, body) = f
-            .request(
+        let id = f
+            .json_ok(
                 "POST",
                 &format!("{base}/badwords"),
-                &serde_json::json!({"scope":scope,"pattern":"fixture"}).to_string(),
+                &json!({"scope":scope,"pattern":"fixture"}),
             )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let id = body["id"].as_i64().unwrap();
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let scope_json = json!({"scope":scope});
         for path in [
             rule_path,
             format!("{base}/commands/fixture"),
             format!("{base}/templates/message_edit"),
             format!("{base}/badwords/{id}"),
         ] {
-            let (status, body) = f
-                .request(
-                    "DELETE",
-                    &path,
-                    &serde_json::json!({"scope":scope}).to_string(),
-                )
-                .await;
-            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            f.json_ok("DELETE", &path, &scope_json).await;
         }
     }
 }
 
 #[tokio::test]
 async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwords() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    let f = Fixture::enrolled(false, &[10, 20]).await;
     let global = db::add_badword(&f.app.db, 0, "global", None).await.unwrap();
     let other = db::add_badword(&f.app.db, 20, "other", None).await.unwrap();
     for id in [global, other, i64::MAX] {
-        let (status, body) = f
-            .request("DELETE", &format!("/api/guilds/10/badwords/{id}"), "")
+        let body = f
+            .req_is("DELETE", &format!("/api/guilds/10/badwords/{id}"), "", 400)
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "badword not found");
     }
-    let (status, _) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/templates/message_edit",
-            r#"{"scope":"global","template":"rejected"}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    f.req_is(
+        "PUT",
+        "/api/guilds/10/templates/message_edit",
+        r#"{"scope":"global","template":"rejected"}"#,
+        400,
+    )
+    .await;
     assert!(
         db::get_badword_primary(&f.app.db, global)
             .await
@@ -1606,10 +1958,8 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
 
 #[tokio::test]
 async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let (status, loaded) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK);
+    let f = Fixture::enrolled(true, &[10]).await;
+    let loaded = f.get_ok("/api/guilds/10/config").await;
     let old = loaded["enrollment_id"].as_str().unwrap();
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
@@ -1618,42 +1968,42 @@ async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
     let command = crate::defaults::custom_command_fixture("fixture");
     let version = db::get_config_version(&f.app.db).await.unwrap();
     for scope in ["guild", "global"] {
-        let scope_body = serde_json::json!({"scope":scope}).to_string();
+        let scope_body = json!({"scope":scope}).to_string();
         for (method, suffix, body) in [
             ("PUT", "settings", r#"{"prefix":"stale"}"#.to_owned()),
             (
                 "PUT",
                 "rules/flood",
-                serde_json::json!({"scope":scope,"data":rule}).to_string(),
+                json!({"scope":scope,"data":rule}).to_string(),
             ),
             ("DELETE", "rules/flood", scope_body.clone()),
             (
                 "POST",
                 "badwords",
-                serde_json::json!({"scope":scope,"pattern":"stale"}).to_string(),
+                json!({"scope":scope,"pattern":"stale"}).to_string(),
             ),
             (
                 "POST",
                 "badwords",
-                serde_json::json!({"scope":scope,"words":"stale, other"}).to_string(),
+                json!({"scope":scope,"words":"stale, other"}).to_string(),
             ),
             ("POST", "testbadwords", r#"{"sample":"a"}"#.to_owned()),
             ("DELETE", "badwords/1", String::new()),
             (
                 "POST",
                 "commands",
-                serde_json::json!({"scope":scope,"data":command}).to_string(),
+                json!({"scope":scope,"data":command}).to_string(),
             ),
             (
                 "PUT",
                 "commands/fixture",
-                serde_json::json!({"scope":scope,"data":command}).to_string(),
+                json!({"scope":scope,"data":command}).to_string(),
             ),
             ("DELETE", "commands/fixture", scope_body.clone()),
             (
                 "PUT",
                 "templates/message_edit",
-                serde_json::json!({"scope":scope,"template":"stale"}).to_string(),
+                json!({"scope":scope,"template":"stale"}).to_string(),
             ),
             ("DELETE", "templates/message_edit", scope_body),
             (
@@ -1663,44 +2013,46 @@ async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
             ),
         ] {
             for token in [None, Some(old)] {
-                let (status, body) = f
-                    .request_token(method, &format!("/api/guilds/10/{suffix}"), &body, token)
-                    .await;
-                assert_eq!(status, StatusCode::CONFLICT, "{method} {suffix}: {body}");
-                assert_eq!(body["code"], "guild_enrollment_changed");
+                f.token_err(
+                    method,
+                    &format!("/api/guilds/10/{suffix}"),
+                    &body,
+                    token,
+                    409,
+                    "guild_enrollment_changed",
+                )
+                .await;
             }
         }
     }
     assert_eq!(db::get_config_version(&f.app.db).await.unwrap(), version);
-    let (_, fresh) = f.request("GET", "/api/guilds/10/config", "").await;
+    let fresh = f.get_ok("/api/guilds/10/config").await;
     assert_ne!(fresh["enrollment_id"], loaded["enrollment_id"]);
-    let (status, body) = f
-        .request_token(
+    let token = fresh["enrollment_id"].as_str();
+    let body = f
+        .token_is(
             "PUT",
             "/api/guilds/10/settings",
             r#"{"prefix":"fresh"}"#,
-            fresh["enrollment_id"].as_str(),
+            token,
+            200,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["config_patch"]["kind"], "settings");
     assert_eq!(body["config_patch"]["scope"], "guild");
     assert_eq!(body["config_patch"]["settings"]["prefix"], "fresh");
     assert_eq!(body["config_patch"]["prefix_present"], true);
     assert_eq!(body["config_patch"]["prefix"], "fresh");
-    assert_eq!(
-        db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-        "fresh"
-    );
-    let (status, body) = f
-        .request_token(
+    assert_eq!(f.prefix(10).await, "fresh");
+    let body = f
+        .token_is(
             "PUT",
             "/api/guilds/10/settings",
             r#"{"bot_name":"Fresh Guard"}"#,
-            fresh["enrollment_id"].as_str(),
+            token,
+            200,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["config_patch"]["bot_name_present"], true);
     assert_eq!(
         body["config_patch"]["nickname_reconcile"]["state"],
@@ -1712,73 +2064,69 @@ async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
     );
     assert!(body["config_patch"]["nickname_reconcile"]["last_error"].is_null());
     let rule = crate::defaults::default_rules().remove(0);
-    let (status, body) = f
-        .request_token(
+    let body = f
+        .token_is(
             "PUT",
             "/api/guilds/10/rules/mention_spam",
-            &serde_json::json!({"scope":"guild","data":rule.clone()}).to_string(),
-            fresh["enrollment_id"].as_str(),
+            &json!({"scope":"guild","data":rule.clone()}).to_string(),
+            token,
+            200,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["config_patch"]["kind"], "rule");
     assert_eq!(body["config_patch"]["id"], "mention_spam");
     assert_eq!(body["config_patch"]["scope"], "guild");
-    assert_eq!(body["config_patch"]["value"], serde_json::json!(rule));
+    assert_eq!(body["config_patch"]["value"], json!(rule));
 }
 
 #[tokio::test]
 async fn copy_preserves_the_source_selected_by_the_browser() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    let (_, source) = f.request("GET", "/api/guilds/10/config", "").await;
-    let (_, dest) = f.request("GET", "/api/guilds/20/config", "").await;
+    let f = Fixture::enrolled(true, &[10, 20]).await;
+    let source = f.get_ok("/api/guilds/10/config").await;
+    let dest = f.get_ok("/api/guilds/20/config").await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
     let version = db::get_config_version(&f.app.db).await.unwrap();
     for guild in [0, 20] {
-        for token in [serde_json::Value::Null, source["enrollment_id"].clone()] {
-            let body = serde_json::json!({"from_guild_id":"10", "from_enrollment_id":token, "sections":["settings"]});
-            let (status, body) = f
-                .request_token(
-                    "POST",
-                    &format!("/api/guilds/{guild}/copy"),
-                    &body.to_string(),
-                    dest["enrollment_id"].as_str(),
-                )
-                .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["code"], "guild_enrollment_changed");
+        for token in [Value::Null, source["enrollment_id"].clone()] {
+            let body =
+                json!({"from_guild_id":"10", "from_enrollment_id":token, "sections":["settings"]});
+            f.token_err(
+                "POST",
+                &format!("/api/guilds/{guild}/copy"),
+                &body.to_string(),
+                dest["enrollment_id"].as_str(),
+                409,
+                "guild_enrollment_changed",
+            )
+            .await;
         }
     }
     assert_eq!(db::get_config_version(&f.app.db).await.unwrap(), version);
-    let (_, source) = f.request("GET", "/api/guilds/10/config", "").await;
-    let body = serde_json::json!({"from_guild_id":"10", "from_enrollment_id":source["enrollment_id"], "sections":["settings"]});
-    let (status, body) = f
-        .request_token(
-            "POST",
-            "/api/guilds/20/copy",
-            &body.to_string(),
-            dest["enrollment_id"].as_str(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let source = f.get_ok("/api/guilds/10/config").await;
+    let body = json!({"from_guild_id":"10", "from_enrollment_id":source["enrollment_id"], "sections":["settings"]});
+    f.token_is(
+        "POST",
+        "/api/guilds/20/copy",
+        &body.to_string(),
+        dest["enrollment_id"].as_str(),
+        200,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn configuration_snapshot_checks_its_captured_membership() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let old = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(false, &[10]).await;
+    let old = f.enrollment(10).await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
     let result =
         db::load_enrolled_web_config_snapshot(&f.app.db, db::ConfigurationScope::Guild(old)).await;
     assert!(result.err().unwrap().is::<db::EnrollmentChanged>());
-    let current = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let current = f.enrollment(10).await;
     db::load_enrolled_web_config_snapshot(&f.app.db, db::ConfigurationScope::Guild(current))
         .await
         .unwrap();
@@ -1792,83 +2140,64 @@ fn action_key(label: &str) -> String {
 
 #[tokio::test]
 async fn member_sync_controls_require_an_existing_job_and_missing_job_receipt_fails() {
-    use jmodguard_bot::action_worker::{DiscordActions, Outcome, WorkerLimits};
-
-    struct Allowed;
-    #[async_trait::async_trait]
-    impl DiscordActions for Allowed {
-        fn bot_user_id(&self) -> Option<i64> {
-            Some(42)
-        }
-        async fn membership_matches(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn authorized(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn valid_log_channel(&self, _: i64, _: i64) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn unban(&self, _: i64, _: i64, _: &str) -> Outcome {
-            panic!("not an unban")
-        }
-    }
-
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     let path = "/api/guilds/10/member-sync/actions";
-    let body =
-        serde_json::json!({"request_id":action_key("unadmitted"),"operation":"pause"}).to_string();
-    let (status, rejected) = f.request("POST", path, &body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "member_sync_missing_job");
-    let (_, actions) = f.request("GET", "/api/guilds/10/actions", "").await;
-    assert_eq!(actions.as_array().unwrap().len(), 0);
+    f.json_err(
+        "POST",
+        path,
+        &json!({"request_id":action_key("unadmitted"),"operation":"pause"}),
+        409,
+        "member_sync_missing_job",
+    )
+    .await;
+    assert_eq!(
+        f.get_ok("/api/guilds/10/actions")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     let seeded = store
         .initialize_member_directory(scope.clone(), 42, MEMBER_FIXTURE_MS)
         .await
         .unwrap();
     assert!(seeded.run_id.is_some());
-    let body =
-        serde_json::json!({"request_id":action_key("queued"),"operation":"pause"}).to_string();
-    let (status, queued) = f.request("POST", path, &body).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let queued = f
+        .json_is(
+            "POST",
+            path,
+            &json!({"request_id":action_key("queued"),"operation":"pause"}),
+            202,
+        )
+        .await;
     assert_eq!(queued["state"], "pending");
 
-    let mut guild_path = f.path.as_os_str().to_owned();
-    guild_path.push(".guild.db");
-    let guild_db = libsql::Builder::new_local(std::path::PathBuf::from(guild_path))
-        .build()
-        .await
-        .unwrap();
-    guild_db
-        .connect()
-        .unwrap()
-        .execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())
-        .await
-        .unwrap();
-    drop(guild_db);
-
+    f.exec_guild_sql("DELETE FROM guild_member_sync WHERE guild_id=10", ())
+        .await;
     jmodguard_bot::action_worker::drain_with_tenant(
         &f.app.db,
         &f.app.tenant,
-        &Allowed,
-        &WorkerLimits::default(),
+        &TestDiscordActions::allowed(Some(42)),
+        &jmodguard_bot::action_worker::WorkerLimits::default(),
     )
     .await
     .unwrap();
-    let (_, actions) = f.request("GET", "/api/guilds/10/actions", "").await;
+    let actions = f.get_ok("/api/guilds/10/actions").await;
     assert_eq!(actions[0]["id"], queued["id"]);
     assert_eq!(actions[0]["state"], "failed");
     assert_eq!(actions[0]["outcome"], "member_sync_missing_job");
 
-    let body =
-        serde_json::json!({"request_id":action_key("missing"),"operation":"retry"}).to_string();
-    let (status, rejected) = f.request("POST", path, &body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "member_sync_missing_job");
+    f.json_err(
+        "POST",
+        path,
+        &json!({"request_id":action_key("missing"),"operation":"retry"}),
+        409,
+        "member_sync_missing_job",
+    )
+    .await;
     let still_missing = store
         .initialize_member_directory(scope, 42, MEMBER_FIXTURE_MS)
         .await
@@ -1879,56 +2208,43 @@ async fn member_sync_controls_require_an_existing_job_and_missing_job_receipt_fa
 
 #[tokio::test]
 async fn member_sync_controls_reject_invalid_operations_before_queueing() {
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     store
-        .initialize_member_directory(scope.clone(), 42, MEMBER_FIXTURE_MS)
+        .initialize_member_directory(scope, 42, MEMBER_FIXTURE_MS)
         .await
         .unwrap();
     let path = "/api/guilds/10/member-sync/actions";
-    let reconcile = serde_json::json!({
-        "request_id": action_key("reconcile-early"),
-        "operation": "reconcile"
-    })
-    .to_string();
-    let (status, rejected) = f.request("POST", path, &reconcile).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "member_sync_invalid_operation");
+    f.json_err(
+        "POST",
+        path,
+        &json!({"request_id": action_key("reconcile-early"), "operation": "reconcile"}),
+        409,
+        "member_sync_invalid_operation",
+    )
+    .await;
 
-    let mut guild_path = f.path.as_os_str().to_owned();
-    guild_path.push(".guild.db");
-    let guild_db = libsql::Builder::new_local(std::path::PathBuf::from(guild_path))
-        .build()
-        .await
-        .unwrap();
-    guild_db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE guild_member_sync SET status='needs_attention',status_reason='permission_denied',request_after_ms=? WHERE guild_id=10",
-            libsql::params![i64::MAX],
+    f.exec_guild_sql(
+        "UPDATE guild_member_sync SET status='needs_attention',status_reason='permission_denied',request_after_ms=? WHERE guild_id=10",
+        libsql::params![i64::MAX],
+    )
+    .await;
+    f.json_err(
+        "POST",
+        path,
+        &json!({"request_id": action_key("resume-needs-attention"), "operation": "resume"}),
+        409,
+        "member_sync_invalid_operation",
+    )
+    .await;
+    let queued = f
+        .json_is(
+            "POST",
+            path,
+            &json!({"request_id": action_key("retry-needs-attention"), "operation": "retry"}),
+            202,
         )
-        .await
-        .unwrap();
-    drop(guild_db);
-
-    let resume = serde_json::json!({
-        "request_id": action_key("resume-needs-attention"),
-        "operation": "resume"
-    })
-    .to_string();
-    let (status, rejected) = f.request("POST", path, &resume).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "member_sync_invalid_operation");
-
-    let retry = serde_json::json!({
-        "request_id": action_key("retry-needs-attention"),
-        "operation": "retry"
-    })
-    .to_string();
-    let (status, queued) = f.request("POST", path, &retry).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        .await;
     assert_eq!(queued["state"], "pending");
 }
 
@@ -1936,97 +2252,65 @@ async fn member_sync_controls_reject_invalid_operations_before_queueing() {
 async fn member_sync_retry_admits_audit_pagination_stall_after_initial_complete() {
     let f = Fixture::new(false).await;
     let enrollment = f.enroll_and_activate(10).await;
-    let enrollment_id = enrollment.id.clone();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     store
-        .initialize_member_directory(scope.clone(), 42, MEMBER_FIXTURE_MS)
+        .initialize_member_directory(scope, 42, MEMBER_FIXTURE_MS)
         .await
         .unwrap();
     let completed_at = MEMBER_FIXTURE_MS;
-    let mut guild_path = f.path.as_os_str().to_owned();
-    guild_path.push(".guild.db");
-    let guild_db_path = std::path::PathBuf::from(guild_path.clone());
-    let guild_db = libsql::Builder::new_local(guild_db_path)
-        .build()
-        .await
-        .unwrap();
-    let conn = guild_db.connect().unwrap();
-    conn.execute(
+    f.exec_guild_sql(
         "UPDATE guild_member_seed SET initial_completed_at_ms=?1 WHERE guild_id=10",
         libsql::params![completed_at],
     )
-    .await
-    .unwrap();
-    conn.execute(
+    .await;
+    f.exec_guild_sql(
         "UPDATE guild_member_sync SET phase='complete',status='complete',completed_at_ms=?1,last_success_at_ms=?1 WHERE guild_id=10",
         libsql::params![completed_at],
     )
-    .await
-    .unwrap();
-    conn.execute(
+    .await;
+    f.exec_guild_sql(
         "INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,status_reason,generation,processed)
          VALUES(10,?1,42,'audit-run',?2,'needs_attention','pagination_stalled',0,0)
          ON CONFLICT(guild_id) DO UPDATE SET status='needs_attention',status_reason='pagination_stalled',lease_owner=NULL,lease_until_ms=NULL",
-        libsql::params![enrollment_id.as_str(), completed_at],
+        libsql::params![enrollment.id.as_str(), completed_at],
     )
-    .await
-    .unwrap();
-    drop(conn);
-    drop(guild_db);
+    .await;
 
     let path = "/api/guilds/10/member-sync/actions";
-    let retry = serde_json::json!({
-        "request_id": action_key("retry-audit-stall"),
-        "operation": "retry"
-    })
-    .to_string();
-    let (status, queued) = f.request("POST", path, &retry).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let queued = f
+        .json_is(
+            "POST",
+            path,
+            &json!({"request_id": action_key("retry-audit-stall"), "operation": "retry"}),
+            202,
+        )
+        .await;
     assert_eq!(queued["state"], "pending");
 
-    let guild_db = libsql::Builder::new_local(std::path::PathBuf::from(guild_path))
-        .build()
-        .await
-        .unwrap();
-    guild_db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE guild_member_audit_recovery SET status='complete',status_reason=NULL WHERE guild_id=10",
-            (),
-        )
-        .await
-        .unwrap();
-    drop(guild_db);
-
-    let noop = serde_json::json!({
-        "request_id": action_key("retry-complete-no-stall"),
-        "operation": "retry"
-    })
-    .to_string();
-    let (status, rejected) = f.request("POST", path, &noop).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "member_sync_invalid_operation");
+    f.exec_guild_sql(
+        "UPDATE guild_member_audit_recovery SET status='complete',status_reason=NULL WHERE guild_id=10",
+        (),
+    )
+    .await;
+    f.json_err(
+        "POST",
+        path,
+        &json!({"request_id": action_key("retry-complete-no-stall"), "operation": "retry"}),
+        409,
+        "member_sync_invalid_operation",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn member_sync_status_uses_saved_bot_identity_and_tracks_current_progress() {
     let probe = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-    let status_statements = || {
-        probe
-            .primary_labels()
-            .iter()
-            .filter(|label| label.starts_with("guild db/guild_data/member_directory:"))
-            .map(|label| probe.primary_statements(label))
-            .sum::<u64>()
-    };
     let f = Fixture::with_oauth_client_id(false, "999999999999999990").await;
     let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let poll = async |expected_status: &str, coverage: &str| {
-        let (status, body) = f.request("GET", "/api/guilds/10/member-sync", "").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = f.get_ok("/api/guilds/10/member-sync").await;
         assert_eq!(body["status"], expected_status, "{body}");
         assert_eq!(body["coverage"], coverage, "{body}");
         let as_of = body["as_of"].as_i64().unwrap();
@@ -2047,12 +2331,14 @@ async fn member_sync_status_uses_saved_bot_identity_and_tracks_current_progress(
     let queued = poll("queued", "importing").await;
     assert!(queued["run_id"].as_str().is_some(), "{queued}");
 
-    let before_poll = status_statements();
-    let (status, body) = f.request("GET", "/api/guilds/10/member-sync", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let before_poll = probe_statements(&probe, "guild db/guild_data/member_directory:");
+    let body = f.get_ok("/api/guilds/10/member-sync").await;
     assert_eq!(body["run_id"], queued["run_id"]);
     // One snapshot (BEGIN and finish), three scope checks, and four status reads.
-    assert_eq!(status_statements() - before_poll, 9);
+    assert_eq!(
+        probe_statements(&probe, "guild db/guild_data/member_directory:") - before_poll,
+        9
+    );
 
     store
         .claim_member_sync(scope.clone(), 42, "dashboard-test".into(), now, 90_000)
@@ -2077,61 +2363,33 @@ async fn member_sync_status_uses_saved_bot_identity_and_tracks_current_progress(
         running["progress_revision"]
     );
 
-    let mut guild_path = f.path.as_os_str().to_owned();
-    guild_path.push(".guild.db");
-    let guild_db = libsql::Builder::new_local(std::path::PathBuf::from(guild_path))
-        .build()
-        .await
-        .unwrap();
-    let conn = guild_db.connect().unwrap();
-    conn.execute(
+    f.exec_guild_sql(
         "UPDATE guild_member_seed SET initial_completed_at_ms=?1 WHERE guild_id=10",
         libsql::params![now],
     )
-    .await
-    .unwrap();
-    conn.execute(
+    .await;
+    f.exec_guild_sql(
         "UPDATE guild_member_sync SET phase='complete',status='complete' WHERE guild_id=10",
         (),
     )
-    .await
-    .unwrap();
+    .await;
     let complete = poll("complete", "complete").await;
     assert_eq!(complete["initial_completed_at"], now);
 
-    conn.execute("DELETE FROM guild_member_sync WHERE guild_id=10", ())
-        .await
-        .unwrap();
+    f.exec_guild_sql("DELETE FROM guild_member_sync WHERE guild_id=10", ())
+        .await;
     let unavailable = poll("needs_attention", "complete").await;
     assert!(unavailable["run_id"].is_null());
 }
 
 #[tokio::test]
 async fn queued_log_change_is_applied_only_by_worker_and_receipt_is_replayable() {
-    use jmodguard_bot::action_worker::{DiscordActions, Outcome, WorkerLimits};
-    struct Allowed;
-    #[async_trait::async_trait]
-    impl DiscordActions for Allowed {
-        async fn membership_matches(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn authorized(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn valid_log_channel(&self, _: i64, _: i64) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn unban(&self, _: i64, _: i64, _: &str) -> Outcome {
-            panic!("not an unban")
-        }
-    }
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let body = serde_json::json!({"request_id":action_key("set"),"channel_id":"123"}).to_string();
-    let (status, queued) = f
-        .request("PUT", "/api/guilds/10/logchannels/message_edit", &body)
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let f = Fixture::enrolled(false, &[10]).await;
+    let allowed = TestDiscordActions::allowed(None);
+    let limits = jmodguard_bot::action_worker::WorkerLimits::default();
+    let path = "/api/guilds/10/logchannels/message_edit";
+    let body = json!({"request_id":action_key("set"),"channel_id":"123"}).to_string();
+    let queued = f.req_is("PUT", path, &body, 202).await;
     assert_eq!(queued["state"], "pending");
     assert!(queued.get("claim").is_none());
     assert!(
@@ -2140,74 +2398,46 @@ async fn queued_log_change_is_applied_only_by_worker_and_receipt_is_replayable()
             .unwrap()
             .is_empty()
     );
-    let (_, replay) = f
-        .request("PUT", "/api/guilds/10/logchannels/message_edit", &body)
-        .await;
-    assert_eq!(replay["id"], queued["id"]);
-    jmodguard_bot::action_worker::drain_with_tenant(
-        &f.app.db,
-        &f.app.tenant,
-        &Allowed,
-        &WorkerLimits::default(),
-    )
-    .await
-    .unwrap();
-    let (status, history) = f.request("GET", "/api/guilds/10/actions", "").await;
-    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(f.request("PUT", path, &body).await.1["id"], queued["id"]);
+    jmodguard_bot::action_worker::drain_with_tenant(&f.app.db, &f.app.tenant, &allowed, &limits)
+        .await
+        .unwrap();
+    let history = f.get_ok("/api/guilds/10/actions").await;
     assert_eq!(history[0]["state"], "succeeded");
-    let (status, posted) = f.request("POST", "/api/guilds/10/actions", "").await;
-    assert_eq!(status, StatusCode::OK, "{posted}");
-    assert_eq!(posted, history);
-    let (status, mapping) = f
-        .request("POST", "/api/guilds/10/logchannels/message_edit", "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{mapping}");
-    assert_eq!(mapping["guild_override"], "123");
+    assert_eq!(f.post_ok("/api/guilds/10/actions", "").await, history);
+    assert_eq!(f.post_ok(path, "").await["guild_override"], "123");
     assert_eq!(
         db::list_log_channels(&f.app.db, 10).await.unwrap(),
         vec![("message_edit".into(), 123)]
     );
-    let (_, replay) = f
-        .request("PUT", "/api/guilds/10/logchannels/message_edit", &body)
-        .await;
+    let (_, replay) = f.request("PUT", path, &body).await;
     assert_eq!(replay["id"], queued["id"]);
     assert_eq!(replay["state"], "succeeded");
 
-    let clear = serde_json::json!({"request_id":action_key("clear")}).to_string();
-    let (status, queued) = f
-        .request("DELETE", "/api/guilds/10/logchannels/message_edit", &clear)
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let clear = json!({"request_id":action_key("clear")}).to_string();
+    let queued = f.req_is("DELETE", path, &clear, 202).await;
     assert_eq!(queued["state"], "pending");
     assert_eq!(db::list_log_channels(&f.app.db, 10).await.unwrap().len(), 1);
-    jmodguard_bot::action_worker::drain_with_tenant(
-        &f.app.db,
-        &f.app.tenant,
-        &Allowed,
-        &WorkerLimits::default(),
-    )
-    .await
-    .unwrap();
+    jmodguard_bot::action_worker::drain_with_tenant(&f.app.db, &f.app.tenant, &allowed, &limits)
+        .await
+        .unwrap();
     assert!(
         db::list_log_channels(&f.app.db, 10)
             .await
             .unwrap()
             .is_empty()
     );
-    let (_, replay) = f
-        .request("DELETE", "/api/guilds/10/logchannels/message_edit", &clear)
-        .await;
+    let (_, replay) = f.request("DELETE", path, &clear).await;
     assert_eq!(replay["id"], queued["id"]);
     assert_eq!(replay["state"], "succeeded");
 }
 
 #[tokio::test]
 async fn actions_require_page_membership_and_reject_rebinding_saved_requests() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let (_, config) = f.request("GET", "/api/guilds/10/config", "").await;
+    let f = Fixture::enrolled(true, &[10]).await;
+    let config = f.get_ok("/api/guilds/10/config").await;
     let old = config["enrollment_id"].as_str();
-    let body = serde_json::json!({"request_id":action_key("unban"),"user_id":"99"}).to_string();
+    let body = json!({"request_id":action_key("unban"),"user_id":"99"}).to_string();
     let (_, queued) = f.request("POST", "/api/guilds/10/unban", &body).await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
@@ -2218,12 +2448,12 @@ async fn actions_require_page_membership_and_reject_rebinding_saved_requests() {
             (
                 "PUT",
                 "/api/guilds/10/logchannels/message_edit".into(),
-                serde_json::json!({"request_id":action_key("log"),"channel_id":"123"}).to_string(),
+                json!({"request_id":action_key("log"),"channel_id":"123"}).to_string(),
             ),
             (
                 "DELETE",
                 "/api/guilds/10/logchannels/message_edit".into(),
-                serde_json::json!({"request_id":action_key("clear")}).to_string(),
+                json!({"request_id":action_key("clear")}).to_string(),
             ),
             ("GET", "/api/guilds/10/actions".into(), String::new()),
             (
@@ -2232,13 +2462,17 @@ async fn actions_require_page_membership_and_reject_rebinding_saved_requests() {
                 String::new(),
             ),
         ] {
-            let (status, body) = f.request_token(method, &path, &body, token).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {body}");
+            f.token_is(method, &path, &body, token, 409).await;
         }
     }
-    let (status, rejected) = f.request("POST", "/api/guilds/10/unban", &body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["code"], "action_enrollment_changed");
+    f.req_err(
+        "POST",
+        "/api/guilds/10/unban",
+        &body,
+        409,
+        "action_enrollment_changed",
+    )
+    .await;
     assert!(
         db::recent_bot_actions(&f.app.db, 10)
             .await
@@ -2248,49 +2482,35 @@ async fn actions_require_page_membership_and_reject_rebinding_saved_requests() {
 }
 
 #[tokio::test]
-async fn read_only_api_lists_bot_actions() {
-    let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let body =
-        serde_json::json!({"request_id":action_key("readonly-list"),"user_id":"99"}).to_string();
-    let (status, queued) = f.request("POST", "/api/guilds/10/unban", &body).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
-    // Open the API pool with its production read-only options.
+async fn read_only_api_lists_and_cancels_bot_actions_through_writer() {
+    let mut f = Fixture::enrolled(false, &[10]).await;
+    let body = json!({"request_id":action_key("readonly-list"),"user_id":"99"});
+    let queued = f.json_is("POST", "/api/guilds/10/unban", &body, 202).await;
+    let bot = f.attach_save_writer().await;
+    let writer_target: std::net::SocketAddr = f.app.cfg.bot.control_target.parse().unwrap();
+    // Point the read-only API at an unreachable control port so listing proves
+    // it stays a direct database read without contacting the writer.
     f.use_writer_link("127.0.0.1:1".parse().unwrap());
     assert!(f.app.db.is_read_only());
     for method in ["GET", "POST"] {
-        let (status, history) = f.request(method, "/api/guilds/10/actions", "").await;
-        assert_eq!(status, StatusCode::OK, "{history}");
+        let history = f.req_is(method, "/api/guilds/10/actions", "", 200u16).await;
         assert_eq!(history.as_array().unwrap().len(), 1);
         assert_eq!(history[0]["id"], queued["id"]);
         assert_eq!(history[0]["state"], "pending");
     }
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let id = queued["id"].as_str().unwrap();
+    let enrollment = f.enrollment(10).await;
     assert_eq!(
-        db::enrolled_bot_action(&f.app.db, &enrollment, queued["id"].as_str().unwrap())
+        db::enrolled_bot_action(&f.app.db, &enrollment, id)
             .await
             .unwrap()
             .unwrap()
             .id,
-        queued["id"].as_str().unwrap()
+        id
     );
-}
-
-#[tokio::test]
-async fn read_only_api_cancels_bot_actions_through_writer() {
-    let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let body =
-        serde_json::json!({"request_id":action_key("readonly-cancel"),"user_id":"99"}).to_string();
-    let (status, queued) = f.request("POST", "/api/guilds/10/unban", &body).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
-    let bot = f.attach_save_writer().await;
+    f.use_writer_link(writer_target);
     assert!(f.app.db.is_read_only());
-    let id = queued["id"].as_str().unwrap();
-    let (status, cancelled) = f
-        .request("DELETE", &format!("/api/guilds/10/actions/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let cancelled = f.del_ok(&format!("/api/guilds/10/actions/{id}"), "").await;
     assert_eq!(cancelled["ok"], true);
     assert_eq!(
         db::bot_action(&bot.db, 10, id)
@@ -2304,110 +2524,94 @@ async fn read_only_api_cancels_bot_actions_through_writer() {
 
 #[tokio::test]
 async fn action_visibility_cancellation_and_admission_follow_current_action_permissions() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    let (_, unban) = f
-        .request(
+    let f = Fixture::enrolled(true, &[10, 20]).await;
+    let unban = f
+        .json_is(
             "POST",
             "/api/guilds/10/unban",
-            &serde_json::json!({"request_id":action_key("ban"),"user_id":"99"}).to_string(),
+            &json!({"request_id":action_key("ban"),"user_id":"99"}),
+            202,
         )
         .await;
-    let (_, log) = f
-        .request(
+    let log = f
+        .json_is(
             "PUT",
             "/api/guilds/10/logchannels/message_edit",
-            &serde_json::json!({"request_id":action_key("log"),"channel_id":"123"}).to_string(),
+            &json!({"request_id":action_key("log"),"channel_id":"123"}),
+            202,
         )
         .await;
-    let mut manage_only = managed_guild(10);
-    manage_only.permissions = Some(oauth::PermissionsField::Number(1 << 5));
+    let set_perm = |perm: u64| {
+        let mut g = managed_guild(10);
+        g.permissions = Some(oauth::PermissionsField::Number(perm));
+        *f.discord.guilds.lock() = vec![g];
+    };
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = vec![manage_only];
-    let (status, history) = f.request("GET", "/api/guilds/10/actions", "").await;
-    assert_eq!(status, StatusCode::OK);
+    set_perm(1 << 5);
+    let history = f.get_ok("/api/guilds/10/actions").await;
     assert_eq!(history.as_array().unwrap().len(), 1);
     assert_eq!(history[0]["id"], log["id"]);
-    let path = format!("/api/guilds/10/actions/{}", unban["id"].as_str().unwrap());
-    assert_eq!(
-        f.request("DELETE", &path, "").await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        f.request(
-            "POST",
-            "/api/guilds/10/unban",
-            &serde_json::json!({"request_id":action_key("denied"),"user_id":"100"}).to_string()
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    let path = format!("/api/guilds/10/actions/{}", log["id"].as_str().unwrap());
-    assert_eq!(f.request("DELETE", &path, "").await.0, StatusCode::OK);
-    let mut ban_only = managed_guild(10);
-    ban_only.permissions = Some(oauth::PermissionsField::Number(1 << 2));
+    let unban_path = format!("/api/guilds/10/actions/{}", unban["id"].as_str().unwrap());
+    let log_path = format!("/api/guilds/10/actions/{}", log["id"].as_str().unwrap());
+    f.req_is("DELETE", &unban_path, "", 400).await;
+    f.json_is(
+        "POST",
+        "/api/guilds/10/unban",
+        &json!({"request_id":action_key("denied"),"user_id":"100"}),
+        400,
+    )
+    .await;
+    f.del_ok(&log_path, "").await;
+
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = vec![ban_only];
-    let (_, history) = f.request("GET", "/api/guilds/10/actions", "").await;
+    set_perm(1 << 2);
+    let history = f.get_ok("/api/guilds/10/actions").await;
     assert_eq!(history.as_array().unwrap().len(), 1);
     assert_eq!(history[0]["id"], unban["id"]);
-    assert_eq!(
-        f.request("DELETE", &path, "").await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        f.request("GET", "/api/guilds/20/actions", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        f.request("GET", "/api/guilds/0/actions", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    for (method, path) in [
+        ("DELETE", log_path.as_str()),
+        ("GET", "/api/guilds/20/actions"),
+        ("GET", "/api/guilds/0/actions"),
+    ] {
+        f.req_is(method, path, "", 400).await;
+    }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/actions", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    f.get_is("/api/guilds/10/actions", 400).await;
 }
 
 #[tokio::test]
 async fn ban_and_reason_edit_routes_require_ban_members_and_page_membership() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     db::record_enrolled_ban(&f.app.db, Some(enrollment), 7, Some(8), "Spamming")
         .await
         .unwrap();
-    let (status, listed) = f.request("POST", "/api/guilds/10/bans", "").await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = f.post_ok("/api/guilds/10/bans", "").await;
     let ban_id = listed["bans"][0]["id"].as_i64().unwrap();
     assert_eq!(listed["bans"][0]["user_id"], "7");
     assert!(listed["names"].is_object(), "{listed}");
     let reason_path = format!("/api/guilds/10/bans/{ban_id}/reason");
     let ban = |label: &str, days: u8| {
-        serde_json::json!({
+        json!({
             "request_id": action_key(label), "user_id": "99", "reason": "raid account",
             "delete_message_days": days, "duration_minutes": 30
         })
         .to_string()
     };
-    let edit = serde_json::json!({"reason":"Raid account"}).to_string();
+    let edit = r#"{"reason":"Raid account"}"#;
 
     // Manage Server alone may neither ban nor edit a ban's reason.
-    let mut manage_only = managed_guild(10);
-    manage_only.permissions = Some(oauth::PermissionsField::Number(1 << 5));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = vec![manage_only];
-    let (status, denied) = f
-        .request("POST", "/api/guilds/10/ban", &ban("denied", 1))
+    *f.discord.guilds.lock() = vec![oauth::DiscordGuild {
+        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
+        ..managed_guild(10)
+    }];
+    let denied = f
+        .post_is("/api/guilds/10/ban", &ban("denied", 1), 400)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
     assert!(denied.to_string().contains("BAN_MEMBERS"), "{denied}");
-    let (status, denied) = f.request("PUT", &reason_path, &edit).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    f.req_is("PUT", &reason_path, edit, 400).await;
     assert!(
         db::recent_bot_actions(&f.app.db, 10)
             .await
@@ -2415,85 +2619,61 @@ async fn ban_and_reason_edit_routes_require_ban_members_and_page_membership() {
             .is_empty()
     );
 
-    let mut ban_only = managed_guild(10);
-    ban_only.permissions = Some(oauth::PermissionsField::Number(1 << 2));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = vec![ban_only];
+    *f.discord.guilds.lock() = vec![oauth::DiscordGuild {
+        permissions: Some(oauth::PermissionsField::Number(1 << 2)),
+        ..managed_guild(10)
+    }];
     for (method, path, body) in [
         ("POST", "/api/guilds/10/ban".to_owned(), ban("no-page", 1)),
-        ("PUT", reason_path.clone(), edit.clone()),
+        ("PUT", reason_path.clone(), edit.to_owned()),
     ] {
-        let (status, body) = f.request_token(method, &path, &body, None).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {body}");
+        f.token_is(method, &path, &body, None, 409).await;
     }
-    let (status, invalid) = f
-        .request("POST", "/api/guilds/10/ban", &ban("eight", 8))
+    f.post_is("/api/guilds/10/ban", &ban("eight", 8), 400).await;
+    let queued = f
+        .post_is("/api/guilds/10/ban", &ban("queued", 1), 202)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
-    let (status, queued) = f
-        .request("POST", "/api/guilds/10/ban", &ban("queued", 1))
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
     assert_eq!(queued["state"], "pending");
     assert_eq!(
         queued["action"],
-        serde_json::json!({
+        json!({
             "kind":"ban","user_id":"99","reason":"raid account",
             "delete_message_days":1,"duration_minutes":30
         })
     );
-    let (_, history) = f.request("POST", "/api/guilds/10/actions", "").await;
     assert_eq!(
-        history[0]["id"], queued["id"],
-        "Ban Members sees its ban receipt"
+        f.post_ok("/api/guilds/10/actions", "").await[0]["id"],
+        queued["id"]
     );
-    let (status, again) = f
-        .request("POST", "/api/guilds/10/ban", &ban("twice", 0))
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "one active request per target: {again}"
-    );
+    f.post_is("/api/guilds/10/ban", &ban("twice", 0), 400).await;
 
-    let (status, edited) = f.request("PUT", &reason_path, &edit).await;
-    assert_eq!(status, StatusCode::OK, "{edited}");
     assert_eq!(
-        edited,
-        serde_json::json!({"changed":true,"reason":"Raid account"})
+        f.put_ok(&reason_path, edit).await,
+        json!({"changed":true,"reason":"Raid account"})
     );
-    let (status, unchanged) = f.request("PUT", &reason_path, &edit).await;
-    assert_eq!(status, StatusCode::OK, "{unchanged}");
-    assert_eq!(unchanged["changed"], false);
-    let (status, blank) = f.request("PUT", &reason_path, r#"{"reason":"   "}"#).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{blank}");
-    // The list itself stays a dashboard read.
+    assert_eq!(f.put_ok(&reason_path, edit).await["changed"], false);
+    f.req_is("PUT", &reason_path, r#"{"reason":"   "}"#, 400)
+        .await;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     *f.discord.guilds.lock() = vec![managed_guild(10)];
-    let (_, listed) = f.request("POST", "/api/guilds/10/bans", "").await;
+    let listed = f.post_ok("/api/guilds/10/bans", "").await;
     let row = &listed["bans"][0];
     assert_eq!(row["reason"], "Spamming", "the original stays visible");
     assert_eq!(row["edited_reason"], "Raid account");
     assert_eq!(row["reason_edited_by"], "42");
-    let (status, missing) = f
-        .request("PUT", "/api/guilds/10/bans/999/reason", &edit)
+    let missing = f
+        .req_is("PUT", "/api/guilds/10/bans/999/reason", edit, 400)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}");
     assert!(missing.to_string().contains("ban not found"), "{missing}");
 }
 
 #[tokio::test]
 async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    let scope = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let a = 9_007_199_254_740_999;
-    let b = 100;
-    let c = 200;
-    let d = 300;
-    let e = 999;
-    let bans = [
+    let f = Fixture::enrolled(false, &[10, 20]).await;
+    let scope = f.enrollment(10).await;
+    let (a, b, c, d, e) = (9_007_199_254_740_999, 100, 200, 300, 999);
+    for (user, name, display, actor, actor_name, reason, at) in [
         (
             a,
             Some("zed"),
@@ -2531,8 +2711,7 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
             "Other",
             "2026-01-01T00:00:00Z",
         ),
-    ];
-    for (user, name, display, actor, actor_name, reason, at) in bans {
+    ] {
         db::record_enrolled_ban_with_identity(
             &f.app.db,
             Some(scope.clone()),
@@ -2549,7 +2728,7 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
         .await
         .unwrap();
     }
-    let other = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let other = f.enrollment(20).await;
     db::record_enrolled_ban(&f.app.db, Some(other), a, Some(7), "invite")
         .await
         .unwrap();
@@ -2557,25 +2736,23 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
         db::mark_unbanned(&f.app.db, 10, user).await.unwrap();
     }
     let initial = ban_page(&f, "").await;
-    let edited = initial["bans"]
+    let row_id = initial["bans"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["user_id"].as_str().and_then(|id| id.parse().ok()) == Some(d))
+        .unwrap()["id"]
+        .as_i64()
         .unwrap();
-    let row_id = edited["id"].as_i64().unwrap();
     let edited_path = format!("/api/guilds/10/bans/{row_id}/reason");
-    let (status, body) = f
-        .request("PUT", &edited_path, r#"{"reason":"zeta invite"}"#)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.put_ok(&edited_path, r#"{"reason":"zeta invite"}"#).await;
 
     let default = ban_page(&f, "").await;
     assert_eq!(ban_user_ids(&default), [c, a, d, b, e]);
     assert_eq!(default["total"], 5);
     assert_eq!(
         default["moderators"],
-        serde_json::json!([
+        json!([
             {"id": "5", "name": null}, {"id": "8", "name": "Alpha"}, {"id": "9", "name": "Zulu"},
         ])
     );
@@ -2636,41 +2813,52 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
     let first = ban_page(&f, filters).await;
     assert_eq!(ban_user_ids(&first), [c]);
     let cursor = ban_page_cursor(&first);
-    for changed in [
-        filters.replace("status=active", "status=unbanned"),
-        filters.replace("subject=alpha", "subject=bravo"),
-        format!("{filters}&actor=8"),
-        filters.replace("reason=invite", "reason=other"),
-        filters.replace("q=invite", "q=other"),
-        filters.replace("from=2026-01-03", "from=2026-01-04"),
-        filters.replace("to=2026-01-04", "to=2026-01-05"),
+    for (changed, error) in [
+        (
+            filters.replace("status=active", "status=unbanned"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("subject=alpha", "subject=bravo"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            format!("{filters}&actor=8"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("reason=invite", "reason=other"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("q=invite", "q=other"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("from=2026-01-03", "from=2026-01-04"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("to=2026-01-04", "to=2026-01-05"),
+            "list cursor does not match the guild or filters",
+        ),
+        (
+            filters.replace("sort=reason", "sort=actor"),
+            "invalid list cursor",
+        ),
+        (
+            filters.replace("dir=asc", "dir=desc"),
+            "invalid list cursor",
+        ),
     ] {
-        let (status, body) = f
-            .request(
-                "POST",
+        let body = f
+            .post_is(
                 &format!("/api/guilds/10/bans?{changed}&after={cursor}"),
                 "",
+                400,
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{changed}: {body}");
-        assert_eq!(
-            body,
-            serde_json::json!({"error":"list cursor does not match the guild or filters"})
-        );
-    }
-    for changed in [
-        filters.replace("sort=reason", "sort=actor"),
-        filters.replace("dir=asc", "dir=desc"),
-    ] {
-        let (status, body) = f
-            .request(
-                "POST",
-                &format!("/api/guilds/10/bans?{changed}&after={cursor}"),
-                "",
-            )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{changed}: {body}");
-        assert_eq!(body, serde_json::json!({"error":"invalid list cursor"}));
+        assert_eq!(body, json!({"error": error}), "{changed}");
     }
 
     let next = ban_page(&f, &format!("{filters}&after={cursor}")).await;
@@ -2680,8 +2868,7 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
     let normalized = "sort=reason&dir=asc&limit=2&subject=+ALPHA+&outcome=active&reason=INVITE&q=+INVITE+&from=2026-01-03&to=2026-01-04&skip_metadata=true";
     let next = ban_page(&f, &format!("{normalized}&after={cursor}")).await;
     assert_eq!(ban_user_ids(&next), [a]);
-    assert!(next["total"].is_null());
-    assert!(next["next_cursor"].is_null());
+    assert!(next["total"].is_null() && next["next_cursor"].is_null());
 
     for query in [
         "sort=elsewhere".into(),
@@ -2691,18 +2878,13 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
         format!("q={}", "x".repeat(201)),
         format!("reason={}", "x".repeat(201)),
     ] {
-        let (status, body) = f
-            .request("POST", &format!("/api/guilds/10/bans?{query}"), "")
+        f.post_is(&format!("/api/guilds/10/bans?{query}"), "", 400)
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
     }
 
     // The maximum-length edit still participates in reason ordering.
-    let long_reason = serde_json::json!({"reason": "🪐".repeat(512)}).to_string();
-    assert_eq!(
-        f.request("PUT", &edited_path, &long_reason).await.0,
-        StatusCode::OK
-    );
+    f.json_ok("PUT", &edited_path, &json!({"reason": "🪐".repeat(512)}))
+        .await;
     assert_eq!(
         walk_ban_pages(&f, "limit=1&sort=reason&dir=desc", 5).await,
         [d, e, b, a, c]
@@ -2711,9 +2893,8 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
 
 #[tokio::test]
 async fn ban_list_pages_through_long_stored_text_keys() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let scope = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(false, &[10]).await;
+    let scope = f.enrollment(10).await;
     let prefix = format!("m{}", "🪐".repeat(900));
     let first_long = format!("{prefix}a");
     let last_long = format!("{prefix}b");
@@ -2754,17 +2935,17 @@ async fn ban_list_pages_through_long_stored_text_keys() {
 
 #[tokio::test]
 async fn ban_list_rejects_foreign_edited_and_missing_text_anchors() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    let f = Fixture::enrolled(false, &[10, 20]).await;
     for (guild, user, reason) in [(10, 1, "a"), (10, 2, "b"), (20, 3, "z")] {
-        let scope = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        db::record_enrolled_ban(&f.app.db, Some(scope), user, Some(8), reason)
-            .await
-            .unwrap();
+        db::record_enrolled_ban(
+            &f.app.db,
+            Some(f.enrollment(guild).await),
+            user,
+            Some(8),
+            reason,
+        )
+        .await
+        .unwrap();
     }
     let query = "limit=1&sort=reason&dir=asc";
     let first = ban_page(&f, query).await;
@@ -2772,35 +2953,25 @@ async fn ban_list_rejects_foreign_edited_and_missing_text_anchors() {
     let anchor_id = first["bans"][0]["id"].as_i64().unwrap();
     let after = format!("{query}&after={}", ban_page_cursor(&first));
     for sort in ["reason", "id"] {
-        let query = format!("limit=1&sort={sort}&dir=asc");
-        let first = ban_page(&f, &query).await;
-        let cursor = ban_page_cursor(&first);
-        let (status, body) = f
-            .request(
-                "POST",
-                &format!("/api/guilds/20/bans?{query}&after={cursor}"),
-                "",
-            )
+        let q = format!("limit=1&sort={sort}&dir=asc");
+        let cursor = ban_page_cursor(&ban_page(&f, &q).await).to_owned();
+        let body = f
+            .post_is(&format!("/api/guilds/20/bans?{q}&after={cursor}"), "", 400)
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{sort}: {body}");
         assert_eq!(
             body["error"],
             "list cursor does not match the guild or filters"
         );
     }
 
-    let (status, body) = f
-        .request(
-            "PUT",
-            &format!("/api/guilds/10/bans/{anchor_id}/reason"),
-            r#"{"reason":"c"}"#,
-        )
+    f.put_ok(
+        &format!("/api/guilds/10/bans/{anchor_id}/reason"),
+        r#"{"reason":"c"}"#,
+    )
+    .await;
+    let body = f
+        .post_is(&format!("/api/guilds/10/bans?{after}"), "", 400)
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = f
-        .request("POST", &format!("/api/guilds/10/bans?{after}"), "")
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "invalid list cursor");
     assert_eq!(walk_ban_pages(&f, query, 2).await, [2, 1]);
 
@@ -2821,23 +2992,18 @@ async fn ban_list_rejects_foreign_edited_and_missing_text_anchors() {
         .await
         .unwrap();
     let after = format!("{query}&after={}", ban_page_cursor(&first));
-    let (status, body) = f
-        .request("POST", &format!("/api/guilds/10/bans?{after}"), "")
+    let body = f
+        .post_is(&format!("/api/guilds/10/bans?{after}"), "", 400)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "invalid list cursor");
     assert_eq!(walk_ban_pages(&f, query, 1).await, [1]);
 }
 
-async fn ban_page(f: &Fixture, query: &str) -> serde_json::Value {
-    let (status, body) = f
-        .request("POST", &format!("/api/guilds/10/bans?{query}"), "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{query}: {body}");
-    body
+async fn ban_page(f: &Fixture, query: &str) -> Value {
+    f.post_ok(&format!("/api/guilds/10/bans?{query}"), "").await
 }
 
-fn ban_user_ids(page: &serde_json::Value) -> Vec<i64> {
+fn ban_user_ids(page: &Value) -> Vec<i64> {
     page["bans"]
         .as_array()
         .unwrap()
@@ -2846,7 +3012,7 @@ fn ban_user_ids(page: &serde_json::Value) -> Vec<i64> {
         .collect()
 }
 
-fn ban_page_cursor(page: &serde_json::Value) -> &str {
+fn ban_page_cursor(page: &Value) -> &str {
     page["next_cursor"].as_str().unwrap()
 }
 
@@ -2869,67 +3035,40 @@ async fn walk_ban_pages(f: &Fixture, query: &str, total: usize) -> Vec<i64> {
 
 #[tokio::test]
 async fn queued_ban_handoff_lists_the_ban_after_the_bot_confirms_it() {
-    use jmodguard_bot::action_worker::{DiscordActions, Outcome, WorkerLimits};
-
-    struct Bans(parking_lot::Mutex<Vec<(i64, i64, u8, String)>>);
-    #[async_trait::async_trait]
-    impl DiscordActions for Bans {
-        async fn membership_matches(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn authorized(&self, _: &db::BotAction) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn valid_log_channel(&self, _: i64, _: i64) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        async fn unban(&self, _: i64, _: i64, _: &str) -> Outcome {
-            panic!("not an unban")
-        }
-        async fn ban_refusal(
-            &self,
-            _: &db::BotAction,
-            _: i64,
-        ) -> anyhow::Result<Option<&'static str>> {
-            Ok(None)
-        }
-        async fn ban(&self, guild: i64, user: i64, days: u8, reason: &str) -> Outcome {
-            self.0.lock().push((guild, user, days, reason.to_owned()));
-            Outcome {
-                state: "succeeded",
-                code: "banned",
-            }
-        }
-    }
-
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let body = serde_json::json!({"request_id":action_key("handoff"),"user_id":"99"}).to_string();
-    let (status, queued) = f.request("POST", "/api/guilds/10/ban", &body).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
-    let (_, listed) = f.request("POST", "/api/guilds/10/bans", "").await;
+    let f = Fixture::enrolled(false, &[10]).await;
+    let queued = f
+        .json_is(
+            "POST",
+            "/api/guilds/10/ban",
+            &json!({"request_id":action_key("handoff"),"user_id":"99"}),
+            202,
+        )
+        .await;
     assert!(
-        listed["bans"].as_array().unwrap().is_empty(),
+        f.post_ok("/api/guilds/10/bans", "").await["bans"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "queued is not banned"
     );
-    let discord = Bans(Default::default());
+    let discord = TestDiscordActions::allowed(None);
     jmodguard_bot::action_worker::drain_with_tenant(
         &f.app.db,
         &f.app.tenant,
         &discord,
-        &WorkerLimits::default(),
+        &jmodguard_bot::action_worker::WorkerLimits::default(),
     )
     .await
     .unwrap();
     assert_eq!(
-        *discord.0.lock(),
+        *discord.bans.lock(),
         vec![(10, 99, 0, "banned via WebUI".to_owned())]
     );
-    let (_, history) = f.request("POST", "/api/guilds/10/actions", "").await;
+    let history = f.post_ok("/api/guilds/10/actions", "").await;
     assert_eq!(history[0]["id"], queued["id"]);
     assert_eq!(history[0]["state"], "succeeded");
     assert_eq!(history[0]["outcome"], "banned");
-    let (_, listed) = f.request("POST", "/api/guilds/10/bans", "").await;
+    let listed = f.post_ok("/api/guilds/10/bans", "").await;
     let row = &listed["bans"][0];
     assert_eq!(row["user_id"], "99");
     assert_eq!(row["active"], true);
@@ -2939,13 +3078,13 @@ async fn queued_ban_handoff_lists_the_ban_after_the_bot_confirms_it() {
 
 #[tokio::test]
 async fn claimed_work_and_stuck_log_channels_can_be_cancelled_for_recovery() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let (_, unban) = f
-        .request(
+    let f = Fixture::enrolled(true, &[10]).await;
+    let unban = f
+        .json_is(
             "POST",
             "/api/guilds/10/unban",
-            &serde_json::json!({"request_id":action_key("claimed"),"user_id":"99"}).to_string(),
+            &json!({"request_id":action_key("claimed"),"user_id":"99"}),
+            202,
         )
         .await;
     let claimed = db::claim_bot_action(&f.app.db, unban["created_at"].as_i64().unwrap())
@@ -2953,30 +3092,29 @@ async fn claimed_work_and_stuck_log_channels_can_be_cancelled_for_recovery() {
         .unwrap()
         .unwrap();
     assert_eq!(claimed.id, unban["id"].as_str().unwrap());
-    let path = format!("/api/guilds/10/actions/{}", claimed.id);
-    let (status, body) = f.request("DELETE", &path, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, again) = f
-        .request(
+    f.del_ok(&format!("/api/guilds/10/actions/{}", claimed.id), "")
+        .await;
+    let again = f
+        .json_is(
             "POST",
             "/api/guilds/10/unban",
-            &serde_json::json!({"request_id":action_key("claimed-retry"),"user_id":"99"})
-                .to_string(),
+            &json!({"request_id":action_key("claimed-retry"),"user_id":"99"}),
+            202,
         )
         .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
     assert_eq!(again["state"], "pending");
-    let pending_unban_path = format!("/api/guilds/10/actions/{}", again["id"].as_str().unwrap());
-    assert_eq!(
-        f.request("DELETE", &pending_unban_path, "").await.0,
-        StatusCode::OK
-    );
+    f.del_ok(
+        &format!("/api/guilds/10/actions/{}", again["id"].as_str().unwrap()),
+        "",
+    )
+    .await;
 
-    let (_, log) = f
-        .request(
+    let log = f
+        .json_is(
             "PUT",
             "/api/guilds/10/logchannels/message_edit",
-            &serde_json::json!({"request_id":action_key("log-run"),"channel_id":"123"}).to_string(),
+            &json!({"request_id":action_key("log-run"),"channel_id":"123"}),
+            202,
         )
         .await;
     let running = db::claim_bot_action(&f.app.db, log["created_at"].as_i64().unwrap())
@@ -2989,32 +3127,30 @@ async fn claimed_work_and_stuck_log_channels_can_be_cancelled_for_recovery() {
             .await
             .unwrap()
     );
-    let log_path = format!("/api/guilds/10/actions/{}", running.id);
-    let (status, body) = f.request("DELETE", &log_path, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, newer) = f
-        .request(
+    f.del_ok(&format!("/api/guilds/10/actions/{}", running.id), "")
+        .await;
+    let newer = f
+        .json_is(
             "PUT",
             "/api/guilds/10/logchannels/message_edit",
-            &serde_json::json!({"request_id":action_key("log-retry"),"channel_id":"124"})
-                .to_string(),
+            &json!({"request_id":action_key("log-retry"),"channel_id":"124"}),
+            202,
         )
         .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{newer}");
     assert_eq!(newer["state"], "pending");
     assert_ne!(newer["id"], log["id"]);
-    let pending_log_path = format!("/api/guilds/10/actions/{}", newer["id"].as_str().unwrap());
-    assert_eq!(
-        f.request("DELETE", &pending_log_path, "").await.0,
-        StatusCode::OK
-    );
+    f.del_ok(
+        &format!("/api/guilds/10/actions/{}", newer["id"].as_str().unwrap()),
+        "",
+    )
+    .await;
 
-    let (_, running_unban_job) = f
-        .request(
+    let running_unban_job = f
+        .json_is(
             "POST",
             "/api/guilds/10/unban",
-            &serde_json::json!({"request_id":action_key("running-unban"),"user_id":"99"})
-                .to_string(),
+            &json!({"request_id":action_key("running-unban"),"user_id":"99"}),
+            202,
         )
         .await;
     let running_unban =
@@ -3028,9 +3164,14 @@ async fn claimed_work_and_stuck_log_channels_can_be_cancelled_for_recovery() {
             .await
             .unwrap()
     );
-    let unban_running_path = format!("/api/guilds/10/actions/{}", running_unban.id);
-    let (status, body) = f.request("DELETE", &unban_running_path, "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let body = f
+        .req_is(
+            "DELETE",
+            &format!("/api/guilds/10/actions/{}", running_unban.id),
+            "",
+            400,
+        )
+        .await;
     assert!(
         body["error"]
             .as_str()
@@ -3042,56 +3183,39 @@ async fn claimed_work_and_stuck_log_channels_can_be_cancelled_for_recovery() {
 
 #[tokio::test]
 async fn action_requests_require_ids_reject_forged_authority_and_report_expiry() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     for (method, path, body) in [
-        (
-            "POST",
-            "/api/guilds/10/unban",
-            serde_json::json!({"user_id":"99"}),
-        ),
+        ("POST", "/api/guilds/10/unban", json!({"user_id":"99"})),
         (
             "PUT",
             "/api/guilds/10/logchannels/message_edit",
-            serde_json::json!({"channel_id":"123"}),
+            json!({"channel_id":"123"}),
         ),
         (
             "DELETE",
             "/api/guilds/10/logchannels/message_edit",
-            serde_json::json!({}),
+            json!({}),
         ),
         (
             "POST",
             "/api/guilds/10/unban",
-            serde_json::json!({"request_id":action_key("forged"),"user_id":"99","actor_id":"123"}),
+            json!({"request_id":action_key("forged"),"user_id":"99","actor_id":"123"}),
         ),
     ] {
-        assert_eq!(
-            f.request(method, path, &body.to_string()).await.0,
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
+        f.json_is(method, path, &body, 422).await;
     }
     for (key, status, code) in [
-        (
-            "invalid".to_owned(),
-            StatusCode::BAD_REQUEST,
-            "action_request_invalid",
-        ),
-        (
-            "1_old".to_owned(),
-            StatusCode::GONE,
-            "action_request_expired",
-        ),
+        ("invalid", StatusCode::BAD_REQUEST, "action_request_invalid"),
+        ("1_old", StatusCode::GONE, "action_request_expired"),
     ] {
-        let (actual, body) = f
-            .request(
-                "POST",
-                "/api/guilds/10/unban",
-                &serde_json::json!({"request_id":key,"user_id":"99"}).to_string(),
-            )
-            .await;
-        assert_eq!(actual, status, "{body}");
-        assert_eq!(body["code"], code);
+        f.json_err(
+            "POST",
+            "/api/guilds/10/unban",
+            &json!({"request_id":key,"user_id":"99"}),
+            status.as_u16(),
+            code,
+        )
+        .await;
     }
     assert!(
         db::recent_bot_actions(&f.app.db, 10)
@@ -3103,49 +3227,20 @@ async fn action_requests_require_ids_reject_forged_authority_and_report_expiry()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn action_key_errors_survive_the_bot_control_link() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let mut cfg = crate::config::BotProcessConfig::default();
-    cfg.db.path = f.path.clone();
-    cfg.bot.control_bind = "127.0.0.1:0".into();
-    cfg.bot.control_secret = crate::config::ControlSecret::new("x".repeat(32));
-    let bot = jmodguard_bot::state::BotState::new(cfg, f.app.db.clone()).unwrap();
-    bot.activation.mark_lock_held(true);
-    assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
-    );
-    let target = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .unwrap();
-    f.use_writer_link(target);
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let bot = f.attach_save_writer().await;
     for (key, status, code) in [
-        (
-            "1_old".to_owned(),
-            StatusCode::GONE,
-            "action_request_expired",
-        ),
-        (
-            "invalid".to_owned(),
-            StatusCode::BAD_REQUEST,
-            "action_request_invalid",
-        ),
+        ("1_old", StatusCode::GONE, "action_request_expired"),
+        ("invalid", StatusCode::BAD_REQUEST, "action_request_invalid"),
     ] {
-        let (actual, body) = f
-            .request(
-                "POST",
-                "/api/guilds/10/unban",
-                &serde_json::json!({"request_id":key,"user_id":"99"}).to_string(),
-            )
-            .await;
-        assert_eq!(actual, status, "{body}");
-        assert_eq!(body["code"], code, "{body}");
+        f.json_err(
+            "POST",
+            "/api/guilds/10/unban",
+            &json!({"request_id":key,"user_id":"99"}),
+            status.as_u16(),
+            code,
+        )
+        .await;
     }
     assert!(
         db::recent_bot_actions(&bot.db, 10)
@@ -3156,72 +3251,53 @@ async fn action_key_errors_survive_the_bot_control_link() {
 }
 
 // A previous bot commits the write but returns no canonical rule body.
-async fn assert_legacy_rule_save_omits_patch(rule_id: &str, rule: serde_json::Value) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    f.use_writer_link(listener.local_addr().unwrap());
-    let expected_id = rule_id.to_owned();
-    let expected_rule = rule.clone();
-    let peer = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let length = stream.read_u32().await.unwrap();
-        let mut request = vec![0; length as usize];
-        stream.read_exact(&mut request).await.unwrap();
-        let (op, _, _, _) = jmodguard::control::open_frame(
-            &"x".repeat(32).into_bytes(),
-            &request,
-            &parking_lot::Mutex::new(jmodguard::control::NonceWindow::new()),
-        )
-        .unwrap();
-        let db::ControlOp::UpsertRule { id, rule, .. } = op else {
-            panic!("expected UpsertRule, got {op:?}");
-        };
-        assert_eq!(id, expected_id);
-        assert_eq!(serde_json::to_value(rule).unwrap(), expected_rule);
-        let bytes = serde_json::to_vec(&db::ControlReply::Saved {
-            body: serde_json::Value::Null,
-        })
-        .unwrap();
-        stream.write_u32(bytes.len() as u32).await.unwrap();
-        stream.write_all(&bytes).await.unwrap();
-    });
-    let (status, body) = f
-        .request(
-            "PUT",
-            &format!("/api/guilds/10/rules/{rule_id}"),
-            &serde_json::json!({"scope":"guild", "data":rule}).to_string(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["ok"], true, "{body}");
-    assert!(
-        body.get("config_patch").is_none(),
-        "legacy acknowledgement must trigger an authoritative reload: {body}"
-    );
-    peer.await.unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn rule_save_legacy_ack_omits_builtin_guild_patch() {
-    let rule: crate::types::RuleDef = serde_json::from_value(serde_json::json!({
-        "name":"Invite fixture", "description":"Operator guidance", "enabled":true,
-    }))
-    .unwrap();
-    assert_legacy_rule_save_omits_patch("invite", serde_json::to_value(rule).unwrap()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rule_save_legacy_ack_omits_custom_patch() {
-    let rule: crate::types::RuleDef = serde_json::from_value(serde_json::json!({
-        "name":"Custom fixture", "description":"Operator guidance", "enabled":true,
-        "params":{"kind":"pattern", "pattern":"fixture"},
-        "actions":[{"at":1, "action":"warn"}],
-    }))
-    .unwrap();
-    assert_legacy_rule_save_omits_patch("custom:01234567", serde_json::to_value(rule).unwrap())
-        .await;
+async fn rule_save_legacy_ack_omits_patch() {
+    for (rule_id, raw) in [
+        (
+            "invite",
+            json!({"name":"Invite fixture", "description":"Operator guidance", "enabled":true}),
+        ),
+        (
+            "custom:01234567",
+            json!({
+                "name":"Custom fixture", "description":"Operator guidance", "enabled":true,
+                "params":{"kind":"pattern", "pattern":"fixture"},
+                "actions":[{"at":1, "action":"warn"}],
+            }),
+        ),
+    ] {
+        let rule: crate::types::RuleDef = serde_json::from_value(raw).unwrap();
+        let rule = serde_json::to_value(rule).unwrap();
+        let mut f = Fixture::enrolled(true, &[10]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        f.use_writer_link(listener.local_addr().unwrap());
+        let expected_id = rule_id.to_owned();
+        let expected_rule = rule.clone();
+        let peer = tokio::spawn(async move {
+            let nonces = parking_lot::Mutex::new(jmodguard::control::NonceWindow::new());
+            let (mut stream, op, _, _) = open_control_op(&listener, &nonces).await;
+            let db::ControlOp::UpsertRule { id, rule, .. } = op else {
+                panic!("expected UpsertRule, got {op:?}");
+            };
+            assert_eq!(id, expected_id);
+            assert_eq!(serde_json::to_value(rule).unwrap(), expected_rule);
+            write_control_reply(&mut stream, &db::ControlReply::Saved { body: Value::Null }).await;
+        });
+        let body = f
+            .json_ok(
+                "PUT",
+                &format!("/api/guilds/10/rules/{rule_id}"),
+                &json!({"scope":"guild", "data":rule}),
+            )
+            .await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert!(
+            body.get("config_patch").is_none(),
+            "legacy acknowledgement must trigger an authoritative reload: {body}"
+        );
+        peer.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3249,8 +3325,6 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
     member.roles.push(manager.id);
     guild.roles.insert(manager.id, manager);
 
-    // With an empty cache, the command checks Manage Server after reading its
-    // draft and before saving. Hold that check to order the two writes.
     let gate = Arc::new(GuildResponseGate::default());
     let route = {
         let gate = Arc::clone(&gate);
@@ -3280,7 +3354,7 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
             .await;
     let command = jmodguard::defaults::default_commands()
         .into_iter()
-        .find(|command| matches!(command.behavior, crate::types::Behavior::Rule { .. }))
+        .find(|c| matches!(c.behavior, crate::types::Behavior::Rule { .. }))
         .unwrap();
     let id = jmodguard::onboarding_trap::RULE_ID;
     let args = format!("{id} dryrun off");
@@ -3289,13 +3363,12 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
     let conflict = "The onboarding trap changed. Reload the rule and try again.";
 
     for dashboard_first in [true, false] {
-        let mut f = Fixture::new(true).await;
-        f.enroll(10).await;
+        let mut f = Fixture::enrolled(true, &[10]).await;
         let bot = f.attach_save_writer().await;
         let mut rule = db::get_rule(&bot.db, 0, id).await.unwrap().unwrap();
         rule.enabled = true;
-        rule.params["role_id"] = serde_json::json!(role);
-        rule.params["remove_role_ids"] = serde_json::json!(["22"]);
+        rule.params["role_id"] = json!(role);
+        rule.params["remove_role_ids"] = json!(["22"]);
         let legacy = serde_json::to_string(&rule).unwrap();
         bot.db
             .with_conn(move |conn| {
@@ -3309,21 +3382,19 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
             .await
             .unwrap();
 
-        let (status, response) = f.request("GET", &path, "").await;
-        assert_eq!(status, StatusCode::OK, "{response}");
+        let response = f.get_ok(&path).await;
         let before: crate::types::RuleDef =
             serde_json::from_value(response["effective"].clone()).unwrap();
         assert_eq!(
             before.params["role_id"].as_str(),
             Some(role.to_string().as_str())
         );
-        let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::OK, "{config}");
+        let config = f.post_ok("/api/guilds/10/config", "").await;
         let listed = config["rules"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["rule_id"] == id)
+            .find(|r| r["rule_id"] == id)
             .unwrap();
         assert_eq!(
             listed["effective"]["params"]["role_id"],
@@ -3339,10 +3410,9 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
         );
 
         let mut dashboard = before.clone();
-        dashboard.params["join_window_minutes"] = serde_json::json!(15);
-        dashboard.params["role_id"] = serde_json::json!(role);
-        let payload =
-            serde_json::json!({"scope":"guild","data":dashboard,"expected":before}).to_string();
+        dashboard.params["join_window_minutes"] = json!(15);
+        dashboard.params["role_id"] = json!(role);
+        let payload = json!({"scope":"guild","data":dashboard,"expected":before});
         dashboard.params["role_id"] = before.params["role_id"].clone();
         let env = CmdEnv {
             app: &bot,
@@ -3369,9 +3439,8 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
         }
 
         let expected = if dashboard_first {
-            let (status, reply) = f.request("PUT", &path, &payload).await;
-            assert_eq!(status, StatusCode::OK, "{reply}");
-            assert_eq!(reply["config_patch"]["value"], serde_json::json!(dashboard));
+            let reply = f.json_ok("PUT", &path, &payload).await;
+            assert_eq!(reply["config_patch"]["value"], json!(dashboard));
             assert_eq!(
                 db::get_config_version(&bot.db).await.unwrap(),
                 original_version + 1
@@ -3387,8 +3456,7 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
                 db::get_config_version(&bot.db).await.unwrap(),
                 original_version + 1
             );
-            let (status, reply) = f.request("PUT", &path, &payload).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+            let reply = f.json_is("PUT", &path, &payload, 400).await;
             assert_eq!(reply["error"], conflict);
             let mut command_rule = before;
             command_rule.dry_run = false;
@@ -3402,19 +3470,13 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
             original_version + 1
         );
 
-        // A fresh dashboard edit carries forward whichever change already won.
         let mut replacement = saved.clone();
-        replacement.params["join_window_minutes"] = serde_json::json!(12);
-        replacement.params["role_id"] = serde_json::json!(role);
-        let payload =
-            serde_json::json!({"scope":"guild","data":replacement,"expected":saved}).to_string();
-        let (status, reply) = f.request("PUT", &path, &payload).await;
-        assert_eq!(status, StatusCode::OK, "{reply}");
+        replacement.params["join_window_minutes"] = json!(12);
+        replacement.params["role_id"] = json!(role);
+        let payload = json!({"scope":"guild","data":replacement,"expected":saved});
+        let reply = f.json_ok("PUT", &path, &payload).await;
         replacement.params["role_id"] = saved.params["role_id"].clone();
-        assert_eq!(
-            reply["config_patch"]["value"],
-            serde_json::json!(replacement)
-        );
+        assert_eq!(reply["config_patch"]["value"], json!(replacement));
         assert_eq!(
             db::get_rule(&bot.db, 10, id).await.unwrap(),
             Some(replacement)
@@ -3427,22 +3489,25 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn onboarding_role_removal_manage_server_can_enable_and_change_roles() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let mut f = Fixture::enrolled(true, &[10]).await;
     let bot = f.attach_save_writer().await;
     let id = jmodguard::onboarding_trap::RULE_ID;
     let path = format!("/api/guilds/10/rules/{id}");
     let mut current = db::get_rule(&bot.db, 0, id).await.unwrap().unwrap();
 
-    for roles in [serde_json::json!(["22"]), serde_json::json!(["24", "23"])] {
+    for roles in [json!(["22"]), json!(["24", "23"])] {
         let mut next = current.clone();
         next.enabled = true;
         next.dry_run = false;
-        next.params["role_id"] = serde_json::json!("20");
+        next.params["role_id"] = json!("20");
         next.params["remove_role_ids"] = roles;
-        let payload = serde_json::json!({"scope":"guild","expected":current,"data":next});
-        let (status, saved) = f.request("PUT", &path, &payload.to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{saved}");
+        let saved = f
+            .json_ok(
+                "PUT",
+                &path,
+                &json!({"scope":"guild","expected":current,"data":next}),
+            )
+            .await;
         assert_eq!(
             saved["config_patch"]["value"],
             serde_json::to_value(&next).unwrap()
@@ -3457,24 +3522,12 @@ async fn onboarding_role_removal_manage_server_can_enable_and_change_roles() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_policy() {
-    use db::guild_data::{AccessLevel, AccessRole};
+    use db::guild_data::AccessLevel;
     use serde_json::json;
 
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    let mut f = Fixture::enrolled(true, &[10, 20]).await;
     f.activate(10).await;
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Settings,
-        }],
-    )
-    .await;
-    // Keep the independent writer authorized. API rejection must happen before
-    // the writer receives a privileged proposed change.
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
     let bot = f.attach_save_writer().await;
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
@@ -3515,7 +3568,6 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
             _ => {}
         }
         if matches!(label, "enable" | "leave dry-run") {
-            // Changing mode alone is enough to activate the staged list.
             next.whitelist_users.clear();
         }
         let expected = if label == "forge expected" {
@@ -3523,10 +3575,14 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
         } else {
             current
         };
-        let body = json!({"scope":"guild","expected":expected,"data":next});
-        let (status, reply) = f.request("PUT", &path, &body.to_string()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {reply}");
-        assert_eq!(reply["code"], "guild_access_denied", "{label}");
+        f.json_err(
+            "PUT",
+            &path,
+            &json!({"scope":"guild","expected":expected,"data":next}),
+            403,
+            "guild_access_denied",
+        )
+        .await;
         assert_eq!(
             db::get_config_version(&bot.db).await.unwrap(),
             version,
@@ -3556,8 +3612,7 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
-        let (status, reply) = f.request(method, path, &payload.to_string()).await;
-        assert_eq!(status, expected, "{method} {path}: {reply}");
+        f.json_is(method, path, &payload, expected.as_u16()).await;
         assert_eq!(db::get_config_version(&bot.db).await.unwrap(), version);
         assert_eq!(
             db::get_rule(&bot.db, 10, id).await.unwrap(),
@@ -3567,9 +3622,12 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
 
     let mut safe = live.clone();
     safe.params["cleanup_window_minutes"] = json!(12);
-    let edited = json!({"scope":"guild","expected":live,"data":safe});
-    let (status, reply) = f.request("PUT", &path, &edited.to_string()).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    f.json_ok(
+        "PUT",
+        &path,
+        &json!({"scope":"guild","expected":live,"data":safe}),
+    )
+    .await;
     assert_eq!(db::get_rule(&bot.db, 10, id).await.unwrap(), Some(safe));
 }
 
@@ -3584,9 +3642,7 @@ async fn invite_description_save_patch_uses_canonical_rule() {
         (10, "global", false),
         (10, "global", true),
     ] {
-        let mut f = Fixture::new(true).await;
-        f.enroll(10).await;
-        // Model a real one-time upgrade before the API submits its stale copy.
+        let mut f = Fixture::enrolled(true, &[10]).await;
         let mut old = db::get_rule(&f.app.db, 0, "invite").await.unwrap().unwrap();
         old.description = OLD.into();
         let old_json = serde_json::to_string(&old).unwrap();
@@ -3607,23 +3663,15 @@ async fn invite_description_save_patch_uses_canonical_rule() {
             })
             .await
             .unwrap();
-        let upgraded = db::Db::open(&f.path, 2).unwrap();
-        drop(upgraded);
+        drop(db::Db::open(&f.path, 2).unwrap());
         let bot = f.attach_save_writer().await;
         let target = if scope == "global" { 0 } else { 10 };
         let mut rule = db::get_rule(&bot.db, 0, "invite").await.unwrap().unwrap();
         let current = rule.description.clone();
-        rule.description = OLD.into();
         let path = format!("/api/guilds/{guild}/rules/invite");
-        // Seed the guild target with the upgraded shipped text too.
-        db::upsert_rule(
-            &bot.db,
-            target,
-            "invite",
-            &db::get_rule(&bot.db, 0, "invite").await.unwrap().unwrap(),
-        )
-        .await
-        .unwrap();
+        db::upsert_rule(&bot.db, target, "invite", &rule)
+            .await
+            .unwrap();
         for (submitted, expected) in [
             (OLD, current.as_str()),
             ("Custom API guidance", "Custom API guidance"),
@@ -3631,22 +3679,18 @@ async fn invite_description_save_patch_uses_canonical_rule() {
         ] {
             rule.description = submitted.into();
             rule.enabled = false;
-            let (status, body) = f
-                .request(
+            let body = f
+                .json_ok(
                     "PUT",
                     &path,
-                    &serde_json::json!({
-                        "scope": scope, "data": rule, "clear_guild_override": clear,
-                    })
-                    .to_string(),
+                    &json!({"scope": scope, "data": rule, "clear_guild_override": clear}),
                 )
                 .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
             let mut expected_rule = rule.clone();
             expected_rule.description = expected.into();
             assert_eq!(
                 body["config_patch"]["value"],
-                serde_json::json!(expected_rule),
+                json!(expected_rule),
                 "{guild}/{scope}/{clear}"
             );
             assert_eq!(body["config_patch"]["scope"], scope);
@@ -3655,7 +3699,7 @@ async fn invite_description_save_patch_uses_canonical_rule() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(serde_json::json!(stored), body["config_patch"]["value"]);
+            assert_eq!(json!(stored), body["config_patch"]["value"]);
         }
     }
 }
@@ -3664,11 +3708,10 @@ async fn invite_description_save_patch_uses_canonical_rule() {
 async fn velocity_promotion_applies_an_explicit_limit_replacement() {
     use db::SqlExecutor;
 
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let mut f = Fixture::enrolled(true, &[10]).await;
     let bot = f.attach_save_writer().await;
     let mut rule = db::get_rule(&bot.db, 0, "velocity").await.unwrap().unwrap();
-    rule.params["max_messages"] = serde_json::json!(1.0);
+    rule.params["max_messages"] = json!(1.0);
     let stored_source = serde_json::to_string(&rule).unwrap();
     bot.db
         .with_conn(move |conn| {
@@ -3683,15 +3726,12 @@ async fn velocity_promotion_applies_an_explicit_limit_replacement() {
         .unwrap();
 
     let path = "/api/guilds/10/rules/velocity";
-    let replacement = |rule: &crate::types::RuleDef| {
-        serde_json::json!({
-            "scope": "global", "data": rule, "clear_guild_override": true,
-            "replace_velocity_limit": true,
+    let replacement = |r: &crate::types::RuleDef| {
+        json!({
+            "scope": "global", "data": r, "clear_guild_override": true, "replace_velocity_limit": true,
         })
-        .to_string()
     };
-    let (status, body) = f.request("PUT", path, &replacement(&rule)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    f.json_is("PUT", path, &replacement(&rule), 400).await;
     assert!(
         db::get_rule(&bot.db, 10, "velocity")
             .await
@@ -3699,11 +3739,10 @@ async fn velocity_promotion_applies_an_explicit_limit_replacement() {
             .is_some()
     );
 
-    rule.params["max_messages"] = serde_json::json!(1);
-    let (status, body) = f.request("PUT", path, &replacement(&rule)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    rule.params["max_messages"] = json!(1);
+    let body = f.json_ok("PUT", path, &replacement(&rule)).await;
     let global = db::get_rule(&bot.db, 0, "velocity").await.unwrap().unwrap();
-    assert_eq!(global.params["max_messages"], serde_json::json!(1));
+    assert_eq!(global.params["max_messages"], json!(1));
     assert_eq!(jmodguard::types::velocity_max_messages(&global.params), 1);
     assert_eq!(body["config_patch"]["value"]["params"], global.params);
     assert!(
@@ -3716,30 +3755,26 @@ async fn velocity_promotion_applies_an_explicit_limit_replacement() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovered_global_rule_save_cannot_clear_a_newer_override() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let bot = f.attach_save_writer().await;
-    let rule: crate::types::RuleDef = serde_json::from_value(
-        serde_json::json!({"name":"original", "description":"", "enabled":false}),
-    )
-    .unwrap();
+    let rule: crate::types::RuleDef =
+        serde_json::from_value(json!({"name":"original", "description":"", "enabled":false}))
+            .unwrap();
     db::upsert_rule(&bot.db, 10, "mention_spam", &rule)
         .await
         .unwrap();
     let path = "/api/guilds/10/rules/mention_spam";
     let id = "b".repeat(64);
-    let body = serde_json::json!({"scope":"global", "data":rule, "clear_guild_override":true});
-    let (status, saved) = f
-        .request_save("PUT", path, &body, (&id, false), &enrollment.id)
+    let body = json!({"scope":"global", "data":rule, "clear_guild_override":true});
+    let saved = f
+        .save_ok("PUT", path, &body, (&id, false), &enrollment.id)
         .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     assert!(
         db::get_rule(&bot.db, 10, "mention_spam")
             .await
             .unwrap()
-            .is_none(),
-        "the complete save clears the original override"
+            .is_none()
     );
     assert_eq!(
         db::get_rule(&bot.db, 0, "mention_spam")
@@ -3755,12 +3790,11 @@ async fn recovered_global_rule_save_cannot_clear_a_newer_override() {
     db::upsert_rule(&bot.db, 10, "mention_spam", &newer)
         .await
         .unwrap();
-    // Discarding the first acknowledgement models the browser losing it.
-    let (status, recovered) = f
-        .request_save("PUT", path, &body, (&id, true), &enrollment.id)
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(recovered, saved);
+    assert_eq!(
+        f.save_ok("PUT", path, &body, (&id, true), &enrollment.id)
+            .await,
+        saved
+    );
     assert_eq!(
         db::get_rule(&bot.db, 10, "mention_spam")
             .await
@@ -3769,20 +3803,15 @@ async fn recovered_global_rule_save_cannot_clear_a_newer_override() {
             .name,
         "newer override"
     );
-    // Legacy global-only PUT must preserve that override too.
-    let legacy = serde_json::json!({"scope":"global", "data":rule});
-    assert_eq!(
-        f.request_save(
-            "PUT",
-            path,
-            &legacy,
-            (&"c".repeat(64), false),
-            &enrollment.id
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    let legacy = json!({"scope":"global", "data":rule});
+    f.save_ok(
+        "PUT",
+        path,
+        &legacy,
+        (&"c".repeat(64), false),
+        &enrollment.id,
+    )
+    .await;
     assert_eq!(
         db::get_rule(&bot.db, 10, "mention_spam")
             .await
@@ -3795,11 +3824,8 @@ async fn recovered_global_rule_save_cannot_clear_a_newer_override() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    // The writer checks request expiry against this fixture clock. A fixed past
-    // instant precedes the expiry the API stamps on every attempt.
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     const BEFORE_EXPIRY_MS: i64 = 1_700_000_000_000;
     let writer_clock = Arc::new(std::sync::atomic::AtomicI64::new(BEFORE_EXPIRY_MS));
     let (completion, completed) = tokio::sync::oneshot::channel();
@@ -3812,7 +3838,7 @@ async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
         .await;
     let hold = bot.activation.hold_rule();
     let id = "d".repeat(64);
-    let body = serde_json::json!({"scope":"guild", "pattern":"after-expiry"});
+    let body = json!({"scope":"guild", "pattern":"after-expiry"});
     let path = "/api/guilds/10/badwords";
     assert_eq!(
         f.request_save("POST", path, &body, (&id, false), &enrollment.id)
@@ -3826,8 +3852,6 @@ async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
         .await
         .expect("the held save did not finish after release")
         .expect("the writer dropped its completion signal");
-    // Lookups answer from the stored result without reading the writer clock.
-    // Reset it so the fresh submission below reaches a live expiry check.
     writer_clock.store(BEFORE_EXPIRY_MS, Ordering::SeqCst);
     let (status, rejection) = f
         .request_save("POST", path, &body, (&id, true), &enrollment.id)
@@ -3841,86 +3865,62 @@ async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
             .1,
         rejection
     );
-    assert_eq!(
-        f.request_save(
-            "POST",
-            path,
-            &body,
-            (&"e".repeat(64), false),
-            &enrollment.id
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    f.save_ok(
+        "POST",
+        path,
+        &body,
+        (&"e".repeat(64), false),
+        &enrollment.id,
+    )
+    .await;
     assert_eq!(db::list_badwords(&bot.db, 10).await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn delayed_save_is_pending_then_retrievable_without_another_insert() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let bot = f.attach_save_writer().await;
     let id = "a".repeat(64);
-    let request = |lookup: bool, pattern: &str| {
-        f.router.clone().oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/guilds/10/badwords")
-                .header("cookie", &f.cookie)
-                .header("content-type", "application/json")
-                .header("x-jmodguard-enrollment", &enrollment.id)
-                .header("x-jmodguard-save", &id)
-                .header("x-jmodguard-save-lookup", if lookup { "1" } else { "0" })
-                .body(Body::from(
-                    serde_json::json!({"scope":"guild","pattern":pattern}).to_string(),
-                ))
-                .unwrap(),
-        )
-    };
+    let path = "/api/guilds/10/badwords";
+    let body = json!({"scope":"guild","pattern":"retry-once"});
     let hold = bot.activation.hold_rule();
     let pending = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        request(false, "retry-once"),
+        f.request_save("POST", path, &body, (&id, false), &enrollment.id),
     )
     .await;
     drop(hold);
-    let pending = pending
-        .expect("accepted save must return pending before moderation completes")
-        .unwrap();
-    assert_eq!(pending.status(), StatusCode::ACCEPTED);
-    let bytes = axum::body::to_bytes(pending.into_body(), 4096)
-        .await
-        .unwrap();
-    let pending: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (status, pending) =
+        pending.expect("accepted save must return pending before moderation completes");
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(pending["code"], "save_pending");
     let saved = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let response = request(true, "retry-once").await.unwrap();
-            if response.status() != StatusCode::ACCEPTED {
-                break response;
+            let (status, reply) = f
+                .request_save("POST", path, &body, (&id, true), &enrollment.id)
+                .await;
+            if status != StatusCode::ACCEPTED {
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                break reply;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("released save must reach a terminal receipt");
-    assert_eq!(saved.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(saved.into_body(), 4096).await.unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    // A lost final response can be fetched again with the same identity.
-    let replay = request(true, "retry-once").await.unwrap();
-    assert_eq!(replay.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(replay.into_body(), 4096)
-        .await
-        .unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        f.save_ok("POST", path, &body, (&id, true), &enrollment.id)
+            .await,
         saved
     );
-    let changed = request(true, "different-payload").await.unwrap();
-    assert_eq!(changed.status(), StatusCode::CONFLICT);
+    let diff = json!({"scope":"guild","pattern":"different-payload"});
+    assert_eq!(
+        f.request_save("POST", path, &diff, (&id, true), &enrollment.id)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     let words = db::list_badwords(&bot.db, 10).await.unwrap();
     assert_eq!(words.len(), 1);
     assert_eq!(words[0].pattern, "retry-once");
@@ -3928,50 +3928,33 @@ async fn delayed_save_is_pending_then_retrievable_without_another_insert() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn action_errors_from_legacy_or_future_control_peers_stay_generic() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let mut f = Fixture::enrolled(true, &[10]).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     f.use_writer_link(listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
+        let nonces = parking_lot::Mutex::new(jmodguard::control::NonceWindow::new());
         for code in [None, Some("future_action_error")] {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let length = stream.read_u32().await.unwrap();
-            let mut request = vec![0; length as usize];
-            stream.read_exact(&mut request).await.unwrap();
-            let (op, _, _, _) = jmodguard::control::open_frame(
-                &"x".repeat(32).into_bytes(),
-                &request,
-                &parking_lot::Mutex::new(jmodguard::control::NonceWindow::new()),
-            )
-            .unwrap();
+            let (mut stream, op, _, _) = open_control_op(&listener, &nonces).await;
             assert!(matches!(op, db::ControlOp::EnqueueBotAction { .. }));
-            // This is the old wire shape, not serialization of the new reply type.
-            // Recognizable text must not substitute for a known error code.
-            let mut reply = serde_json::json!({
+            let mut reply = json!({
                 "status":"failed",
                 "message":"Server membership changed. Reload before making a new request.",
             });
             if let Some(code) = code {
                 reply["code"] = code.into();
             }
-            let bytes = serde_json::to_vec(&reply).unwrap();
-            stream
-                .write_all(&(bytes.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            stream.write_all(&bytes).await.unwrap();
+            write_control_reply(&mut stream, &reply).await;
         }
     });
     for _ in 0..2 {
-        let (status, body) = f
-            .request(
+        let body = f
+            .json_is(
                 "POST",
                 "/api/guilds/10/unban",
-                &serde_json::json!({"request_id":action_key("compat"),"user_id":"99"}).to_string(),
+                &json!({"request_id":action_key("compat"),"user_id":"99"}),
+                400,
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.get("code").is_none(), "{body}");
         assert_eq!(
             body["error"],
@@ -3983,22 +3966,26 @@ async fn action_errors_from_legacy_or_future_control_peers_stay_generic() {
 
 #[tokio::test]
 async fn moderation_pages_require_loaded_membership_and_current_permissions() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let old = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(true, &[10]).await;
+    let old = f.enrollment(10).await;
     db::insert_event(
         &f.app.db,
         10,
         "member_ban",
         Some(123),
         None,
-        &serde_json::json!({"reason":"fixture"}),
+        &json!({"reason":"fixture"}),
     )
     .await
     .unwrap();
     db::record_ban(&f.app.db, 10, 123, None, "fixture")
         .await
         .unwrap();
+    // Out-of-range user IDs are rejected before querying.
+    let bad_user = f
+        .get_is("/api/guilds/10/events?user=18446744073709551615", 400)
+        .await;
+    assert_eq!(bad_user["error"], "invalid user id");
     for path in [
         "events?user=123&limit=1",
         "events?user=123&limit=1&sort=date",
@@ -4006,89 +3993,58 @@ async fn moderation_pages_require_loaded_membership_and_current_permissions() {
         "stats",
     ] {
         let path = format!("/api/guilds/10/{path}");
-        let (status, body) = f.request_token("GET", &path, "", None).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "guild_enrollment_changed");
-        assert_eq!(
-            f.request_token("GET", &path, "", Some(&old.id)).await.0,
-            StatusCode::OK
-        );
+        f.token_err("GET", &path, "", None, 409, "guild_enrollment_changed")
+            .await;
+        f.token_is("GET", &path, "", Some(&old.id), 200).await;
     }
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
     for route in ["events", "bans", "stats"] {
         let path = format!("/api/guilds/10/{route}");
-        let (status, body) = f.request_token("GET", &path, "", Some(&old.id)).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["code"], "guild_enrollment_changed");
-        assert_eq!(f.request("GET", &path, "").await.0, StatusCode::OK);
-        assert_eq!(
-            f.request("GET", &format!("/api/guilds/0/{route}"), "")
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        f.token_err(
+            "GET",
+            &path,
+            "",
+            Some(&old.id),
+            409,
+            "guild_enrollment_changed",
+        )
+        .await;
+        f.get_ok(&path).await;
+        f.get_is(&format!("/api/guilds/0/{route}"), 400).await;
     }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
     for route in ["events", "bans", "stats"] {
-        assert_eq!(
-            f.request("GET", &format!("/api/guilds/10/{route}"), "")
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        f.get_is(&format!("/api/guilds/10/{route}"), 400).await;
     }
 }
 
 #[tokio::test]
-async fn moderation_event_user_filter_rejects_ids_outside_database_range() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let (status, body) = f
-        .request("GET", "/api/guilds/10/events?user=18446744073709551615", "")
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "invalid user id");
-}
-
-#[tokio::test]
 async fn audit_log_event_pages_sort_seek_and_preserve_filters() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "INSERT INTO events (id, guild_id, event_type, user_id, actor_id, created_at) VALUES
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.exec_batch(
+        "INSERT INTO events (id, guild_id, event_type, user_id, actor_id, created_at) VALUES
                     (11, 10, 'member_kick', 20, NULL, '2026-01-02T00:00:00Z'),
                     (12, 10, 'member_ban', 3, 9, '2026-01-01T16:00:00-08:00'),
                     (13, 10, 'member_ban', 3, 10, '2026-01-01T23:59:00Z'),
                     (14, 10, 'member_kick', NULL, 9, '2026-01-01T00:00:00Z'),
                     (15, 10, 'member_ban', 20, NULL, '2026-01-02T00:00:00.100Z'),
                     (16, 20, 'member_ban', 3, 9, '2026-01-02T10:00:00Z');",
-                1024 * 1024,
-            )
-        })
-        .await
-        .unwrap();
+    )
+    .await;
     let route = "/api/guilds/10/events";
-    let request = |query: String| {
-        let f = &f;
-        async move { f.request("POST", &format!("{route}?{query}"), "").await }
-    };
-    let ids = |page: &serde_json::Value| {
+    let ids = |page: &Value| {
         page["events"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| row["id"].as_i64().unwrap())
+            .map(|r| r["id"].as_i64().unwrap())
             .collect::<Vec<_>>()
     };
 
-    let (status, page) = request("limit=5&dir=desc".into()).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = f.post_ok(&format!("{route}?limit=5&dir=desc"), "").await;
     assert_eq!(ids(&page), [15, 12, 11, 13, 14]);
     assert!(page["next_cursor"].is_null());
 
@@ -4105,12 +4061,13 @@ async fn audit_log_event_pages_sort_seek_and_preserve_filters() {
             }
             let mut after = String::new();
             for id in expected {
-                let (status, page) = request(format!("sort={sort}&dir={dir}&limit=1{after}")).await;
-                assert_eq!(status, StatusCode::OK, "{sort} {dir}: {page}");
+                let page = f
+                    .post_ok(&format!("{route}?sort={sort}&dir={dir}&limit=1{after}"), "")
+                    .await;
                 assert_eq!(ids(&page), [id], "{sort} {dir}");
                 after = page["next_cursor"]
                     .as_str()
-                    .map(|cursor| format!("&after={cursor}"))
+                    .map(|c| format!("&after={c}"))
                     .unwrap_or_default();
                 assert_eq!(after.is_empty(), id == expected[4], "{sort} {dir}");
             }
@@ -4118,13 +4075,13 @@ async fn audit_log_event_pages_sort_seek_and_preserve_filters() {
     }
 
     let filter = "event=member_ban&user=3&sort=event&dir=asc";
-    let (status, first) = request(format!("{filter}&limit=1")).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = f.post_ok(&format!("{route}?{filter}&limit=1"), "").await;
     assert_eq!(ids(&first), [12]);
     assert_eq!(first["events"][0]["user_id"], "3");
     let cursor = first["next_cursor"].as_str().unwrap();
-    let (status, next) = request(format!("{filter}&after={cursor}&limit=50")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
+    let next = f
+        .post_ok(&format!("{route}?{filter}&after={cursor}&limit=50"), "")
+        .await;
     assert_eq!(ids(&next), [13]);
     assert!(next["next_cursor"].is_null());
     for query in [
@@ -4133,81 +4090,64 @@ async fn audit_log_event_pages_sort_seek_and_preserve_filters() {
         "event=member_ban&user=3&sort=actor&dir=asc",
         "event=member_ban&user=3&sort=event&dir=desc",
     ] {
-        let (status, body) = request(format!("{query}&after={cursor}")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        let body = f
+            .post_is(&format!("{route}?{query}&after={cursor}"), "", 400)
+            .await;
         assert!(body["error"].as_str().unwrap().contains("list cursor"));
     }
     for query in ["sort=details", "dir=sideways", "after=invalid"] {
-        let (status, body) = request(query.into()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        f.post_is(&format!("{route}?{query}"), "", 400).await;
     }
 
-    // An older row can have an event name too large to include in a cursor.
-    let long_type = "z".repeat(4096);
-    let long_id = db::insert_event(
-        &f.app.db,
-        10,
-        &long_type,
-        None,
-        None,
-        &serde_json::Value::Null,
-    )
-    .await
-    .unwrap();
-    let (status, page) = request("sort=event&limit=1".into()).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    let long_id = db::insert_event(&f.app.db, 10, &"z".repeat(4096), None, None, &Value::Null)
+        .await
+        .unwrap();
+    let page = f.post_ok(&format!("{route}?sort=event&limit=1"), "").await;
     assert_eq!(ids(&page), [long_id]);
     let long_cursor = page["next_cursor"].as_str().unwrap();
-    let (status, page) = request(format!("sort=event&limit=1&after={long_cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(ids(&page), [14]);
+    assert_eq!(
+        ids(&f
+            .post_ok(
+                &format!("{route}?sort=event&limit=1&after={long_cursor}"),
+                ""
+            )
+            .await),
+        [14]
+    );
 
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
-    let (status, body) = request(format!("{filter}&after={cursor}")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let body = f
+        .post_is(&format!("{route}?{filter}&after={cursor}"), "", 400)
+        .await;
     assert!(body["error"].as_str().unwrap().contains("list cursor"));
 }
 
 #[tokio::test]
 async fn audit_log_event_page_size_clamps_and_keeps_legacy_array_reads() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                "WITH RECURSIVE sequence(n) AS (
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.exec_batch(
+        "WITH RECURSIVE sequence(n) AS (
                     VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 251
                 )
                 INSERT INTO events (id, guild_id, event_type, created_at)
                 SELECT n, 10, 'member_ban', '2026-01-01T00:00:00Z' FROM sequence",
-                1024 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    let (status, legacy) = f
-        .request("GET", "/api/guilds/10/events?limit=1000", "")
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    )
+    .await;
+    let legacy = f.get_ok("/api/guilds/10/events?limit=1000").await;
     assert_eq!(legacy.as_array().unwrap().len(), 200);
     assert_eq!(legacy[0]["id"], 251);
     for (limit, expected) in [(0, 1), (1000, 250)] {
         let route = "/api/guilds/10/events?sort=date";
-        let (status, page) = f
-            .request("GET", &format!("{route}&limit={limit}"), "")
-            .await;
-        assert_eq!(status, StatusCode::OK);
+        let page = f.get_ok(&format!("{route}&limit={limit}")).await;
         let rows = page["events"].as_array().unwrap();
         assert_eq!(rows.len(), expected);
         assert_eq!(rows[0]["id"], 251);
         let cursor = page["next_cursor"].as_str().unwrap();
-        let (status, next) = f
-            .request("GET", &format!("{route}&after={cursor}&limit={limit}"), "")
+        let next = f
+            .get_ok(&format!("{route}&after={cursor}&limit={limit}"))
             .await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(next["events"][0]["id"], 251 - expected);
         assert_eq!(next["next_cursor"].is_null(), limit == 1000);
     }
@@ -4215,35 +4155,24 @@ async fn audit_log_event_page_size_clamps_and_keeps_legacy_array_reads() {
 
 #[tokio::test]
 async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names() {
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
         .await
         .unwrap();
     for (user_id, username, nickname) in [(20, "spammer", Some("Spammy")), (9, "kit.mod", None)] {
-        store
-            .observe_member(
-                scope.clone(),
-                db::guild_data::MemberObservation {
-                    user_id,
-                    username: Some(Some(username.into())),
-                    global_name: Some(None),
-                    nickname: Some(nickname.map(str::to_owned)),
-                    joined_at_ms: Some(900),
-                    observed_at_ms: 1_500,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        observe_test_member(
+            &store,
+            &scope,
+            user_id,
+            (Some(username), None, nickname),
+            (900, 1_500),
+        )
+        .await;
     }
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                r#"INSERT INTO events (id, guild_id, event_type, user_id, actor_id, data, created_at) VALUES
+    f.exec_batch(
+        r#"INSERT INTO events (id, guild_id, event_type, user_id, actor_id, data, created_at) VALUES
                     (21, 10, 'member_ban', 20, 9, '{"reason":"Posted phishing","source":"bot","audit_after_ms":5}', '2026-01-02T00:00:00Z'),
                     (22, 10, 'member_kick', 20, NULL, '{"reason":"spam"}', '2026-01-03T00:00:00Z'),
                     (23, 10, 'member_ban', 30, 9, '{"reason":"raid"}', '2026-01-03T12:00:00Z'),
@@ -4252,30 +4181,20 @@ async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names()
                     (26, 20, 'member_ban', 20, 9, '{"reason":"Posted phishing"}', '2026-01-02T00:00:00Z'),
                     (27, 10, 'system', NULL, NULL, '{"reason":"Élan"}', '2026-01-06T00:00:00Z'),
                     (28, 10, 'system', NULL, NULL, '{"reason":"Éclair"}', '2026-01-07T00:00:00Z');"#,
-                1024 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    let request = |query: &str| {
-        let path = format!("/api/guilds/10/events?{query}");
-        let f = &f;
-        async move { f.request("POST", &path, "").await }
-    };
-    let ids = |page: &serde_json::Value| {
+    )
+    .await;
+    let ids = |page: &Value| {
         page["events"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| row["id"].as_i64().unwrap())
+            .map(|r| r["id"].as_i64().unwrap())
             .collect::<Vec<_>>()
     };
 
     for (query, expected) in [
-        // Reasons match without case; internal payload fields do not.
         ("q=phishing", vec![21]),
         ("q=PHISH", vec![21]),
-        // Directory names match the user and the actor.
         ("q=spammy", vec![22, 21]),
         ("q=kit.mod", vec![23, 21]),
         ("q=member_kick", vec![22]),
@@ -4293,24 +4212,34 @@ async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names()
         ),
         ("event=member_ban&subject=spammer&q=raid", vec![]),
     ] {
-        let (status, page) = request(query).await;
-        assert_eq!(status, StatusCode::OK, "{query}: {page}");
-        assert_eq!(ids(&page), expected, "{query}");
+        assert_eq!(
+            ids(&f
+                .post_ok(&format!("/api/guilds/10/events?{query}"), "")
+                .await),
+            expected,
+            "{query}"
+        );
     }
 
-    let (status, page) = request("subject=spammer").await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = f.post_ok("/api/guilds/10/events?subject=spammer", "").await;
     assert_eq!(page["names"]["20"]["display_name"], "Spammy");
     assert_eq!(page["names"]["9"]["username"], "kit.mod");
 
-    // The cursor keeps its place under each sort with the filters applied.
     let filter = "q=9&from=2026-01-02";
-    let (status, first) = request(&format!("{filter}&sort=user&dir=asc&limit=1")).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = f
+        .post_ok(
+            &format!("/api/guilds/10/events?{filter}&sort=user&dir=asc&limit=1"),
+            "",
+        )
+        .await;
     assert_eq!(ids(&first), [21]);
     let cursor = first["next_cursor"].as_str().unwrap();
-    let (status, next) = request(&format!("{filter}&sort=user&dir=asc&after={cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
+    let next = f
+        .post_ok(
+            &format!("/api/guilds/10/events?{filter}&sort=user&dir=asc&after={cursor}"),
+            "",
+        )
+        .await;
     assert_eq!(ids(&next), [23]);
     assert!(next["next_cursor"].is_null());
     for changed in [
@@ -4319,22 +4248,37 @@ async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names()
         "q=9&from=2026-01-02&actor=9&sort=user&dir=asc",
         "q=9&from=2026-01-02&sort=date&dir=asc",
     ] {
-        let (status, body) = request(&format!("{changed}&after={cursor}")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{changed}: {body}");
+        let body = f
+            .post_is(
+                &format!("/api/guilds/10/events?{changed}&after={cursor}"),
+                "",
+                400,
+            )
+            .await;
         assert!(body["error"].as_str().unwrap().contains("list cursor"));
     }
 
-    // SQLite folds only ASCII letters, so `É` and `é` are different searches
-    // and a cursor from one does not continue the other.
-    let (status, first) = request("q=%C3%89&limit=1").await;
-    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = f
+        .post_ok("/api/guilds/10/events?q=%C3%89&limit=1", "")
+        .await;
     assert_eq!(ids(&first), [28]);
     let cursor = first["next_cursor"].as_str().unwrap();
-    let (status, next) = request(&format!("q=%C3%89&after={cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
-    assert_eq!(ids(&next), [27]);
-    let (status, body) = request(&format!("q=%C3%A9&after={cursor}")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        ids(&f
+            .post_ok(
+                &format!("/api/guilds/10/events?q=%C3%89&after={cursor}"),
+                ""
+            )
+            .await),
+        [27]
+    );
+    let body = f
+        .post_is(
+            &format!("/api/guilds/10/events?q=%C3%A9&after={cursor}"),
+            "",
+            400,
+        )
+        .await;
     assert!(body["error"].as_str().unwrap().contains("list cursor"));
 
     for query in [
@@ -4343,8 +4287,8 @@ async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names()
         "from=2026-01-05&to=2026-01-04",
         "from=2026-1-05",
     ] {
-        let (status, body) = request(query).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        f.post_is(&format!("/api/guilds/10/events?{query}"), "", 400)
+            .await;
     }
 }
 
@@ -4362,68 +4306,46 @@ fn configuration_read_routes() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn individual_configuration_reads_require_page_membership_and_fresh_guild_permission() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let original = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+async fn individual_configuration_reads_enforce_membership_permission_and_owner_global_scope() {
+    let f = Fixture::enrolled(true, &[10]).await;
+    let original = f.enrollment(10).await;
     for suffix in configuration_read_routes() {
         let path = format!("/api/guilds/10/{suffix}");
-        let (status, body) = f.request_token("GET", &path, "", None).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
-        assert_eq!(body["code"], "guild_enrollment_changed");
-        assert_eq!(
-            f.request_token("GET", &path, "", Some(&original.id))
-                .await
-                .0,
-            StatusCode::OK
-        );
+        f.token_err("GET", &path, "", None, 409, "guild_enrollment_changed")
+            .await;
+        f.token_is("GET", &path, "", Some(&original.id), 200).await;
     }
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
     for suffix in configuration_read_routes() {
         let path = format!("/api/guilds/10/{suffix}");
-        let (status, body) = f.request_token("GET", &path, "", Some(&original.id)).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "guild_enrollment_changed");
-        assert_eq!(f.request("GET", &path, "").await.0, StatusCode::OK);
+        f.token_err(
+            "GET",
+            &path,
+            "",
+            Some(&original.id),
+            409,
+            "guild_enrollment_changed",
+        )
+        .await;
+        f.get_ok(&path).await;
     }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
     for suffix in configuration_read_routes() {
-        assert_eq!(
-            f.request("GET", &format!("/api/guilds/10/{suffix}"), "")
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
-        // Explicit owner global context remains independent of any guild membership.
-        assert_eq!(
-            f.request_token("GET", &format!("/api/guilds/0/{suffix}"), "", None)
-                .await
-                .0,
-            StatusCode::OK
-        );
+        f.get_is(&format!("/api/guilds/10/{suffix}"), 400).await;
+        f.token_is("GET", &format!("/api/guilds/0/{suffix}"), "", None, 200)
+            .await;
     }
-}
 
-#[tokio::test]
-async fn individual_configuration_reads_keep_global_context_owner_only() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    // Non-owner guild manager cannot read global context.
+    let manager = Fixture::enrolled(false, &[10]).await;
     for suffix in configuration_read_routes() {
-        assert_eq!(
-            f.request("GET", &format!("/api/guilds/0/{suffix}"), "")
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            f.request("GET", &format!("/api/guilds/10/{suffix}"), "")
-                .await
-                .0,
-            StatusCode::OK
-        );
+        manager
+            .get_is(&format!("/api/guilds/0/{suffix}"), 400)
+            .await;
+        manager.get_ok(&format!("/api/guilds/10/{suffix}")).await;
     }
 }
 
@@ -4431,17 +4353,16 @@ async fn individual_configuration_reads_keep_global_context_owner_only() {
 async fn builtin_command_reads_apply_the_server_override_within_its_floor() {
     use jmodguard::db::SqlExecutor;
 
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let shipped_commands = crate::defaults::default_commands();
     let shipped = shipped_commands
         .iter()
-        .find(|cmd| cmd.name == "ban")
+        .find(|c| c.name == "ban")
         .expect("ban")
         .clone();
     let shipped_voice = shipped_commands
         .iter()
-        .find(|cmd| cmd.name == "voice")
+        .find(|c| c.name == "voice")
         .expect("voice")
         .clone();
     let mut stored = shipped.clone();
@@ -4463,32 +4384,24 @@ async fn builtin_command_reads_apply_the_server_override_within_its_floor() {
         .db
         .with_conn(move |conn| {
             conn.execute_bounded(
-                "INSERT INTO commands(guild_id,name,data) VALUES (10,'ban',?1)",
-                jmodguard::db::params![stored_json],
-                64 * 1024 * 1024,
-            )?;
-            conn.execute_bounded(
-                "INSERT INTO commands(guild_id,name,data) VALUES (10,'voice',?1)",
-                jmodguard::db::params![voice_json],
+                "INSERT INTO commands(guild_id,name,data) VALUES (10,'ban',?1),(10,'voice',?2)",
+                jmodguard::db::params![stored_json, voice_json],
                 64 * 1024 * 1024,
             )?;
             Ok(())
         })
         .await
         .unwrap();
-    // A server row under a built-in name is that server's override (#623): its
-    // settings apply, its name and behavior kind stay shipped, and its permission
-    // never drops below the shipped level.
-    let check_ban = |effective: &serde_json::Value| {
+    let check_ban = |effective: &Value| {
         assert_eq!(effective["description"], "legacy dashboard row");
-        assert_eq!(effective["aliases"], serde_json::json!(["legacy-alias"]));
+        assert_eq!(effective["aliases"], json!(["legacy-alias"]));
         assert_eq!(effective["enabled"], false);
         assert_eq!(effective["permission"], "owner");
-        assert_eq!(effective["roles"], serde_json::json!(["555"]));
-        assert_eq!(effective["channels"], serde_json::json!(["777"]));
+        assert_eq!(effective["roles"], json!(["555"]));
+        assert_eq!(effective["channels"], json!(["777"]));
         assert_eq!(effective["behavior"]["kind"], "ban");
     };
-    let check_voice = |effective: &serde_json::Value| {
+    let check_voice = |effective: &Value| {
         assert_eq!(effective["description"], "legacy voice row");
         assert_eq!(
             effective["behavior"]["kind"], "voice",
@@ -4497,223 +4410,179 @@ async fn builtin_command_reads_apply_the_server_override_within_its_floor() {
         assert_eq!(effective["enabled"], false);
         assert_eq!(effective["permission"], shipped_voice.permission.as_str());
     };
-    let (status, body) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.get_ok("/api/guilds/10/commands/ban").await;
     check_ban(&body["effective"]);
     assert_eq!(
         body["guild_override"]["description"],
         "legacy dashboard row"
     );
     for method in ["GET", "POST"] {
-        let (status, bundle) = f.request(method, "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::OK, "{method} {bundle}");
+        let bundle = f.req_is(method, "/api/guilds/10/config", "", 200u16).await;
         let commands = bundle["commands"].as_array().expect("commands");
         let ban = commands
             .iter()
-            .find(|row| row["name"] == "ban")
+            .find(|r| r["name"] == "ban")
             .expect("bundle ban");
         check_ban(&ban["effective"]);
         assert_eq!(ban["guild_override"]["description"], "legacy dashboard row");
         assert_eq!(
             (ban["builtin"].clone(), ban["min_permission"].clone()),
-            (serde_json::json!(true), serde_json::json!("mod"))
+            (json!(true), json!("mod"))
         );
         let voice = commands
             .iter()
-            .find(|row| row["name"] == "voice")
+            .find(|r| r["name"] == "voice")
             .expect("bundle voice");
         check_voice(&voice["effective"]);
         assert_eq!(voice["guild_override"]["description"], "legacy voice row");
     }
-    let (status, listed) = f.request("GET", "/api/guilds/10/commands", "").await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = f.get_ok("/api/guilds/10/commands").await;
     let listed_ban = listed["commands"]
         .as_array()
-        .expect("list commands")
+        .unwrap()
         .iter()
-        .find(|row| row["name"] == "ban")
-        .expect("listed ban");
+        .find(|r| r["name"] == "ban")
+        .unwrap();
     check_ban(&listed_ban["effective"]);
-    let (status, voice_body) = f.request("GET", "/api/guilds/10/commands/voice", "").await;
-    assert_eq!(status, StatusCode::OK, "{voice_body}");
-    check_voice(&voice_body["effective"]);
+    check_voice(&f.get_ok("/api/guilds/10/commands/voice").await["effective"]);
     assert_eq!(
         listed["guild"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row[0] == "ban")
-            .expect("raw ban row")[1]["description"],
+            .find(|r| r[0] == "ban")
+            .unwrap()[1]["description"],
         "legacy dashboard row"
     );
 
-    // Writes: an override may not lower the permission; a valid one saves and
-    // Reset to default (a guild delete) brings back the shipped command.
     let mut widened = shipped.clone();
     widened.permission = "everyone".into();
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/ban",
-            &serde_json::json!({"scope":"guild","data":widened}).to_string(),
-        )
-        .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.to_string().contains("needs at least `mod` permission"),
-        "{body}"
-    );
-    // A zero role ID would panic the bot's role check, so the API refuses it
-    // and leaves the saved override as it was.
     let mut zero_role = shipped.clone();
     zero_role.roles = vec![0];
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/ban",
-            &serde_json::json!({"scope":"guild","data":zero_role}).to_string(),
-        )
-        .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.to_string()
-            .contains("cannot be restricted to role ID 0"),
-        "{body}"
-    );
-    let (_, body) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
+    for (invalid, needle) in [
+        (widened, "needs at least `mod` permission"),
+        (zero_role, "cannot be restricted to role ID 0"),
+    ] {
+        let (status, body) = f
+            .request(
+                "PUT",
+                "/api/guilds/10/commands/ban",
+                &json!({"scope":"guild","data":invalid}).to_string(),
+            )
+            .await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.to_string().contains(needle), "{body}");
+    }
+    let body = f.get_ok("/api/guilds/10/commands/ban").await;
     assert_eq!(
-        body["guild_override"]["description"], "legacy dashboard row",
-        "{body}"
+        body["guild_override"]["description"],
+        "legacy dashboard row"
     );
     assert_eq!(
         body["guild_override"]["roles"],
-        serde_json::to_value(&stored).unwrap()["roles"],
-        "{body}"
+        serde_json::to_value(&stored).unwrap()["roles"]
     );
+
     let mut edited = shipped.clone();
     edited.description = "server ban".into();
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/ban",
-            &serde_json::json!({"scope":"guild","data":edited}).to_string(),
-        )
+    f.json_ok(
+        "PUT",
+        "/api/guilds/10/commands/ban",
+        &json!({"scope":"guild","data":edited}),
+    )
+    .await;
+    assert_eq!(
+        f.get_ok("/api/guilds/10/commands/ban").await["effective"]["description"],
+        "server ban"
+    );
+    f.del_ok("/api/guilds/10/commands/ban", r#"{"scope":"guild"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, body) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(body["effective"]["description"], "server ban");
-    let (status, body) = f
-        .request(
-            "DELETE",
-            "/api/guilds/10/commands/ban",
-            &serde_json::json!({"scope":"guild"}).to_string(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, body) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
+    let body = f.get_ok("/api/guilds/10/commands/ban").await;
     assert_eq!(body["effective"]["description"], shipped.description);
     assert_eq!(body["effective"]["permission"], shipped.permission.as_str());
 }
 
 #[tokio::test]
 async fn command_saves_carry_no_patch_because_aliases_resolve_across_commands() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let mut ban = crate::defaults::default_commands()
         .into_iter()
-        .find(|cmd| cmd.name == "ban")
-        .expect("ban");
+        .find(|c| c.name == "ban")
+        .unwrap();
     ban.aliases.push("hammer".into());
-    let (status, body) = f
-        .request(
+    assert_eq!(
+        f.json_ok(
             "PUT",
             "/api/guilds/10/commands/ban",
-            &serde_json::json!({"scope":"guild","data":ban}).to_string(),
+            &json!({"scope":"guild","data":ban})
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, serde_json::json!({"ok": true}));
-    // The saved custom row keeps `hammer`, but the override's alias wins it. A
-    // patch with the saved row would show an alias the bot runs as `ban`.
+        .await,
+        json!({"ok": true})
+    );
     let mut greet = crate::defaults::custom_command_fixture("greet");
     greet.aliases = vec!["hammer".into()];
-    let (status, body) = f
-        .request(
+    assert_eq!(
+        f.json_ok(
             "POST",
             "/api/guilds/10/commands",
-            &serde_json::json!({"scope":"guild","data":greet}).to_string(),
+            &json!({"scope":"guild","data":greet})
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, serde_json::json!({"ok": true, "name": "greet"}));
+        .await,
+        json!({"ok": true, "name": "greet"})
+    );
     let mut warn = crate::defaults::default_commands()
         .into_iter()
-        .find(|cmd| cmd.name == "warn")
+        .find(|c| c.name == "warn")
         .unwrap();
     warn.aliases = vec!["hammer".into()];
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/warn",
-            &serde_json::json!({"scope":"guild","data":warn}).to_string(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, bundle) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{bundle}");
+    f.json_ok(
+        "PUT",
+        "/api/guilds/10/commands/warn",
+        &json!({"scope":"guild","data":warn}),
+    )
+    .await;
+    let bundle = f.post_ok("/api/guilds/10/config", "").await;
     let row = |name: &str| {
         bundle["commands"]
             .as_array()
-            .expect("commands")
+            .unwrap()
             .iter()
-            .find(|row| row["name"] == name)
+            .find(|r| r["name"] == name)
             .cloned()
             .expect(name)
     };
-    assert_eq!(
-        row("greet")["guild_override"]["aliases"],
-        serde_json::json!(["hammer"])
-    );
-    assert_eq!(row("greet")["effective"]["aliases"], serde_json::json!([]));
+    assert_eq!(row("greet")["guild_override"]["aliases"], json!(["hammer"]));
+    assert_eq!(row("greet")["effective"]["aliases"], json!([]));
     assert_eq!(
         row("ban")["effective"]["aliases"],
-        serde_json::json!(["yeet", "b", "hammer"])
+        json!(["yeet", "b", "hammer"])
     );
-    // Targeted reads must see the same alias competition as the full registry.
     for name in ["ban", "warn", "greet"] {
-        let (status, detail) = f
-            .request("GET", &format!("/api/guilds/10/commands/{name}"), "")
-            .await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
-        assert_eq!(detail["effective"], row(name)["effective"], "{name}");
+        assert_eq!(
+            f.get_ok(&format!("/api/guilds/10/commands/{name}")).await["effective"],
+            row(name)["effective"],
+            "{name}"
+        );
     }
-    // A custom primary takes an override alias, including in targeted reads.
     let hammer = crate::defaults::custom_command_fixture("hammer");
-    let (status, body) = f
-        .request(
-            "POST",
-            "/api/guilds/10/commands",
-            &serde_json::json!({"scope":"guild","data":hammer}).to_string(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
-    assert_eq!(
-        detail["effective"]["aliases"],
-        serde_json::json!(["yeet", "b"])
-    );
+    f.json_ok(
+        "POST",
+        "/api/guilds/10/commands",
+        &json!({"scope":"guild","data":hammer}),
+    )
+    .await;
+    let detail = f.get_ok("/api/guilds/10/commands/ban").await;
+    assert_eq!(detail["effective"]["aliases"], json!(["yeet", "b"]));
     assert_eq!(
         detail["guild_override"]["aliases"],
-        serde_json::json!(["yeet", "b", "hammer"]),
+        json!(["yeet", "b", "hammer"]),
         "raw saved aliases stay available for editing"
     );
 }
 
 #[tokio::test]
 async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     let mut custom = crate::defaults::custom_command_fixture("greet");
     custom.aliases = vec!["hello".into()];
     custom.roles = vec![3];
@@ -4729,13 +4598,13 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
     global.grant_roles.clear();
     global.description = "A global description".into();
     let global_only = crate::defaults::custom_command_fixture("global-only");
-    for (guild, command) in [
+    for (guild, cmd) in [
         (10, &custom),
         (10, &builtin),
         (0, &global),
         (0, &global_only),
     ] {
-        db::upsert_command(&f.app.db, guild, &command.name, command)
+        db::upsert_command(&f.app.db, guild, &cmd.name, cmd)
             .await
             .unwrap();
     }
@@ -4745,36 +4614,34 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
         ("global-only", "global", "global"),
     ] {
         let path = format!("/api/guilds/10/commands/{name}");
-        let (status, mut expected) = f.request("GET", &path, "").await;
-        assert_eq!(status, StatusCode::OK, "{expected}");
+        let mut expected = f.get_ok(&path).await;
         let previous = expected["effective"]["enabled"].as_bool().unwrap();
-        let toggle = serde_json::json!({"scope": scope, "enabled": !previous}).to_string();
-        let (status, body) = f.request("PUT", &path, &toggle).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({"ok": true}));
+        assert_eq!(
+            f.json_ok("PUT", &path, &json!({"scope": scope, "enabled": !previous}))
+                .await,
+            json!({"ok": true})
+        );
         expected["effective"]["enabled"] = (!previous).into();
         expected[layer]["enabled"] = (!previous).into();
-        let (status, saved) = f.request("GET", &path, "").await;
-        assert_eq!(status, StatusCode::OK, "{saved}");
-        assert_eq!(saved, expected, "{name}");
+        assert_eq!(f.get_ok(&path).await, expected, "{name}");
     }
-    let (_, saved) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(saved["effective"]["grant_roles"], serde_json::json!(["6"]));
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/greet",
-            r#"{"scope":"global","enabled":false}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        f.get_ok("/api/guilds/10/commands/ban").await["effective"]["grant_roles"],
+        json!(["6"])
+    );
+    f.req_is(
+        "PUT",
+        "/api/guilds/10/commands/greet",
+        r#"{"scope":"global","enabled":false}"#,
+        400,
+    )
+    .await;
     assert!(
         db::get_command_row(&f.app.db, 0, "greet")
             .await
             .unwrap()
             .unwrap()
-            .enabled,
-        "the same-name global definition is unchanged"
+            .enabled
     );
 }
 
@@ -4782,8 +4649,7 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
 async fn system_admin_status_commands_are_listed_but_guild_admins_cannot_configure_them() {
     use jmodguard::db::SqlExecutor;
 
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let mut legacy = crate::defaults::custom_command_fixture("old-report");
     legacy.behavior = crate::types::Behavior::Stats;
     let data = serde_json::to_string(&legacy).unwrap();
@@ -4800,72 +4666,40 @@ async fn system_admin_status_commands_are_listed_but_guild_admins_cannot_configu
         .await
         .unwrap();
     let before = db::get_slash_registry_version(&f.app.db).await.unwrap();
-    let (status, listed) = f.request("GET", "/api/guilds/10/commands", "").await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = f.get_ok("/api/guilds/10/commands").await;
     let commands = listed["commands"].as_array().unwrap();
-    let stats = commands.iter().find(|row| row["name"] == "stats").unwrap();
+    let stats = commands.iter().find(|r| r["name"] == "stats").unwrap();
     assert_eq!(stats["system_admin_only"], true);
-    assert_eq!(stats["effective"]["aliases"], serde_json::json!(["status"]));
+    assert_eq!(stats["effective"]["aliases"], json!(["status"]));
     assert!(
         commands
             .iter()
-            .any(|row| row["name"] == "help" && row["system_admin_only"] == false)
+            .any(|r| r["name"] == "help" && r["system_admin_only"] == false)
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|r| r["name"] == "old-report" && r["system_admin_only"] == true)
     );
 
-    assert!(
-        commands
-            .iter()
-            .any(|row| row["name"] == "old-report" && row["system_admin_only"] == true)
-    );
     let mut changed = stats["effective"].clone();
-    changed["aliases"] = serde_json::json!(["renamed"]);
+    changed["aliases"] = json!(["renamed"]);
     for (method, path, body) in [
-        (
-            "PUT",
-            "/api/guilds/10/commands/stats",
-            r#"{"scope":"guild","enabled":false}"#.to_owned(),
-        ),
-        (
-            "PUT",
-            "/api/guilds/10/commands/status",
-            r#"{"scope":"guild","enabled":false}"#.to_owned(),
-        ),
-        (
-            "PUT",
-            "/api/guilds/10/commands/stats",
-            serde_json::json!({"scope": "guild", "data": changed}).to_string(),
-        ),
-        (
-            "DELETE",
-            "/api/guilds/10/commands/stats",
-            r#"{"scope":"guild"}"#.to_owned(),
-        ),
+        ("PUT", "/api/guilds/10/commands/stats", r#"{"scope":"guild","enabled":false}"#.to_owned()),
+        ("PUT", "/api/guilds/10/commands/status", r#"{"scope":"guild","enabled":false}"#.to_owned()),
+        ("PUT", "/api/guilds/10/commands/stats", json!({"scope": "guild", "data": changed}).to_string()),
+        ("DELETE", "/api/guilds/10/commands/stats", r#"{"scope":"guild"}"#.to_owned()),
+        ("PUT", "/api/guilds/10/commands/old-report", r#"{"scope":"guild","enabled":false}"#.to_owned()),
         (
             "PUT",
             "/api/guilds/10/commands/old-report",
-            r#"{"scope":"guild","enabled":false}"#.to_owned(),
+            json!({"scope": "guild", "data": crate::defaults::custom_command_fixture("old-report")}).to_string(),
         ),
-        (
-            "PUT",
-            "/api/guilds/10/commands/old-report",
-            serde_json::json!({"scope": "guild", "data": crate::defaults::custom_command_fixture("old-report")}).to_string(),
-        ),
-        (
-            "DELETE",
-            "/api/guilds/10/commands/old-report",
-            r#"{"scope":"guild"}"#.to_owned(),
-        ),
+        ("DELETE", "/api/guilds/10/commands/old-report", r#"{"scope":"guild"}"#.to_owned()),
     ] {
-        let (status, response) = f.request(method, path, &body).await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{method} {path}: {response}"
-        );
+        let response = f.req_is(method, path, &body, 400).await;
         assert!(
-            response
-                .to_string()
-                .contains("system admin commands cannot be configured here"),
+            response.to_string().contains("system admin commands cannot be configured here"),
             "{response}"
         );
     }
@@ -4893,17 +4727,14 @@ async fn system_admin_status_commands_are_listed_but_guild_admins_cannot_configu
 async fn enabled_only_builtin_command_override_supports_fallback_and_updates_registry_and_audit() {
     use jmodguard::db::SqlExecutor;
 
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let path = "/api/guilds/10/commands/ban";
-    let (status, before) = f.request("GET", path, "").await;
-    assert_eq!(status, StatusCode::OK, "{before}");
-    assert_eq!(before["guild_override"], serde_json::Value::Null);
+    let before = f.get_ok(path).await;
+    assert_eq!(before["guild_override"], Value::Null);
     assert_eq!(before["effective"]["enabled"], true);
     let versions = db::get_version_state(&f.app.db).await.unwrap();
     let toggle = r#"{"scope":"guild","enabled":false}"#;
-    let (status, body) = f.request("PUT", path, toggle).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.put_ok(path, toggle).await;
 
     let stored: String = f
         .app
@@ -4920,17 +4751,15 @@ async fn enabled_only_builtin_command_override_supports_fallback_and_updates_reg
     let mut expected = before["effective"].clone();
     expected["enabled"] = false.into();
     expected["builtin_override"] = true.into();
-    // Older compatible binaries deserialize command rows without expanding overrides.
     let decoded: crate::types::CommandDef =
         serde_json::from_str(&stored).expect("first toggle stores an older-readable command");
     assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
-    let (status, bundle) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{bundle}");
+    let bundle = f.post_ok("/api/guilds/10/config", "").await;
     let row = bundle["commands"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["name"] == "ban")
+        .find(|r| r["name"] == "ban")
         .unwrap();
     assert_eq!(row["effective"], expected);
     let (version, revision, registry) = db::load_slash_commands_with_version_primary(&f.app.db, 10)
@@ -4942,45 +4771,35 @@ async fn enabled_only_builtin_command_override_supports_fallback_and_updates_reg
     assert!(db::get_version_state(&f.app.db).await.unwrap().config > versions.config);
 
     // A repeated state is a no-op for the configuration, registration and audit.
-    let (status, body) = f.request("PUT", path, toggle).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.put_ok(path, toggle).await;
     assert_eq!(
         db::get_version_state(&f.app.db).await.unwrap().slash,
         version
     );
-    let (status, body) = f
-        .request("POST", "/api/guilds/10/events?event=command_enabled", "")
+    let body = f
+        .post_ok("/api/guilds/10/events?event=command_enabled", "")
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     let events = body.as_array().unwrap();
     assert_eq!(events.len(), 1, "{body}");
     assert_eq!(events[0]["actor_id"], "42");
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(events[0]["data"].as_str().unwrap()).unwrap(),
-        serde_json::json!({"command": "ban", "scope": "guild", "previous_enabled": true, "enabled": false})
+        serde_json::from_str::<Value>(events[0]["data"].as_str().unwrap()).unwrap(),
+        json!({"command": "ban", "scope": "guild", "previous_enabled": true, "enabled": false})
     );
 
-    let (status, body) = f
-        .request("PUT", path, r#"{"scope":"guild","enabled":true}"#)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, detail) = f.request("GET", path, "").await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
+    f.put_ok(path, r#"{"scope":"guild","enabled":true}"#).await;
+    let detail = f.get_ok(path).await;
     expected["enabled"] = true.into();
     assert_eq!(detail["effective"], expected);
     assert_eq!(detail["guild_override"], expected);
-}
 
-#[tokio::test]
-async fn enabled_only_compact_builtin_command_override_stays_readable() {
-    use jmodguard::db::SqlExecutor;
-
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let mut expected = crate::defaults::effective_builtin_command("ban", None).unwrap();
-    expected.enabled = false;
-    expected.builtin_override = true;
-    f.app
+    // Compact enabled-only legacy override stays readable.
+    let compact = Fixture::enrolled(false, &[10]).await;
+    let mut compact_expected = crate::defaults::effective_builtin_command("ban", None).unwrap();
+    compact_expected.enabled = false;
+    compact_expected.builtin_override = true;
+    compact
+        .app
         .db
         .with_conn(|conn| {
             conn.execute_bounded(
@@ -4992,35 +4811,21 @@ async fn enabled_only_compact_builtin_command_override_stays_readable() {
         })
         .await
         .unwrap();
-    let (status, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
-    let expected = serde_json::to_value(expected).unwrap();
-    assert_eq!(detail["effective"], expected);
-    assert_eq!(detail["guild_override"], expected);
-}
+    let detail = compact.get_ok(path).await;
+    let compact_expected = serde_json::to_value(compact_expected).unwrap();
+    assert_eq!(detail["effective"], compact_expected);
+    assert_eq!(detail["guild_override"], compact_expected);
 
-#[tokio::test]
-async fn enabled_only_command_updates_require_manage_server() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let mut guild = managed_guild(10);
-    guild.permissions = Some(oauth::PermissionsField::Number(1 << 2));
-    tests::seed_auth_caches(&f.app, 42, vec![guild.clone()]);
-    *f.discord.guilds.lock() = vec![guild];
-    let (status, body) = f
-        .request(
-            "PUT",
-            "/api/guilds/10/commands/ban",
-            r#"{"scope":"guild","enabled":false}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Enabled-only command updates require MANAGE_GUILD.
+    let unprivileged = Fixture::enrolled(false, &[10]).await;
+    unprivileged.set_guild_perms(&[10], 1 << 2);
+    let denied = unprivileged.req_is("PUT", path, toggle, 400).await;
     assert_eq!(
-        body["error"],
+        denied["error"],
         "you cannot manage this server (needs MANAGE_GUILD permission)"
     );
     assert!(
-        db::get_command_row(&f.app.db, 10, "ban")
+        db::get_command_row(&unprivileged.app.db, 10, "ban")
             .await
             .unwrap()
             .is_none()
@@ -5029,8 +4834,7 @@ async fn enabled_only_command_updates_require_manage_server() {
 
 #[tokio::test]
 async fn manage_server_saves_granted_roles_for_one_server_only() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     let mut ban = crate::defaults::effective_builtin_command("ban", None).unwrap();
     ban.grant_roles = vec![9007199254740993];
     let mut greet = crate::defaults::custom_command_fixture("greet");
@@ -5039,29 +4843,26 @@ async fn manage_server_saves_granted_roles_for_one_server_only() {
         ("PUT", "/api/guilds/10/commands/ban", &ban),
         ("POST", "/api/guilds/10/commands", &greet),
     ] {
-        let body = serde_json::json!({"scope": "guild", "data": data}).to_string();
-        let (status, reply) = f.request(method, path, &body).await;
-        assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+        f.json_ok(method, path, &json!({"scope": "guild", "data": data}))
+            .await;
     }
-    let (_, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
     assert_eq!(
-        detail["guild_override"]["grant_roles"],
-        serde_json::json!(["9007199254740993"])
+        f.get_ok("/api/guilds/10/commands/ban").await["guild_override"]["grant_roles"],
+        json!(["9007199254740993"])
     );
     assert_eq!(
         db::get_command_row(&f.app.db, 10, "greet")
             .await
             .unwrap()
-            .map(|cmd| cmd.grant_roles),
+            .map(|c| c.grant_roles),
         Some(vec![555])
     );
-    let global = serde_json::json!({"scope": "global", "data": greet}).to_string();
+    let global = json!({"scope": "global", "data": greet});
     for path in [
         "/api/guilds/10/commands/greet",
         "/api/guilds/0/commands/greet",
     ] {
-        let (status, reply) = f.request("PUT", path, &global).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {reply}");
+        let reply = f.json_is("PUT", path, &global, 400).await;
         assert_eq!(
             reply["error"],
             "granted roles can only be set for one server"
@@ -5078,32 +4879,24 @@ async fn manage_server_saves_granted_roles_for_one_server_only() {
 #[tokio::test]
 async fn builtin_case_variant_overrides_restore_and_reset_through_http() {
     use jmodguard::db::SqlExecutor;
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let mut ban = crate::defaults::default_commands()
         .into_iter()
-        .find(|cmd| cmd.name == "ban")
+        .find(|c| c.name == "ban")
         .unwrap();
     ban.enabled = false;
     ban.permission = "owner".into();
-    // Exercise the core writer's admitted mixed-case spelling, not a mock ACK.
     db::upsert_command(&f.app.db, 10, "Ban", &ban)
         .await
         .unwrap();
-    let (status, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
-    assert_eq!(detail["effective"]["enabled"], false);
-    let (status, body) = f
-        .request(
-            "DELETE",
-            "/api/guilds/10/commands/ban",
-            r#"{"scope":"guild"}"#,
-        )
+    assert_eq!(
+        f.get_ok("/api/guilds/10/commands/ban").await["effective"]["enabled"],
+        false
+    );
+    f.del_ok("/api/guilds/10/commands/ban", r#"{"scope":"guild"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(db::list_commands(&f.app.db, 10).await.unwrap().is_empty());
 
-    // Rows accepted before key normalization must also remain readable/resettable.
     ban.builtin_override = true;
     let raw = serde_json::to_string(&ban).unwrap();
     let unmarked = serde_json::to_string(
@@ -5130,16 +4923,14 @@ async fn builtin_case_variant_overrides_restore_and_reset_through_http() {
             .await
             .unwrap()
             .unwrap()
-            .builtin_override,
-        "an explicit raw read must retain access to a legacy case-variant row"
+            .builtin_override
     );
     for path in [
         "/api/guilds/10/commands/ban",
         "/api/guilds/10/config",
         "/api/guilds/10/commands",
     ] {
-        let (status, value) = f.request("GET", path, "").await;
-        assert_eq!(status, StatusCode::OK, "{value}");
+        let value = f.get_ok(path).await;
         let row = if path.ends_with("/ban") {
             &value
         } else {
@@ -5154,24 +4945,17 @@ async fn builtin_case_variant_overrides_restore_and_reset_through_http() {
         assert_eq!(row["effective"]["permission"], "owner", "{path}");
         assert_eq!(row["guild_override"]["builtin_override"], true, "{path}");
     }
-    let (status, body) = f
-        .request(
-            "DELETE",
-            "/api/guilds/10/commands/ban",
-            r#"{"scope":"guild"}"#,
-        )
+    f.del_ok("/api/guilds/10/commands/ban", r#"{"scope":"guild"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(db::list_commands(&f.app.db, 10).await.unwrap().is_empty());
-    let (_, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
+    let detail = f.get_ok("/api/guilds/10/commands/ban").await;
     assert_eq!(detail["effective"]["enabled"], true);
     assert!(detail["guild_override"].is_null());
 }
 
 #[tokio::test]
 async fn individual_configuration_reads_preserve_inheritance_and_log_channel_wire_shapes() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     for (guild, label) in [(0, "global"), (10, "guild"), (20, "foreign")] {
         db::upsert_template(&f.app.db, guild, "fixture", label)
             .await
@@ -5188,44 +4972,30 @@ async fn individual_configuration_reads_preserve_inheritance_and_log_channel_wir
             .await
             .unwrap();
     }
-    let (_, template) = f
-        .request("GET", "/api/guilds/10/templates/fixture", "")
-        .await;
     assert_eq!(
-        template,
-        serde_json::json!({"effective":"guild","guild_override":"guild","global":"global"})
+        f.get_ok("/api/guilds/10/templates/fixture").await,
+        json!({"effective":"guild","guild_override":"guild","global":"global"})
     );
-    let (_, command) = f
-        .request("GET", "/api/guilds/10/commands/FIXTURE", "")
-        .await;
+    let command = f.get_ok("/api/guilds/10/commands/FIXTURE").await;
     assert_eq!(command["effective"]["description"], "guild");
     assert_eq!(command["global"]["description"], "global");
     db::delete_template(&f.app.db, 10, "fixture").await.unwrap();
-    let (_, inherited) = f
-        .request("GET", "/api/guilds/10/templates/fixture", "")
-        .await;
+    let inherited = f.get_ok("/api/guilds/10/templates/fixture").await;
     assert_eq!(inherited["effective"], "global");
     assert!(inherited["guild_override"].is_null());
-    let (_, channels) = f.request("GET", "/api/guilds/10/logchannels", "").await;
     assert_eq!(
-        channels,
-        serde_json::json!({"guild":[{"event":"fixture","channel_id":"9007199254741003"}],"global":[]})
+        f.get_ok("/api/guilds/10/logchannels").await,
+        json!({"guild":[{"event":"fixture","channel_id":"9007199254741003"}],"global":[]})
     );
-    let (_, channel) = f
-        .request("GET", "/api/guilds/10/logchannels/fixture", "")
-        .await;
     assert_eq!(
-        channel,
-        serde_json::json!({"effective":"9007199254741003","guild_override":"9007199254741003","global":null})
+        f.get_ok("/api/guilds/10/logchannels/fixture").await,
+        json!({"effective":"9007199254741003","guild_override":"9007199254741003","global":null})
     );
-    let (_, absent) = f
-        .request("GET", "/api/guilds/10/logchannels/absent", "")
-        .await;
     assert_eq!(
-        absent,
-        serde_json::json!({"effective":null,"guild_override":null,"global":null})
+        f.get_ok("/api/guilds/10/logchannels/absent").await,
+        json!({"effective":null,"guild_override":null,"global":null})
     );
-    let (_, words) = f.request("GET", "/api/guilds/10/badwords", "").await;
+    let words = f.get_ok("/api/guilds/10/badwords").await;
     let patterns: Vec<_> = words
         .as_array()
         .unwrap()
@@ -5241,57 +5011,44 @@ async fn individual_configuration_reads_preserve_inheritance_and_log_channel_wir
 
 #[tokio::test]
 async fn per_event_log_ignores_are_saved_in_the_authorized_guild_bundle() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let body = serde_json::json!({"users":[" 000123 ","9007199254740993"],"channels":["000456"]})
-        .to_string();
-    let (status, saved) = f
-        .request("PUT", "/api/guilds/10/logfilters/message_edit", &body)
+    let f = Fixture::enrolled(false, &[10]).await;
+    let path = "/api/guilds/10/logfilters/message_edit";
+    let saved = f
+        .json_ok(
+            "PUT",
+            path,
+            &json!({"users":[" 000123 ","9007199254740993"],"channels":["000456"]}),
+        )
         .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(
         saved["ignore"],
-        serde_json::json!({"users":["123","9007199254740993"],"channels":["456"]})
+        json!({"users":["123","9007199254740993"],"channels":["456"]})
     );
-    let (_, bundle) = f.request("POST", "/api/guilds/10/config", "").await;
+    let bundle = f.post_ok("/api/guilds/10/config", "").await;
     let edit = bundle["log_channels"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["event"] == "message_edit")
+        .find(|r| r["event"] == "message_edit")
         .unwrap();
     assert_eq!(edit["ignore"], saved["ignore"]);
     for invalid in [
-        serde_json::json!({"users":["OtherBot"],"channels":[]}),
-        serde_json::json!({"users":["0"],"channels":[]}),
-        serde_json::json!({"users":[],"channels":["staff"]}),
-        serde_json::json!({"users":[],"channels":["18446744073709551616"]}),
+        json!({"users":["OtherBot"],"channels":[]}),
+        json!({"users":["0"],"channels":[]}),
+        json!({"users":[],"channels":["staff"]}),
+        json!({"users":[],"channels":["18446744073709551616"]}),
     ] {
-        let (status, _) = f
-            .request(
-                "PUT",
-                "/api/guilds/10/logfilters/message_edit",
-                &invalid.to_string(),
-            )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        f.json_is("PUT", path, &invalid, 400).await;
     }
-    let deleted = serde_json::json!({"users":[],"channels":[]}).to_string();
-    let (status, _) = f
-        .request("PUT", "/api/guilds/10/logfilters/message_edit", &deleted)
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, bundle) = f.request("POST", "/api/guilds/10/config", "").await;
+    f.put_ok(path, r#"{"users":[],"channels":[]}"#).await;
+    let bundle = f.post_ok("/api/guilds/10/config", "").await;
     let edit = bundle["log_channels"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["event"] == "message_edit")
+        .find(|r| r["event"] == "message_edit")
         .unwrap();
-    assert_eq!(
-        edit["ignore"],
-        serde_json::json!({"users":[],"channels":[]})
-    );
+    assert_eq!(edit["ignore"], json!({"users":[],"channels":[]}));
 }
 
 #[tokio::test]
@@ -5299,18 +5056,13 @@ async fn cases_are_isolated_and_deletion_requires_administrator() {
     use crate::db::guild_data::{
         CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
     };
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    let left = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let right = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
-    f.app.tenant.activate(left.clone()).await.unwrap().unwrap();
-    f.app.tenant.activate(right.clone()).await.unwrap().unwrap();
+    let f = Fixture::activated(false, &[10, 20]).await;
+    let left = f.enrollment(10).await;
     let tag = jmodguard::ban_reason::BanAttemptTag::new();
     f.app
         .tenant
         .record_selected_case(
-            left.clone(),
+            left,
             CaseData {
                 redacted: Default::default(),
                 ban_attempt_tag: Some(tag.clone()),
@@ -5328,59 +5080,54 @@ async fn cases_are_isolated_and_deletion_requires_administrator() {
         )
         .await
         .unwrap();
-    let (status, body) = f.request("GET", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.get_ok("/api/guilds/10/cases").await;
     let ids = body["cases"].as_array().unwrap();
     assert_eq!(ids.len(), 1);
     assert_eq!(body["can_delete"], false);
-    let (status, other) = f.request("GET", "/api/guilds/20/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{other}");
+    let other = f.get_ok("/api/guilds/20/cases").await;
     assert!(other["cases"].as_array().unwrap().is_empty());
     let id = ids[0].as_str().unwrap();
     assert_eq!(
         body["summaries"][id],
-        serde_json::json!({
+        json!({
             "action": "ban", "outcome": "succeeded", "subject_id": "1", "actor_id": null,
             "source_kind": "application", "occurred_at_ms": 1
         })
     );
-    assert!(!body.to_string().contains(tag.as_str()));
-    assert!(!body.to_string().contains("secret"));
-    assert_eq!(other["summaries"], serde_json::json!({}));
-    let (status, posted) = f.request("POST", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{posted}");
-    assert_eq!(posted["summaries"], body["summaries"]);
-    let (status, detail) = f
-        .request("GET", &format!("/api/guilds/10/cases/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(!body.to_string().contains(tag.as_str()) && !body.to_string().contains("secret"));
+    assert_eq!(other["summaries"], json!({}));
+    assert_eq!(
+        f.post_ok("/api/guilds/10/cases", "").await["summaries"],
+        body["summaries"]
+    );
+    let detail = f.get_ok(&format!("/api/guilds/10/cases/{id}")).await;
     assert_eq!(detail["case"]["reason"], "secret");
     assert!(detail["case"].get("ban_attempt_tag").is_none());
     assert!(!detail.to_string().contains(tag.as_str()));
-    let note_url = format!("/api/guilds/10/cases/{id}/history");
-    let note = serde_json::json!({"entry_id":"a".repeat(32),"text":"one intent"}).to_string();
-    let (status, first) = f.request("POST", &note_url, &note).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    // Discard the successful response, as a client with a lost response would.
-    let (status, replay) = f.request("POST", &note_url, &note).await;
-    assert_eq!(status, StatusCode::OK, "{replay}");
-    let (_, entries) = f.request("GET", &note_url, "").await;
-    assert_eq!(entries["history"].as_array().unwrap().len(), 1);
-    let conflict = serde_json::json!({"entry_id":"a".repeat(32),"text":"changed"}).to_string();
-    assert_eq!(
-        f.request("POST", &note_url, &conflict).await.0,
-        StatusCode::BAD_REQUEST
-    );
 
-    let (status, leaked) = f
-        .request("GET", &format!("/api/guilds/20/cases/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{leaked}");
+    let note_url = format!("/api/guilds/10/cases/{id}/history");
+    let note = json!({"entry_id":"a".repeat(32),"text":"one intent"}).to_string();
+    f.post_ok(&note_url, &note).await;
+    f.post_ok(&note_url, &note).await;
+    assert_eq!(
+        f.get_ok(&note_url).await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    f.json_is(
+        "POST",
+        &note_url,
+        &json!({"entry_id":"a".repeat(32),"text":"changed"}),
+        400,
+    )
+    .await;
+
+    let leaked = f.get_is(&format!("/api/guilds/20/cases/{id}"), 400).await;
     assert!(!leaked.to_string().contains("secret"));
-    let (status, denied) = f
-        .request("DELETE", &format!("/api/guilds/10/cases/{id}"), "")
+    f.req_is("DELETE", &format!("/api/guilds/10/cases/{id}"), "", 400)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
 }
 
 async fn kick_case_fixture() -> (Fixture, db::GuildEnrollment, String) {
@@ -5410,54 +5157,52 @@ async fn kick_case_fixture() -> (Fixture, db::GuildEnrollment, String) {
         )
         .await
         .unwrap();
-    let (status, body) = f.request("GET", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let id = body["cases"][0].as_str().unwrap().to_owned();
+    let id = f.get_ok("/api/guilds/10/cases").await["cases"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
     (f, enrollment, id)
 }
 
 #[tokio::test]
 async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
-    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
     let (f, _, id) = kick_case_fixture().await;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
-    let (status, deleted) = f
-        .request("DELETE", &format!("/api/guilds/10/cases/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["removed"], true);
-    assert_eq!(deleted["cleanup_pending"], false);
-    assert_eq!(deleted["discord_action_reversed"], false);
-    let (status, missing) = f
-        .request("GET", &format!("/api/guilds/10/cases/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}");
+    let deleted = f.del_ok(&format!("/api/guilds/10/cases/{id}"), "").await;
+    assert_eq!(
+        (
+            deleted["removed"].as_bool(),
+            deleted["cleanup_pending"].as_bool(),
+            deleted["discord_action_reversed"].as_bool()
+        ),
+        (Some(true), Some(false), Some(false))
+    );
+    let missing = f.get_is(&format!("/api/guilds/10/cases/{id}"), 400).await;
     assert!(!missing.to_string().contains("private-reason"));
 
-    let ghost = Fixture::new(false).await;
-    ghost.enroll(10).await;
-    let store = StoreId::new();
-    register_store(&ghost.app.db, store.clone(), StorePolicy::Shared)
-        .await
-        .unwrap();
-    assign_initial_placement(&ghost.app.db, 10, store)
-        .await
-        .unwrap();
-    let (status, offline) = ghost.request("GET", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{offline}");
-    assert_eq!(offline["code"], "guild_store_offline");
+    let ghost = Fixture::enrolled(false, &[10]).await;
+    ghost.place_unreadable_store(10).await;
+    let offline = ghost
+        .req_err(
+            "GET",
+            "/api/guilds/10/cases",
+            "",
+            503,
+            "guild_store_offline",
+        )
+        .await;
     assert!(!offline.to_string().contains("private-reason"));
 
-    let (status, stats) = ghost.request("GET", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::OK, "{stats}");
-    assert_eq!(stats["events"], 0);
-    assert_eq!(stats["warns"], 0);
-    assert_eq!(stats["bans"], 0);
+    let stats = ghost.get_ok("/api/guilds/10/stats").await;
+    assert_eq!(
+        (&stats["events"], &stats["warns"], &stats["bans"]),
+        (&json!(0), &json!(0), &json!(0))
+    );
     assert!(
         stats.get("cases").is_none(),
-        "offline tenant stats omit only their unavailable case count: {stats}"
+        "offline tenant stats omit case count: {stats}"
     );
 }
 
@@ -5523,22 +5268,26 @@ async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
-    let (status, deleted) = f
-        .request("DELETE", &format!("/api/guilds/10/cases/{id}"), "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["removed"], true);
-    assert_eq!(deleted["cleanup_pending"], true);
-    assert_eq!(deleted["discord_action_reversed"], false);
-
-    let (status, listed) = f.request("GET", "/api/guilds/10/cases", "").await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
-    assert!(listed["cases"].as_array().unwrap().is_empty());
+    let deleted = f.del_ok(&format!("/api/guilds/10/cases/{id}"), "").await;
+    assert_eq!(
+        (
+            deleted["removed"].as_bool(),
+            deleted["cleanup_pending"].as_bool(),
+            deleted["discord_action_reversed"].as_bool()
+        ),
+        (Some(true), Some(true), Some(false))
+    );
+    assert!(
+        f.get_ok("/api/guilds/10/cases").await["cases"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let intents: i64 = f
         .app
         .db
-        .with_conn(|conn| {
-            conn.query_row(
+        .with_conn(|c| {
+            c.query_row(
                 "SELECT COUNT(*) FROM backup_cleanup_intents WHERE kind='case'",
                 (),
                 |r| Ok(r.get(0)?),
@@ -5553,10 +5302,8 @@ async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
 async fn case_delete_and_retry_ignore_retired_backup_queue() {
     use crate::db::SqlExecutor;
     use crate::db::guild_data::*;
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let e = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(e.clone()).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let e = f.enrollment(10).await;
     f.app
         .tenant
         .record_selected_case(
@@ -5578,154 +5325,123 @@ async fn case_delete_and_retry_ignore_retired_backup_queue() {
         )
         .await
         .unwrap();
-    let (_, listed) = f.request("GET", "/api/guilds/10/cases", "").await;
+    let listed = f.get_ok("/api/guilds/10/cases").await;
     let id = listed["cases"][0].as_str().unwrap();
     let url = format!("/api/guilds/10/cases/{id}");
-    let (denied, _) = f
-        .request("GET", "/api/guilds/10/cases?removed=true", "")
-        .await;
-    assert_ne!(denied, StatusCode::OK);
+    assert_ne!(
+        f.request("GET", "/api/guilds/10/cases?removed=true", "")
+            .await
+            .0,
+        StatusCode::OK
+    );
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
-    f.app.db.with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER review_fail BEFORE INSERT ON backup_cleanup_intents BEGIN SELECT RAISE(ABORT,'injected'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
-    let (status, first) = f.request("DELETE", &url, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(first["removed"], true);
-    let (status, second) = f.request("DELETE", &url, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(second["removed"], false);
-    let count: i64 = f
-        .app
-        .db
-        .with_conn(|c| {
-            c.query_row("SELECT count(*) FROM backup_cleanup_intents", (), |r| {
-                Ok(r.get(0)?)
+    f.exec_batch("CREATE TRIGGER review_fail BEFORE INSERT ON backup_cleanup_intents BEGIN SELECT RAISE(ABORT,'injected'); END").await;
+    let count_intents = || async {
+        f.app
+            .db
+            .with_conn(|c| {
+                c.query_row::<i64, _, _>("SELECT count(*) FROM backup_cleanup_intents", (), |r| {
+                    Ok(r.get(0)?)
+                })
             })
-        })
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    assert_eq!(first["cleanup_pending"], false);
-    assert_eq!(second["cleanup_pending"], false);
-    let (_, removed) = f
-        .request("GET", "/api/guilds/10/cases?removed=true", "")
-        .await;
+            .await
+            .unwrap()
+    };
+    let first = f.del_ok(&url, "").await;
+    let second = f.del_ok(&url, "").await;
+    assert_eq!(
+        (
+            first["removed"].as_bool(),
+            first["cleanup_pending"].as_bool()
+        ),
+        (Some(true), Some(false))
+    );
+    assert_eq!(
+        (
+            second["removed"].as_bool(),
+            second["cleanup_pending"].as_bool()
+        ),
+        (Some(false), Some(false))
+    );
+    assert_eq!(count_intents().await, 0);
+    let removed = f.get_ok("/api/guilds/10/cases?removed=true").await;
     assert_eq!(removed["cases"][0], id);
-    assert_eq!(removed["summaries"], serde_json::json!({}));
-    let (_, active) = f.request("GET", "/api/guilds/10/cases", "").await;
-    assert!(active["cases"].as_array().unwrap().is_empty());
+    assert_eq!(removed["summaries"], json!({}));
+    assert!(
+        f.get_ok("/api/guilds/10/cases").await["cases"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     f.request("DELETE", &url, "").await;
-    let count: i64 = f
-        .app
-        .db
-        .with_conn(|c| {
-            c.query_row("SELECT count(*) FROM backup_cleanup_intents", (), |r| {
-                Ok(r.get(0)?)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count_intents().await, 0);
     f.request(
         "DELETE",
         &format!("/api/guilds/10/cases/{}", "f".repeat(32)),
         "",
     )
     .await;
-    let count: i64 = f
-        .app
-        .db
-        .with_conn(|c| {
-            c.query_row("SELECT count(*) FROM backup_cleanup_intents", (), |r| {
-                Ok(r.get(0)?)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count_intents().await, 0);
 }
 
 #[tokio::test]
 async fn owner_preview_cannot_write_and_does_not_inherit_owner_authority() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let (status, launched) = f
-        .request(
-            "POST",
+    let f = Fixture::enrolled(true, &[10]).await;
+    let launched = f
+        .post_ok(
             "/api/preview",
             r#"{"guild_id":"10","profile":"administrator"}"#,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{launched}");
     let token = launched["token"].as_str().expect("preview token");
-    let (status, me) = f.request_preview("GET", "/api/me", "", token).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.preview_ok("GET", "/api/me", "", token).await;
     assert_eq!(me["is_bot_owner"], false);
     assert_eq!(me["preview"]["guild_id"], "10");
-    let (status, denied) = f
-        .request_preview(
-            "PUT",
-            "/api/guilds/10/settings",
-            r#"{"prefix":"preview"}"#,
-            token,
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(denied["code"], "preview_read_only");
     let badword = db::add_badword(&f.app.db, 10, "preview", None)
         .await
         .unwrap();
-    let (status, denied) = f
-        .request_preview(
-            "DELETE",
-            &format!("/api/guilds/10/badwords/{badword}"),
-            "",
-            token,
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "preview_read_only");
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/guilds/10/settings".to_owned(),
+            r#"{"prefix":"preview"}"#,
+        ),
+        ("DELETE", format!("/api/guilds/10/badwords/{badword}"), ""),
+        (
+            "POST",
+            "/api/guilds/10/cases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/history".into(),
+            r#"{"entry_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","text":"no"}"#,
+        ),
+        ("POST", "/api/database-usage".into(), ""),
+        ("POST", "/api/database-usage/core".into(), ""),
+    ] {
+        f.preview_err(method, &path, body, token, 403, "preview_read_only")
+            .await;
+    }
     assert!(
         db::get_badword_primary(&f.app.db, badword)
             .await
             .unwrap()
             .is_some()
     );
-    let (status, me) = f.request_preview("POST", "/api/me", "", token).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    f.preview_ok("POST", "/api/me", "", token).await;
     for path in ["/api/guilds/10/cases", "/api/guilds/10/analytics"] {
         let (status, read) = f.request_preview("POST", path, "", token).await;
         assert_ne!(status, StatusCode::FORBIDDEN, "{path}: {read}");
         assert_ne!(read["code"].as_str(), Some("preview_read_only"), "{path}");
     }
-    let (status, note) = f
-        .request_preview(
-            "POST",
-            "/api/guilds/10/cases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/history",
-            r#"{"entry_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","text":"no"}"#,
-            token,
-        )
+    assert_eq!(
+        f.request_preview("PUT", "/api/guilds/0/settings", r#"{"prefix":"!"}"#, token)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    f.put_ok("/api/guilds/10/settings", r#"{"prefix":"owner"}"#)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{note}");
-    assert_eq!(note["code"], "preview_read_only");
-    for path in ["/api/database-usage", "/api/database-usage/core"] {
-        let (status, denied) = f.request_preview("POST", path, "", token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
-        assert_eq!(denied["code"], "preview_read_only");
-    }
-    let (status, _global) = f
-        .request_preview("PUT", "/api/guilds/0/settings", r#"{"prefix":"!"}"#, token)
+    f.preview_ok("GET", "/api/guilds/10/config", "", token)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, saved) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"owner"}"#)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    let (status, config) = f
-        .request_preview("GET", "/api/guilds/10/config", "", token)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{config}");
 }
 
 #[tokio::test]
@@ -5736,27 +5452,16 @@ async fn preview_profiles_apply_distinct_permission_views() {
         ("moderator", Some("dashboard")),
         ("member", None),
     ] {
-        let f = Fixture::new(true).await;
-        f.enroll(10).await;
-        let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-        f.app
-            .tenant
-            .activate(enrollment)
-            .await
-            .unwrap()
-            .expect("tenant store");
-        let (status, launched) = f
-            .request(
-                "POST",
+        let f = Fixture::activated(true, &[10]).await;
+        let launched = f
+            .post_ok(
                 "/api/preview",
                 &format!(r#"{{"guild_id":"10","profile":"{profile}"}}"#),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{profile}: {launched}");
         let token = launched["token"].as_str().expect("preview token");
 
-        let (status, me) = f.request_preview("GET", "/api/me", "", token).await;
-        assert_eq!(status, StatusCode::OK, "{profile}: {me}");
+        let me = f.preview_ok("GET", "/api/me", "", token).await;
         assert_eq!(me["preview"]["profile"], profile);
         assert_eq!(me["is_bot_owner"], false, "{profile}: {me}");
         if let Some(access) = access {
@@ -5767,7 +5472,7 @@ async fn preview_profiles_apply_distinct_permission_views() {
                 "{profile}: {me}"
             );
         } else {
-            assert_eq!(me["guilds"], serde_json::json!([]), "{profile}: {me}");
+            assert_eq!(me["guilds"], json!([]), "{profile}: {me}");
         }
 
         let (status, cases) = f
@@ -5820,14 +5525,16 @@ async fn preview_profiles_apply_distinct_permission_views() {
                 }
             }
         }
-        let (status, body) = f.request_preview("POST", "/api/updates", "", token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{profile}: {body}");
-        assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            f.request_preview("POST", "/api/updates", "", token).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(f.member_calls(), 0);
     }
 }
 
 #[tokio::test]
-async fn expired_preview_is_removed_and_returns_a_distinct_lifecycle_error() {
+async fn preview_launch_requires_owner_and_expired_preview_is_removed() {
     let f = Fixture::new(true).await;
     let cached_at = f.app.user_cache.get(&42).unwrap().0;
     let token = "expired-preview".to_string();
@@ -5841,23 +5548,19 @@ async fn expired_preview_is_removed_and_returns_a_distinct_lifecycle_error() {
             expires: cached_at,
         },
     );
-    let (status, body) = f.request_preview("GET", "/api/me", "", &token).await;
-    assert_eq!(status, StatusCode::GONE);
-    assert_eq!(body["code"], "preview_expired");
+    f.preview_err("GET", "/api/me", "", &token, 410, "preview_expired")
+        .await;
     assert!(!f.app.preview.contains_key(&token));
-}
 
-#[tokio::test]
-async fn guild_user_cannot_launch_preview() {
-    let f = Fixture::new(false).await;
-    let (status, body) = f
-        .request(
+    let non_owner = Fixture::new(false).await;
+    let body = non_owner
+        .req_is(
             "POST",
             "/api/preview",
             r#"{"guild_id":"10","profile":"administrator"}"#,
+            400,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap_or("").contains("bot owner"));
 }
 
@@ -5877,35 +5580,24 @@ async fn expire_auth_cache(app: &ApiState, age: std::time::Duration) {
 
 #[tokio::test]
 async fn session_guild_requests_reuse_coalesce_and_refetch_after_expiry() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let requests = (
-        f.request("GET", "/api/guilds/10/config", ""),
-        f.request("GET", "/api/guilds/10/config", ""),
-        f.request("GET", "/api/guilds/10/config", ""),
+    let f = Fixture::enrolled(false, &[10]).await;
+    let (a, b, c) = tokio::join!(
+        f.get_ok("/api/guilds/10/config"),
+        f.get_ok("/api/guilds/10/config"),
+        f.get_ok("/api/guilds/10/config"),
     );
-    let (a, b, c) = tokio::join!(requests.0, requests.1, requests.2);
-    for (status, body) in [a, b, c] {
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+    let _ = (a, b, c);
+    assert_eq!(f.calls(), 1);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!(f.calls(), 1);
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn warm_authorization_shares_guilds_without_leaking_preview_permissions() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     *f.discord.guilds.lock() = (1..=200)
         .map(|id| oauth::DiscordGuild {
             name: format!("synthetic guild {id}"),
@@ -5914,8 +5606,7 @@ async fn warm_authorization_shares_guilds_without_leaking_preview_permissions() 
             ..managed_guild(id)
         })
         .collect();
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
-    let session = Session::new(Some(id), Arc::new(f.store.clone()), None);
+    let session = Session::new(Some(f.session_id()), Arc::new(f.store.clone()), None);
     let authorize = || async {
         require_auth_for_guilds(&f.app, &session, &[10])
             .await
@@ -5928,35 +5619,26 @@ async fn warm_authorization_shares_guilds_without_leaking_preview_permissions() 
     assert!(warm.can_manage(10));
     assert!(std::ptr::eq(first.guilds.as_ptr(), warm.guilds.as_ptr()));
 
-    let (status, grant) = f
-        .request(
-            "POST",
-            "/api/preview",
-            r#"{"guild_id":"10","profile":"settings"}"#,
-        )
+    let grant = f
+        .post_ok("/api/preview", r#"{"guild_id":"10","profile":"settings"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK, "{grant}");
-    let token = grant["token"].as_str().unwrap();
-    let (status, preview) = f.request_preview("POST", "/api/me", "", token).await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
+    let preview = f
+        .preview_ok("POST", "/api/me", "", grant["token"].as_str().unwrap())
+        .await;
     let shown = preview["guilds"].as_array().unwrap();
     assert_eq!(shown.len(), 1);
-    assert_eq!(shown[0]["id"], "10");
-    assert_eq!(shown[0]["manage"], false);
-    assert_eq!(shown[0]["access"], "settings");
+    assert_eq!(
+        (&shown[0]["id"], &shown[0]["manage"], &shown[0]["access"]),
+        (&json!("10"), &json!(false), &json!("settings"))
+    );
 
     let normal = authorize().await;
-    assert!(normal.can_manage(10));
-    assert!(normal.can_manage(20));
+    assert!(normal.can_manage(10) && normal.can_manage(20));
     assert!(std::ptr::eq(first.guilds.as_ptr(), normal.guilds.as_ptr()));
     let display = f.app.guild_cache.get(&42).unwrap();
     assert_eq!(display.0, observed_at);
     assert!(std::ptr::eq(first.guilds.as_ptr(), display.1.as_ptr()));
-    assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
-        2,
-        "only initial pages"
-    );
+    assert_eq!(f.calls(), 2, "only initial pages");
 }
 
 /// Waits until no session has a background guild refresh running.
@@ -5993,50 +5675,41 @@ fn revalidating_age() -> std::time::Duration {
 
 #[tokio::test]
 async fn warm_authorization_leaves_the_profile_due_for_background_refresh() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let read = || f.request("GET", "/api/guilds/10/config", "");
-    assert_eq!(read().await.0, StatusCode::OK);
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.get_ok("/api/guilds/10/config").await;
     let due_at = f.app.user_cache.get(&42).unwrap().0 - revalidating_age();
     f.app.user_cache.set_observed_at_for_test(&42, due_at);
     for _ in 0..3 {
-        assert_eq!(read().await.0, StatusCode::OK);
+        f.get_ok("/api/guilds/10/config").await;
     }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
+    assert_eq!((f.calls(), f.me_calls()), (1, 0));
 
     expire_auth_cache(&f.app, revalidating_age()).await;
-    assert_eq!(read().await.0, StatusCode::OK);
+    f.get_ok("/api/guilds/10/config").await;
     background_refreshes_finished(&f.app).await;
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((f.calls(), f.me_calls()), (2, 1));
     let profile = f.app.user_cache.get(&42).unwrap();
-    assert!(profile.0 > due_at);
-    assert_eq!(profile.1.username, "live-profile");
+    assert!(profile.0 > due_at && profile.1.username == "live-profile");
 }
 
 #[tokio::test]
 async fn guild_reads_reuse_the_snapshot_for_minutes_and_refresh_it_in_the_background() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     for path in [
         "/api/guilds/10/config",
         "/api/guilds/10/stats",
         "/api/guilds/10/config",
         "/api/guilds/10/stats",
     ] {
-        let (status, body) = f.request("POST", path, "").await;
-        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        f.post_ok(path, "").await;
     }
     assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
+        f.calls(),
         1,
         "page loads within the interval reuse one guild list"
     );
-    let me_calls = f.discord.me_calls.load(Ordering::SeqCst);
+    let me_calls = f.me_calls();
 
-    // Discord has removed Manage Server. Requests past the refresh point
-    // still get the cached answer at once, and share one background request.
     expire_auth_cache(&f.app, revalidating_age()).await;
     f.discord.guilds.lock().clear();
     let refresh = Arc::new(GuildResponseGate::default());
@@ -6044,10 +5717,10 @@ async fn guild_reads_reuse_the_snapshot_for_minutes_and_refresh_it_in_the_backgr
         .guild_responses
         .lock()
         .insert("Bearer fixture-token", Arc::clone(&refresh));
-    let (a, b, c, ()) = tokio::join!(
-        f.request("GET", "/api/guilds/10/config", ""),
-        f.request("POST", "/api/guilds/10/stats", ""),
-        f.request("GET", "/api/guilds/10/config", ""),
+    let _ = tokio::join!(
+        f.get_ok("/api/guilds/10/config"),
+        f.post_ok("/api/guilds/10/stats", ""),
+        f.get_ok("/api/guilds/10/config"),
         async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -6057,35 +5730,29 @@ async fn guild_reads_reuse_the_snapshot_for_minutes_and_refresh_it_in_the_backgr
             .expect("background refresh requested the replacement guild list");
         },
     );
-    for (status, body) in [a, b, c] {
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
     refresh.release.notify_one();
     background_refreshes_finished(&f.app).await;
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), me_calls);
+    assert_eq!((f.calls(), f.me_calls()), (2, me_calls));
 
-    // The refreshed list applies without another Discord request.
-    let (status, _) = f.request("GET", "/api/guilds/10/config", "").await;
     assert!(
-        !status.is_success(),
-        "lost permission applies after refresh"
+        !f.request("GET", "/api/guilds/10/config", "")
+            .await
+            .0
+            .is_success()
     );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn failed_background_refresh_paces_sequential_warm_reads() {
     use std::time::Duration;
 
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let read = || f.request("GET", "/api/guilds/10/config", "");
-    assert_eq!(read().await.0, StatusCode::OK);
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.get_ok("/api/guilds/10/config").await;
     expire_auth_cache(&f.app, revalidating_age()).await;
     let received = f.app.oauth.freeze_test_time();
-    f.discord.failed.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.failed, true);
 
     for (elapsed, expected_calls) in [(0, 2), (9, 2), (10, 3), (19, 3)] {
         f.app.oauth.set_test_time(
@@ -6093,26 +5760,27 @@ async fn failed_background_refresh_paces_sequential_warm_reads() {
             oauth::TEST_RECEIVED_MS + i64::try_from(elapsed).unwrap() * 1_000,
         );
         for _ in 0..3 {
-            let (status, body) = read().await;
-            assert_eq!(status, StatusCode::OK, "{body}");
+            f.get_ok("/api/guilds/10/config").await;
             background_refreshes_finished(&f.app).await;
             assert_eq!(
-                f.discord.calls.load(Ordering::SeqCst),
+                f.calls(),
                 expected_calls,
                 "guild-list attempts after {elapsed}s"
             );
         }
     }
 
-    // The last failure gave a soft retry deadline at 20s. A hard-age lookup
-    // still runs immediately, and a 5xx may not authorize from the old list.
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    assert!(!read().await.0.is_success());
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 4);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-    f.discord.failed.store(false, Ordering::SeqCst);
-    assert_eq!(read().await.0, StatusCode::OK);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 5);
+    assert!(
+        !f.request("GET", "/api/guilds/10/config", "")
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!((f.calls(), f.token_calls()), (4, 0));
+    set_flag(&f.discord.failed, false);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!(f.calls(), 5);
 }
 
 #[tokio::test]
@@ -6121,13 +5789,8 @@ async fn rate_limited_background_refresh_serves_the_snapshot_until_the_cooldown_
 
     let probe = Arc::new(db::StartupProbe::default());
     let _scope = db::enter_startup_probe(Some(Arc::clone(&probe)));
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let read = || f.request("GET", "/api/guilds/10/config", "");
-    assert_eq!(read().await.0, StatusCode::OK);
-    // This cold authorization reads the epoch but has no cached snapshot to
-    // check for marks. Identify the epoch's SQL path before warm reads add
-    // mark lookups under the same module.
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.get_ok("/api/guilds/10/config").await;
     let access_paths: Vec<_> = probe
         .primary_labels()
         .into_iter()
@@ -6136,93 +5799,78 @@ async fn rate_limited_background_refresh_serves_the_snapshot_until_the_cooldown_
     let [epoch_path] = access_paths.as_slice() else {
         panic!("expected one access epoch path: {access_paths:?}");
     };
-    let epoch_statements = || probe.primary_statements(epoch_path);
-    let one_epoch_read = epoch_statements();
+    let one_epoch_read = probe.primary_statements(epoch_path);
     assert!(one_epoch_read > 0);
 
     expire_auth_cache(&f.app, revalidating_age()).await;
     let received = f.app.oauth.freeze_test_time();
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    assert_eq!(read().await.0, StatusCode::OK);
+    set_flag(&f.discord.rate_limited, true);
+    f.get_ok("/api/guilds/10/config").await;
     background_refreshes_finished(&f.app).await;
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(epoch_statements(), 2 * one_epoch_read);
+    assert_eq!(
+        (f.calls(), probe.primary_statements(epoch_path)),
+        (2, 2 * one_epoch_read)
+    );
 
     for _ in 0..3 {
-        let (status, body) = read().await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        f.get_ok("/api/guilds/10/config").await;
         background_refreshes_finished(&f.app).await;
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
-            epoch_statements(),
-            2 * one_epoch_read,
-            "cooling down must skip the background epoch query"
+            (f.calls(), probe.primary_statements(epoch_path)),
+            (2, 2 * one_epoch_read)
         );
     }
 
-    f.discord.rate_limited.store(false, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, false);
     f.app.oauth.set_test_time(
         received + Duration::from_secs(120),
         oauth::TEST_RECEIVED_MS + 120_000,
     );
-    assert_eq!(read().await.0, StatusCode::OK);
+    f.get_ok("/api/guilds/10/config").await;
     background_refreshes_finished(&f.app).await;
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 3);
-    assert_eq!(epoch_statements(), 3 * one_epoch_read);
+    assert_eq!(
+        (f.calls(), probe.primary_statements(epoch_path)),
+        (3, 3 * one_epoch_read)
+    );
 }
 
 #[tokio::test]
 async fn gateway_access_marks_invalidate_only_matching_snapshots() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+    let f = Fixture::enrolled(false, &[10, 20]).await;
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!(f.calls(), 1);
 
     // Another member's change, or this user's change in another guild.
     db::record_access_marks(&f.app.db, vec![], vec![(10, 99), (20, 42)])
         .await
         .unwrap();
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!(f.calls(), 1);
 
     // This user's roles changed in guild 10: Discord is asked at once.
     f.discord.guilds.lock().clear();
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();
-    let (status, _) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"nope"}"#)
-        .await;
-    assert!(!status.is_success());
-    assert_ne!(
-        db::get_settings(&f.app.db, 10).await.unwrap().prefix,
-        "nope"
+    assert!(
+        !f.request("PUT", "/api/guilds/10/settings", r#"{"prefix":"nope"}"#)
+            .await
+            .0
+            .is_success()
     );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_ne!(f.prefix(10).await, "nope");
+    assert_eq!(f.calls(), 2);
 
     // A guild-wide change (roles or owner) does the same for every member.
     *f.discord.guilds.lock() = vec![managed_guild(10), managed_guild(20)];
     db::record_access_marks(&f.app.db, vec![10], vec![])
         .await
         .unwrap();
+    f.get_ok("/api/guilds/10/config").await;
+    f.get_ok("/api/guilds/10/config").await;
     assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
+        f.calls(),
         3,
         "a mark invalidates once; the refreshed snapshot postdates it"
     );
@@ -6231,52 +5879,40 @@ async fn gateway_access_marks_invalidate_only_matching_snapshots() {
 #[tokio::test]
 async fn bounded_auth_snapshot_handles_discord_and_local_rate_limits() {
     for budget in [false, true] {
-        let f = Fixture::new(false).await;
-        f.enroll(10).await;
-        f.discord.spent_budget.store(budget, Ordering::SeqCst);
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::OK
-        );
+        let f = Fixture::enrolled(false, &[10]).await;
+        set_flag(&f.discord.spent_budget, budget);
+        f.get_ok("/api/guilds/10/config").await;
         expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-        f.discord.rate_limited.store(true, Ordering::SeqCst);
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            f.discord.calls.load(Ordering::SeqCst),
-            if budget { 1 } else { 2 }
-        );
-        // A fallback must not reset the successful snapshot's age.
+        set_flag(&f.discord.rate_limited, true);
+        f.get_ok("/api/guilds/10/config").await;
+        assert_eq!(f.calls(), if budget { 1 } else { 2 });
         expire_auth_cache(&f.app, GUILD_AUTH_MAX_STALE).await;
-        let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body["code"], "discord_rate_limited");
-        let entries: Vec<_> = f
+        f.req_err(
+            "GET",
+            "/api/guilds/10/config",
+            "",
+            429,
+            "discord_rate_limited",
+        )
+        .await;
+        for entry in f
             .app
             .auth_sessions
             .iter()
             .map(|e| Arc::clone(e.value()))
-            .collect();
-        for entry in entries {
+            .collect::<Vec<_>>()
+        {
             entry.lock().await.guilds = None;
         }
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        f.get_is("/api/guilds/10/config", 429).await;
     }
 }
 
 #[tokio::test]
 async fn concurrent_rejected_tokens_refresh_once_or_die_without_more_discord_calls() {
     for failure in ["refresh", "guild", "profile", "none"] {
-        let f = Fixture::new(false).await;
-        f.enroll(10).await;
-        f.discord
-            .unauthorized_until_refresh
-            .store(true, Ordering::SeqCst);
+        let f = Fixture::enrolled(false, &[10]).await;
+        set_flag(&f.discord.unauthorized_until_refresh, true);
         f.discord
             .refresh_failed
             .store(failure == "refresh", Ordering::SeqCst);
@@ -6287,10 +5923,7 @@ async fn concurrent_rejected_tokens_refresh_once_or_die_without_more_discord_cal
             .me_unauthorized
             .store(failure == "profile", Ordering::SeqCst);
         if failure == "profile" {
-            // Exercise profile recovery as the first rejection too.
-            f.discord
-                .unauthorized_until_refresh
-                .store(false, Ordering::SeqCst);
+            set_flag(&f.discord.unauthorized_until_refresh, false);
             f.app.user_cache.clear();
         }
         let (a, b, c) = tokio::join!(
@@ -6308,16 +5941,16 @@ async fn concurrent_rejected_tokens_refresh_once_or_die_without_more_discord_cal
                 }
             }
         }
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1, "{failure}");
-        let calls = f.discord.calls.load(Ordering::SeqCst);
-        let me_calls = f.discord.me_calls.load(Ordering::SeqCst);
+        assert_eq!(f.token_calls(), 1, "{failure}");
+        let (calls, me_calls) = (f.calls(), f.me_calls());
         let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
         if failure != "none" {
             assert!(!status.is_success(), "{body}");
         }
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), calls);
-        assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), me_calls);
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (f.calls(), f.me_calls(), f.token_calls()),
+            (calls, me_calls, 1)
+        );
     }
 }
 
@@ -6327,37 +5960,25 @@ async fn copy_uses_one_permission_snapshot() {
     for revoked in [10, 20] {
         let probe = Arc::new(db::StartupProbe::default());
         let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-        let access_mark_statements = || {
-            probe
-                .primary_labels()
-                .iter()
-                .filter(|label| label.starts_with("db/access_marks:"))
-                .map(|label| probe.primary_statements(label))
-                .sum::<u64>()
-        };
-        let f = Fixture::new(false).await;
-        f.enroll(10).await;
-        f.enroll(20).await;
-        let (status, body) = f.request("POST", "/api/guilds/20/copy", copy_body).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+        let f = Fixture::enrolled(false, &[10, 20]).await;
+        f.post_ok("/api/guilds/20/copy", copy_body).await;
+        assert_eq!(f.calls(), 1);
 
         db::record_access_marks(&f.app.db, vec![], vec![(10, 99), (20, 99)])
             .await
             .unwrap();
-        let before = access_mark_statements();
-        let (status, body) = f.request("POST", "/api/guilds/20/copy", copy_body).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+        let before = probe_statements(&probe, "db/access_marks:");
+        f.post_ok("/api/guilds/20/copy", copy_body).await;
+        assert_eq!(f.calls(), 1);
         assert_eq!(
-            access_mark_statements() - before,
+            probe_statements(&probe, "db/access_marks:") - before,
             3,
             "one access-mark snapshot (begin, select, end)"
         );
 
         *f.discord.guilds.lock() = [10, 20]
             .into_iter()
-            .filter(|guild| *guild != revoked)
+            .filter(|g| *g != revoked)
             .map(managed_guild)
             .collect();
         if revoked == 10 {
@@ -6369,89 +5990,75 @@ async fn copy_uses_one_permission_snapshot() {
                 .await
                 .unwrap();
         }
-        let (status, body) = f.request("POST", "/api/guilds/20/copy", copy_body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "guild {revoked}: {body}");
-        assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+        f.post_is("/api/guilds/20/copy", copy_body, 400).await;
+        assert_eq!(f.calls(), 2);
     }
 }
 
 #[tokio::test]
-async fn display_saves_live_profile_while_guilds_are_cooling_down() {
+async fn display_cache_keeps_independent_profile_and_guild_updates_during_cooldowns() {
+    // Live profile is saved while guilds are cooling down.
     let f = Fixture::new(false).await;
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, true);
     let _ = f.app.oauth.my_guilds(42, "fixture-token").await;
     f.app.user_cache.clear();
     for _ in 0..3 {
-        assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
+        f.me_ok().await;
     }
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
-}
+    assert_eq!(f.me_calls(), 1);
 
-#[tokio::test]
-async fn display_publishes_new_guilds_during_profile_cooldown() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    // New guilds are published during profile cooldown.
+    let f = Fixture::enrolled(false, &[10, 20]).await;
     tests::seed_auth_caches(&f.app, 42, vec![managed_guild(10)]);
     age_user_cache(&f.app, 42);
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.me_rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.me_rate_limited, true);
 
-    let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
+    f.get_ok("/api/guilds/10/config").await;
+    assert_eq!((f.calls(), f.me_calls()), (1, 1));
 
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][1]["id"], "20", "new guild observation lost");
     assert_eq!(me["role_discovery_incomplete"], false);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((f.calls(), f.me_calls()), (1, 1));
 }
 
 #[tokio::test]
 async fn authorization_snapshots_are_not_shared_between_sessions_or_tokens() {
     let f = Fixture::new(false).await;
     let first = tests::session_for_user(42).await;
-    first
-        .insert(SESSION_TOKEN, "fixture-token")
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
+    first.insert(SESSION_TOKEN, "fixture-token").await.unwrap();
     let second = tests::session_for_user(42).await;
     second
         .insert(SESSION_TOKEN, "refreshed-token")
         .await
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap();
     require_auth_fresh(&f.app, &first)
         .await
-        .unwrap_or_else(|error| panic!("{:#}", error.0));
+        .unwrap_or_else(|e| panic!("{:#}", e.0));
     f.discord.guilds.lock().clear();
     assert!(
         require_auth_fresh(&f.app, &second)
             .await
-            .unwrap_or_else(|error| panic!("{:#}", error.0))
+            .unwrap_or_else(|e| panic!("{:#}", e.0))
             .guilds
             .is_empty()
     );
     assert!(
         !require_auth_fresh(&f.app, &first)
             .await
-            .unwrap_or_else(|error| panic!("{:#}", error.0))
+            .unwrap_or_else(|e| panic!("{:#}", e.0))
             .guilds
             .is_empty()
     );
     assert!(f.app.guild_cache.get(&42).unwrap().1.is_empty());
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn background_guild_observation_supersedes_overlapping_foreground_response() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    let read = || f.request("GET", "/api/guilds/10/config", "");
-    assert_eq!(read().await.0, StatusCode::OK);
+    let f = Fixture::enrolled(false, &[10, 20]).await;
+    f.get_ok("/api/guilds/10/config").await;
     expire_auth_cache(&f.app, revalidating_age()).await;
 
     let foreground = Arc::new(GuildResponseGate::default());
@@ -6469,7 +6076,7 @@ async fn background_guild_observation_supersedes_overlapping_foreground_response
                 .unwrap();
             require_auth_fresh(&app, &session)
                 .await
-                .unwrap_or_else(|error| panic!("{:#}", error.0))
+                .unwrap_or_else(|e| panic!("{:#}", e.0))
         })
     };
     tokio::time::timeout(
@@ -6485,7 +6092,7 @@ async fn background_guild_observation_supersedes_overlapping_foreground_response
         .guild_responses
         .lock()
         .insert("Bearer fixture-token", Arc::clone(&background));
-    assert_eq!(read().await.0, StatusCode::OK);
+    f.get_ok("/api/guilds/10/config").await;
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         background.captured.notified(),
@@ -6503,22 +6110,18 @@ async fn background_guild_observation_supersedes_overlapping_foreground_response
     let session = refresh_state(&f).await;
     let snapshot = session.lock().await.guilds.clone().unwrap();
     assert!(snapshot.age_from <= foreground_observed_at);
-    assert!(observed_at > foreground_observed_at);
-    assert_eq!(observed_at, snapshot.observed_at);
+    assert!(observed_at > foreground_observed_at && observed_at == snapshot.observed_at);
 
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     let guilds = me["guilds"].as_array().unwrap();
     assert_eq!(guilds.len(), 1, "{me}");
     assert_eq!(guilds[0]["id"], "20");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(f.calls(), 3);
 }
 
 #[tokio::test]
 async fn delayed_guild_follower_keeps_the_original_observation() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    let f = Fixture::enrolled(false, &[10, 20]).await;
     let gate = Arc::new(GuildResponseGate::default());
     f.discord
         .guild_responses
@@ -6533,8 +6136,6 @@ async fn delayed_guild_follower_keeps_the_original_observation() {
     }
 
     let mut follower = std::pin::pin!(f.app.oauth.my_guilds_at(42, "fixture-token", 0));
-    // Poll once to subscribe to the flight. Do not poll it again until the
-    // later independent request has already published its display result.
     tokio::select! {
         biased;
         result = &mut follower => panic!("follower must wait for the leader: {result:?}"),
@@ -6550,7 +6151,7 @@ async fn delayed_guild_follower_keeps_the_original_observation() {
         .unwrap();
     let newer = require_auth_fresh(&f.app, &session)
         .await
-        .unwrap_or_else(|error| panic!("{:#}", error.0));
+        .unwrap_or_else(|e| panic!("{:#}", e.0));
     assert!(!newer.can_manage(10));
 
     let (observed_at, guilds) = follower.await.unwrap();
@@ -6558,22 +6159,17 @@ async fn delayed_guild_follower_keeps_the_original_observation() {
     f.app
         .guild_cache
         .insert(42, (observed_at, Arc::clone(&guilds)));
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     let shown = me["guilds"].as_array().unwrap();
     assert_eq!(shown.len(), 1, "{me}");
     assert_eq!(shown[0]["id"], "20");
 
-    // The delayed observation also cannot repopulate the slot after eviction.
     f.app.guild_cache.remove(&42);
     f.app.guild_cache.insert(42, (observed_at, guilds));
-    assert!(
-        f.app.guild_cache.get(&42).is_none(),
-        "evicted newer guilds cannot be replaced by an old observation"
-    );
+    assert!(f.app.guild_cache.get(&42).is_none());
     assert_eq!(observed_at, leader_observed_at);
     assert!(shares_payload);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
@@ -6597,26 +6193,25 @@ async fn recovery_routes_require_an_authenticated_owner() {
         if !authenticated {
             f.cookie.clear();
         }
+        let (expected_status, expected_message) = if authenticated {
+            (
+                StatusCode::FORBIDDEN,
+                "only the configured owner can manage upgrades",
+            )
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                "sign in to manage service upgrades",
+            )
+        };
         for (method, route, input) in routes {
-            let (status, body) = f.request(method, route, input).await;
-            let (expected_status, expected_message) = if authenticated {
-                (
-                    StatusCode::FORBIDDEN,
-                    "only the configured owner can manage upgrades",
-                )
-            } else {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "sign in to manage service upgrades",
-                )
-            };
-            assert_eq!(status, expected_status, "{method} {route}: {body}");
-            assert_eq!(body, serde_json::json!({"error": expected_message}));
+            let body = f
+                .req_is(method, route, input, expected_status.as_u16())
+                .await;
+            assert_eq!(body, json!({"error": expected_message}));
         }
     }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
+    assert_eq!((f.calls(), f.token_calls(), f.me_calls()), (0, 0, 0));
     let f = Fixture::new(true).await;
     let cached_at = f.app.user_cache.get(&42).unwrap().0;
     let token = "synthetic-preview";
@@ -6634,29 +6229,20 @@ async fn recovery_routes_require_an_authenticated_owner() {
         let (status, body) = f.request_preview(method, route, input, token).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {route}: {body}");
         let expected = if method == "GET" {
-            serde_json::json!({"error":"only the configured owner can manage upgrades"})
+            json!({"error":"only the configured owner can manage upgrades"})
         } else {
-            serde_json::json!({"error":"preview is read-only", "code":"preview_read_only"})
+            json!({"error":"preview is read-only", "code":"preview_read_only"})
         };
         assert_eq!(body, expected);
     }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 0);
+    assert_eq!((f.calls(), f.token_calls(), f.me_calls()), (0, 0, 0));
 }
 
 #[tokio::test]
 async fn owner_routes_reject_a_discord_administrator() {
-    let f = Fixture::new(false).await;
-    let admin = oauth::DiscordGuild {
-        permissions: Some(oauth::PermissionsField::Number((1 << 3) | (1 << 5))),
-        ..managed_guild(10)
-    };
-    *f.discord.guilds.lock() = vec![admin.clone()];
-    tests::seed_auth_caches(&f.app, 42, vec![admin]);
-    f.enroll(10).await;
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let f = Fixture::enrolled(false, &[10]).await;
+    f.set_guild_perms(&[10], (1 << 3) | (1 << 5));
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["access"], "manage", "{me}");
     assert_eq!(me["guilds"][0]["can_ban_members"], true, "{me}");
     assert_eq!(me["guilds"][0]["can_delete_cases"], true, "{me}");
@@ -6760,11 +6346,11 @@ async fn owner_routes_reject_a_discord_administrator() {
                 StatusCode::BAD_REQUEST,
                 "preview requires the configured bot owner",
             ),
-            route if route.starts_with("/api/guilds/0/") => (
+            r if r.starts_with("/api/guilds/0/") => (
                 StatusCode::BAD_REQUEST,
                 "global config requires the configured bot owner (bot.owner_id)",
             ),
-            route if route.starts_with("/api/service-upgrade") => (
+            r if r.starts_with("/api/service-upgrade") => (
                 StatusCode::FORBIDDEN,
                 "only the configured owner can manage upgrades",
             ),
@@ -6775,12 +6361,10 @@ async fn owner_routes_reject_a_discord_administrator() {
             .replace("{action_id}", "fixture")
             .replace("{request_id}", &"a".repeat(32))
             .replace("{id}", "fixture");
-        let (status, body) = f.request(method, &path, input).await;
-        assert_eq!(status, expected, "{method} {path}: {body}");
+        let body = f.req_is(method, &path, input, expected.as_u16()).await;
         assert_eq!(body["error"], message, "{method} {path}: {body}");
     }
 
-    // Keep the denial inventory in sync with the registered owner endpoint families.
     let owner_prefixes = [
         "/api/owner",
         "/api/database-usage",
@@ -6792,7 +6376,7 @@ async fn owner_routes_reject_a_discord_administrator() {
     let registered: std::collections::BTreeSet<_> = registered_routes(&f.app)
         .into_iter()
         .filter(|path| {
-            owner_prefixes.iter().any(|prefix| path.starts_with(prefix))
+            owner_prefixes.iter().any(|p| path.starts_with(p))
                 && *path != "/api/service-upgrade/recovery"
         })
         .collect();
@@ -6809,18 +6393,10 @@ async fn owner_routes_preserve_auth_loss_for_an_already_loaded_session() {
     let f = Fixture::new(true).await;
     let store = Arc::new(MemoryStore::default());
     let session = Session::new(None, store.clone(), None);
-    session.insert(SESSION_USER, 42u64).await.unwrap();
-    session
-        .insert(SESSION_TOKEN, "fixture-token")
-        .await
-        .unwrap();
-    session
-        .insert(SESSION_REFRESH, "fixture-refresh")
+    store_login_session(&session, 42, "fixture-token", Some("fixture-refresh"))
         .await
         .unwrap();
     session.save().await.unwrap();
-    // Separate requests hydrate separate records; Session::clone shares a
-    // handle, which the first rejection now correctly clears.
     let stale = Session::new(session.id(), store.clone(), None);
     let stale_updates = Session::new(session.id(), store, None);
     assert_eq!(stale.get::<u64>(SESSION_USER).await.unwrap(), Some(42));
@@ -6828,12 +6404,17 @@ async fn owner_routes_preserve_auth_loss_for_an_already_loaded_session() {
         stale_updates.get::<u64>(SESSION_USER).await.unwrap(),
         Some(42)
     );
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord.refresh_failed.store(true, Ordering::SeqCst);
-    let error = require_auth_fresh(&f.app, &session).await.err().unwrap();
-    assert_eq!(error.into_response().status(), StatusCode::UNAUTHORIZED);
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_failed, true);
+    assert_eq!(
+        require_auth_fresh(&f.app, &session)
+            .await
+            .err()
+            .unwrap()
+            .into_response()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     let usage = usage::overview(axum::extract::State(f.app.clone()), stale, HeaderMap::new())
         .await
         .unwrap_err();
@@ -6844,8 +6425,7 @@ async fn owner_routes_preserve_auth_loss_for_an_already_loaded_session() {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body.0["code"], "auth_lost");
     }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((f.calls(), f.token_calls()), (1, 1));
 }
 
 #[tokio::test]
@@ -6853,10 +6433,7 @@ async fn waiting_session_saves_the_new_access_and_rotated_refresh_tokens() {
     let f = Fixture::new(false).await;
     let store = Arc::new(MemoryStore::default());
     let first = Session::new(None, store.clone(), None);
-    first.insert(SESSION_USER, 42u64).await.unwrap();
-    first.insert(SESSION_TOKEN, "fixture-token").await.unwrap();
-    first
-        .insert(SESSION_REFRESH, "fixture-refresh")
+    store_login_session(&first, 42, "fixture-token", Some("fixture-refresh"))
         .await
         .unwrap();
     first.save().await.unwrap();
@@ -6869,15 +6446,13 @@ async fn waiting_session_saves_the_new_access_and_rotated_refresh_tokens() {
             .as_deref(),
         Some("fixture-refresh")
     );
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
+    set_flag(&f.discord.unauthorized_until_refresh, true);
     require_auth_fresh(&f.app, &first)
         .await
-        .unwrap_or_else(|error| panic!("{:#}", error.0));
+        .unwrap_or_else(|e| panic!("{:#}", e.0));
     require_auth_fresh(&f.app, &waiting)
         .await
-        .unwrap_or_else(|error| panic!("{:#}", error.0));
+        .unwrap_or_else(|e| panic!("{:#}", e.0));
     waiting.save().await.unwrap();
     let reloaded = Session::new(first.id(), store, None);
     assert_eq!(
@@ -6896,25 +6471,25 @@ async fn waiting_session_saves_the_new_access_and_rotated_refresh_tokens() {
             .as_deref(),
         Some("refreshed-refresh")
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!((f.token_calls(), f.calls()), (1, 2));
 }
 
 #[tokio::test]
 async fn temporary_refresh_rate_limit_keeps_session_and_allows_later_authorization() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
-    let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert_eq!(body["code"], "discord_rate_limited");
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_rate_limited, true);
+    f.req_err(
+        "GET",
+        "/api/guilds/10/config",
+        "",
+        429,
+        "discord_rate_limited",
+    )
+    .await;
+    assert_eq!(f.token_calls(), 1);
     assert_refresh_session_kept(&f).await;
     assert_refresh_wait(&f, std::time::Duration::from_secs(2)).await;
-    // Clear only the shared budget first: the session hold must still suppress refresh.
     clear_oauth_budget(&f);
     let (a, b, c) = tokio::join!(
         f.request("GET", "/api/guilds/10/config", ""),
@@ -6925,24 +6500,18 @@ async fn temporary_refresh_rate_limit_keeps_session_and_allows_later_authorizati
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
         assert_eq!(body["code"], "discord_rate_limited");
     }
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-    f.discord
-        .refresh_rate_limited
-        .store(false, Ordering::SeqCst);
+    assert_eq!(f.token_calls(), 1);
+    set_flag(&f.discord.refresh_rate_limited, false);
     expire_refresh_hold(&f).await;
-    let (a, b, c) = tokio::join!(
-        f.request("GET", "/api/guilds/10/config", ""),
-        f.request("GET", "/api/guilds/10/config", ""),
-        f.request("GET", "/api/guilds/10/config", "")
+    let _ = tokio::join!(
+        f.get_ok("/api/guilds/10/config"),
+        f.get_ok("/api/guilds/10/config"),
+        f.get_ok("/api/guilds/10/config"),
     );
-    for (status, body) in [a, b, c] {
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.token_calls(), 2);
     let state = refresh_state(&f).await;
     let state = state.lock().await;
-    assert!(state.refresh_hold.is_none());
-    assert!(state.refresh_backoff.is_zero());
+    assert!(state.refresh_hold.is_none() && state.refresh_backoff.is_zero());
 }
 
 async fn refresh_state(f: &Fixture) -> Arc<tokio::sync::Mutex<SessionAuth>> {
@@ -7007,12 +6576,9 @@ async fn expire_refresh_hold(f: &Fixture) {
 #[tokio::test]
 async fn temporary_refresh_body_retry_after_and_local_budget_keep_sessions() {
     for local_budget in [false, true] {
-        let f = Fixture::new(false).await;
-        f.enroll(10).await;
-        f.discord
-            .unauthorized_until_refresh
-            .store(true, Ordering::SeqCst);
-        f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
+        let f = Fixture::enrolled(false, &[10]).await;
+        set_flag(&f.discord.unauthorized_until_refresh, true);
+        set_flag(&f.discord.refresh_rate_limited, true);
         *f.discord.retry_after.lock() = String::new();
         *f.discord.body_retry_after.lock() = Some(30.0);
         if local_budget {
@@ -7026,78 +6592,56 @@ async fn temporary_refresh_body_retry_after_and_local_budget_keep_sessions() {
                     .is::<oauth::DiscordRateLimit>()
             );
         }
-        let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        assert_eq!(body["code"], "discord_rate_limited");
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+        f.req_err(
+            "GET",
+            "/api/guilds/10/config",
+            "",
+            429,
+            "discord_rate_limited",
+        )
+        .await;
+        assert_eq!(f.token_calls(), 1);
         assert_refresh_session_kept(&f).await;
         assert_refresh_wait(&f, std::time::Duration::from_secs(30)).await;
         clear_oauth_budget(&f);
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-        f.discord
-            .refresh_rate_limited
-            .store(false, Ordering::SeqCst);
+        f.get_is("/api/guilds/10/config", 429).await;
+        assert_eq!(f.token_calls(), 1);
+        set_flag(&f.discord.refresh_rate_limited, false);
         expire_refresh_hold(&f).await;
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 2);
+        f.get_ok("/api/guilds/10/config").await;
+        assert_eq!(f.token_calls(), 2);
     }
 }
 
 #[tokio::test]
 async fn temporary_refresh_server_failures_back_off_and_reset_after_success() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord
-        .refresh_server_failed
-        .store(true, Ordering::SeqCst);
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_server_failed, true);
     for (attempt, seconds) in [5, 10, 20, 40, 60, 60].into_iter().enumerate() {
         if attempt != 0 {
             expire_refresh_hold(&f).await;
         }
-        let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body = f.get_is("/api/guilds/10/config", 400).await;
         assert_ne!(body["code"], "auth_lost");
         assert_refresh_session_kept(&f).await;
         assert_refresh_wait(&f, std::time::Duration::from_secs(seconds)).await;
-        let calls = f.discord.token_calls.load(Ordering::SeqCst);
+        let calls = f.token_calls();
         assert_eq!(calls, attempt + 1);
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), calls);
+        f.get_is("/api/guilds/10/config", 400).await;
+        assert_eq!(f.token_calls(), calls);
     }
-    f.discord
-        .refresh_server_failed
-        .store(false, Ordering::SeqCst);
+    set_flag(&f.discord.refresh_server_failed, false);
     expire_refresh_hold(&f).await;
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    f.get_ok("/api/guilds/10/config").await;
     let state = refresh_state(&f).await;
     assert!(state.lock().await.refresh_hold.is_none());
     assert!(state.lock().await.refresh_backoff.is_zero());
     // A fresh consecutive-failure sequence starts at the minimum again.
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.still_unauthorized.store(true, Ordering::SeqCst);
-    f.discord
-        .refresh_server_failed
-        .store(true, Ordering::SeqCst);
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    set_flag(&f.discord.still_unauthorized, true);
+    set_flag(&f.discord.refresh_server_failed, true);
+    f.get_is("/api/guilds/10/config", 400).await;
     assert_refresh_wait(&f, std::time::Duration::from_secs(5)).await;
 }
 
@@ -7106,50 +6650,31 @@ async fn temporary_refresh_transport_failures_keep_session_and_release_lock() {
     for transport in [TokenTransport::Closed, TokenTransport::Timeout] {
         let f = Fixture::with_token_transport(false, "42", transport).await;
         f.enroll(10).await;
-        f.discord
-            .unauthorized_until_refresh
-            .store(true, Ordering::SeqCst);
-        let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        set_flag(&f.discord.unauthorized_until_refresh, true);
+        let body = f.get_is("/api/guilds/10/config", 400).await;
         assert_ne!(body["code"], "auth_lost");
         assert_refresh_session_kept(&f).await;
         assert_refresh_wait(&f, std::time::Duration::from_secs(5)).await;
-        let calls = f.discord.token_calls.load(Ordering::SeqCst);
+        let calls = f.token_calls();
         assert!(calls > 0);
-        assert_eq!(
-            f.request("GET", "/api/guilds/10/config", "").await.0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), calls);
+        f.get_is("/api/guilds/10/config", 400).await;
+        assert_eq!(f.token_calls(), calls);
     }
 }
 
 #[tokio::test]
 async fn temporary_refresh_hold_never_extends_permission_snapshot_or_copy_authority() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    let f = Fixture::enrolled(false, &[10, 20]).await;
+    f.get_ok("/api/guilds/10/config").await;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_rate_limited, true);
     *f.discord.retry_after.lock() = "30".into();
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    f.get_is("/api/guilds/10/config", 429).await;
+    f.get_ok("/api/guilds/10/config").await;
     expire_auth_cache(&f.app, GUILD_AUTH_MAX_STALE).await;
     f.discord.guilds.lock().clear();
-    assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
+    f.me_ok().await;
     for (method, path, request) in [
         ("GET", "/api/guilds/10/config", ""),
         (
@@ -7158,71 +6683,54 @@ async fn temporary_refresh_hold_never_extends_permission_snapshot_or_copy_author
             r#"{"from_guild_id":10,"sections":["settings"]}"#,
         ),
     ] {
-        let (status, body) = f.request(method, path, request).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        assert_eq!(body["code"], "discord_rate_limited");
+        f.req_err(method, path, request, 429, "discord_rate_limited")
+            .await;
     }
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.token_calls(), 1);
     clear_oauth_budget(&f);
     expire_refresh_hold(&f).await;
-    f.discord
-        .refresh_rate_limited
-        .store(false, Ordering::SeqCst);
-    let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    set_flag(&f.discord.refresh_rate_limited, false);
+    let body = f.get_is("/api/guilds/10/config", 400).await;
     assert_eq!(
         body["error"],
         "you cannot manage this server (needs MANAGE_GUILD permission)"
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.token_calls(), 2);
 }
 
 #[tokio::test]
 async fn refresh_invalid_grant_drops_session_and_next_request_calls_no_discord() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord.refresh_failed.store(true, Ordering::SeqCst);
-    let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "auth_lost");
-    let calls = f.discord.calls.load(Ordering::SeqCst);
-    let me_calls = f.discord.me_calls.load(Ordering::SeqCst);
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_failed, true);
+    f.req_err("GET", "/api/guilds/10/config", "", 401, "auth_lost")
+        .await;
+    let (calls, me_calls) = (f.calls(), f.me_calls());
     assert!(
         !f.request("GET", "/api/guilds/10/config", "")
             .await
             .0
             .is_success()
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), calls);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), me_calls);
+    assert_eq!(
+        (f.token_calls(), f.calls(), f.me_calls()),
+        (1, calls, me_calls)
+    );
     let state = refresh_state(&f).await;
     let state = state.lock().await;
     assert!(state.lifecycle.is_retired() && state.token.is_none() && state.refresh.is_none());
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
-    let session = Session::new(Some(id), Arc::new(f.store.clone()), None);
+    let session = Session::new(Some(f.session_id()), Arc::new(f.store.clone()), None);
     assert!(session.get::<u64>(SESSION_USER).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn temporary_refresh_server_retry_after_overrides_default_backoff() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord
-        .refresh_server_failed
-        .store(true, Ordering::SeqCst);
+    let f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_server_failed, true);
     *f.discord.refresh_server_retry_after.lock() = Some("30".into());
-    f.discord.spent_budget.store(true, Ordering::SeqCst);
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    set_flag(&f.discord.spent_budget, true);
+    f.get_is("/api/guilds/10/config", 400).await;
     assert_refresh_wait(&f, std::time::Duration::from_secs(30)).await;
     assert_refresh_session_kept(&f).await;
     // Other sessions for the same user still obey the token endpoint's budget.
@@ -7234,11 +6742,43 @@ async fn temporary_refresh_server_retry_after_overrides_default_backoff() {
             .unwrap_err()
             .is::<oauth::DiscordRateLimit>()
     );
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::BAD_REQUEST
+    f.get_is("/api/guilds/10/config", 400).await;
+    assert_eq!(f.token_calls(), 1);
+}
+
+async fn logout_session(f: &Fixture, session: Session) {
+    let mut headers = HeaderMap::new();
+    headers.insert(axum::http::header::ORIGIN, f.origin().parse().unwrap());
+    let response = logout(
+        session,
+        axum::extract::State(Arc::clone(&f.app)),
+        headers,
+        Query(ReturnToQuery { return_to: None }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn callback_login(f: &Fixture, session: Session) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        COOKIE,
+        format!("{COOKIE_OAUTH_STATE}=fixture").parse().unwrap(),
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+    let response = callback_response(
+        session,
+        &f.app.cfg,
+        &f.app.oauth,
+        Some(&f.app),
+        headers,
+        CallbackQuery {
+            code: Some("fixture".into()),
+            state: Some("fixture".into()),
+            _error: None,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]
@@ -7263,20 +6803,7 @@ async fn coordinator_authenticate_sign_out_cycles_release_entries() {
             assert!(auth.token.is_some() && auth.refresh.is_some() && auth.guilds.is_some());
             auth.hold_refresh(&anyhow::anyhow!("temporary failure"));
         }
-        let mut headers = HeaderMap::new();
-        let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
-        let response = logout(
-            session,
-            axum::extract::State(Arc::clone(&f.app)),
-            headers,
-            Query(ReturnToQuery { return_to: None }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        logout_session(&f, session).await;
         assert!(
             f.app.auth_sessions.is_empty(),
             "sign-out retained a coordinator"
@@ -7303,39 +6830,21 @@ async fn assert_coordinator_payload_released(entry: &tokio::sync::Mutex<SessionA
 #[tokio::test]
 async fn coordinator_oauth_rotation_retires_old_entry_and_payload() {
     let f = Fixture::new(false).await;
-    let old_id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let old_id = f.session_id();
     let session = Session::new(Some(old_id), Arc::new(f.store.clone()), None);
     require_auth_fresh(&f.app, &session).await.ok().unwrap();
     let old_entry = refresh_state(&f).await;
     let waiting = Session::new(Some(old_id), Arc::new(f.store.clone()), None);
     assert_eq!(waiting.get::<u64>(SESSION_USER).await.unwrap(), Some(42));
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        COOKIE,
-        format!("{COOKIE_OAUTH_STATE}=fixture").parse().unwrap(),
-    );
-    let response = callback_response(
-        session.clone(),
-        &f.app.cfg,
-        &f.app.oauth,
-        Some(&f.app),
-        headers,
-        CallbackQuery {
-            code: Some("fixture".into()),
-            state: Some("fixture".into()),
-            _error: None,
-        },
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    callback_login(&f, session.clone()).await;
     assert_ne!(session.id(), Some(old_id));
     assert!(!f.app.auth_sessions.contains_key(&old_id));
     assert_coordinator_payload_released(&old_entry).await;
     assert!(f.app.retired_auth_sessions.contains_key(&old_id));
-    let calls = f.discord.calls.load(Ordering::SeqCst);
+    let calls = f.calls();
     assert!(require_auth_fresh(&f.app, &waiting).await.is_err());
     assert!(!f.app.auth_sessions.contains_key(&old_id));
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(f.calls(), calls);
     let old_session = Session::new(Some(old_id), Arc::new(f.store.clone()), None);
     assert!(
         old_session
@@ -7352,7 +6861,7 @@ async fn coordinator_oauth_rotation_retires_old_entry_and_payload() {
 #[tokio::test]
 async fn coordinator_sweep_bounds_idle_entries_without_splitting_active_owner() {
     let f = Fixture::new(false).await;
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let id = f.session_id();
     let session = Session::new(Some(id), Arc::new(f.store.clone()), None);
     require_auth_fresh(&f.app, &session).await.ok().unwrap();
     let entry = refresh_state(&f).await;
@@ -7401,7 +6910,7 @@ async fn coordinator_sweep_bounds_idle_entries_without_splitting_active_owner() 
 #[tokio::test]
 async fn coordinator_sweep_keeps_fresh_dead_marker_until_named_ttl() {
     let f = Fixture::new(false).await;
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let id = f.session_id();
     let stale_session = Session::new(Some(id), Arc::new(f.store.clone()), None);
     // Load before the permanent refusal deletes the store record.
     assert!(
@@ -7411,10 +6920,8 @@ async fn coordinator_sweep_keeps_fresh_dead_marker_until_named_ttl() {
             .unwrap()
             .is_some()
     );
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord.refresh_failed.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_failed, true);
     let session = Session::new(Some(id), Arc::new(f.store.clone()), None);
     assert!(
         require_auth_fresh(&f.app, &session)
@@ -7434,7 +6941,7 @@ async fn coordinator_sweep_keeps_fresh_dead_marker_until_named_ttl() {
     f.app
         .sweep_auth_sessions(since + AUTH_SESSION_DEAD_TTL - std::time::Duration::from_secs(1));
     assert!(f.app.auth_sessions.contains_key(&id));
-    let calls = f.discord.token_calls.load(Ordering::SeqCst);
+    let calls = f.token_calls();
     assert!(
         require_auth_fresh(&f.app, &stale_session)
             .await
@@ -7443,7 +6950,7 @@ async fn coordinator_sweep_keeps_fresh_dead_marker_until_named_ttl() {
             .0
             .is::<AuthLost>()
     );
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), calls);
+    assert_eq!(f.token_calls(), calls);
     allow_coordinator_sweep(&f.app);
     f.app.sweep_auth_sessions(since + AUTH_SESSION_DEAD_TTL);
     assert!(f.app.auth_sessions.is_empty());
@@ -7477,29 +6984,21 @@ async fn refresh_server_waits_are_capped_without_overflow() {
     ] {
         let f = Fixture::new(false).await;
         f.app.guild_cache.clear();
-        f.discord
-            .unauthorized_until_refresh
-            .store(true, Ordering::SeqCst);
+        set_flag(&f.discord.unauthorized_until_refresh, true);
         if rate_limited {
-            f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
+            set_flag(&f.discord.refresh_rate_limited, true);
             *f.discord.retry_after.lock() = header;
             *f.discord.body_retry_after.lock() = body;
         } else {
-            f.discord
-                .refresh_server_failed
-                .store(true, Ordering::SeqCst);
+            set_flag(&f.discord.refresh_server_failed, true);
             *f.discord.refresh_server_retry_after.lock() = Some(header);
         }
-        let (status, response) = f.request("POST", "/api/me", "").await;
-        assert_eq!(
-            status,
-            if rate_limited {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::BAD_REQUEST
-            },
-            "{response}"
-        );
+        let expected = if rate_limited {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        f.post_is("/api/me", "", expected.as_u16()).await;
         assert_refresh_session_kept(&f).await;
         assert_refresh_wait(&f, REFRESH_RETRY_MAX).await;
         let state = refresh_state(&f).await;
@@ -7511,24 +7010,21 @@ async fn refresh_server_waits_are_capped_without_overflow() {
         // credentials or introducing a process-lifetime session hold.
         if rate_limited {
             expire_refresh_hold(&f).await;
-            let guild_calls = f.discord.calls.load(Ordering::SeqCst);
-            let profile_calls = f.discord.me_calls.load(Ordering::SeqCst);
+            let (guild_calls, profile_calls) = (f.calls(), f.me_calls());
             for (method, path) in [("POST", "/api/me"), ("GET", "/api/guilds/10/config")] {
-                let (status, body) = f.request(method, path, "").await;
-                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-                assert_eq!(body["code"], "discord_rate_limited");
-                assert_eq!(f.discord.calls.load(Ordering::SeqCst), guild_calls);
-                assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), profile_calls);
-                assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 1);
+                f.req_err(method, path, "", 429, "discord_rate_limited")
+                    .await;
+                assert_eq!(
+                    (f.calls(), f.me_calls(), f.token_calls()),
+                    (guild_calls, profile_calls, 1)
+                );
             }
             assert_refresh_session_kept(&f).await;
             // Clearing the shared gate permits recovery without another session hold.
             clear_oauth_budget(&f);
-            f.discord
-                .refresh_rate_limited
-                .store(false, Ordering::SeqCst);
-            assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
-            assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 2);
+            set_flag(&f.discord.refresh_rate_limited, false);
+            f.me_ok().await;
+            assert_eq!(f.token_calls(), 2);
         }
     }
 }
@@ -7537,25 +7033,16 @@ async fn refresh_server_waits_are_capped_without_overflow() {
 async fn refresh_hold_resets_when_existing_access_token_authorizes_again() {
     let f = Fixture::new(false).await;
     f.app.guild_cache.clear();
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    f.discord
-        .refresh_server_failed
-        .store(true, Ordering::SeqCst);
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    set_flag(&f.discord.refresh_server_failed, true);
     for seconds in [5, 10] {
-        assert_eq!(
-            f.request("POST", "/api/me", "").await.0,
-            StatusCode::BAD_REQUEST
-        );
+        f.post_is("/api/me", "", 400).await;
         assert_refresh_wait(&f, std::time::Duration::from_secs(seconds)).await;
         expire_refresh_hold(&f).await;
     }
-    f.discord
-        .unauthorized_until_refresh
-        .store(false, Ordering::SeqCst);
-    assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 2);
+    set_flag(&f.discord.unauthorized_until_refresh, false);
+    f.me_ok().await;
+    assert_eq!(f.token_calls(), 2);
     let state = refresh_state(&f).await;
     assert!(state.lock().await.refresh_hold.is_none());
     assert!(state.lock().await.refresh_backoff.is_zero());
@@ -7563,39 +7050,21 @@ async fn refresh_hold_resets_when_existing_access_token_authorizes_again() {
     drop(state);
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.app.guild_cache.clear();
-    f.discord
-        .unauthorized_until_refresh
-        .store(true, Ordering::SeqCst);
-    assert_eq!(
-        f.request("POST", "/api/me", "").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    set_flag(&f.discord.unauthorized_until_refresh, true);
+    f.post_is("/api/me", "", 400).await;
     assert_refresh_wait(&f, REFRESH_RETRY_MIN).await;
-    assert_eq!(f.discord.token_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(f.token_calls(), 3);
 }
 
 #[tokio::test]
 async fn retired_hydrated_handle_cannot_recreate_coordinator() {
     let f = Fixture::new(true).await;
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let id = f.session_id();
     let waiting = Session::new(Some(id), Arc::new(f.store.clone()), None);
     assert_eq!(waiting.get::<u64>(SESSION_USER).await.unwrap(), Some(42));
     assert!(f.app.auth_sessions.is_empty());
-    let mut headers = HeaderMap::new();
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
-    let response = logout(
-        Session::new(Some(id), Arc::new(f.store.clone()), None),
-        axum::extract::State(Arc::clone(&f.app)),
-        headers,
-        Query(ReturnToQuery { return_to: None }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let calls = f.discord.calls.load(Ordering::SeqCst);
+    logout_session(&f, Session::new(Some(id), Arc::new(f.store.clone()), None)).await;
+    let calls = f.calls();
     assert!(
         require_auth_fresh(&f.app, &waiting).await.is_err(),
         "retired hydrated handle authorized again"
@@ -7604,29 +7073,11 @@ async fn retired_hydrated_handle_cannot_recreate_coordinator() {
         f.app.auth_sessions.is_empty(),
         "retired ID recreated a coordinator"
     );
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(f.calls(), calls);
     assert!(session_owner(&f.app, &waiting).await.is_err());
     assert!(waiting.is_empty().await);
     let fresh = Session::new(Some(id), Arc::new(f.store.clone()), None);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        COOKIE,
-        format!("{COOKIE_OAUTH_STATE}=fixture").parse().unwrap(),
-    );
-    let response = callback_response(
-        fresh.clone(),
-        &f.app.cfg,
-        &f.app.oauth,
-        Some(&f.app),
-        headers,
-        CallbackQuery {
-            code: Some("fixture".into()),
-            state: Some("fixture".into()),
-            _error: None,
-        },
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    callback_login(&f, fresh.clone()).await;
     assert_ne!(fresh.id(), Some(id));
     fresh.save().await.unwrap();
     require_auth_fresh(&f.app, &fresh).await.ok().unwrap();
@@ -7642,9 +7093,8 @@ async fn retired_hydrated_handle_cannot_recreate_coordinator() {
 #[tokio::test]
 async fn retired_delayed_response_save_cannot_restore_authority() {
     for definitive_refusal in [false, true] {
-        let f = Fixture::new(true).await;
-        f.enroll(10).await;
-        let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+        let f = Fixture::enrolled(true, &[10]).await;
+        let id = f.session_id();
         let hydrated = Arc::new(tokio::sync::Notify::new());
         let authenticate = Arc::new(tokio::sync::Notify::new());
         let authorized = Arc::new(tokio::sync::Notify::new());
@@ -7695,21 +7145,16 @@ async fn retired_delayed_response_save_cannot_restore_authority() {
             .unwrap();
         let response = tokio::spawn(delayed.oneshot(request));
         hydrated.notified().await;
-        f.discord
-            .unauthorized_until_refresh
-            .store(true, Ordering::SeqCst);
+        set_flag(&f.discord.unauthorized_until_refresh, true);
         let leader = Session::new(Some(id), Arc::new(f.store.clone()), None);
         require_auth_fresh(&f.app, &leader).await.ok().unwrap();
         authenticate.notify_one();
         authorized.notified().await;
         if definitive_refusal {
             expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-            f.discord.still_unauthorized.store(true, Ordering::SeqCst);
-            f.discord.refresh_failed.store(true, Ordering::SeqCst);
-            assert_eq!(
-                f.request("GET", "/api/guilds/10/config", "").await.0,
-                StatusCode::UNAUTHORIZED
-            );
+            set_flag(&f.discord.still_unauthorized, true);
+            set_flag(&f.discord.refresh_failed, true);
+            f.get_is("/api/guilds/10/config", 401).await;
             let SessionLifecycle::Retired { since } =
                 refresh_state(&f).await.lock().await.lifecycle
             else {
@@ -7718,23 +7163,7 @@ async fn retired_delayed_response_save_cannot_restore_authority() {
             allow_coordinator_sweep(&f.app);
             f.app.sweep_auth_sessions(since + AUTH_SESSION_DEAD_TTL);
         } else {
-            let mut headers = HeaderMap::new();
-            let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-                .unwrap()
-                .origin()
-                .ascii_serialization();
-            headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
-            assert_eq!(
-                logout(
-                    leader,
-                    axum::extract::State(Arc::clone(&f.app)),
-                    headers,
-                    Query(ReturnToQuery { return_to: None })
-                )
-                .await
-                .status(),
-                StatusCode::OK
-            );
+            logout_session(&f, leader).await;
         }
         assert!(f.app.auth_sessions.is_empty());
         use tower_sessions::SessionStore as _;
@@ -7745,14 +7174,9 @@ async fn retired_delayed_response_save_cannot_restore_authority() {
         assert!(f.store.load(&id).await.unwrap().is_some());
         let owner = Session::new(Some(id), Arc::new(f.store.clone()), None);
         assert_eq!(owner.get::<u64>(SESSION_USER).await.unwrap(), Some(42));
-        let calls = (
-            f.discord.calls.load(Ordering::SeqCst),
-            f.discord.token_calls.load(Ordering::SeqCst),
-            f.discord.me_calls.load(Ordering::SeqCst),
-        );
-        let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["code"], "auth_lost");
+        let calls = (f.calls(), f.token_calls(), f.me_calls());
+        f.req_err("GET", "/api/guilds/10/config", "", 401, "auth_lost")
+            .await;
         assert!(f.store.load(&id).await.unwrap().is_none());
         // The independently hydrated owner handle must also reject and clear.
         assert!(
@@ -7765,47 +7189,8 @@ async fn retired_delayed_response_save_cannot_restore_authority() {
         );
         assert!(owner.is_empty().await);
         assert!(f.app.auth_sessions.is_empty());
-        assert_eq!(
-            (
-                f.discord.calls.load(Ordering::SeqCst),
-                f.discord.token_calls.load(Ordering::SeqCst),
-                f.discord.me_calls.load(Ordering::SeqCst)
-            ),
-            calls
-        );
+        assert_eq!((f.calls(), f.token_calls(), f.me_calls()), calls);
     }
-}
-
-async fn blocker_request(
-    f: &Fixture,
-    method: &str,
-    path: &str,
-    body: &str,
-) -> (StatusCode, serde_json::Value) {
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(COOKIE, &f.cookie)
-                .header(axum::http::header::ORIGIN, origin)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_owned()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
 }
 
 // Hold a modified response so the real session middleware writes its old row
@@ -7962,34 +7347,39 @@ async fn login_without_cached_discord_data(f: &mut Fixture) {
 }
 
 #[tokio::test]
-async fn fresh_login_reuses_callback_guild_list_for_me() {
-    let mut f = Fixture::new(false).await;
+async fn fresh_login_reuses_callback_snapshot_for_me_and_config_until_expiry() {
+    let mut f = Fixture::enrolled(false, &[10]).await;
     login_without_cached_discord_data(&mut f).await;
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(f.calls(), 1);
+    let me = f.me_ok().await;
     assert_eq!(me["user"]["username"], "live-profile");
     assert_eq!(me["guilds"][0]["id"], "10");
     assert_eq!(me["role_discovery_incomplete"], false);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((f.calls(), f.me_calls()), (1, 1));
+    f.post_ok("/api/guilds/10/config", "").await;
+    assert_eq!(
+        f.calls(),
+        1,
+        "callback and first config read must share one guild lookup"
+    );
+
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    f.post_ok("/api/guilds/10/config", "").await;
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn fresh_login_config_reuses_callback_snapshot_when_bucket_is_exhausted() {
-    let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.discord.spent_budget.store(true, Ordering::SeqCst);
+    let mut f = Fixture::enrolled(false, &[10]).await;
+    set_flag(&f.discord.spent_budget, true);
     login_without_cached_discord_data(&mut f).await;
     let observed_at = f.app.guild_cache.get(&42).unwrap().0;
 
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["id"], "10");
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "first config read: {config}");
+    f.post_ok("/api/guilds/10/config", "").await;
     assert_eq!(me["role_discovery_incomplete"], true);
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.calls(), 1);
 
     let state = refresh_state(&f).await;
     {
@@ -8000,54 +7390,31 @@ async fn fresh_login_config_reuses_callback_snapshot_when_bucket_is_exhausted() 
 
     let login_cookie = f.cookie.clone();
     for token in ["fixture-token", "refreshed-token"] {
-        let other = Session::new(None, Arc::new(f.store.clone()), None);
-        other.insert(SESSION_USER, 42u64).await.unwrap();
-        other.insert(SESSION_TOKEN, token).await.unwrap();
-        other.save().await.unwrap();
-        f.cookie = format!("{SESSION_COOKIE_NAME}={}", other.id().unwrap());
-        let (status, me) = f.request("POST", "/api/me", "").await;
-        assert_eq!(status, StatusCode::OK, "{me}");
-        assert_eq!(me["guilds"][0]["id"], "10");
-        let (status, body) = f.request("POST", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        assert_eq!(body["code"], "discord_rate_limited");
+        f.cookie = f.session_cookie(42, Some(token), None).await;
+        assert_eq!(f.me_ok().await["guilds"][0]["id"], "10");
+        f.req_err(
+            "POST",
+            "/api/guilds/10/config",
+            "",
+            429,
+            "discord_rate_limited",
+        )
+        .await;
     }
 
     f.cookie = login_cookie;
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "short rate-limit fallback: {config}"
-    );
+    f.post_ok("/api/guilds/10/config", "").await;
     expire_auth_cache(&f.app, GUILD_AUTH_MAX_STALE).await;
-    let (status, body) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert_eq!(body["code"], "discord_rate_limited");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn fresh_login_config_refetches_only_after_callback_snapshot_freshness_expires() {
-    let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
-    login_without_cached_discord_data(&mut f).await;
-
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    assert_eq!(
-        f.discord.calls.load(Ordering::SeqCst),
-        1,
-        "callback and first config read must share one guild lookup"
-    );
-
-    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    f.req_err(
+        "POST",
+        "/api/guilds/10/config",
+        "",
+        429,
+        "discord_rate_limited",
+    )
+    .await;
+    assert_eq!(f.calls(), 1);
 }
 
 #[derive(Clone, Default)]
@@ -8101,7 +7468,7 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
     f.enroll(10).await;
     *f.discord.retry_after.lock() = "120".into();
     *f.discord.body_retry_after.lock() = Some(119.25);
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, true);
 
     let logs = DiscordRateLimitLog::default();
     f.app.oauth.freeze_test_time();
@@ -8116,7 +7483,7 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
     assert_eq!(status, StatusCode::OK, "{me}");
     assert_eq!(again, StatusCode::OK);
     assert_eq!(me["user"]["username"], "live-profile");
-    assert_eq!(me["guilds"], serde_json::json!([]));
+    assert_eq!(me["guilds"], json!([]));
     assert_eq!(me["role_discovery_incomplete"], true);
     assert!(f.app.guild_cache.is_empty());
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
@@ -8149,18 +7516,14 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
     let deadlines = super::discord_retry::load_deadlines(&f.app.db).unwrap();
     assert_eq!(deadlines.len(), 1, "{deadlines:?}");
     assert_eq!(deadlines["g:42"], oauth::TEST_RECEIVED_MS + 119_250);
-    assert_eq!(
-        f.request("GET", "/api/guilds/10/config", "").await.0,
-        StatusCode::TOO_MANY_REQUESTS,
-    );
+    f.get_is("/api/guilds/10/config", 429).await;
 
-    f.discord.rate_limited.store(false, Ordering::SeqCst);
+    set_flag(&f.discord.rate_limited, false);
     clear_oauth_budget(&f);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], false);
     assert_eq!(me["guilds"][0]["id"], "10");
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
@@ -8168,8 +7531,8 @@ async fn restarted_api_preserves_scoped_discord_wait_and_displays_new_sessions()
     for global in [false, true] {
         let mut f = Fixture::new(false).await;
         *f.discord.retry_after.lock() = "120".into();
-        f.discord.rate_limited.store(true, Ordering::SeqCst);
-        f.discord.global_scope.store(global, Ordering::SeqCst);
+        set_flag(&f.discord.rate_limited, true);
+        set_flag(&f.discord.global_scope, global);
         login_without_cached_discord_data(&mut f).await;
         let deadlines = super::discord_retry::load_deadlines(&f.app.db).unwrap();
         let expected = if global { "global" } else { "g:42" };
@@ -8190,111 +7553,75 @@ async fn restarted_api_preserves_scoped_discord_wait_and_displays_new_sessions()
         f.store = MemoryStore::default();
         f.router = router_with_store(Arc::clone(&restarted), f.store.clone());
         f.app = restarted;
-        f.discord.rate_limited.store(false, Ordering::SeqCst);
+        set_flag(&f.discord.rate_limited, false);
         for (id, token) in [(42u64, "refreshed-token"), (99, "other-user-token")] {
-            let session = Session::new(None, Arc::new(f.store.clone()), None);
-            session.insert(SESSION_USER, id).await.unwrap();
-            session.insert(SESSION_TOKEN, token).await.unwrap();
-            session.save().await.unwrap();
-            f.cookie = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
-            let (status, me) = f.request("POST", "/api/me", "").await;
-            assert_eq!(status, StatusCode::OK, "{me}");
+            f.cookie = f.session_cookie(id, Some(token), None).await;
+            let me = f.me_ok().await;
             let limited = id == 42 || global;
             assert_eq!(me["role_discovery_incomplete"], limited);
             assert_eq!(me["guilds"].as_array().unwrap().is_empty(), limited);
             assert_eq!(me["user"]["id"], id.to_string());
         }
-        assert_eq!(
-            f.discord.calls.load(Ordering::SeqCst),
-            if global { 1 } else { 2 }
-        );
-        assert_eq!(
-            f.discord.me_calls.load(Ordering::SeqCst),
-            if global { 1 } else { 3 }
-        );
+        assert_eq!(f.calls(), if global { 1 } else { 2 });
+        assert_eq!(f.me_calls(), if global { 1 } else { 3 });
     }
 }
 
-async fn recovery_rejects_late_save(definitive_refusal: bool) {
+#[tokio::test]
+async fn review_blocker_recovery_rejects_late_save() {
     use tower_sessions::SessionStore as _;
-    for (method, route, body) in [
-        ("GET", "/api/service-upgrade", ""),
-        (
-            "POST",
-            "/api/service-upgrade/check",
-            r#"{"channel":"invalid"}"#,
-        ),
-        (
-            "POST",
-            "/api/service-upgrade",
-            r#"{"bot_digest":"","api_digest":"","confirmed":false}"#,
-        ),
-        ("POST", "/api/service-upgrade/cancel", r#"{"id":""}"#),
-    ] {
-        let f = Fixture::new(true).await;
-        let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
-        let (finish, response) = delayed_session_save(&f).await;
-        if definitive_refusal {
-            f.app.guild_cache.clear();
-            f.discord.still_unauthorized.store(true, Ordering::SeqCst);
-            f.discord.refresh_failed.store(true, Ordering::SeqCst);
-            let (status, body) = f.request("POST", "/api/me", "").await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-            assert_eq!(body["code"], "auth_lost");
-            let SessionLifecycle::Retired { since } =
-                refresh_state(&f).await.lock().await.lifecycle
-            else {
-                panic!("permanent refusal must retire the coordinator");
-            };
-            allow_coordinator_sweep(&f.app);
-            f.app.sweep_auth_sessions(since + AUTH_SESSION_DEAD_TTL);
-        } else {
-            assert_eq!(
-                blocker_request(&f, "POST", "/logout", "").await.0,
-                StatusCode::OK
-            );
-        }
-        assert!(f.store.load(&id).await.unwrap().is_none());
-        assert!(f.app.auth_sessions.is_empty());
-        finish.notify_one();
-        response.await.unwrap();
-        assert!(f.store.load(&id).await.unwrap().is_some());
-        let calls = (
-            f.discord.calls.load(Ordering::SeqCst),
-            f.discord.token_calls.load(Ordering::SeqCst),
-            f.discord.me_calls.load(Ordering::SeqCst),
-        );
-        let (status, body) = blocker_request(&f, method, route, body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {route}: {body}");
-        assert_eq!(body["code"], "auth_lost");
-        assert!(f.store.load(&id).await.unwrap().is_none());
-        assert!(f.app.auth_sessions.is_empty());
-        assert_eq!(
-            calls,
+    for definitive_refusal in [false, true] {
+        for (method, route, body) in [
+            ("GET", "/api/service-upgrade", ""),
             (
-                f.discord.calls.load(Ordering::SeqCst),
-                f.discord.token_calls.load(Ordering::SeqCst),
-                f.discord.me_calls.load(Ordering::SeqCst),
-            )
-        );
+                "POST",
+                "/api/service-upgrade/check",
+                r#"{"channel":"invalid"}"#,
+            ),
+            (
+                "POST",
+                "/api/service-upgrade",
+                r#"{"bot_digest":"","api_digest":"","confirmed":false}"#,
+            ),
+            ("POST", "/api/service-upgrade/cancel", r#"{"id":""}"#),
+        ] {
+            let f = Fixture::new(true).await;
+            let id = f.session_id();
+            let (finish, response) = delayed_session_save(&f).await;
+            if definitive_refusal {
+                f.app.guild_cache.clear();
+                set_flag(&f.discord.still_unauthorized, true);
+                set_flag(&f.discord.refresh_failed, true);
+                f.req_err("POST", "/api/me", "", 401, "auth_lost").await;
+                let SessionLifecycle::Retired { since } =
+                    refresh_state(&f).await.lock().await.lifecycle
+                else {
+                    panic!("permanent refusal must retire the coordinator");
+                };
+                allow_coordinator_sweep(&f.app);
+                f.app.sweep_auth_sessions(since + AUTH_SESSION_DEAD_TTL);
+            } else {
+                f.owner_post("/logout", "").await;
+            }
+            assert!(f.store.load(&id).await.unwrap().is_none());
+            assert!(f.app.auth_sessions.is_empty());
+            finish.notify_one();
+            response.await.unwrap();
+            assert!(f.store.load(&id).await.unwrap().is_some());
+            let calls = (f.calls(), f.token_calls(), f.me_calls());
+            f.owner_err(method, route, body, 401, "auth_lost").await;
+            assert!(f.store.load(&id).await.unwrap().is_none());
+            assert!(f.app.auth_sessions.is_empty());
+            assert_eq!(calls, (f.calls(), f.token_calls(), f.me_calls()));
+        }
     }
-}
-
-#[tokio::test]
-async fn review_blocker_recovery_rejects_late_save_after_logout() {
-    recovery_rejects_late_save(false).await;
-}
-
-#[tokio::test]
-async fn review_blocker_recovery_rejects_late_save_after_refusal() {
-    recovery_rejects_late_save(true).await;
 }
 
 #[tokio::test]
 async fn review_blocker_oauth_rotation_rejects_late_save() {
     use tower_sessions::SessionStore as _;
     let f = Fixture::new(true).await;
-    let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let id = f.session_id();
     let (finish, response) = delayed_session_save(&f).await;
     let callback = oauth_callback_request(&f, &f.cookie).await;
     assert_eq!(callback.status(), StatusCode::SEE_OTHER);
@@ -8315,34 +7642,29 @@ async fn review_blocker_oauth_rotation_rejects_late_save() {
     finish.notify_one();
     response.await.unwrap();
     assert!(f.store.load(&id).await.unwrap().is_some());
-    let calls = f.discord.calls.load(Ordering::SeqCst);
-    let (status, body) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "auth_lost");
+    let calls = f.calls();
+    f.req_err("POST", "/api/me", "", 401, "auth_lost").await;
     assert!(f.store.load(&id).await.unwrap().is_none());
     let new_id = new_cookie.split_once('=').unwrap().1.parse().unwrap();
     assert!(!f.app.auth_sessions.contains_key(&id));
     assert_eq!(f.app.auth_sessions.len(), 1);
     assert!(f.app.auth_sessions.contains_key(&new_id));
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(f.calls(), calls);
     let current = Session::new(Some(new_id), Arc::new(f.store.clone()), None);
     require_auth_fresh(&f.app, &current).await.ok().unwrap();
 }
 
 #[tokio::test]
-async fn review_blocker_logout_ignores_unknown_cookie() {
+async fn review_blocker_logout_and_oauth_rotation_ignore_unknown_cookies() {
     use tower_sessions::SessionStore as _;
     let mut f = Fixture::new(true).await;
     let real_cookie = f.cookie.clone();
-    let real_id = real_cookie.split_once('=').unwrap().1.parse().unwrap();
+    let real_id = f.session_id();
     for _ in 0..8 {
         let id = tower_sessions::session::Id::default();
         assert!(f.store.load(&id).await.unwrap().is_none());
         f.cookie = format!("{SESSION_COOKIE_NAME}={id}");
-        assert_eq!(
-            blocker_request(&f, "POST", "/logout", "").await.0,
-            StatusCode::OK
-        );
+        f.owner_post("/logout", "").await;
         assert!(
             f.app.retired_auth_sessions.is_empty(),
             "unknown cookie allocated a tombstone"
@@ -8351,36 +7673,26 @@ async fn review_blocker_logout_ignores_unknown_cookie() {
     // A persisted identity without a coordinator must still be fenced.
     f.cookie = real_cookie;
     assert!(f.app.auth_sessions.is_empty());
-    assert_eq!(
-        blocker_request(&f, "POST", "/logout", "").await.0,
-        StatusCode::OK
-    );
+    f.owner_post("/logout", "").await;
     assert!(f.app.retired_auth_sessions.contains_key(&real_id));
     assert!(f.store.load(&real_id).await.unwrap().is_none());
     // A coordinator also proves ownership if its store row has disappeared.
     let g = Fixture::new(true).await;
-    let id = g.cookie.split_once('=').unwrap().1.parse().unwrap();
+    let id = g.session_id();
     let session = Session::new(Some(id), Arc::new(g.store.clone()), None);
     require_auth_fresh(&g.app, &session).await.ok().unwrap();
     g.store.delete(&id).await.unwrap();
-    assert_eq!(
-        blocker_request(&g, "POST", "/logout", "").await.0,
-        StatusCode::OK
-    );
+    g.owner_post("/logout", "").await;
     assert!(g.app.retired_auth_sessions.contains_key(&id));
     assert!(g.app.auth_sessions.is_empty());
-}
-
-#[tokio::test]
-async fn review_blocker_oauth_rotation_ignores_unknown_cookie() {
-    let f = Fixture::new(true).await;
+    // Unknown OAuth rotation cookies also must not allocate tombstones.
+    let h = Fixture::new(true).await;
     for _ in 0..2 {
         let id = tower_sessions::session::Id::default();
-        let cookie = format!("{SESSION_COOKIE_NAME}={id}");
-        let response = oauth_callback_request(&f, &cookie).await;
+        let response = oauth_callback_request(&h, &format!("{SESSION_COOKIE_NAME}={id}")).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert!(
-            f.app.retired_auth_sessions.is_empty(),
+            h.app.retired_auth_sessions.is_empty(),
             "unknown OAuth cookie allocated a tombstone"
         );
         assert!(
@@ -8399,12 +7711,9 @@ async fn tombstone_margin_rejects_unseen_late_save_past_inactivity() {
     // Both owner-only recovery and Discord-backed authentication must fail.
     for route in ["/api/service-upgrade", "/api/me"] {
         let f = Fixture::new(true).await;
-        let id = f.cookie.split_once('=').unwrap().1.parse().unwrap();
+        let id = f.session_id();
         let (finish, response) = delayed_session_save(&f).await;
-        assert_eq!(
-            blocker_request(&f, "POST", "/logout", "").await.0,
-            StatusCode::OK
-        );
+        f.owner_post("/logout", "").await;
         assert!(f.store.load(&id).await.unwrap().is_none());
         let retirement = tower_sessions::cookie::time::OffsetDateTime::now_utc();
         finish.notify_one();
@@ -8480,18 +7789,17 @@ async fn tombstone_margin_rejects_unseen_late_save_past_inactivity() {
 
 #[tokio::test]
 async fn known_bad_image_routes_require_current_page_and_live_permission() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let hash = "ab".repeat(32);
-    let body = serde_json::json!({"hash": hash, "note": null}).to_string();
-    let old = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (status, _) = f
-        .request_token("POST", "/api/guilds/10/known-bad-images", &body, None)
-        .await;
-    assert_ne!(status, StatusCode::OK);
-    db::retire_guild_enrollment(&f.app.db, 10, 100)
-        .await
-        .unwrap();
+    let body = json!({"hash": hash, "note": null}).to_string();
+    let old = f.enrollment(10).await;
+    assert_ne!(
+        f.request_token("POST", "/api/guilds/10/known-bad-images", &body, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    f.retire(10, 100).await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
@@ -8520,53 +7828,37 @@ async fn known_bad_image_routes_require_current_page_and_live_permission() {
     );
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
     f.discord.guilds.lock().clear();
-    assert_ne!(
-        f.request("POST", "/api/guilds/10/known-bad-images", &body)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_ne!(
-        f.request(
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/api/guilds/10/known-bad-images".to_owned(),
+            body.as_str(),
+        ),
+        (
             "DELETE",
-            &format!("/api/guilds/10/known-bad-images/{hash}"),
-            ""
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+            format!("/api/guilds/10/known-bad-images/{hash}"),
+            "",
+        ),
+    ] {
+        assert_ne!(f.request(method, &path, payload).await.0, StatusCode::OK);
+    }
 }
 
 #[tokio::test]
 async fn known_bad_image_http_omits_stale_patch_after_writer_recovers_a_lost_reply() {
     use parking_lot::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    async fn read_op(
-        listener: &TcpListener,
-        nonces: &Mutex<jmodguard::control::NonceWindow>,
-    ) -> (TcpStream, db::ControlOp, String) {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
-        stream.read_exact(&mut frame).await.unwrap();
-        let (op, actor, _, id) =
-            jmodguard::control::open_frame(&[b'x'; 32], &frame, nonces).unwrap();
-        assert_eq!(actor, 42);
-        (stream, op, id)
-    }
+    use tokio::net::TcpListener;
 
     for captured_save in [true, false] {
-        let mut f = Fixture::new(false).await;
-        f.enroll(10).await;
+        let mut f = Fixture::enrolled(false, &[10]).await;
         let writer = f.app.db.clone();
-        let enrollment = db::guild_enrollment(&writer, 10).await.unwrap().unwrap();
+        let enrollment = f.enrollment(10).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         f.use_writer_link(listener.local_addr().unwrap());
         let peer = tokio::spawn(async move {
             let nonces = Mutex::new(jmodguard::control::NonceWindow::new());
-            let (first, op, id) = read_op(&listener, &nonces).await;
+            let (first, op, actor, id) = open_control_op(&listener, &nonces).await;
+            assert_eq!(actor, 42);
             let db::ControlOp::AddKnownBadImage { scope, hash, .. } = &op else {
                 panic!("expected the original image add, got {op:?}");
             };
@@ -8583,18 +7875,17 @@ async fn known_bad_image_http_omits_stale_patch_after_writer_recovers_a_lost_rep
                 .unwrap();
             assert!(matches!(removed, db::ControlReply::Saved { .. }));
             drop(first);
-            let (mut lookup, op, lookup_id) = read_op(&listener, &nonces).await;
+            let (mut lookup, op, actor, lookup_id) = open_control_op(&listener, &nonces).await;
+            assert_eq!(actor, 42);
             assert!(matches!(op, db::ControlOp::LookupResult));
             assert_eq!(lookup_id, id);
-            let frame = serde_json::to_vec(&reply).unwrap();
-            lookup.write_u32(frame.len() as u32).await.unwrap();
-            lookup.write_all(&frame).await.unwrap();
+            write_control_reply(&mut lookup, &reply).await;
         });
 
         let path = "/api/guilds/10/known-bad-images";
-        let image = serde_json::json!({"hash": "ab".repeat(32)});
-        let (status, saved) = if captured_save {
-            f.request_save(
+        let image = json!({"hash": "ab".repeat(32)});
+        let saved = if captured_save {
+            f.save_ok(
                 "POST",
                 path,
                 &image,
@@ -8603,32 +7894,29 @@ async fn known_bad_image_http_omits_stale_patch_after_writer_recovers_a_lost_rep
             )
             .await
         } else {
-            f.request("POST", path, &image.to_string()).await
+            f.json_ok("POST", path, &image).await
         };
-        assert_eq!(status, StatusCode::OK, "{saved}");
         peer.await.unwrap();
-        let (status, current) = f.request("POST", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::OK, "{current}");
+        let current = f.post_ok("/api/guilds/10/config", "").await;
         assert!(current["known_bad_images"].as_array().unwrap().is_empty());
-        assert_eq!(saved, serde_json::json!({"ok": true, "changed": true}));
+        assert_eq!(saved, json!({"ok": true, "changed": true}));
     }
 }
 
 #[tokio::test]
 async fn known_bad_image_http_add_list_remove_accepts_only_safe_metadata() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let hash = "ab".repeat(32);
-    let (_, before) = f.request("POST", "/api/guilds/10/config", "").await;
-    let body =
-        serde_json::json!({"hash": hash.to_uppercase(), "note": "confirmed spam"}).to_string();
-    let (status, saved) = f
-        .request("POST", "/api/guilds/10/known-bad-images", &body)
+    let before = f.post_ok("/api/guilds/10/config", "").await;
+    let saved = f
+        .json_ok(
+            "POST",
+            "/api/guilds/10/known-bad-images",
+            &json!({"hash": hash.to_uppercase(), "note": "confirmed spam"}),
+        )
         .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["changed"], true);
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK);
+    let config = f.post_ok("/api/guilds/10/config", "").await;
     let rows = config["known_bad_images"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["hash"], hash);
@@ -8637,16 +7925,16 @@ async fn known_bad_image_http_add_list_remove_accepts_only_safe_metadata() {
     assert_eq!(rows[0].as_object().unwrap().len(), 5);
     assert_eq!(
         saved["config_patch"],
-        serde_json::json!({
+        json!({
             "kind": "known_bad_images", "operation": "add", "value": rows[0],
             "previous_revision": before["config_revision"], "revision": config["config_revision"]
         })
     );
     assert_ne!(before["config_revision"], config["config_revision"]);
     for invalid in [
-        serde_json::json!({"hash": "unknown"}),
-        serde_json::json!({"note": "missing digest"}),
-        serde_json::json!({"hash": hash, "payload": "unsupported"}),
+        json!({"hash": "unknown"}),
+        json!({"note": "missing digest"}),
+        json!({"hash": hash, "payload": "unsupported"}),
     ] {
         assert_ne!(
             f.request(
@@ -8659,15 +7947,13 @@ async fn known_bad_image_http_add_list_remove_accepts_only_safe_metadata() {
             StatusCode::OK
         );
     }
-    let duplicate = serde_json::json!({"hash": hash.to_uppercase(), "note": "a different note"});
-    let (status, saved) = f
-        .request(
+    let saved = f
+        .json_ok(
             "POST",
             "/api/guilds/10/known-bad-images",
-            &duplicate.to_string(),
+            &json!({"hash": hash.to_uppercase(), "note": "a different note"}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["changed"], false);
     assert_eq!(saved["config_patch"]["value"], rows[0]);
     assert_eq!(
@@ -8676,19 +7962,17 @@ async fn known_bad_image_http_add_list_remove_accepts_only_safe_metadata() {
     );
     assert_eq!(saved["config_patch"]["revision"], config["config_revision"]);
 
-    let (status, removed) = f
-        .request(
-            "DELETE",
+    let removed = f
+        .del_ok(
             &format!("/api/guilds/10/known-bad-images/{}", hash.to_uppercase()),
             "",
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{removed}");
-    let (_, after) = f.request("POST", "/api/guilds/10/config", "").await;
+    let after = f.post_ok("/api/guilds/10/config", "").await;
     assert!(after["known_bad_images"].as_array().unwrap().is_empty());
     assert_eq!(
         removed["config_patch"],
-        serde_json::json!({
+        json!({
             "kind": "known_bad_images", "operation": "delete", "value": hash,
             "previous_revision": config["config_revision"], "revision": after["config_revision"]
         })
@@ -8697,27 +7981,24 @@ async fn known_bad_image_http_add_list_remove_accepts_only_safe_metadata() {
 
 #[tokio::test]
 async fn known_bad_image_delete_rate_limit_leaves_row_intact() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(false, &[10]).await;
     let hash = "ab".repeat(32);
-    let body = serde_json::json!({"hash": hash, "note": null}).to_string();
-    assert_eq!(
-        f.request("POST", "/api/guilds/10/known-bad-images", &body)
-            .await
-            .0,
-        StatusCode::OK
-    );
+    f.json_ok(
+        "POST",
+        "/api/guilds/10/known-bad-images",
+        &json!({"hash": hash, "note": null}),
+    )
+    .await;
     expire_auth_cache(&f.app, GUILD_AUTH_MAX_STALE).await;
-    f.discord.rate_limited.store(true, Ordering::SeqCst);
-    let (status, body) = f
-        .request(
-            "DELETE",
-            &format!("/api/guilds/10/known-bad-images/{hash}"),
-            "",
-        )
-        .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["code"], "discord_rate_limited");
+    set_flag(&f.discord.rate_limited, true);
+    f.req_err(
+        "DELETE",
+        &format!("/api/guilds/10/known-bad-images/{hash}"),
+        "",
+        429,
+        "discord_rate_limited",
+    )
+    .await;
     assert_eq!(
         db::load_config_parts(&f.app.db, 10)
             .await
@@ -8730,63 +8011,43 @@ async fn known_bad_image_delete_rate_limit_leaves_row_intact() {
 
 #[tokio::test]
 async fn case_list_summary_pages_preserve_cursor_and_private_fields() {
-    use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
-    };
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    use crate::db::guild_data::{CaseAction, CaseId, CaseOutcome};
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     let mut expected = Vec::new();
     for n in 1..=51 {
-        let id = CaseId::try_from(format!("{n:032x}")).unwrap();
-        store
-            .record_case(
-                scope.clone(),
-                id.clone(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit { entry_id: n },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: i64::MAX,
-                    actor_id: Some(42),
-                    occurred_at_ms: n,
-                    reason: Some("private reason".into()),
-                    evidence: CaseEvidence::Unavailable,
-                },
-                crate::tenant::case_limits(),
-            )
-            .await
-            .unwrap();
+        let id = record_case_seq(
+            &store,
+            &scope,
+            n,
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            (i64::MAX, Some(42)),
+            (n, Some("private reason")),
+        )
+        .await;
         expected.push(id.as_str().to_owned());
     }
     expected.reverse();
     let list_url = "/api/guilds/10/cases?sort=date&dir=desc";
-    let (status, first) = f.request("POST", &format!("{list_url}&limit=50"), "").await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["cases"], serde_json::json!(expected[..50]));
+    let first = f.post_ok(&format!("{list_url}&limit=50"), "").await;
+    assert_eq!(first["cases"], json!(expected[..50]));
     assert_eq!(first["summaries"].as_object().unwrap().len(), 50);
     for (n, id) in expected[..50].iter().enumerate() {
         assert_eq!(
             first["summaries"][id],
-            serde_json::json!({
+            json!({
                 "action": "ban", "outcome": "succeeded", "subject_id": i64::MAX.to_string(),
                 "actor_id": "42", "source_kind": "discord_audit", "occurred_at_ms": 51 - n
             })
         );
     }
     for limit in [0, 1, 100, u32::MAX] {
-        let (status, page) = f
-            .request(
-                "POST",
-                &format!("{list_url}&limit={limit}&removed=false"),
-                "",
-            )
+        let page = f
+            .post_ok(&format!("{list_url}&limit={limit}&removed=false"), "")
             .await;
-        assert_eq!(status, StatusCode::OK, "{page}");
         let count = if limit <= 1 { 1 } else { 51 };
-        assert_eq!(page["cases"], serde_json::json!(expected[..count]));
+        assert_eq!(page["cases"], json!(expected[..count]));
         assert_eq!(page["summaries"].as_object().unwrap().len(), count);
     }
     store
@@ -8797,68 +8058,49 @@ async fn case_list_summary_pages_preserve_cursor_and_private_fields() {
         .await
         .unwrap();
     for (id, occurred_at_ms) in [(52, 100), (53, 1)] {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::try_from(format!("{id:032x}")).unwrap(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit { entry_id: id },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: i64::MAX,
-                    actor_id: Some(42),
-                    occurred_at_ms,
-                    reason: None,
-                    evidence: CaseEvidence::Unavailable,
-                },
-                crate::tenant::case_limits(),
-            )
-            .await
-            .unwrap();
+        record_case_seq(
+            &store,
+            &scope,
+            id,
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            (i64::MAX, Some(42)),
+            (occurred_at_ms, None),
+        )
+        .await;
     }
     let cursor = first["next_cursor"].as_str().unwrap();
-    let (status, next) = f
-        .request("POST", &format!("{list_url}&after={cursor}&limit=50"), "")
+    let next = f
+        .post_ok(&format!("{list_url}&after={cursor}&limit=50"), "")
         .await;
-    assert_eq!(status, StatusCode::OK, "{next}");
-    assert_eq!(
-        next["cases"],
-        serde_json::json!([format!("{:032x}", 53), expected[50]])
-    );
+    assert_eq!(next["cases"], json!([format!("{:032x}", 53), expected[50]]));
     assert!(next["next_cursor"].is_null());
 }
 
 #[tokio::test]
 async fn case_history_pages_use_one_history_snapshot() {
     use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseHistoryBody, CaseHistoryData, CaseId, CaseOutcome,
-        CaseSource,
+        CaseAction, CaseHistoryBody, CaseHistoryData, CaseId, CaseOutcome,
     };
 
     let probe = Arc::new(db::StartupProbe::default());
     let _guard = db::enter_startup_probe(Some(probe.clone()));
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     let case = CaseId::new();
     store
         .record_case(
             scope.clone(),
             case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::DiscordAudit { entry_id: 1 },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 42,
-                actor_id: None,
-                occurred_at_ms: 1,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
+            test_case_data(
+                1,
+                CaseAction::Ban,
+                CaseOutcome::Succeeded,
+                42,
+                None,
+                1,
+                None,
+            ),
             crate::tenant::case_limits(),
         )
         .await
@@ -8887,7 +8129,7 @@ async fn case_history_pages_use_one_history_snapshot() {
             )
             .await
             .unwrap();
-        expected.push(serde_json::json!({
+        expected.push(json!({
             "id": id.as_str(),
             "sequence": sequence.to_string(),
             "entry": data,
@@ -8902,52 +8144,43 @@ async fn case_history_pages_use_one_history_snapshot() {
         ("", &expected[..32]),
     ] {
         let before = probe.transactions();
-        let (status, response) = f.request("GET", &format!("{url}{query}"), "").await;
+        let response = f.get_ok(&format!("{url}{query}")).await;
         transactions.push(probe.transactions() - before);
-        assert_eq!(status, StatusCode::OK, "{response}");
-        assert_eq!(
-            response,
-            serde_json::json!({ "history": page, "names": {} })
-        );
+        assert_eq!(response, json!({ "history": page, "names": {} }));
     }
     assert!(transactions[0] > 0);
     assert_eq!(transactions, [transactions[0]; 3]);
 
     assert!(store.remove_case(scope, case).await.unwrap());
-    let (status, response) = f.request("GET", &url, "").await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response, serde_json::json!({ "history": [], "names": {} }));
+    assert_eq!(f.get_ok(&url).await, json!({ "history": [], "names": {} }));
 }
 
 #[tokio::test]
 async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
     use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource, EvidenceCapture,
-        EvidenceLimits, EvidenceOrigin, EvidenceRequest,
+        CaseAction, CaseId, CaseOutcome, EvidenceCapture, EvidenceLimits, EvidenceOrigin,
+        EvidenceRequest,
     };
 
     let probe = Arc::new(db::StartupProbe::default());
     let _guard = db::enter_startup_probe(Some(probe.clone()));
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
+    let (store, scope) = f.live(10).await;
     let case = CaseId::new();
     store
         .record_case(
             scope.clone(),
             case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::DiscordAudit { entry_id: 1 },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 42,
-                actor_id: None,
-                occurred_at_ms: 1,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
+            test_case_data(
+                1,
+                CaseAction::Ban,
+                CaseOutcome::Succeeded,
+                42,
+                None,
+                1,
+                None,
+            ),
             crate::tenant::case_limits(),
         )
         .await
@@ -8959,14 +8192,7 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
     };
     let storage_id = CaseId::new();
     let url = format!("/api/guilds/10/cases/{}/evidence", case.as_str());
-    let statement_count = || {
-        probe
-            .primary_labels()
-            .iter()
-            .filter(|label| label.starts_with("guild db/guild_data/case_evidence:"))
-            .map(|label| probe.primary_statements(label))
-            .sum::<u64>()
-    };
+    let statement_count = || probe_statements(&probe, "guild db/guild_data/case_evidence:");
     let mut ids = (1..=10_u64).rev();
     let mut expected = Vec::new();
     let mut list_costs = Vec::new();
@@ -8985,7 +8211,7 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
                 // Insert order is descending, while the API lists ascending evidence IDs.
                 expected.insert(
                     0,
-                    serde_json::json!({
+                    json!({
                         "id": id.as_str(),
                         "bytes": bytes,
                         "sha256": sha256,
@@ -9021,10 +8247,9 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
         }
         assert_eq!(expected.len(), expected_count);
         let before = statement_count();
-        let (status, body) = f.request("POST", &url, "").await;
+        let body = f.post_ok(&url, "").await;
         list_costs.push(statement_count() - before);
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "evidence": expected }));
+        assert_eq!(body, json!({ "evidence": expected }));
     }
     let first = store
         .case_evidence_index(
@@ -9045,23 +8270,18 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
 
     assert!(store.remove_case(scope, case).await.unwrap());
     let before = statement_count();
-    let (status, body) = f.request("POST", &url, "").await;
+    let body = f.post_ok(&url, "").await;
     let removed_cost = statement_count() - before;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, serde_json::json!({ "evidence": [] }));
+    assert_eq!(body, json!({ "evidence": [] }));
 
-    db::retire_guild_enrollment(&f.app.db, 10, 100)
-        .await
-        .unwrap();
+    f.retire(10, 100).await;
     let replacement = db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
     assert_ne!(replacement.id, enrollment.id);
     let before = statement_count();
-    let (status, body) = f
-        .request_token("POST", &url, "", Some(&enrollment.id))
+    f.token_is("POST", &url, "", Some(&enrollment.id), 409)
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(statement_count() - before, 0);
 
     // A removed parent runs the same snapshot and scope checks without the index SELECT.
@@ -9081,11 +8301,10 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
 async fn case_reads_filter_the_list_and_name_known_members() {
     use crate::db::guild_data::{
         CaseAction, CaseData, CaseEvidence, CaseHistoryBody, CaseHistoryData, CaseId, CaseOutcome,
-        CaseSource, TextEvidence,
+        TextEvidence,
     };
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
         .await
@@ -9100,32 +8319,16 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         (moderator, "kit.mod", Some("")),
         (author, "witness", None),
     ] {
-        store
-            .observe_member(
-                scope.clone(),
-                db::guild_data::MemberObservation {
-                    user_id,
-                    username: Some(Some(username.into())),
-                    global_name: Some(None),
-                    nickname: Some(nickname.map(str::to_owned)),
-                    joined_at_ms: Some(900),
-                    observed_at_ms: 1_500,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        observe_test_member(
+            &store,
+            &scope,
+            user_id,
+            (Some(username), None, nickname),
+            (900, 1_500),
+        )
+        .await;
     }
     let case = |n: i64, action: CaseAction, outcome: CaseOutcome, actor: Option<i64>| CaseData {
-        redacted: Default::default(),
-        ban_attempt_tag: None,
-        source: CaseSource::DiscordAudit { entry_id: n },
-        action,
-        outcome,
-        subject_id: subject,
-        actor_id: actor,
-        occurred_at_ms: n,
-        reason: None,
         evidence: CaseEvidence::Text(vec![TextEvidence {
             channel_id: 5,
             message_id: 6,
@@ -9133,6 +8336,7 @@ async fn case_reads_filter_the_list_and_name_known_members() {
             occurred_at_ms: n,
             text: "excerpt".into(),
         }]),
+        ..test_case_data(n, action, outcome, subject, actor, n, None)
     };
     let ban = CaseId::try_from(format!("{:032x}", 1)).unwrap();
     let kick = CaseId::try_from(format!("{:032x}", 2)).unwrap();
@@ -9168,11 +8372,10 @@ async fn case_reads_filter_the_list_and_name_known_members() {
                 .await
         }
     };
-    let (status, all) = list(String::new()).await;
-    assert_eq!(status, StatusCode::OK, "{all}");
+    let all = f.post_ok("/api/guilds/10/cases?", "").await;
     assert_eq!(
         all["names"],
-        serde_json::json!({
+        json!({
             subject.to_string(): {"display_name": "Spammy", "username": "spammer"},
             moderator.to_string(): {"display_name": "kit.mod", "username": "kit.mod"},
         }),
@@ -9191,10 +8394,14 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         ),
         ("subject=&actor=".to_owned(), vec![&failed, &kick, &ban]),
     ] {
-        let (status, page) = list(format!("{query}&sort=date&dir=desc")).await;
-        assert_eq!(status, StatusCode::OK, "{query}: {page}");
+        let page = f
+            .post_ok(
+                &format!("/api/guilds/10/cases?{query}&sort=date&dir=desc"),
+                "",
+            )
+            .await;
         let expected: Vec<&str> = expected.iter().map(|id| id.as_str()).collect();
-        assert_eq!(page["cases"], serde_json::json!(expected), "{query}");
+        assert_eq!(page["cases"], json!(expected), "{query}");
     }
     for bad in [
         "action=purge",
@@ -9206,17 +8413,12 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         let (status, body) = list(bad.to_owned()).await;
         assert_ne!(status, StatusCode::OK, "{bad}: {body}");
     }
-    let (status, detail) = f
-        .request(
-            "POST",
-            &format!("/api/guilds/10/cases/{}", ban.as_str()),
-            "",
-        )
+    let detail = f
+        .post_ok(&format!("/api/guilds/10/cases/{}", ban.as_str()), "")
         .await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(
         detail["names"],
-        serde_json::json!({
+        json!({
             subject.to_string(): {"display_name": "Spammy", "username": "spammer"},
             moderator.to_string(): {"display_name": "kit.mod", "username": "kit.mod"},
             author.to_string(): {"display_name": "witness", "username": "witness"},
@@ -9224,9 +8426,12 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         "subject, moderator and evidence authors"
     );
     let note_url = format!("/api/guilds/10/cases/{}/history", kick.as_str());
-    let note = serde_json::json!({"entry_id": "b".repeat(32), "text": "checked"}).to_string();
-    let (status, added) = f.request("POST", &note_url, &note).await;
-    assert_eq!(status, StatusCode::OK, "{added}");
+    f.json_ok(
+        "POST",
+        &note_url,
+        &json!({"entry_id": "b".repeat(32), "text": "checked"}),
+    )
+    .await;
     store
         .append_case_history(
             scope,
@@ -9244,12 +8449,11 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         )
         .await
         .unwrap();
-    let (status, history) = f.request("GET", &note_url, "").await;
-    assert_eq!(status, StatusCode::OK, "{history}");
+    let history = f.get_ok(&note_url).await;
     assert_eq!(history["history"].as_array().unwrap().len(), 2);
     assert_eq!(
         history["names"],
-        serde_json::json!({
+        json!({
             moderator.to_string(): { "display_name": "kit.mod", "username": "kit.mod" },
         }),
         "only the history actor with a known name is returned"
@@ -9260,56 +8464,20 @@ async fn case_reads_filter_the_list_and_name_known_members() {
 async fn bans_and_audit_log_open_the_directory_store_only_for_people_to_name() {
     let probe = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-    let guild_statements = |prefix: &str| {
-        probe
-            .primary_labels()
-            .iter()
-            .filter(|label| label.starts_with(prefix))
-            .map(|label| probe.primary_statements(label))
-            .sum::<u64>()
-    };
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
         .await
         .unwrap();
-    store
-        .observe_member(
-            scope,
-            db::guild_data::MemberObservation {
-                user_id: 7,
-                username: Some(Some("seven".into())),
-                global_name: Some(None),
-                nickname: Some(None),
-                joined_at_ms: Some(900),
-                observed_at_ms: 1_500,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
-    f.app
-        .db
-        .with_conn(|conn| {
-            conn.execute_batch_bounded(
-                r#"INSERT INTO events (id, guild_id, event_type, user_id, actor_id, data, created_at) VALUES
+    observe_test_member(&store, &scope, 7, (Some("seven"), None, None), (900, 1_500)).await;
+    f.exec_batch(
+        r#"INSERT INTO events (id, guild_id, event_type, user_id, actor_id, data, created_at) VALUES
                     (31, 10, 'system', NULL, NULL, '{}', '2026-01-02T00:00:00Z'),
                     (32, 10, 'member_ban', 7, NULL, '{}', '2026-01-03T00:00:00Z');"#,
-                65_536,
-            )
-        })
-        .await
-        .unwrap();
-    let page = |path: &'static str, rows: &'static str| {
-        let f = &f;
-        async move {
-            let (status, page) = f.request("POST", path, "").await;
-            assert_eq!(status, StatusCode::OK, "{path}: {page}");
-            (page[rows].as_array().unwrap().len(), page["names"].clone())
-        }
-    };
+    )
+    .await;
 
     // No person to name: the core read still runs, but enrichment never
     // opens the directory store. A numeric subject needs no name search.
@@ -9318,12 +8486,16 @@ async fn bans_and_audit_log_open_the_directory_store_only_for_people_to_name() {
         ("/api/guilds/10/events?sort=date&subject=777", "events", 0),
         ("/api/guilds/10/events?sort=date&event=system", "events", 1),
     ] {
-        let before = guild_statements("guild ");
-        let (count, names) = page(path, rows).await;
-        assert_eq!(count, expected_rows, "{path}");
-        assert_eq!(names, serde_json::json!({}), "{path}");
+        let before = probe_statements(&probe, "guild ");
+        let page = f.post_ok(path, "").await;
         assert_eq!(
-            guild_statements("guild ") - before,
+            page[rows].as_array().unwrap().len(),
+            expected_rows,
+            "{path}"
+        );
+        assert_eq!(page["names"], json!({}), "{path}");
+        assert_eq!(
+            probe_statements(&probe, "guild ") - before,
             0,
             "{path} must not open the directory store for names"
         );
@@ -9337,21 +8509,21 @@ async fn bans_and_audit_log_open_the_directory_store_only_for_people_to_name() {
         ("/api/guilds/10/bans", "bans"),
         ("/api/guilds/10/events?sort=date&subject=7", "events"),
     ] {
-        let membership = guild_statements("guild db/guild_data/tenant_logs:");
-        let directory = guild_statements("guild db/guild_data/member_directory:");
-        let (count, names) = page(path, rows).await;
-        assert_eq!(count, 1, "{path}");
+        let membership = probe_statements(&probe, "guild db/guild_data/tenant_logs:");
+        let directory = probe_statements(&probe, "guild db/guild_data/member_directory:");
+        let page = f.post_ok(path, "").await;
+        assert_eq!(page[rows].as_array().unwrap().len(), 1, "{path}");
         assert_eq!(
-            names,
-            serde_json::json!({"7": {"display_name": "seven", "username": "seven"}}),
+            page["names"],
+            json!({"7": {"display_name": "seven", "username": "seven"}}),
             "{path}"
         );
         assert!(
-            guild_statements("guild db/guild_data/tenant_logs:") > membership,
+            probe_statements(&probe, "guild db/guild_data/tenant_logs:") > membership,
             "{path} must check live membership"
         );
         assert!(
-            guild_statements("guild db/guild_data/member_directory:") > directory,
+            probe_statements(&probe, "guild db/guild_data/member_directory:") > directory,
             "{path} must read directory names"
         );
     }
@@ -9359,9 +8531,7 @@ async fn bans_and_audit_log_open_the_directory_store_only_for_people_to_name() {
 
 #[tokio::test]
 async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_rows() {
-    use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
-    };
+    use crate::db::guild_data::{CaseAction, CaseOutcome};
     const NAMED: i64 = 101;
     const NO_NICK: i64 = 102;
     const USERNAME_ONLY: i64 = 103;
@@ -9370,9 +8540,9 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
     const MISSING: i64 = 106;
     // Snowflakes above 2^53 must reach the browser as exact strings.
     const BIG: i64 = 9_007_199_254_740_993;
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
         .await
@@ -9384,69 +8554,41 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
         (BIG, None),
     ];
     for (n, (subject, actor)) in (1..).zip(rows) {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::try_from(format!("{n:032x}")).unwrap(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit { entry_id: n },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: subject,
-                    actor_id: actor,
-                    occurred_at_ms: n,
-                    reason: None,
-                    evidence: CaseEvidence::Unavailable,
-                },
-                crate::tenant::case_limits(),
-            )
-            .await
-            .unwrap();
+        record_case_seq(
+            &store,
+            &scope,
+            n,
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            (subject, actor),
+            (n, None),
+        )
+        .await;
         db::record_enrolled_ban(&f.app.db, Some(enrollment.clone()), subject, actor, "spam")
             .await
             .unwrap();
         let actor = actor.map_or("NULL".to_owned(), |id| id.to_string());
-        f.app
-            .db
-            .with_conn(move |conn| {
-                conn.execute_batch_bounded(
-                    &format!(
+        f.exec_batch(&format!(
                         "INSERT INTO events (id, guild_id, event_type, user_id, actor_id, data, created_at)
                          VALUES ({n}, 10, 'member_ban', {subject}, {actor}, '{{}}', '2026-01-02T00:00:00Z');"
-                    ),
-                    65_536,
-                )
-            })
-            .await
-            .unwrap();
+                    )).await;
     }
-    let names = |path: &'static str| {
-        let f = &f;
-        async move {
-            let (status, page) = f.request("POST", path, "").await;
-            assert_eq!(status, StatusCode::OK, "{path}: {page}");
-            page["names"].clone()
-        }
-    };
     let pages = [
         "/api/guilds/10/cases",
         "/api/guilds/10/bans",
         // Without list controls the Audit Log keeps its legacy bare array.
         "/api/guilds/10/events?sort=date",
     ];
-    // Pages without rows name nobody.
+    // Pages without rows name nobody, and an empty directory names nobody on populated pages.
     for path in [
         "/api/guilds/10/cases?action=unban",
         "/api/guilds/10/bans?subject=nobody",
         "/api/guilds/10/events?subject=nobody",
-    ] {
-        assert_eq!(names(path).await, serde_json::json!({}), "{path}");
-    }
-    // An empty directory names nobody on populated pages.
-    for path in pages {
-        assert_eq!(names(path).await, serde_json::json!({}), "{path}");
+    ]
+    .into_iter()
+    .chain(pages)
+    {
+        assert_eq!(f.post_ok(path, "").await["names"], json!({}), "{path}");
     }
     for (user_id, username, global_name, nickname) in [
         (NAMED, Some("named"), Some("Global"), Some("Nick")),
@@ -9456,25 +8598,18 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
         (NAMELESS, Some(""), Some(""), Some("")),
         (BIG, Some("big"), None, None),
     ] {
-        store
-            .observe_member(
-                scope.clone(),
-                db::guild_data::MemberObservation {
-                    user_id,
-                    username: Some(username.map(str::to_owned)),
-                    global_name: Some(global_name.map(str::to_owned)),
-                    nickname: Some(nickname.map(str::to_owned)),
-                    joined_at_ms: Some(900),
-                    observed_at_ms: 1_500,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        observe_test_member(
+            &store,
+            &scope,
+            user_id,
+            (username, global_name, nickname),
+            (900, 1_500),
+        )
+        .await;
     }
     // Nickname, then global name, then username; blank names are skipped,
     // a blank username is null, and nameless or unknown people are left out.
-    let expected = serde_json::json!({
+    let expected = json!({
         NAMED.to_string(): {"display_name": "Nick", "username": "named"},
         NO_NICK.to_string(): {"display_name": "Global Two", "username": "no.nick"},
         USERNAME_ONLY.to_string(): {"display_name": "only.user", "username": "only.user"},
@@ -9482,28 +8617,17 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
         BIG.to_string(): {"display_name": "big", "username": "big"},
     });
     for path in pages {
-        assert_eq!(names(path).await, expected, "{path}");
+        assert_eq!(f.post_ok(path, "").await["names"], expected, "{path}");
     }
 }
 
 #[tokio::test]
 async fn members_sort_and_filter_before_paging() {
-    use db::guild_data::MemberObservation;
-
     const PATH: &str = "/api/guilds/10/members";
     const DAY: i64 = 1_767_312_000_000; // 2026-01-02 UTC
     const NEXT_DAY: i64 = DAY + 86_400_000;
-    let f = Fixture::new(false).await;
-    for guild in [10, 20] {
-        f.enroll(guild).await;
-        let enrollment = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
-    }
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10, 20]).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, NEXT_DAY)
         .await
@@ -9514,21 +8638,14 @@ async fn members_sort_and_filter_before_paging() {
         (15, "alpha", Some(""), Some(""), DAY),
         (16, "alphabet", None, None, NEXT_DAY),
     ] {
-        store
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: id,
-                    username: Some(Some(username.into())),
-                    global_name: Some(global_name.map(str::to_owned)),
-                    nickname: Some(nickname.map(str::to_owned)),
-                    joined_at_ms: Some(joined_at_ms),
-                    observed_at_ms: NEXT_DAY + 1,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        observe_test_member(
+            &store,
+            &scope,
+            id,
+            (Some(username), global_name, nickname),
+            (joined_at_ms, NEXT_DAY + 1),
+        )
+        .await;
     }
     for id in [13, 14] {
         store
@@ -9541,7 +8658,7 @@ async fn members_sort_and_filter_before_paging() {
         .await
         .unwrap();
 
-    let ids = |body: &serde_json::Value| {
+    let ids = |body: &Value| {
         body["members"]
             .as_array()
             .unwrap()
@@ -9549,8 +8666,7 @@ async fn members_sort_and_filter_before_paging() {
             .map(|member| member["user_id"].as_str().unwrap().parse::<i64>().unwrap())
             .collect::<Vec<_>>()
     };
-    let (status, default) = f.request("GET", PATH, "").await;
-    assert_eq!(status, StatusCode::OK, "{default}");
+    let default = f.get_ok(PATH).await;
     assert_eq!(ids(&default), [16, 12, 11, 15]);
     assert_eq!(default["members"][1]["display_name"], "Alpha");
     assert_eq!(default["members"][3]["display_name"], "alpha");
@@ -9566,8 +8682,7 @@ async fn members_sort_and_filter_before_paging() {
             let mut after = String::new();
             for page in 1..=ascending.len() {
                 let path = format!("{PATH}?status=all&sort={sort}&dir={dir}&limit=1{after}");
-                let (status, body) = f.request("POST", &path, "").await;
-                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                let body = f.post_ok(&path, "").await;
                 let members = ids(&body);
                 assert_eq!(members.len(), 1, "{sort} {dir} page {page}");
                 actual.extend(members);
@@ -9586,24 +8701,21 @@ async fn members_sort_and_filter_before_paging() {
     }
 
     let filters = "sort=name&dir=desc&status=current&q=+ALP+&from=2026-01-03&to=2026-01-03&limit=1&include_total=true";
-    let (status, first) = f.request("POST", &format!("{PATH}?{filters}"), "").await;
-    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = f.post_ok(&format!("{PATH}?{filters}"), "").await;
     assert_eq!(ids(&first), [16]);
     assert_eq!(first["total"], 2);
     let after = first["next_cursor"].as_str().unwrap();
-    let (status, second) = f
-        .request("POST", &format!("{PATH}?{filters}&after={after}"), "")
+    let second = f
+        .post_ok(&format!("{PATH}?{filters}&after={after}"), "")
         .await;
-    assert_eq!(status, StatusCode::OK, "{second}");
     assert_eq!(ids(&second), [12]);
     assert_eq!(second["total"], 2);
     assert!(second["next_cursor"].is_null());
 
     let equivalent = "sort=name&dir=desc&q=alp&joined_from=2026-01-03&joined_to=2026-01-03&limit=2";
-    let (status, second) = f
-        .request("GET", &format!("{PATH}?{equivalent}&after={after}"), "")
+    let second = f
+        .get_ok(&format!("{PATH}?{equivalent}&after={after}"))
         .await;
-    assert_eq!(status, StatusCode::OK, "{second}");
     assert_eq!(ids(&second), [12]);
     assert!(second["total"].is_null());
 
@@ -9618,18 +8730,14 @@ async fn members_sort_and_filter_before_paging() {
         ),
     ] {
         let uri = format!("{path}?sort=name&dir=desc&{filters}&after={after}");
-        let (status, body) = f.request("GET", &uri, "").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        let body = f.get_is(&uri, 400).await;
         assert_eq!(
             body["error"], "list cursor does not match the guild or filters",
             "{uri}"
         );
     }
 
-    let (status, body) = f
-        .request("GET", &format!("{PATH}?status=unknown"), "")
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let body = f.get_is(&format!("{PATH}?status=unknown"), 400).await;
     assert!(
         body["error"]
             .as_str()
@@ -9649,8 +8757,7 @@ async fn members_sort_and_filter_before_paging() {
         ("sort=status&status=all", vec![11, 12, 15, 16, 13, 14]),
         ("sort=user_id&dir=desc&q=%3C%40%2111%3E", vec![11]),
     ] {
-        let (status, body) = f.request("GET", &format!("{PATH}?{query}"), "").await;
-        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let body = f.get_ok(&format!("{PATH}?{query}")).await;
         assert_eq!(ids(&body), expected, "{query}");
     }
     for query in [
@@ -9661,19 +8768,15 @@ async fn members_sort_and_filter_before_paging() {
         format!("sort=name&dir=asc&after={after}"),
         format!("sort=joined&dir=desc&after={after}"),
     ] {
-        let (status, body) = f.request("POST", &format!("{PATH}?{query}"), "").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        f.post_is(&format!("{PATH}?{query}"), "", 400).await;
     }
 }
 
 // The Ban user dialog's member picker sends exactly this read (#664).
 #[tokio::test]
 async fn member_picker_search_matches_current_member_names_ignoring_case() {
-    use db::guild_data::MemberObservation;
-
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
         .await
@@ -9684,27 +8787,20 @@ async fn member_picker_search_matches_current_member_names_ignoring_case() {
         (13, "other", None, Some("JATMN nick")),
         (14, "unrelated", Some("Nobody"), None),
     ] {
-        store
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: id,
-                    username: Some(Some(username.into())),
-                    global_name: Some(global_name.map(str::to_owned)),
-                    nickname: Some(nickname.map(str::to_owned)),
-                    joined_at_ms: Some(1_000 + id),
-                    observed_at_ms: 2_000,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        observe_test_member(
+            &store,
+            &scope,
+            id,
+            (Some(username), global_name, nickname),
+            (1_000 + id, 2_000),
+        )
+        .await;
     }
     // Banned and not in the server: not offered as a current member.
     store.observe_ban(scope.clone(), 15, 2_000).await.unwrap();
 
     let search = |q: &str| format!("/api/guilds/10/members?q={q}&limit=8&status=current");
-    let ids = |body: &serde_json::Value| {
+    let ids = |body: &Value| {
         let mut ids = body["members"]
             .as_array()
             .unwrap()
@@ -9715,30 +8811,27 @@ async fn member_picker_search_matches_current_member_names_ignoring_case() {
         ids
     };
     for q in ["jatmn", "JaTmN", "jat"] {
-        let (status, body) = f.request("POST", &search(q), "").await;
-        assert_eq!(status, StatusCode::OK, "{q}: {body}");
-        assert_eq!(ids(&body), ["11", "12", "13"], "{q}");
+        assert_eq!(
+            ids(&f.post_ok(&search(q), "").await),
+            ["11", "12", "13"],
+            "{q}"
+        );
     }
-    let (status, body) = f.request("POST", &search("jatmn%20nick"), "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.post_ok(&search("jatmn%20nick"), "").await;
     assert_eq!(ids(&body), ["13"]);
     assert_eq!(body["members"][0]["display_name"], "JATMN nick");
-    let (status, body) = f.request("POST", &search("nobody"), "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(ids(&body), ["14"]);
-    let (status, body) = f.request("POST", &search("15"), "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(ids(&body), Vec::<String>::new());
+    assert_eq!(ids(&f.post_ok(&search("nobody"), "").await), ["14"]);
+    assert_eq!(
+        ids(&f.post_ok(&search("15"), "").await),
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]
 async fn case_list_orders_and_filters_are_applied_before_paging() {
-    use crate::db::guild_data::{
-        CaseAction as Action, CaseData, CaseEvidence, CaseId, CaseOutcome as Outcome, CaseSource,
-    };
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    use crate::db::guild_data::{CaseAction as Action, CaseOutcome as Outcome};
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     const DAY: i64 = 1_767_312_000_000; // 2026-01-02 UTC
     const NEXT_DAY: i64 = DAY + 86_400_000;
     for (id, time, action, subject, actor, outcome, reason) in [
@@ -9797,37 +8890,20 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
             "ReviewXX",
         ),
     ] {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::try_from(format!("{id:032x}")).unwrap(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit { entry_id: id },
-                    action,
-                    outcome,
-                    subject_id: subject,
-                    actor_id: actor,
-                    occurred_at_ms: time,
-                    reason: Some(reason.into()),
-                    evidence: CaseEvidence::Unavailable,
-                },
-                crate::tenant::case_limits(),
-            )
-            .await
-            .unwrap();
+        record_case_seq(
+            &store,
+            &scope,
+            id,
+            action,
+            outcome,
+            (subject, actor),
+            (time, Some(reason)),
+        )
+        .await;
     }
 
-    let list = |query: String| {
-        let f = &f;
-        async move {
-            f.request("POST", &format!("/api/guilds/10/cases?{query}"), "")
-                .await
-        }
-    };
     let expect_ids = |ids: &[i64]| {
-        serde_json::json!(
+        json!(
             ids.iter()
                 .map(|id| format!("{id:032x}"))
                 .collect::<Vec<_>>()
@@ -9840,8 +8916,12 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
     let mut seen = Vec::new();
     let mut after = String::new();
     for _ in 0..=expected.len().div_ceil(page_size) {
-        let (status, page) = list(format!("limit={page_size}{after}")).await;
-        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = f
+            .post_ok(
+                &format!("/api/guilds/10/cases?limit={page_size}{after}"),
+                "",
+            )
+            .await;
         let ids = page["cases"].as_array().unwrap();
         seen.extend_from_slice(ids);
         if ids.len() < page_size {
@@ -9849,7 +8929,7 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
         }
         after = format!("&after={}", ids.last().unwrap().as_str().unwrap());
     }
-    assert_eq!(serde_json::json!(seen), expect_ids(&expected));
+    assert_eq!(json!(seen), expect_ids(&expected));
 
     for (sort, ascending) in [
         ("date", [5, 2, 3, 6, 1, 4]),
@@ -9866,8 +8946,12 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
             }
             let mut after = String::new();
             for (index, ids) in expected.chunks(2).enumerate() {
-                let (status, page) = list(format!("sort={sort}&dir={dir}&limit=2{after}")).await;
-                assert_eq!(status, StatusCode::OK, "{sort} {dir} page {index}: {page}");
+                let page = f
+                    .post_ok(
+                        &format!("/api/guilds/10/cases?sort={sort}&dir={dir}&limit=2{after}"),
+                        "",
+                    )
+                    .await;
                 assert_eq!(page["cases"], expect_ids(ids), "{sort} {dir} page {index}");
                 if index == 2 {
                     assert!(
@@ -9882,20 +8966,29 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
     }
 
     let filters = "sort=action&dir=desc&subject=2&status=succeeded&q=review%25_&from=2026-01-02&to=2026-01-02&limit=1&include_total=true";
-    let (status, filtered) = list(filters.into()).await;
-    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let filtered = f
+        .post_ok(&format!("/api/guilds/10/cases?{filters}"), "")
+        .await;
     assert_eq!(filtered["cases"], expect_ids(&[2]));
     assert_eq!(filtered["total"], 2);
     let cursor = filtered["next_cursor"].as_str().unwrap();
-    let (status, next) = list(format!("{filters}&after={cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
+    let next = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?{filters}&after={cursor}"),
+            "",
+        )
+        .await;
     assert_eq!(next["cases"], expect_ids(&[5]));
     assert_eq!(next["total"], 2);
     assert!(next["next_cursor"].is_null());
 
     let normalized = "sort=action&dir=desc&subject=02&outcome=succeeded&q=+REVIEW%25_+&from=2026-01-02&to=2026-01-02&limit=2";
-    let (status, next) = list(format!("{normalized}&after={cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
+    let next = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?{normalized}&after={cursor}"),
+            "",
+        )
+        .await;
     assert_eq!(next["cases"], expect_ids(&[5]));
     assert!(cursor.len() <= 4096);
     for changed in [
@@ -9907,46 +9000,65 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
         format!("{filters}&action=ban"),
         format!("{filters}&actor=10"),
     ] {
-        let (status, body) = list(format!("{changed}&after={cursor}")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{changed}: {body}");
+        let body = f
+            .post_is(
+                &format!("/api/guilds/10/cases?{changed}&after={cursor}"),
+                "",
+                400,
+            )
+            .await;
         assert_eq!(
             body["error"],
             "list cursor does not match the guild or filters"
         );
     }
     f.enroll_and_activate(20).await;
-    let (status, body) = f
-        .request(
-            "GET",
+    let body = f
+        .get_is(
             &format!("/api/guilds/20/cases?{filters}&after={cursor}"),
-            "",
+            400,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(
         body["error"],
         "list cursor does not match the guild or filters"
     );
 
     // The old client sent the last visible ID and expected an ascending ID seek.
-    let (status, legacy) = list(format!("after={:032x}&limit=1", 2)).await;
-    assert_eq!(status, StatusCode::OK, "{legacy}");
+    let legacy = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?after={:032x}&limit=1", 2),
+            "",
+        )
+        .await;
     assert_eq!(legacy["cases"], expect_ids(&[3]));
     let legacy_cursor = legacy["next_cursor"].as_str().unwrap();
     assert_ne!(legacy_cursor, format!("{:032x}", 3));
-    let (status, next) = list(format!("after={legacy_cursor}&limit=3")).await;
-    assert_eq!(status, StatusCode::OK, "{next}");
+    let next = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?after={legacy_cursor}&limit=3"),
+            "",
+        )
+        .await;
     assert_eq!(next["cases"], expect_ids(&[4, 5, 6]));
     assert!(next["next_cursor"].is_null());
-    let (status, body) = list(format!("sort=date&dir=desc&after={legacy_cursor}")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    f.post_is(
+        &format!("/api/guilds/10/cases?sort=date&dir=desc&after={legacy_cursor}"),
+        "",
+        400,
+    )
+    .await;
 
-    let (status, literal) = list("q=review%25_&sort=case&dir=asc".into()).await;
-    assert_eq!(status, StatusCode::OK, "{literal}");
-    assert_eq!(literal["cases"], expect_ids(&[2, 3, 4, 5]));
-    let (status, day) = list("from=2026-01-02&to=2026-01-02".into()).await;
-    assert_eq!(status, StatusCode::OK, "{day}");
-    assert_eq!(day["cases"], expect_ids(&[2, 3, 5, 6]));
+    assert_eq!(
+        f.post_ok("/api/guilds/10/cases?q=review%25_&sort=case&dir=asc", "")
+            .await["cases"],
+        expect_ids(&[2, 3, 4, 5])
+    );
+    assert_eq!(
+        f.post_ok("/api/guilds/10/cases?from=2026-01-02&to=2026-01-02", "")
+            .await["cases"],
+        expect_ids(&[2, 3, 5, 6])
+    );
     for query in [
         "sort=reason".into(),
         "dir=sideways".into(),
@@ -9959,58 +9071,31 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
         format!("sort=action&dir=asc&after={cursor}"),
         format!("sort=date&dir=desc&after={cursor}"),
     ] {
-        let (status, body) = list(query.clone()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        f.post_is(&format!("/api/guilds/10/cases?{query}"), "", 400)
+            .await;
     }
 }
 
 #[tokio::test]
 async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches() {
-    use db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource, MemberObservation,
-    };
+    use db::guild_data::{CaseAction, CaseOutcome};
 
     const ROWS: i64 = 1_037;
     const CAP: usize = 250;
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     for id in 1..=ROWS {
-        store
-            .record_case(
-                scope.clone(),
-                CaseId::try_from(format!("{id:032x}")).unwrap(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit { entry_id: id },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: id,
-                    actor_id: None,
-                    occurred_at_ms: 10,
-                    reason: Some("fixture".into()),
-                    evidence: CaseEvidence::Unavailable,
-                },
-                crate::tenant::case_limits(),
-            )
-            .await
-            .unwrap();
-        store
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: id,
-                    username: Some(Some("fixture".into())),
-                    global_name: None,
-                    nickname: None,
-                    joined_at_ms: Some(10),
-                    observed_at_ms: 20,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
+        record_case_seq(
+            &store,
+            &scope,
+            id,
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            (id, None),
+            (10, Some("fixture")),
+        )
+        .await;
+        observe_test_member(&store, &scope, id, (Some("fixture"), None, None), (10, 20)).await;
         db::record_ban(&f.app.db, 10, id, None, "fixture")
             .await
             .unwrap();
@@ -10032,7 +9117,7 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
                 }
             })
             .collect::<Vec<_>>();
-        let ids = |body: &serde_json::Value| {
+        let ids = |body: &Value| {
             body[list]
                 .as_array()
                 .unwrap()
@@ -10046,10 +9131,9 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
                 .collect::<Vec<_>>()
         };
         for limit in [50, 100, CAP, 500, 1_000, 5_000] {
-            let (status, page) = f
-                .request("POST", &format!("{route}&limit={limit}{metadata}"), "")
+            let page = f
+                .post_ok(&format!("{route}&limit={limit}{metadata}"), "")
                 .await;
-            assert_eq!(status, StatusCode::OK, "{list}: {page}");
             assert_eq!(page["total"], ROWS, "{list}");
             assert_eq!(ids(&page), expected[..limit.min(CAP)], "{list}");
             assert!(page["next_cursor"].is_string(), "{list}");
@@ -10063,10 +9147,9 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
             } else {
                 ""
             };
-            let (status, page) = f
-                .request("POST", &format!("{route}&limit={CAP}{options}{cursor}"), "")
+            let page = f
+                .post_ok(&format!("{route}&limit={CAP}{options}{cursor}"), "")
                 .await;
-            assert_eq!(status, StatusCode::OK, "{list}: {page}");
             assert_eq!(ids(&page), batch, "{list} batch {index}");
             if index == 0 {
                 assert_eq!(page["total"], ROWS, "{list}");
@@ -10084,65 +9167,44 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
 
 #[tokio::test]
 async fn removed_case_list_checks_for_a_row_past_the_maximum_page() {
-    use crate::db::guild_data::{
-        CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
-    };
-    let f = Fixture::new(false).await;
+    use crate::db::guild_data::{CaseAction, CaseOutcome};
+    let f = Fixture::activated(false, &[10]).await;
     let mut admin = managed_guild(10);
     admin.owner = true;
-    *f.discord.guilds.lock() = vec![admin.clone()];
-    tests::seed_auth_caches(&f.app, 42, vec![admin]);
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
-    let limits = crate::tenant::case_limits();
-    let max = limits.max_page_size;
+    f.set_guilds(vec![admin]);
+    let (store, scope) = f.live(10).await;
+    let max = crate::tenant::case_limits().max_page_size;
     let mut ids = Vec::new();
     for n in 1..=max + 1 {
-        let id = CaseId::try_from(format!("{n:032x}")).unwrap();
-        store
-            .record_case(
-                scope.clone(),
-                id.clone(),
-                CaseData {
-                    redacted: Default::default(),
-                    ban_attempt_tag: None,
-                    source: CaseSource::DiscordAudit {
-                        entry_id: i64::from(n),
-                    },
-                    action: CaseAction::Ban,
-                    outcome: CaseOutcome::Succeeded,
-                    subject_id: 42,
-                    actor_id: Some(42),
-                    occurred_at_ms: i64::from(n),
-                    reason: None,
-                    evidence: CaseEvidence::Unavailable,
-                },
-                limits,
-            )
-            .await
-            .unwrap();
+        let id = record_case_seq(
+            &store,
+            &scope,
+            i64::from(n),
+            CaseAction::Ban,
+            CaseOutcome::Succeeded,
+            (42, Some(42)),
+            (i64::from(n), None),
+        )
+        .await;
         assert!(store.remove_case(scope.clone(), id.clone()).await.unwrap());
         ids.push(id.as_str().to_owned());
     }
-    let list = |query: String| {
-        let f = &f;
-        async move {
-            f.request(
-                "POST",
-                &format!("/api/guilds/10/cases?removed=true&{query}"),
-                "",
-            )
-            .await
-        }
-    };
-    let (status, first) = list(format!("limit={max}")).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["cases"], serde_json::json!(ids[..max as usize]));
+    let first = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?removed=true&limit={max}"),
+            "",
+        )
+        .await;
+    assert_eq!(first["cases"], json!(ids[..max as usize]));
     let cursor = first["next_cursor"].as_str().unwrap();
     assert_eq!(cursor, ids[max as usize - 1]);
-    let (status, last) = list(format!("limit=1&after={cursor}")).await;
-    assert_eq!(status, StatusCode::OK, "{last}");
-    assert_eq!(last["cases"], serde_json::json!(ids[max as usize..]));
+    let last = f
+        .post_ok(
+            &format!("/api/guilds/10/cases?removed=true&limit=1&after={cursor}"),
+            "",
+        )
+        .await;
+    assert_eq!(last["cases"], json!(ids[max as usize..]));
     assert!(
         last["next_cursor"].is_null(),
         "a full final page ends the list"
@@ -10220,22 +9282,21 @@ async fn case_list_deadline_includes_waiting_for_a_local_connection() {
     // The cancelled pool waiter must neither consume a slot nor leave more work.
     let (status, body) = f.request("POST", "/api/guilds/10/cases", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["cases"], serde_json::json!([]));
+    assert_eq!(body["cases"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn badword_setup_saves_atomically_and_tests_saved_and_draft_lists() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let bot = f.attach_save_writer().await;
     db::add_badword(&bot.db, 0, r"^LEGACY$", None)
         .await
         .unwrap();
-    let body = serde_json::json!({"scope":"guild", "words":"scam, pump and dump\nc++, scam"});
+    let body = json!({"scope":"guild", "words":"scam, pump and dump\nc++, scam"});
     let save = "e".repeat(64);
-    let (status, reply) = f
-        .request_save(
+    let reply = f
+        .save_ok(
             "POST",
             "/api/guilds/10/badwords",
             &body,
@@ -10243,44 +9304,33 @@ async fn badword_setup_saves_atomically_and_tests_saved_and_draft_lists() {
             &enrollment.id,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    let (status, replay) = f
-        .request_save(
+    assert_eq!(
+        reply,
+        f.save_ok(
             "POST",
             "/api/guilds/10/badwords",
             &body,
             (&save, true),
-            &enrollment.id,
+            &enrollment.id
         )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(reply, replay);
-    let (_, listed) = f.request("GET", "/api/guilds/10/badwords", "").await;
-    assert_eq!(listed.as_array().unwrap().len(), 4);
-    assert!(
-        listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["word"] == "pump and dump")
+        .await
     );
+    let listed = f.get_ok("/api/guilds/10/badwords").await;
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().any(|row| row["word"] == "pump and dump"));
     assert!(
-        listed
-            .as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .any(|row| row["pattern"] == "^LEGACY$" && row["word"].is_null())
     );
-    let (status, _) = f
-        .request_save(
-            "POST",
-            "/api/guilds/10/badwords",
-            &body,
-            (&"f".repeat(64), false),
-            &enrollment.id,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    f.save_ok(
+        "POST",
+        "/api/guilds/10/badwords",
+        &body,
+        (&"f".repeat(64), false),
+        &enrollment.id,
+    )
+    .await;
     for (sample, matched) in [
         ("5c@m", true),
         ("a s c a m here", true),
@@ -10289,46 +9339,46 @@ async fn badword_setup_saves_atomically_and_tests_saved_and_draft_lists() {
         ("LEGACY", true),
         ("legacy", false),
     ] {
-        let (status, tested) = f
-            .request(
+        let tested = f
+            .json_ok(
                 "POST",
                 "/api/guilds/10/testbadwords",
-                &serde_json::json!({"sample":sample}).to_string(),
+                &json!({"sample": sample}),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{tested}");
         assert_eq!(tested["matched"], matched, "{sample}");
     }
     for body in [
         r#"{"sample":"d r a f t","words":"draft"}"#,
         r#"{"sample":"ADVANCED","pattern":"^ADVANCED$"}"#,
     ] {
-        let (status, draft) = f.request("POST", "/api/guilds/10/testbadwords", body).await;
-        assert_eq!(status, StatusCode::OK, "{draft}");
-        assert_eq!(draft["matched"], true);
+        assert_eq!(
+            f.post_ok("/api/guilds/10/testbadwords", body).await["matched"],
+            true
+        );
     }
     for words in [" ".to_owned(), format!("good,{}", "x".repeat(201))] {
-        let (status, _) = f
-            .request_save(
+        assert_eq!(
+            f.request_save(
                 "POST",
                 "/api/guilds/10/badwords",
-                &serde_json::json!({"words":words}),
+                &json!({"words": words}),
                 (&"a".repeat(64), false),
                 &enrollment.id,
             )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
     }
     assert_eq!(db::list_badwords(&bot.db, 10).await.unwrap().len(), 4);
     for input in [
-        serde_json::json!({"sample":"x".repeat(4097)}),
-        serde_json::json!({"sample":"x", "pattern":"x".repeat(513)}),
-        serde_json::json!({"sample":"x", "words":"x", "pattern":"x"}),
+        json!({"sample":"x".repeat(4097)}),
+        json!({"sample":"x", "pattern":"x".repeat(513)}),
+        json!({"sample":"x", "words":"x", "pattern":"x"}),
     ] {
-        let (status, _) = f
-            .request("POST", "/api/guilds/10/testbadwords", &input.to_string())
+        f.json_is("POST", "/api/guilds/10/testbadwords", &input, 400)
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
     bot.db
         .with_conn(|conn| {
@@ -10342,49 +9392,36 @@ async fn badword_setup_saves_atomically_and_tests_saved_and_draft_lists() {
         })
         .await
         .unwrap();
-    let (status, tested) = f
-        .request(
-            "POST",
-            "/api/guilds/10/testbadwords",
-            r#"{"sample":"safe"}"#,
-        )
+    let tested = f
+        .post_ok("/api/guilds/10/testbadwords", r#"{"sample":"safe"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(tested["matched"], false);
     assert_eq!(tested["invalid_patterns"], 1);
-    let (status, _) = f
-        .request_token(
-            "POST",
-            "/api/guilds/10/testbadwords",
-            r#"{"sample":"scam"}"#,
-            Some("stale"),
-        )
+    f.token_is(
+        "POST",
+        "/api/guilds/10/testbadwords",
+        r#"{"sample":"scam"}"#,
+        Some("stale"),
+        409,
+    )
+    .await;
+    f.post_ok("/api/guilds/0/testbadwords", r#"{"sample":"LEGACY"}"#)
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _) = f
-        .request(
-            "POST",
-            "/api/guilds/0/testbadwords",
-            r#"{"sample":"LEGACY"}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn maximal_badword_batch_http_ack_is_compact_and_recovers_saved_ids() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let mut f = Fixture::enrolled(true, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let bot = f.attach_save_writer().await;
     let words = (0..32)
         .map(|index| format!("entry{index}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = serde_json::json!({"words": words, "note": "n".repeat(16 * 1024)});
+    let body = json!({"words": words, "note": "n".repeat(16 * 1024)});
     let save = "d".repeat(64);
-    let (status, reply) = f
-        .request_save(
+    let reply = f
+        .save_ok(
             "POST",
             "/api/guilds/10/badwords",
             &body,
@@ -10392,43 +9429,42 @@ async fn maximal_badword_batch_http_ack_is_compact_and_recovers_saved_ids() {
             &enrollment.id,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
     let rows = db::list_badwords(&bot.db, 10).await.unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
     assert_eq!(ids.len(), 32);
     assert_eq!(
         reply,
-        serde_json::json!({
+        json!({
             "ok": true,
             "config_patch": {"kind": "badword", "operation": "add_many", "ids": ids}
         })
     );
     for lookup in [true, false] {
-        let (status, recovered) = f
-            .request_save(
+        assert_eq!(
+            f.save_ok(
                 "POST",
                 "/api/guilds/10/badwords",
                 &body,
                 (&save, lookup),
-                &enrollment.id,
+                &enrollment.id
             )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{recovered}");
-        assert_eq!(recovered, reply);
+            .await,
+            reply
+        );
     }
     // A fresh paste reuses the rows and their original notes, while the HTTP
     // acknowledgement stays compact even when the new request has no note.
-    let (status, repeated) = f
-        .request_save(
+    assert_eq!(
+        f.save_ok(
             "POST",
             "/api/guilds/10/badwords",
-            &serde_json::json!({"words": words}),
+            &json!({"words": words}),
             (&"c".repeat(64), false),
             &enrollment.id,
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{repeated}");
-    assert_eq!(repeated, reply);
+        .await,
+        reply
+    );
     for row in db::list_badwords(&bot.db, 10).await.unwrap() {
         assert_eq!(row.note.as_deref(), body["note"].as_str());
     }
@@ -10436,16 +9472,19 @@ async fn maximal_badword_batch_http_ack_is_compact_and_recovers_saved_ids() {
 
 #[tokio::test]
 async fn known_spam_http_validates_lists_and_removes_with_captured_scopes() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     for body in [
         r#"{"kind":"sample","value":" "}"#,
         r#"{"kind":"url","value":"*"}"#,
         r#"{"kind":"url","value":"example.*/*"}"#,
         r#"{"kind":"sample","value":"sample","unexpected":true}"#,
     ] {
-        let (status, _) = f.request("POST", "/api/guilds/10/known-spam", body).await;
-        assert!(status.is_client_error());
+        assert!(
+            f.request("POST", "/api/guilds/10/known-spam", body)
+                .await
+                .0
+                .is_client_error()
+        );
     }
     for (kind, value, note) in [
         ("sample", "a".repeat(4097), None),
@@ -10453,9 +9492,13 @@ async fn known_spam_http_validates_lists_and_removes_with_captured_scopes() {
         ("sample", "sample".into(), Some("n".repeat(513))),
         ("sample", "sample".into(), Some("bad\nnote".into())),
     ] {
-        let body = serde_json::json!({"kind":kind,"value":value,"note":note}).to_string();
-        let (status, _) = f.request("POST", "/api/guilds/10/known-spam", &body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        f.json_is(
+            "POST",
+            "/api/guilds/10/known-spam",
+            &json!({"kind": kind, "value": value, "note": note}),
+            400,
+        )
+        .await;
     }
     for (scope, kind, value, note) in [
         (
@@ -10466,20 +9509,18 @@ async fn known_spam_http_validates_lists_and_removes_with_captured_scopes() {
         ),
         ("global", "url", "tinyurl.com/*", None),
     ] {
-        let (_, before) = f.request("POST", "/api/guilds/10/config", "").await;
+        let before = f.post_ok("/api/guilds/10/config", "").await;
         let input_value = if kind == "url" {
             "HTTPS://TinyURL.COM/*"
         } else {
             value
         };
-        let input = serde_json::json!({"scope":scope,"kind":kind,"value":input_value,"note":note})
-            .to_string();
-        let (status, saved) = f.request("POST", "/api/guilds/10/known-spam", &input).await;
-        assert_eq!(status, StatusCode::OK, "{saved}");
+        let input = json!({"scope": scope, "kind": kind, "value": input_value, "note": note});
+        let saved = f.json_ok("POST", "/api/guilds/10/known-spam", &input).await;
         let id = saved["id"].as_i64().unwrap();
-        let (status, _) = f.request("POST", "/api/guilds/10/known-spam", &input).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (_, cfg) = f.request("POST", "/api/guilds/10/config", "").await;
+        f.json_is("POST", "/api/guilds/10/known-spam", &input, 400)
+            .await;
+        let cfg = f.post_ok("/api/guilds/10/config", "").await;
         let rows = cfg["known_spam"].as_array().unwrap();
         let wire_id = id.to_string();
         let row = rows
@@ -10487,45 +9528,44 @@ async fn known_spam_http_validates_lists_and_removes_with_captured_scopes() {
             .find(|r| r["id"].as_str() == Some(wire_id.as_str()))
             .unwrap();
         assert_eq!(row["value"], value);
-        assert_eq!(row["note"], serde_json::json!(note));
+        assert_eq!(row["note"], json!(note));
         assert_eq!(row["guild_id"], if scope == "global" { "0" } else { "10" });
         assert_eq!(
             saved["config_patch"],
-            serde_json::json!({
+            json!({
                 "kind": "known_spam", "operation": "add", "value": row,
                 "previous_revision": before["config_revision"], "revision": cfg["config_revision"]
             })
         );
-        let (status, body) = f
-            .request("DELETE", &format!("/api/guilds/10/known-spam/{id}"), "")
+        let body = f
+            .del_ok(&format!("/api/guilds/10/known-spam/{id}"), "")
             .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (_, after) = f.request("POST", "/api/guilds/10/config", "").await;
+        let after = f.post_ok("/api/guilds/10/config", "").await;
         assert_eq!(
             body["config_patch"],
-            serde_json::json!({
+            json!({
                 "kind": "known_spam", "operation": "delete", "value": wire_id,
                 "previous_revision": cfg["config_revision"], "revision": after["config_revision"]
             })
         );
         assert!(after["known_spam"].as_array().unwrap().is_empty());
     }
-    let (status, _) = f
-        .request_token(
+    assert!(
+        f.request_token(
             "POST",
             "/api/guilds/10/known-spam",
             r#"{"kind":"sample","value":"stale"}"#,
             Some("old-membership"),
         )
-        .await;
-    assert!(status.is_client_error());
+        .await
+        .0
+        .is_client_error()
+    );
 }
 
 #[tokio::test]
 async fn known_spam_http_global_and_foreign_rows_are_owner_scoped() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
+    let f = Fixture::enrolled(false, &[10, 20]).await;
     let global_write = db::ConfigurationWriteScope::new(
         db::ConfigurationScope::Global,
         db::ConfigurationScope::Global,
@@ -10534,104 +9574,44 @@ async fn known_spam_http_global_and_foreign_rows_are_owner_scoped() {
     let global = db::add_enrolled_known_spam(&f.app.db, global_write, "url", "tinyurl.com/*", None)
         .await
         .unwrap();
-    let other =
-        db::ConfigurationScope::Guild(db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap());
+    let other = db::ConfigurationScope::Guild(f.enrollment(20).await);
     let other = db::ConfigurationWriteScope::new(other.clone(), other).unwrap();
     let foreign = db::add_enrolled_known_spam(&f.app.db, other, "sample", "foreign sample", None)
         .await
         .unwrap();
     for id in [global, foreign, i64::MAX] {
-        let (status, body) = f
-            .request("DELETE", &format!("/api/guilds/10/known-spam/{id}"), "")
+        let body = f
+            .req_is(
+                "DELETE",
+                &format!("/api/guilds/10/known-spam/{id}"),
+                "",
+                400,
+            )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "known spam entry not found");
     }
-    let (status, _) = f
-        .request(
+    assert!(
+        f.request(
             "POST",
             "/api/guilds/10/known-spam",
             r#"{"scope":"global","kind":"sample","value":"global sample"}"#,
         )
-        .await;
-    assert!(status.is_client_error());
+        .await
+        .0
+        .is_client_error()
+    );
 }
 
 // --- Owner server directory routes -----------------------------------------
 
-async fn owner_router_request(
-    f: &Fixture,
-    method: &str,
-    path: &str,
-    body: &str,
-    cookie: &str,
-) -> (StatusCode, serde_json::Value) {
-    owner_router_request_for(f, method, path, body, cookie, None).await
-}
-
-/// `enrollment` is the membership token the owner reviewed in the directory.
-async fn owner_router_request_for(
-    f: &Fixture,
-    method: &str,
-    path: &str,
-    body: &str,
-    cookie: &str,
-    enrollment: Option<&str>,
-) -> (StatusCode, serde_json::Value) {
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("cookie", cookie)
-        .header("content-type", "application/json")
-        .header("origin", origin);
-    if let Some(enrollment) = enrollment {
-        request = request.header("x-jmodguard-enrollment", enrollment);
-    }
-    let response = f
-        .router
-        .clone()
-        .oneshot(request.body(Body::from(body.to_owned())).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            serde_json::Value::String(String::from_utf8_lossy(&bytes).to_string())
-        }),
-    )
-}
-
 async fn enrollment_approver_cookie(f: &Fixture) -> String {
-    let session = Session::new(None, Arc::new(f.store.clone()), None);
-    session.insert(SESSION_USER, 99u64).await.unwrap();
-    session
-        .insert(SESSION_TOKEN, "other-user-token")
-        .await
-        .unwrap();
-    session.save().await.unwrap();
-    format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap())
+    f.session_cookie(99, Some("other-user-token"), None).await
 }
 
 #[tokio::test]
 async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_requests() {
     let probe = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-    let access_mark_statements = || {
-        probe
-            .primary_labels()
-            .iter()
-            .filter(|label| label.starts_with("db/access_marks:"))
-            .map(|label| probe.primary_statements(label))
-            .sum::<u64>()
-    };
     let f = Fixture::new(false).await;
     let app = &f.app;
     let mut legacy = managed_guild(10);
@@ -10645,36 +9625,26 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
         member_guild(60),
     ];
     guilds.extend((61..255).map(member_guild));
-    *f.discord.guilds.lock() = guilds.clone();
-    tests::seed_auth_caches(app, 42, guilds);
+    f.set_guilds(guilds);
     f.enroll(10).await;
     db::enroll_guild(&app.db, 40, 100).await.unwrap();
     let foreign_membership = db::enroll_guild(&app.db, 50, 100).await.unwrap().unwrap();
-    db::grant_server_admin(&app.db, 55).await.unwrap();
-    let (grant, _) = db::server_admin_enrollments(&app.db, 55).await.unwrap();
-    db::request_server_enrollment(&app.db, 55, grant.grant_id, 50, "Foreign guild".into())
-        .await
-        .unwrap();
-    let (_, requests) = db::server_admin_enrollments(&app.db, 55).await.unwrap();
-    let foreign_request = &requests[0].request_id;
+    let (_, foreign_request) =
+        seed_delegated_enrollment(&app.db, 55, 50, "Foreign guild", None, false).await;
 
-    let post = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
     let intake = "/api/server-enrollments";
+    f.owner_post("/api/server-enrollments/20/request", "{}")
+        .await;
+    let before = probe_statements(&probe, "db/access_marks:");
+    let profile = f.owner_post(intake, "").await;
     assert_eq!(
-        post("/api/server-enrollments/20/request", "{}").await.0,
-        StatusCode::OK
-    );
-    let before = access_mark_statements();
-    let (status, profile) = post(intake, "").await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
-    assert_eq!(
-        access_mark_statements() - before,
+        probe_statements(&probe, "db/access_marks:") - before,
         3,
         "one primary snapshot for 200 guilds"
     );
     assert_eq!(
         profile["guilds"],
-        serde_json::json!([
+        json!([
             {"id":"20", "name":"fixture"}, {"id":"30", "name":"fixture"},
             {"id":"40", "name":"fixture"}
         ]),
@@ -10684,12 +9654,7 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
         .as_array()
         .unwrap()
         .iter()
-        .map(|guild| {
-            (
-                guild["id"].as_str().unwrap(),
-                guild["status"].as_str().unwrap(),
-            )
-        })
+        .map(|g| (g["id"].as_str().unwrap(), g["status"].as_str().unwrap()))
         .collect();
     assert_eq!(
         rows,
@@ -10704,10 +9669,9 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
     assert_eq!(profile["managed_servers"][0]["icon"], "saved-icon");
     assert_eq!(profile["managed_servers"][4]["can_request"], false);
     assert_eq!(profile["requests"].as_array().unwrap().len(), 1);
-    assert!(!profile.to_string().contains(foreign_request));
+    assert!(!profile.to_string().contains(&foreign_request));
 
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["enrollment_statuses"]["10"], "set_up");
     assert_eq!(me["enrollment_statuses"]["20"], "pending");
     assert_eq!(me["enrollment_guilds"][0]["id"], "40");
@@ -10719,27 +9683,17 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
     db::finish_server_enrollment(&app.db, 50, 55, foreign_request.clone())
         .await
         .unwrap();
-    let (_, profile) = post(intake, "").await;
+    let profile = f.owner_post(intake, "").await;
     let foreign = &profile["managed_servers"][4];
     assert_eq!(foreign["status"], "set_up");
-    assert_eq!(foreign["removal"], serde_json::Value::Null);
-    let forged = serde_json::json!({
+    assert_eq!(foreign["removal"], Value::Null);
+    let forged = json!({
         "enrollment_id": foreign_membership.id,
         "request_id": foreign_request,
     })
     .to_string();
-    assert_eq!(
-        owner_router_request(
-            &f,
-            "DELETE",
-            "/api/server-enrollments/50",
-            &forged,
-            &f.cookie
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
+    f.owner_is("DELETE", "/api/server-enrollments/50", &forged, 409)
+        .await;
 
     // A grant-only mark for a guild previously below Manage Server must
     // invalidate the populated snapshot, even without any mark for 10.
@@ -10747,62 +9701,31 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
     db::record_access_marks(&app.db, vec![], vec![(60, 42)])
         .await
         .unwrap();
-    let (status, profile) = post(intake, "").await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile = f.owner_post(intake, "").await;
     assert_eq!(profile["managed_servers"].as_array().unwrap().len(), 1);
     assert_eq!(profile["managed_servers"][0]["id"], "60");
     assert_eq!(profile["unavailable_reservations"], 1);
-    assert_eq!(profile["requests"], serde_json::json!([]));
+    assert_eq!(profile["requests"], json!([]));
 }
 
 #[tokio::test]
 async fn server_enrollments_include_discord_role_and_active_member_count() {
     let f = Fixture::new(false).await;
     let app = &f.app;
-    let owner_guild = oauth::DiscordGuild {
-        id: "10".into(),
-        name: "Owner guild".into(),
-        icon: Some("owner-icon".into()),
-        owner: true,
-        permissions: Some(oauth::PermissionsField::Number(0)),
+    let guild = |id: u64, name: &str, icon: Option<&str>, owner, perms| oauth::DiscordGuild {
+        id: id.to_string(),
+        name: name.into(),
+        icon: icon.map(str::to_owned),
+        owner,
+        permissions: Some(oauth::PermissionsField::Number(perms)),
     };
-    let admin_guild = oauth::DiscordGuild {
-        id: "20".into(),
-        name: "Admin guild".into(),
-        icon: None,
-        owner: false,
-        permissions: Some(oauth::PermissionsField::Number((1 << 3) | (1 << 5))),
-    };
-    let manage_guild = oauth::DiscordGuild {
-        id: "30".into(),
-        name: "Manage guild".into(),
-        icon: None,
-        owner: false,
-        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
-    };
-    let departed_guild = oauth::DiscordGuild {
-        id: "40".into(),
-        name: "Departed guild".into(),
-        icon: None,
-        owner: false,
-        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
-    };
-    let rejoined_guild = oauth::DiscordGuild {
-        id: "50".into(),
-        name: "Rejoined guild".into(),
-        icon: None,
-        owner: false,
-        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
-    };
-    let guilds = vec![
-        owner_guild,
-        admin_guild,
-        manage_guild,
-        departed_guild,
-        rejoined_guild,
-    ];
-    *f.discord.guilds.lock() = guilds.clone();
-    tests::seed_auth_caches(app, 42, guilds);
+    f.set_guilds(vec![
+        guild(10, "Owner guild", Some("owner-icon"), true, 0),
+        guild(20, "Admin guild", None, false, (1 << 3) | (1 << 5)),
+        guild(30, "Manage guild", None, false, 1 << 5),
+        guild(40, "Departed guild", None, false, 1 << 5),
+        guild(50, "Rejoined guild", None, false, 1 << 5),
+    ]);
 
     // Active enrolled guild with recorded join info -> member_count present.
     f.enroll(10).await;
@@ -10818,7 +9741,6 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
     .unwrap();
     // Active guild without join info -> member_count is null.
     db::enroll_guild(&app.db, 20, 100).await.unwrap();
-    // Bot not invited -> member_count is null.
     // Departed/inactive guild with stale join info -> member_count is null.
     db::record_guild_join_info(&app.db, 40, "Departed guild", None, Some(99), 5_000)
         .await
@@ -10829,56 +9751,45 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
         .unwrap();
     db::enroll_guild(&app.db, 50, 1_000).await.unwrap();
 
-    let (status, profile) =
-        owner_router_request(&f, "POST", "/api/server-enrollments", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile = f.owner_post("/api/server-enrollments", "").await;
     let rows = profile["managed_servers"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
-
-    assert_eq!(rows[0]["id"], "10");
-    assert_eq!(rows[0]["role"], "owner");
-    assert_eq!(rows[0]["member_count"], 142);
-
-    assert_eq!(rows[1]["id"], "20");
-    assert_eq!(rows[1]["role"], "administrator");
-    assert!(rows[1]["member_count"].is_null());
-
-    assert_eq!(rows[2]["id"], "30");
-    assert_eq!(rows[2]["role"], "manage_server");
-    assert!(rows[2]["member_count"].is_null());
-
-    assert_eq!(rows[3]["id"], "40");
-    assert_eq!(rows[3]["role"], "manage_server");
-    assert!(rows[3]["member_count"].is_null());
-
-    assert_eq!(rows[4]["id"], "50");
-    assert_eq!(rows[4]["role"], "manage_server");
-    assert!(rows[4]["member_count"].is_null());
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap(),
+                r["role"].as_str().unwrap(),
+                r["member_count"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("10", "owner", Some(142)),
+            ("20", "administrator", None),
+            ("30", "manage_server", None),
+            ("40", "manage_server", None),
+            ("50", "manage_server", None),
+        ]
+    );
 }
 
 #[tokio::test]
 async fn managed_server_removal_is_hidden_until_the_writer_supports_it() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
+    let mut f = Fixture::enrolled(false, &[10]).await;
     let db = f.app.db.clone();
-    let membership = db::guild_enrollment(&db, 10).await.unwrap().unwrap();
+    let membership = f.enrollment(10).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     f.use_writer_link(listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
-        let key = "x".repeat(32).into_bytes();
         let nonces = parking_lot::Mutex::new(jmodguard::control::NonceWindow::new());
         for probe in [true, true, false] {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let length = stream.read_u32().await.unwrap();
-            let mut request = vec![0; length as usize];
-            stream.read_exact(&mut request).await.unwrap();
-            let (op, actor, _, _) =
-                jmodguard::control::open_frame(&key, &request, &nonces).unwrap();
+            let (mut stream, op, actor, _) = open_control_op(&listener, &nonces).await;
             let response = if probe {
                 assert!(matches!(op, db::ControlOp::ServerEnrollmentRemovalSupport));
                 // The old writer rejects an unknown typed op during frame decoding.
-                serde_json::json!({"status":"failed", "message":"write failed"})
+                json!({"status":"failed", "message":"write failed"})
             } else {
                 assert!(matches!(
                     op,
@@ -10891,45 +9802,29 @@ async fn managed_server_removal_is_hidden_until_the_writer_supports_it() {
                 )
                 .unwrap()
             };
-            let bytes = serde_json::to_vec(&response).unwrap();
-            stream.write_u32(bytes.len() as u32).await.unwrap();
-            stream.write_all(&bytes).await.unwrap();
+            write_control_reply(&mut stream, &response).await;
         }
     });
-    let (status, profile) =
-        owner_router_request(&f, "POST", "/api/server-enrollments", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile = f.owner_post("/api/server-enrollments", "").await;
     assert_eq!(profile["managed_servers"][0]["status"], "set_up");
     assert!(profile["managed_servers"][0]["removal"].is_null());
     assert_eq!(profile["managed_servers"][1]["can_request"], true);
-    let (status, body) = owner_router_request(
-        &f,
+    f.owner_is(
         "DELETE",
         "/api/server-enrollments/10",
-        &serde_json::json!({"enrollment_id": membership.id}).to_string(),
-        &f.cookie,
+        &json!({"enrollment_id": membership.id}).to_string(),
+        503,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    let (status, body) = owner_router_request(
-        &f,
-        "POST",
-        "/api/server-enrollments/20/request",
-        "{}",
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.owner_post("/api/server-enrollments/20/request", "{}")
+        .await;
     let pending = db::server_enrollment_profile(&f.app.db, 42).await.unwrap();
     assert_eq!(pending.requests[0].guild_id, 20);
     tokio::time::timeout(std::time::Duration::from_secs(2), peer)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        f.request("POST", "/api/guilds/10/config", "").await.0,
-        StatusCode::OK
-    );
+    f.post_ok("/api/guilds/10/config", "").await;
 }
 
 #[tokio::test]
@@ -10939,44 +9834,20 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
         let db = &f.app.db;
         let grant_body = if delegated {
             db::enroll_guild(db, 10, 100).await.unwrap();
-            db::grant_server_admin(db, 42).await.unwrap();
-            let (grant, _) = db::server_admin_enrollments(db, 42).await.unwrap();
-            db::request_server_enrollment(db, 42, grant.grant_id.clone(), 10, "Fixture".into())
-                .await
-                .unwrap();
-            let (_, requests) = db::server_admin_enrollments(db, 42).await.unwrap();
-            let request = &requests[0].request_id;
-            db::approve_server_enrollment(db, 10, request.clone(), 101)
-                .await
-                .unwrap();
-            db::finish_server_enrollment(db, 10, 42, request.clone())
-                .await
-                .unwrap();
-            Some(serde_json::json!({"grant_id": grant.grant_id}).to_string())
+            let (grant_id, _) =
+                seed_delegated_enrollment(db, 42, 10, "Fixture", Some(101), true).await;
+            Some(json!({"grant_id": grant_id}).to_string())
         } else {
             f.enroll(10).await;
             None
         };
-        let membership = db::guild_enrollment(db, 10).await.unwrap().unwrap();
-        assert_eq!(
-            f.request("POST", "/api/guilds/10/config", "").await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            f.request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
-                .await
-                .0,
-            StatusCode::OK
-        );
+        let membership = f.enrollment(10).await;
+        f.post_ok("/api/guilds/10/config", "").await;
+        f.put_ok("/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+            .await;
         let bot = f.attach_save_writer().await;
         let db = &bot.db;
-        let post = async |path: &str, body: &str| {
-            owner_router_request(&f, "POST", path, body, &f.cookie).await
-        };
-        let remove = async |body: &str| {
-            owner_router_request(&f, "DELETE", "/api/server-enrollments/10", body, &f.cookie).await
-        };
-        let (_, profile) = post("/api/server-enrollments", "").await;
+        let profile = f.owner_post("/api/server-enrollments", "").await;
         let removal = profile["managed_servers"][0]["removal"].to_string();
         assert_eq!(
             profile["managed_servers"][0]["removal"]["enrollment_id"],
@@ -10986,18 +9857,14 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
             profile["managed_servers"][0]["removal"]["request_id"].is_string(),
             delegated
         );
-        assert_eq!(
-            f.request("DELETE", "/api/server-enrollments/10", &removal)
-                .await
-                .0,
-            StatusCode::FORBIDDEN,
-            "trusted origin is required"
-        );
+        f.req_is("DELETE", "/api/server-enrollments/10", &removal, 403)
+            .await;
         *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
         db::record_access_marks(db, vec![], vec![(10, 42)])
             .await
             .unwrap();
-        assert_eq!(remove(&removal).await.0, StatusCode::FORBIDDEN);
+        f.owner_is("DELETE", "/api/server-enrollments/10", &removal, 403)
+            .await;
         assert!(
             db::query_events(db, 10, Some("server_enrollment_removed"), None, 10)
                 .await
@@ -11031,7 +9898,9 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
                 .unwrap(),
             db::BotActionDispatch::Ready
         );
-        let (status, body) = remove(&removal).await;
+        let body = f
+            .owner_ok("DELETE", "/api/server-enrollments/10", &removal)
+            .await;
         assert_eq!(
             db::dashboard_bot_action_dispatch(db, &claim, 99)
                 .await
@@ -11047,12 +9916,17 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
                 "a grandfathered removal cannot revoke the instance owner's authority"
             );
         }
-        assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["changed"], true);
-        assert_eq!(remove(&removal).await.0, StatusCode::CONFLICT);
-        let (status, denied) = f.request("POST", "/api/guilds/10/config", "").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-        assert_eq!(denied["code"], "server_admin_access_denied");
+        f.owner_is("DELETE", "/api/server-enrollments/10", &removal, 409)
+            .await;
+        f.req_err(
+            "POST",
+            "/api/guilds/10/config",
+            "",
+            403,
+            "server_admin_access_denied",
+        )
+        .await;
         assert_eq!(
             db::guild_enrollment(db, 10).await.unwrap(),
             Some(membership.clone())
@@ -11064,55 +9938,35 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].actor_id, Some(42));
 
-        let (_, profile) = post("/api/server-enrollments", "").await;
+        let profile = f.owner_post("/api/server-enrollments", "").await;
         assert_eq!(profile["managed_servers"][0]["status"], "not_enrolled");
         assert_eq!(profile["managed_servers"][0]["can_request"], true);
         assert!(profile["managed_servers"][0]["removal"].is_null());
         if let Some(grant_body) = grant_body {
-            let request_path = "/api/server-enrollments/10/request";
-            let finish_path = "/api/server-enrollments/10/finish";
-            let old = &serde_json::from_str::<serde_json::Value>(&removal).unwrap()["request_id"];
-            assert_eq!(
-                post(
-                    finish_path,
-                    &serde_json::json!({"request_id": old}).to_string()
-                )
-                .await
-                .0,
-                StatusCode::CONFLICT
-            );
+            let old = &serde_json::from_str::<Value>(&removal).unwrap()["request_id"];
+            f.owner_post_is(
+                "/api/server-enrollments/10/finish",
+                &json!({"request_id": old}).to_string(),
+                409,
+            )
+            .await;
             // Removal frees the grant's single slot and does not authorize
             // stale controls when a fresh approval binds the same membership.
-            assert_eq!(post(request_path, &grant_body).await.0, StatusCode::OK);
+            f.owner_post("/api/server-enrollments/10/request", &grant_body)
+                .await;
             let (_, requests) = db::server_admin_enrollments(db, 42).await.unwrap();
             let request = &requests[0].request_id;
             assert_ne!(old, request);
             db::approve_server_enrollment(db, 10, request.clone(), 102)
                 .await
                 .unwrap();
-            assert_eq!(
-                post(
-                    finish_path,
-                    &serde_json::json!({"request_id": request}).to_string()
-                )
-                .await
-                .0,
-                StatusCode::OK
-            );
+            f.owner_post(
+                "/api/server-enrollments/10/finish",
+                &json!({"request_id": request}).to_string(),
+            )
+            .await;
         } else {
-            db::grant_server_admin(db, 42).await.unwrap();
-            let (grant, _) = db::server_admin_enrollments(db, 42).await.unwrap();
-            db::request_server_enrollment(db, 42, grant.grant_id, 10, "Fixture".into())
-                .await
-                .unwrap();
-            let (_, requests) = db::server_admin_enrollments(db, 42).await.unwrap();
-            let request = &requests[0].request_id;
-            db::approve_server_enrollment(db, 10, request.clone(), 103)
-                .await
-                .unwrap();
-            db::finish_server_enrollment(db, 10, 42, request.clone())
-                .await
-                .unwrap();
+            seed_delegated_enrollment(db, 42, 10, "Fixture", Some(103), true).await;
             assert_eq!(
                 db::dashboard_bot_action_dispatch(db, &claim, 99)
                     .await
@@ -11127,11 +9981,9 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
                 .await
                 .unwrap();
         }
-        assert_eq!(remove(&removal).await.0, StatusCode::CONFLICT);
-        assert_eq!(
-            f.request("POST", "/api/guilds/10/config", "").await.0,
-            StatusCode::OK
-        );
+        f.owner_is("DELETE", "/api/server-enrollments/10", &removal, 409)
+            .await;
+        f.post_ok("/api/guilds/10/config", "").await;
     }
 }
 
@@ -11139,43 +9991,25 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
 async fn server_enrollment_application_requires_admin_review_before_guild_approval() {
     let f = Fixture::new(false).await;
     let owner = enrollment_approver_cookie(&f).await;
-    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
-    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
     let queue = "/api/server-enrollments/pending";
     let intake = "/api/server-enrollments";
 
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(me["can_request_server_enrollment"], true);
     assert_eq!(me["guilds"][0]["enrolled"], false);
-    let (status, profile) = applicant(intake, "").await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile = f.owner_post(intake, "").await;
     assert!(profile["grant"].is_null() && profile["admin_request"].is_null());
-    assert_eq!(profile["requests"], serde_json::json!([]));
+    assert_eq!(profile["requests"], json!([]));
     assert_eq!(profile["guilds"][0]["id"], "10");
-    assert_eq!(applicant(queue, "").await.0, StatusCode::FORBIDDEN);
-    let (status, empty) = review(queue, "").await;
-    assert_eq!(status, StatusCode::OK, "{empty}");
-    assert_eq!(
-        empty,
-        serde_json::json!({"admin_requests":[], "requests":[]})
-    );
+    f.owner_post_is(queue, "", 403).await;
+    let empty = f.as_post_ok(&owner, queue, "").await;
+    assert_eq!(empty, json!({"admin_requests":[], "requests":[]}));
 
-    assert_eq!(
-        applicant("/api/server-enrollments/30/request", "{}")
-            .await
-            .0,
-        StatusCode::FORBIDDEN,
-        "unauthorized direct submission"
-    );
-    assert_eq!(
-        f.request("POST", "/api/server-enrollments/10/request", "{}")
-            .await
-            .0,
-        StatusCode::FORBIDDEN,
-        "trusted origin is required"
-    );
-    assert_eq!(review(queue, "").await.1, empty);
+    f.owner_post_is("/api/server-enrollments/30/request", "{}", 403)
+        .await;
+    f.post_is("/api/server-enrollments/10/request", "{}", 403)
+        .await;
+    assert_eq!(f.as_post_ok(&owner, queue, "").await, empty);
     assert!(
         db::query_events(&f.app.db, 10, None, None, 25)
             .await
@@ -11183,46 +10017,54 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
             .is_empty()
     );
 
-    let (status, created) = applicant("/api/server-enrollments/10/request", "{}").await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(created["changed"], true);
-    let (status, repeat) = applicant("/api/server-enrollments/10/request", "{}").await;
-    assert_eq!(status, StatusCode::OK, "{repeat}");
-    assert_eq!(repeat["changed"], false);
-    let (status, over_limit) = applicant("/api/server-enrollments/20/request", "{}").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{over_limit}");
-    assert_eq!(over_limit["code"], "server_admin_limit");
-    let (_, profile) = applicant(intake, "").await;
+    assert_eq!(
+        f.owner_post("/api/server-enrollments/10/request", "{}")
+            .await["changed"],
+        true
+    );
+    assert_eq!(
+        f.owner_post("/api/server-enrollments/10/request", "{}")
+            .await["changed"],
+        false
+    );
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/20/request",
+        "{}",
+        409,
+        "server_admin_limit",
+    )
+    .await;
+    let profile = f.owner_post(intake, "").await;
     assert!(profile["grant"].is_null());
     assert_eq!(profile["admin_request"]["denied"], false);
     assert_eq!(profile["requests"][0]["status"], "pending");
-    let (status, pending) = review(queue, "").await;
-    assert_eq!(status, StatusCode::OK, "{pending}");
+    let pending = f.as_post_ok(&owner, queue, "").await;
     assert_eq!(pending["admin_requests"].as_array().unwrap().len(), 1);
     assert_eq!(pending["requests"].as_array().unwrap().len(), 1);
     assert_eq!(pending["admin_requests"][0]["user_id"], "42");
     assert_eq!(pending["requests"][0]["guild_id"], "10");
     assert_eq!(pending["requests"][0]["needs_admin_approval"], true);
 
-    let review_body = |request: &serde_json::Value| {
-        serde_json::json!({"request_id": request["request_id"]}).to_string()
-    };
-    let application = review_body(&pending["admin_requests"][0]);
-    let guild = review_body(&pending["requests"][0]);
-    let (status, premature) = review("/api/server-enrollments/10/approve", &guild).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{premature}");
+    let application = json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
+    let guild = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    let premature = f
+        .as_post_is(&owner, "/api/server-enrollments/10/approve", &guild, 409)
+        .await;
     assert_eq!(premature["code"], "server_admin_approval_required");
-    assert_eq!(
-        applicant("/api/server-admin-requests/42/approve", &application)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    f.owner_post_is("/api/server-admin-requests/42/approve", &application, 403)
+        .await;
 
-    let (status, approved) = review("/api/server-admin-requests/42/approve", &application).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    assert_eq!(approved["changed"], true);
-    let (_, profile) = applicant(intake, "").await;
+    assert_eq!(
+        f.as_post_ok(
+            &owner,
+            "/api/server-admin-requests/42/approve",
+            &application
+        )
+        .await["changed"],
+        true
+    );
+    let profile = f.owner_post(intake, "").await;
     assert!(profile["admin_request"].is_null());
     assert_eq!(
         profile["grant"]["grant_id"],
@@ -11232,13 +10074,14 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
     assert_eq!(profile["requests"][0]["status"], "pending");
 
     let membership = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
-    let (status, approved) = review("/api/server-enrollments/10/approve", &guild).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    assert_eq!(approved["changed"], true);
-    let (status, finished) = applicant("/api/server-enrollments/10/finish", &guild).await;
-    assert_eq!(status, StatusCode::OK, "{finished}");
-    let (_, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(me["guilds"][0]["enrolled"], true);
+    assert_eq!(
+        f.as_post_ok(&owner, "/api/server-enrollments/10/approve", &guild)
+            .await["changed"],
+        true
+    );
+    f.owner_post("/api/server-enrollments/10/finish", &guild)
+        .await;
+    assert_eq!(f.me_ok().await["guilds"][0]["enrolled"], true);
 
     for (kind, actor) in [
         ("server_admin_requested", "42"),
@@ -11246,30 +10089,30 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
         ("server_admin_approved", "99"),
         ("server_enrollment_approved", "99"),
     ] {
-        let (status, events) = owner_router_request_for(
-            &f,
-            "POST",
-            &format!("/api/guilds/10/events?event={kind}"),
-            "",
-            &f.cookie,
-            Some(&membership.id),
-        )
-        .await;
+        let (status, events) = f
+            .owner_for(
+                &f.cookie,
+                "POST",
+                &format!("/api/guilds/10/events?event={kind}"),
+                "",
+                Some(&membership.id),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{events}");
         assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
         assert_eq!(events[0]["event_type"], kind);
         assert_eq!(events[0]["actor_id"], actor);
         assert_eq!(events[0]["user_id"], "42");
     }
-    let (status, events) = owner_router_request_for(
-        &f,
-        "POST",
-        "/api/guilds/20/events",
-        "",
-        &f.cookie,
-        Some(&membership.id),
-    )
-    .await;
+    let (status, events) = f
+        .owner_for(
+            &f.cookie,
+            "POST",
+            "/api/guilds/20/events",
+            "",
+            Some(&membership.id),
+        )
+        .await;
     assert!(
         !status.is_success(),
         "cross-guild read was admitted: {events}"
@@ -11279,134 +10122,120 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
 #[tokio::test]
 async fn server_enrollment_application_reports_unavailable_reservations_without_guild_details() {
     let f = Fixture::new(false).await;
-    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
-    assert_eq!(
-        applicant("/api/server-enrollments/10/request", "{}")
-            .await
-            .0,
-        StatusCode::OK
-    );
+    f.owner_post("/api/server-enrollments/10/request", "{}")
+        .await;
 
-    let guilds = vec![member_guild(10), managed_guild(20)];
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = guilds.clone();
-    tests::seed_auth_caches(&f.app, 42, guilds);
-    let (status, profile) = applicant("/api/server-enrollments", "").await;
-    assert_eq!(status, StatusCode::OK, "{profile}");
+    f.set_guilds(vec![member_guild(10), managed_guild(20)]);
+    let profile = f.owner_post("/api/server-enrollments", "").await;
     assert_eq!(profile["unavailable_reservations"], 1);
-    assert_eq!(
-        profile["admin_request"],
-        serde_json::json!({"denied": false})
-    );
-    assert_eq!(profile["requests"], serde_json::json!([]));
+    assert_eq!(profile["admin_request"], json!({"denied": false}));
+    assert_eq!(profile["requests"], json!([]));
     assert_eq!(profile["guilds"].as_array().unwrap().len(), 1);
     assert_eq!(profile["guilds"][0]["id"], "20");
-    let (status, refused) = applicant("/api/server-enrollments/20/request", "{}").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["code"], "server_admin_limit");
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/20/request",
+        "{}",
+        409,
+        "server_admin_limit",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn server_enrollment_application_denial_releases_only_the_reviewed_reservation() {
     let f = Fixture::new(false).await;
     let owner = enrollment_approver_cookie(&f).await;
-    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
-    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
 
-    let path = "/api/server-enrollments/10/request";
-    assert_eq!(applicant(path, "{}").await.0, StatusCode::OK);
-    let (_, pending) = review("/api/server-enrollments/pending", "").await;
-    let application =
-        serde_json::json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
-    let guild = serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
-    let (status, denied) = review("/api/server-admin-requests/42/deny", &application).await;
-    assert_eq!(status, StatusCode::OK, "{denied}");
-    assert_eq!(denied["changed"], true);
+    f.owner_post("/api/server-enrollments/10/request", "{}")
+        .await;
+    let pending = f
+        .as_post_ok(&owner, "/api/server-enrollments/pending", "")
+        .await;
+    let application = json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
+    let guild = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
     assert_eq!(
-        review("/api/server-admin-requests/42/deny", &application)
-            .await
-            .1["changed"],
+        f.as_post_ok(&owner, "/api/server-admin-requests/42/deny", &application)
+            .await["changed"],
+        true
+    );
+    assert_eq!(
+        f.as_post_ok(&owner, "/api/server-admin-requests/42/deny", &application)
+            .await["changed"],
         false
     );
-    assert_eq!(
-        review("/api/server-admin-requests/42/approve", &application)
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        review("/api/server-enrollments/10/approve", &guild).await.0,
-        StatusCode::CONFLICT
-    );
-    let (_, profile) = applicant("/api/server-enrollments", "").await;
+    f.as_post_is(
+        &owner,
+        "/api/server-admin-requests/42/approve",
+        &application,
+        409,
+    )
+    .await;
+    f.as_post_is(&owner, "/api/server-enrollments/10/approve", &guild, 409)
+        .await;
+    let profile = f.owner_post("/api/server-enrollments", "").await;
     assert!(profile["grant"].is_null());
     assert_eq!(profile["admin_request"]["denied"], true);
     assert_eq!(profile["requests"][0]["status"], "denied");
-    db::grant_server_admin(&f.app.db, 55).await.unwrap();
-    let (grant, _) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
-    assert!(
-        db::request_server_enrollment(&f.app.db, 55, grant.grant_id, 10, "Server 10".into())
-            .await
-            .unwrap()
-    );
-    let (_, prior_applicant) = applicant("/api/server-enrollments", "").await;
-    assert_eq!(prior_applicant["requests"][0]["status"], "denied");
+    seed_delegated_enrollment(&f.app.db, 55, 10, "Server 10", None, false).await;
+    let prior = f.owner_post("/api/server-enrollments", "").await;
+    assert_eq!(prior["requests"][0]["status"], "denied");
     assert_eq!(
-        prior_applicant["requests"][0]["request_id"],
+        prior["requests"][0]["request_id"],
         pending["requests"][0]["request_id"]
     );
-    let (status, submitted) = applicant("/api/server-enrollments/20/request", "{}").await;
-    assert_eq!(status, StatusCode::OK, "{submitted}");
-    let (_, replacement) = applicant("/api/server-enrollments", "").await;
+    f.owner_post("/api/server-enrollments/20/request", "{}")
+        .await;
+    let replacement = f.owner_post("/api/server-enrollments", "").await;
     assert_eq!(replacement["admin_request"]["denied"], false);
     assert_ne!(
         replacement["admin_request"]["request_id"],
         pending["admin_requests"][0]["request_id"]
     );
-    assert_eq!(
-        review("/api/server-admin-requests/42/approve", &application)
-            .await
-            .0,
-        StatusCode::CONFLICT,
-        "a stale decision cannot apply to the fresh application"
-    );
+    f.as_post_is(
+        &owner,
+        "/api/server-admin-requests/42/approve",
+        &application,
+        409,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn server_enrollment_application_limits_successful_new_requests_for_preadded_admins() {
     let f = Fixture::new(false).await;
     let owner = enrollment_approver_cookie(&f).await;
-    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
-    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
     db::grant_server_admin(&f.app.db, 42).await.unwrap();
     let (grant, _) = db::server_admin_enrollments(&f.app.db, 42).await.unwrap();
-    let body = serde_json::json!({"grant_id": grant.grant_id}).to_string();
+    let body = json!({"grant_id": grant.grant_id}).to_string();
     for _ in 0..5 {
-        let (status, created) = applicant("/api/server-enrollments/10/request", &body).await;
-        assert_eq!(status, StatusCode::OK, "{created}");
-        assert_eq!(created["changed"], true);
-        let (_, pending) = review("/api/server-enrollments/pending", "").await;
-        assert_eq!(pending["admin_requests"], serde_json::json!([]));
+        assert_eq!(
+            f.owner_post("/api/server-enrollments/10/request", &body)
+                .await["changed"],
+            true
+        );
+        let pending = f
+            .as_post_ok(&owner, "/api/server-enrollments/pending", "")
+            .await;
+        assert_eq!(pending["admin_requests"], json!([]));
         assert_eq!(pending["requests"][0]["needs_admin_approval"], false);
-        let guild =
-            serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
-        let (status, denied) = owner_router_request(
-            &f,
-            "POST",
-            "/api/server-enrollments/10/deny",
-            &guild,
-            &owner,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{denied}");
+        let guild = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+        f.as_post_ok(&owner, "/api/server-enrollments/10/deny", &guild)
+            .await;
     }
-    let (status, limited) = applicant("/api/server-enrollments/20/request", &body).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
-    assert_eq!(limited["code"], "server_enrollment_rate_limited");
-    let (_, pending) = review("/api/server-enrollments/pending", "").await;
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/20/request",
+        &body,
+        429,
+        "server_enrollment_rate_limited",
+    )
+    .await;
     assert_eq!(
-        pending,
-        serde_json::json!({"admin_requests":[], "requests":[]})
+        f.as_post_ok(&owner, "/api/server-enrollments/pending", "")
+            .await,
+        json!({"admin_requests":[], "requests":[]})
     );
     assert!(
         db::query_events(&f.app.db, 20, None, None, 25)
@@ -11418,234 +10247,210 @@ async fn server_enrollment_application_limits_successful_new_requests_for_preadd
 
 #[tokio::test]
 async fn server_admin_enrollment_is_reviewed_and_revocable_on_the_dashboard_routes() {
-    let f = Fixture::new(false).await;
-    f.enroll(20).await;
-    let owner_session = Session::new(None, Arc::new(f.store.clone()), None);
-    owner_session.insert(SESSION_USER, 99u64).await.unwrap();
-    owner_session
-        .insert(SESSION_TOKEN, "other-user-token")
-        .await
-        .unwrap();
-    owner_session.save().await.unwrap();
-    let owner = format!("{SESSION_COOKIE_NAME}={}", owner_session.id().unwrap());
-    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
+    let f = Fixture::enrolled(false, &[20]).await;
+    let owner = enrollment_approver_cookie(&f).await;
 
-    let (status, _) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &f.cookie).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = f
-        .request("POST", "/api/server-admins/grant", r#"{"user_id":"42"}"#)
+    f.owner_post_is("/api/server-admins/grant", r#"{"user_id":"42"}"#, 403)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "trusted origin required");
-    let (status, granted) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{granted}");
-    assert_eq!(granted["changed"], true);
+    f.post_is("/api/server-admins/grant", r#"{"user_id":"42"}"#, 403)
+        .await;
+    assert_eq!(
+        f.as_post_ok(&owner, "/api/server-admins/grant", r#"{"user_id":"42"}"#)
+            .await["changed"],
+        true
+    );
 
-    let (_, delegate) = post("/api/server-enrollments", "", &f.cookie).await;
+    let delegate = f.owner_post("/api/server-enrollments", "").await;
     let grant_id = delegate["grant"]["grant_id"].as_str().unwrap();
     assert_eq!(delegate["guilds"][0]["id"], "10");
     assert_eq!(delegate["guilds"].as_array().unwrap().len(), 1);
     assert_eq!(delegate["managed_servers"][1]["status"], "set_up");
     assert_eq!(delegate["managed_servers"][1]["can_request"], false);
-    let grant_body = serde_json::json!({"grant_id": grant_id}).to_string();
-    let (status, legacy) = post("/api/server-enrollments/20/request", &grant_body, &f.cookie).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{legacy}");
-    assert_eq!(legacy["code"], "server_admin_guild_in_use");
-    let (status, unrelated) =
-        post("/api/server-enrollments/30/request", &grant_body, &f.cookie).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{unrelated}");
-    let (status, request) =
-        post("/api/server-enrollments/10/request", &grant_body, &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{request}");
-    let (_, pending) = post("/api/server-enrollments/pending", "", &owner).await;
+    let grant_body = json!({"grant_id": grant_id}).to_string();
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/20/request",
+        &grant_body,
+        409,
+        "server_admin_guild_in_use",
+    )
+    .await;
+    f.owner_post_is("/api/server-enrollments/30/request", &grant_body, 403)
+        .await;
+    f.owner_post("/api/server-enrollments/10/request", &grant_body)
+        .await;
+    let pending = f
+        .as_post_ok(&owner, "/api/server-enrollments/pending", "")
+        .await;
     assert_eq!(pending["requests"][0]["user_id"], "42");
-    let review_body =
-        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    let review_body = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
 
-    let (status, _) = post(
-        "/api/server-enrollments/10/install",
-        &review_body,
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _) = post(
-        "/api/server-enrollments/10/approve",
-        &review_body,
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, approved) = post("/api/server-enrollments/10/approve", &review_body, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    let (status, install) = post(
-        "/api/server-enrollments/10/install",
-        &review_body,
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{install}");
+    f.owner_post_is("/api/server-enrollments/10/install", &review_body, 409)
+        .await;
+    f.owner_post_is("/api/server-enrollments/10/approve", &review_body, 403)
+        .await;
+    f.as_post_ok(&owner, "/api/server-enrollments/10/approve", &review_body)
+        .await;
+    let install = f
+        .owner_post("/api/server-enrollments/10/install", &review_body)
+        .await;
     let url = reqwest::Url::parse(install["install_url"].as_str().unwrap()).unwrap();
     assert_eq!(url.origin().ascii_serialization(), "https://discord.com");
+    assert!(url.query_pairs().any(|(k, v)| k == "guild_id" && v == "10"));
     assert!(
         url.query_pairs()
-            .any(|(key, value)| key == "guild_id" && value == "10")
-    );
-    assert!(
-        url.query_pairs()
-            .any(|(key, value)| key == "disable_guild_select" && value == "true")
+            .any(|(k, v)| k == "disable_guild_select" && v == "true")
     );
 
-    let (status, waiting) =
-        post("/api/server-enrollments/10/finish", &review_body, &f.cookie).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{waiting}");
-    assert_eq!(waiting["code"], "server_admin_awaiting_membership");
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/10/finish",
+        &review_body,
+        409,
+        "server_admin_awaiting_membership",
+    )
+    .await;
     // The Gateway can report an earlier join after the approval transaction.
     let joined = 100;
     db::enroll_guild(&f.app.db, 10, joined).await.unwrap();
-    let (status, premature) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{premature}");
-    let (status, finished) =
-        post("/api/server-enrollments/10/finish", &review_body, &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{finished}");
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    assert!(config["enrollment_id"].is_string());
-    let (status, saved) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+    f.post_is("/api/guilds/10/config", "", 403).await;
+    f.owner_post("/api/server-enrollments/10/finish", &review_body)
         .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(f.post_ok("/api/guilds/10/config", "").await["enrollment_id"].is_string());
+    f.put_ok("/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+        .await;
 
-    let (status, revoked) =
-        owner_router_request(&f, "DELETE", "/api/server-admins/42", &grant_body, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{revoked}");
-    let (status, stale) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{stale}");
-    assert_eq!(stale["code"], "server_admin_access_denied");
-    let (status, denied) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"$"}"#)
+    f.owner_as_ok(&owner, "DELETE", "/api/server-admins/42", &grant_body)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(db::get_settings(&f.app.db, 10).await.unwrap().prefix, "?");
-    let (status, legacy) = f.request("POST", "/api/guilds/20/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{legacy}");
-    let (_, me) = f.request("POST", "/api/me", "").await;
+    f.req_err(
+        "POST",
+        "/api/guilds/10/config",
+        "",
+        403,
+        "server_admin_access_denied",
+    )
+    .await;
+    f.req_is("PUT", "/api/guilds/10/settings", r#"{"prefix":"$"}"#, 403)
+        .await;
+    assert_eq!(f.prefix(10).await, "?");
+    f.post_ok("/api/guilds/20/config", "").await;
+    let me = f.me_ok().await;
     assert_eq!(me["can_enroll_server"], false);
     assert_eq!(me["guilds"][0]["id"], "20");
     assert_eq!(me["guilds"].as_array().unwrap().len(), 1);
 
-    let (status, _) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &owner).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) =
-        owner_router_request(&f, "DELETE", "/api/server-admins/42", &grant_body, &owner).await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "old grant ID cannot revoke new grant"
-    );
-    let (_, delegate) = post("/api/server-enrollments", "", &f.cookie).await;
+    f.as_post_ok(&owner, "/api/server-admins/grant", r#"{"user_id":"42"}"#)
+        .await;
+    f.owner_as_is(&owner, "DELETE", "/api/server-admins/42", &grant_body, 409)
+        .await;
+    let delegate = f.owner_post("/api/server-enrollments", "").await;
     assert_eq!(
         delegate["guilds"][0]["id"], "10",
         "a fenced server can be re-requested"
     );
-    let new_grant = serde_json::json!({"grant_id": delegate["grant"]["grant_id"]}).to_string();
-    let (status, _) = post("/api/server-enrollments/10/request", &new_grant, &f.cookie).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = post("/api/server-enrollments/10/approve", &review_body, &owner).await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "stale approval cannot unlock a new request"
-    );
-    let (_, pending) = post("/api/server-enrollments/pending", "", &owner).await;
-    let new_review =
-        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
-    let (status, _) = post("/api/server-enrollments/10/approve", &new_review, &owner).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = post("/api/server-enrollments/10/finish", &new_review, &f.cookie).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "regrant can bind the explicitly reviewed live installation"
-    );
+    let new_grant = json!({"grant_id": delegate["grant"]["grant_id"]}).to_string();
+    f.owner_post("/api/server-enrollments/10/request", &new_grant)
+        .await;
+    f.as_post_is(
+        &owner,
+        "/api/server-enrollments/10/approve",
+        &review_body,
+        409,
+    )
+    .await;
+    let pending = f
+        .as_post_ok(&owner, "/api/server-enrollments/pending", "")
+        .await;
+    let new_review = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    f.as_post_ok(&owner, "/api/server-enrollments/10/approve", &new_review)
+        .await;
+    f.owner_post("/api/server-enrollments/10/finish", &new_review)
+        .await;
 
-    db::retire_guild_enrollment(&f.app.db, 10, joined)
-        .await
-        .unwrap();
+    f.retire(10, joined).await;
     db::enroll_guild(&f.app.db, 10, joined + 1).await.unwrap();
-    let (status, _) = post("/api/server-enrollments/10/finish", &new_review, &f.cookie).await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "rejoin requires a new approval"
-    );
-    let (status, _) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    f.owner_post_is("/api/server-enrollments/10/finish", &new_review, 409)
+        .await;
+    f.post_is("/api/guilds/10/config", "", 403).await;
 }
 
 #[tokio::test]
 async fn server_admin_enrollment_approves_direct_joins_without_reinstalling() {
     let f = Fixture::new(false).await;
-    let post = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
     let observed = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
-    let (status, denied) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    let (status, denied) = post("/api/guilds/10/deletions", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "server_admin_access_denied");
-    let (_, me) = f.request("POST", "/api/me", "").await;
+    f.post_is("/api/guilds/10/config", "", 403).await;
+    f.owner_err(
+        "POST",
+        "/api/guilds/10/deletions",
+        "",
+        403,
+        "server_admin_access_denied",
+    )
+    .await;
+    let me = f.me_ok().await;
     assert_eq!(me["needs_server_approval"], true);
     assert!(
         !me["guilds"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|guild| guild["id"] == "10")
+            .any(|g| g["id"] == "10")
     );
 
     db::grant_server_admin(&f.app.db, 42).await.unwrap();
-    let (_, available) = post("/api/server-enrollments", "").await;
+    let available = f.owner_post("/api/server-enrollments", "").await;
     assert!(
         available["guilds"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|guild| guild["id"] == "10")
+            .any(|g| g["id"] == "10")
     );
-    let grant = serde_json::json!({"grant_id": available["grant"]["grant_id"]}).to_string();
-    let (status, body) = post("/api/server-enrollments/10/request", &grant).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = post("/api/server-enrollments/20/request", &grant).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "server_admin_limit");
+    let grant = json!({"grant_id": available["grant"]["grant_id"]}).to_string();
+    f.owner_post("/api/server-enrollments/10/request", &grant)
+        .await;
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/20/request",
+        &grant,
+        409,
+        "server_admin_limit",
+    )
+    .await;
 
-    let requests = db::pending_server_enrollments(&f.app.db).await.unwrap();
-    let request_id = requests[0].request_id.clone();
+    let request_id = db::pending_server_enrollments(&f.app.db).await.unwrap()[0]
+        .request_id
+        .clone();
     db::approve_server_enrollment(&f.app.db, 10, request_id.clone(), 200)
         .await
         .unwrap();
-    let (_, approved) = post("/api/server-enrollments", "").await;
+    let approved = f.owner_post("/api/server-enrollments", "").await;
     assert_eq!(approved["requests"][0]["status"], "approved");
     assert_eq!(approved["requests"][0]["needs_install"], false);
 
-    db::retire_guild_enrollment(&f.app.db, 10, observed.joined_at_ns)
-        .await
-        .unwrap();
+    f.retire(10, observed.joined_at_ns).await;
     let replacement = db::enroll_guild(&f.app.db, 10, 101).await.unwrap().unwrap();
-    let review = serde_json::json!({"request_id": request_id}).to_string();
-    let (status, old_finish) = post("/api/server-enrollments/10/finish", &review).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{old_finish}");
-    assert_eq!(old_finish["code"], "server_admin_changed");
-    let (_, ended) = post("/api/server-enrollments", "").await;
-    assert_eq!(ended["requests"][0]["status"], "ended");
-    let grants = db::list_server_admins(&f.app.db).await.unwrap();
+    let review = json!({"request_id": request_id}).to_string();
+    f.owner_err(
+        "POST",
+        "/api/server-enrollments/10/finish",
+        &review,
+        409,
+        "server_admin_changed",
+    )
+    .await;
     assert_eq!(
-        grants[0].guilds[0].status,
+        f.owner_post("/api/server-enrollments", "").await["requests"][0]["status"],
+        "ended"
+    );
+    assert_eq!(
+        db::list_server_admins(&f.app.db).await.unwrap()[0].guilds[0].status,
         db::ServerEnrollmentStatus::Ended
     );
-    let (status, new_request) = post("/api/server-enrollments/10/request", &grant).await;
-    assert_eq!(status, StatusCode::OK, "{new_request}");
     assert_eq!(
-        new_request["changed"], true,
+        f.owner_post("/api/server-enrollments/10/request", &grant)
+            .await["changed"],
+        true,
         "replace the existing reservation despite the one-server cap"
     );
 
@@ -11656,14 +10461,17 @@ async fn server_admin_enrollment_approves_direct_joins_without_reinstalling() {
     db::approve_server_enrollment(&f.app.db, 10, request_id.clone(), 201)
         .await
         .unwrap();
-    let (_, approved) = post("/api/server-enrollments", "").await;
-    assert_eq!(approved["requests"][0]["needs_install"], false);
-    let review = serde_json::json!({"request_id": request_id}).to_string();
-    let (status, finished) = post("/api/server-enrollments/10/finish", &review).await;
-    assert_eq!(status, StatusCode::OK, "{finished}");
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    assert_eq!(config["enrollment_id"], replacement.id);
+    assert_eq!(
+        f.owner_post("/api/server-enrollments", "").await["requests"][0]["needs_install"],
+        false
+    );
+    let review = json!({"request_id": request_id}).to_string();
+    f.owner_post("/api/server-enrollments/10/finish", &review)
+        .await;
+    assert_eq!(
+        f.post_ok("/api/guilds/10/config", "").await["enrollment_id"],
+        replacement.id
+    );
 }
 
 #[tokio::test]
@@ -11682,12 +10490,14 @@ async fn server_admin_enrollment_quota_serializes_competing_requests() {
         refused.unwrap_err().downcast_ref::<db::ServerAdminError>(),
         Some(&db::ServerAdminError::Limit)
     );
-    let (_, requests) = db::server_admin_enrollments(&f.app.db, 42).await.unwrap();
-    assert_eq!(requests.len(), 1);
-}
-
-fn fresh_request_key(label: &str) -> String {
-    format!("{}_{}", chrono::Utc::now().timestamp(), label)
+    assert_eq!(
+        db::server_admin_enrollments(&f.app.db, 42)
+            .await
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -11696,10 +10506,9 @@ async fn profile_offers_guild_install_to_owner_but_not_an_ungranted_user() {
     let install_url = "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438";
     for (owner, expected) in [(true, Some(install_url)), (false, None)] {
         let f = Fixture::with_oauth_client_id(owner, client_id).await;
-        let (status, profile) = f.request("POST", "/api/me", "").await;
-        assert_eq!(status, StatusCode::OK, "{profile}");
+        let profile = f.me_ok().await;
         assert_eq!(profile["is_bot_owner"], owner);
-        assert_eq!(profile["install_url"], serde_json::json!(expected));
+        assert_eq!(profile["install_url"], json!(expected));
     }
 }
 
@@ -11707,28 +10516,9 @@ async fn profile_offers_guild_install_to_owner_but_not_an_ungranted_user() {
 async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assignment() {
     let mut f = Fixture::new(true).await;
     let actor = 3_333_333_333_333_333_i64;
-    db::grant_server_admin(&f.app.db, actor).await.unwrap();
     db::grant_server_admin(&f.app.db, actor + 1).await.unwrap();
-    let (grant, _) = db::server_admin_enrollments(&f.app.db, actor)
-        .await
-        .unwrap();
-    let revision = &grant.grant_id;
-    db::request_server_enrollment(
-        &f.app.db,
-        actor,
-        revision.clone(),
-        55,
-        "Requested name".into(),
-    )
-    .await
-    .unwrap();
-    let (_, requests) = db::server_admin_enrollments(&f.app.db, actor)
-        .await
-        .unwrap();
-    let request_id = &requests[0].request_id;
-    db::approve_server_enrollment(&f.app.db, 55, request_id.clone(), 99)
-        .await
-        .unwrap();
+    let (revision, request_id) =
+        seed_delegated_enrollment(&f.app.db, actor, 55, "Requested name", Some(99), false).await;
     db::enroll_guild(&f.app.db, 55, 100).await.unwrap();
     db::finish_server_enrollment(&f.app.db, 55, actor, request_id.clone())
         .await
@@ -11739,22 +10529,21 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
 
     // This server joined directly after migration, without enrollment approval.
     db::enroll_guild(&f.app.db, 56, 100).await.unwrap();
-    let (_, direct_access) = db::dashboard_guild_enrollment(&f.app.db, 56)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(direct_access, db::GuildDashboardAccess::Restricted);
+    assert_eq!(
+        db::dashboard_guild_enrollment(&f.app.db, 56)
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        db::GuildDashboardAccess::Restricted
+    );
 
     // Exercise the read-only API with the actual signed bot writer. Guild
     // enrollment fixtures are local database observations, without Discord.
     let bot = f.attach_save_writer().await;
     let actor_path = format!("/api/server-admins/{actor}");
     let revoke_path = format!("{actor_path}/servers/55");
-    let manage = async |method: &str, path: &str, body: String| {
-        owner_router_request(&f, method, path, &body, &f.cookie).await
-    };
-    let (status, directory) = manage("POST", "/api/server-admins", String::new()).await;
-    assert_eq!(status, StatusCode::OK, "{directory}");
+    let directory = f.owner_post("/api/server-admins", "").await;
     let rows = directory["admins"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["user_id"], actor.to_string());
@@ -11762,13 +10551,10 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     assert_eq!(rows[0]["guilds"][0]["guild_id"], "55");
     assert_eq!(rows[0]["guilds"][0]["guild_name"], "Observed server");
     assert_eq!(rows[0]["guilds"][0]["status"], "active");
-    assert_eq!(rows[1]["guilds"], serde_json::json!([]));
+    assert_eq!(rows[1]["guilds"], json!([]));
 
-    let limit = |server_limit| {
-        serde_json::json!({ "grant_id": revision, "server_limit": server_limit }).to_string()
-    };
-    let (status, body) = manage("PUT", &actor_path, limit(0)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let limit = |n| json!({ "grant_id": revision, "server_limit": n }).to_string();
+    f.owner_ok("PUT", &actor_path, &limit(0)).await;
     let limited = db::request_server_enrollment(
         &bot.db,
         actor,
@@ -11780,19 +10566,19 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     .unwrap_err();
     assert_eq!(
         limited.downcast_ref::<db::ServerAdminError>(),
-        Some(&db::ServerAdminError::Limit),
+        Some(&db::ServerAdminError::Limit)
     );
-    let (_, access) = db::dashboard_guild_enrollment(&f.app.db, 55)
-        .await
-        .unwrap()
-        .unwrap();
     assert!(
-        access.permits(actor as u64),
+        db::dashboard_guild_enrollment(&f.app.db, 55)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .permits(actor as u64),
         "a zero cap keeps current access"
     );
 
-    let (status, body) = manage("PUT", &actor_path, limit(2)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.owner_ok("PUT", &actor_path, &limit(2)).await;
 
     // A directly installed server and an uninstalled server compete for the
     // one free slot through the same production admission transaction.
@@ -11816,9 +10602,8 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
         Some(&db::ServerAdminError::Limit)
     );
 
-    let (status, body) = manage("PUT", &actor_path, limit(1)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, directory) = manage("POST", "/api/server-admins", String::new()).await;
+    f.owner_ok("PUT", &actor_path, &limit(1)).await;
+    let directory = f.owner_post("/api/server-admins", "").await;
     let guilds = directory["admins"][0]["guilds"].as_array().unwrap();
     assert_eq!(
         guilds.len(),
@@ -11851,11 +10636,9 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     let claim = db::claim_bot_action(&bot.db, 1_000).await.unwrap().unwrap();
     assert_eq!(claim.id, action.id);
     assert!(db::begin_bot_action(&bot.db, &claim, 1_000).await.unwrap());
-    let revoke_body = |request: &str| {
-        serde_json::json!({ "grant_id": revision, "request_id": request }).to_string()
-    };
-    let (status, _) = manage("DELETE", &revoke_path, revoke_body(&"0".repeat(32))).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let revoke_body = |req: &str| json!({ "grant_id": revision, "request_id": req }).to_string();
+    f.owner_is("DELETE", &revoke_path, &revoke_body(&"0".repeat(32)), 409)
+        .await;
     assert_eq!(
         db::bot_action_dispatch(&bot.db, &claim).await.unwrap(),
         db::BotActionDispatch::Ready
@@ -11869,8 +10652,8 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
             .permits(actor as u64)
     );
 
-    let (status, body) = manage("DELETE", &revoke_path, revoke_body(request_id)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.owner_ok("DELETE", &revoke_path, &revoke_body(&request_id))
+        .await;
     let (membership, access) = db::dashboard_guild_enrollment(&f.app.db, 55)
         .await
         .unwrap()
@@ -11878,8 +10661,7 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     assert!(!access.permits(actor as u64));
     assert_eq!(access, db::GuildDashboardAccess::Restricted);
 
-    let (status, body) = manage("PUT", &actor_path, limit(2)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.owner_ok("PUT", &actor_path, &limit(2)).await;
     // Revocation frees the slot. The last allowed request after removal
     // can deliberately restore access to the same live membership.
     assert!(
@@ -11892,13 +10674,13 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
         .unwrap();
     let restored_id = second_requests
         .iter()
-        .find(|request| request.guild_id == 55)
+        .find(|r| r.guild_id == 55)
         .unwrap()
         .request_id
         .clone();
-    assert_ne!(restored_id, *request_id);
-    let (status, _) = manage("DELETE", &revoke_path, revoke_body(request_id)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_ne!(restored_id, request_id);
+    f.owner_is("DELETE", &revoke_path, &revoke_body(&request_id), 409)
+        .await;
     db::approve_server_enrollment(&bot.db, 55, restored_id.clone(), 101)
         .await
         .unwrap();
@@ -11916,45 +10698,35 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
         db::BotActionDispatch::PermissionRevoked
     );
     assert_eq!(second_requests.len(), 2);
-    assert!(
-        second_requests
-            .iter()
-            .any(|request| request.guild_id == accepted)
-    );
-    assert!(
-        !second_requests
-            .iter()
-            .any(|request| request.guild_id == free)
-    );
+    assert!(second_requests.iter().any(|r| r.guild_id == accepted));
+    assert!(!second_requests.iter().any(|r| r.guild_id == free));
 }
 
 #[tokio::test]
 async fn server_admin_management_denies_non_owner_mutations() {
     let f = Fixture::new(false).await;
-    let user_id = 78;
-    db::grant_server_admin(&f.app.db, user_id).await.unwrap();
-    let (grant, _) = db::server_admin_enrollments(&f.app.db, user_id)
+    db::grant_server_admin(&f.app.db, 78).await.unwrap();
+    let revision = db::server_admin_enrollments(&f.app.db, 78)
         .await
-        .unwrap();
-    let revision = &grant.grant_id;
+        .unwrap()
+        .0
+        .grant_id;
     for (method, path, body) in [
         (
             "PUT",
             "/api/server-admins/78",
-            serde_json::json!({"grant_id": revision, "server_limit": 7}),
+            json!({"grant_id": revision, "server_limit": 7}),
         ),
         (
             "DELETE",
             "/api/server-admins/78/servers/55",
-            serde_json::json!({"grant_id": revision, "request_id": "2".repeat(32)}),
+            json!({"grant_id": revision, "request_id": "2".repeat(32)}),
         ),
     ] {
-        let (status, failure) =
-            owner_router_request(&f, method, path, &body.to_string(), &f.cookie).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{failure}");
+        f.owner_is(method, path, &body.to_string(), 403).await;
     }
     assert_eq!(
-        db::server_admin_enrollments(&f.app.db, user_id)
+        db::server_admin_enrollments(&f.app.db, 78)
             .await
             .unwrap()
             .0
@@ -11965,74 +10737,77 @@ async fn server_admin_management_denies_non_owner_mutations() {
 
 #[tokio::test]
 async fn owner_directory_serves_string_snowflakes_for_every_server() {
-    let f = Fixture::new(true).await;
-    f.enroll(55).await;
+    let f = Fixture::enrolled(true, &[55, 56]).await;
     db::record_guild_join_info(&f.app.db, 55, "Alpha", Some("icon1"), Some(42), 5_000)
         .await
         .unwrap();
     db::record_guild_adder(&f.app.db, 55, 100, "77", "Ada")
         .await
         .unwrap();
-    f.enroll(56).await;
-    db::retire_guild_enrollment(&f.app.db, 56, 1_000)
-        .await
-        .unwrap();
+    f.retire(56, 1_000).await;
 
-    let (status, body) =
-        owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.owner_post("/api/owner-servers", "").await;
     let servers = body["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 2);
     let active = servers.iter().find(|row| row["active"] == true).unwrap();
-    assert_eq!(active["guild_id"], serde_json::json!("55"));
+    let enrollment = f.enrollment(55).await;
+    assert_eq!(active["guild_id"], "55");
     assert_eq!(active["name"], "Alpha");
     assert_eq!(active["icon_hash"], "icon1");
-    assert_eq!(active["added_by"], serde_json::json!("77"));
+    assert_eq!(active["added_by"], "77");
     assert_eq!(active["added_by_name"], "Ada");
     assert_eq!(active["member_count"], 42);
-    let enrollment = db::guild_enrollment(&f.app.db, 55).await.unwrap().unwrap();
     assert_eq!(active["enrollment_id"], enrollment.id.as_str());
-    assert_eq!(active["joined_at_ns"], serde_json::json!("100"));
+    assert_eq!(active["joined_at_ns"], "100");
     let departed = servers.iter().find(|row| row["active"] == false).unwrap();
-    assert_eq!(departed["guild_id"], serde_json::json!("56"));
-    assert_eq!(departed["name"], serde_json::Value::Null);
+    assert_eq!(departed["guild_id"], "56");
+    assert_eq!(departed["name"], Value::Null);
 
     f.enroll(57).await;
-    let (status, refreshed) =
-        owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    let refreshed = f.owner_post("/api/owner-servers", "").await;
     let servers = refreshed["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 3);
     assert!(
         servers
             .iter()
-            .any(|row| row["guild_id"] == "57" && row["active"] == true)
+            .any(|r| r["guild_id"] == "57" && r["active"] == true)
     );
 }
 
 #[tokio::test]
-async fn directory_rejects_sessions_without_instance_authority() {
-    let f = Fixture::new(false).await;
-    let (status, body) =
-        owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "bot owner or system admin required");
+async fn owner_directory_and_leave_reject_non_owner_sessions() {
+    let f = Fixture::enrolled(false, &[55]).await;
+    for (path, body, expected_error) in [
+        (
+            "/api/owner-servers",
+            "",
+            "bot owner or system admin required",
+        ),
+        (
+            "/api/owner-servers/55/leave",
+            r#"{"request_id":"1700000000_x"}"#,
+            "bot owner required",
+        ),
+        (
+            "/api/owner-servers/55/actions/anything",
+            "",
+            "bot owner required",
+        ),
+    ] {
+        let reply = f.owner_post_is(path, body, 403).await;
+        assert_eq!(reply["error"], expected_error, "{path}: {reply}");
+    }
 }
 
 #[tokio::test]
 async fn system_admin_can_add_a_bot_server_without_a_server_admin_grant() {
     let f = Fixture::with_oauth_client_id(false, "123456789012345678").await;
-    let session = Session::new(None, Arc::new(f.store.clone()), None);
-    session.insert(SESSION_USER, 99u64).await.unwrap();
-    session.save().await.unwrap();
-    let owner = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
-    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
+    let owner = f.session_cookie(99, None, None).await;
     let grant = r#"{"user_id":"42"}"#;
 
-    let (status, body) = post("/api/system-admins/grant", grant, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, me) = post("/api/me", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    f.as_post_ok(&owner, "/api/system-admins/grant", grant)
+        .await;
+    let me = f.owner_post("/api/me", "").await;
     assert_eq!(me["is_bot_owner"], false);
     assert_eq!(me["is_system_admin"], true);
     assert_eq!(
@@ -12045,75 +10820,61 @@ async fn system_admin_can_add_a_bot_server_without_a_server_admin_grant() {
     );
 
     assert_eq!(
-        post("/api/owner-servers", "", &f.cookie).await,
-        (StatusCode::OK, serde_json::json!({"servers": []}))
+        f.owner_post("/api/owner-servers", "").await,
+        json!({"servers": []})
     );
-    assert_eq!(
-        f.request("POST", "/api/owner-servers", "").await.0,
-        StatusCode::FORBIDDEN,
-        "the system admin grant does not bypass the trusted origin requirement"
-    );
+    f.post_is("/api/owner-servers", "", 403).await;
     db::enroll_guild(&f.app.db, 10, 100).await.unwrap();
-    let (status, directory) = post("/api/owner-servers", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{directory}");
+    let directory = f.owner_post("/api/owner-servers", "").await;
     assert_eq!(directory["servers"][0]["guild_id"], "10");
     assert_eq!(directory["servers"][0]["active"], true);
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{config}");
-    assert_eq!(config["code"], "server_admin_access_denied");
-    assert_eq!(
-        post(
-            "/api/owner-servers/10/leave",
-            r#"{"request_id":"fixture"}"#,
-            &f.cookie,
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
+    f.req_err(
+        "POST",
+        "/api/guilds/10/config",
+        "",
+        403,
+        "server_admin_access_denied",
+    )
+    .await;
+    f.owner_post_is(
+        "/api/owner-servers/10/leave",
+        r#"{"request_id":"fixture"}"#,
+        403,
+    )
+    .await;
 
-    let (_, admins) = post("/api/system-admins", "", &owner).await;
-    let revoke = serde_json::json!({"grant_id": admins["admins"][0]["grant_id"]}).to_string();
-    let (status, body) =
-        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = post("/api/server-admins/grant", grant, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let admins = f.as_post_ok(&owner, "/api/system-admins", "").await;
+    let revoke = json!({"grant_id": admins["admins"][0]["grant_id"]}).to_string();
+    f.owner_as_ok(&owner, "DELETE", "/api/system-admins/42", &revoke)
+        .await;
+    f.as_post_ok(&owner, "/api/server-admins/grant", grant)
+        .await;
 
-    let (status, me) = post("/api/me", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.owner_post("/api/me", "").await;
     assert_eq!(me["is_system_admin"], false);
     assert_eq!(
         me["can_enroll_server"], true,
         "only the scoped grant remains"
     );
     assert!(me["install_url"].is_null());
-    assert_eq!(
-        post("/api/owner-servers", "", &f.cookie).await.0,
-        StatusCode::FORBIDDEN
-    );
+    f.owner_post_is("/api/owner-servers", "", 403).await;
 }
 
 #[tokio::test]
 async fn owner_leave_admits_only_the_owner_against_an_active_enrollment() {
-    let f = Fixture::new(true).await;
-    f.enroll(55).await;
-    let token = db::guild_enrollment(&f.app.db, 55)
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
+    let f = Fixture::enrolled(true, &[55]).await;
+    let token = f.enrollment(55).await.id;
 
     // Owner against an unknown guild: the enrollment gate fires first.
-    let (status, body) = owner_router_request_for(
-        &f,
-        "POST",
-        "/api/owner-servers/56/leave",
-        &format!(r#"{{"request_id":"{}"}}"#, fresh_request_key("b")),
-        &f.cookie,
-        Some(&token),
-    )
-    .await;
+    let (status, body) = f
+        .owner_for(
+            &f.cookie,
+            "POST",
+            "/api/owner-servers/56/leave",
+            &format!(r#"{{"request_id":"{}"}}"#, action_key("b")),
+            Some(&token),
+        )
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(
         body["error"],
@@ -12121,52 +10882,46 @@ async fn owner_leave_admits_only_the_owner_against_an_active_enrollment() {
     );
 
     // Owner against the enrolled guild: admitted and bound to the actor.
-    let leave_request = fresh_request_key("c");
-    let (status, job) = owner_router_request_for(
-        &f,
-        "POST",
-        "/api/owner-servers/55/leave",
-        &format!(r#"{{"request_id":"{leave_request}"}}"#),
-        &f.cookie,
-        Some(&token),
-    )
-    .await;
+    let leave_request = action_key("c");
+    let leave_body = format!(r#"{{"request_id":"{leave_request}"}}"#);
+    let (status, job) = f
+        .owner_for(
+            &f.cookie,
+            "POST",
+            "/api/owner-servers/55/leave",
+            &leave_body,
+            Some(&token),
+        )
+        .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{job}");
     assert_eq!(job["state"], "pending");
-    assert_eq!(job["actor_id"], serde_json::json!("42"));
+    assert_eq!(job["actor_id"], "42");
     assert_eq!(job["action"]["kind"], "leave_guild");
-    assert_eq!(job["guild_id"], serde_json::json!("55"));
+    assert_eq!(job["guild_id"], "55");
     let action_id = job["id"].as_str().unwrap().to_owned();
 
     // A retry with the same request id is idempotent, not a duplicate.
-    let (status, retry) = owner_router_request_for(
-        &f,
-        "POST",
-        "/api/owner-servers/55/leave",
-        &format!(r#"{{"request_id":"{leave_request}"}}"#),
-        &f.cookie,
-        Some(&token),
-    )
-    .await;
+    let (status, retry) = f
+        .owner_for(
+            &f.cookie,
+            "POST",
+            "/api/owner-servers/55/leave",
+            &leave_body,
+            Some(&token),
+        )
+        .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
     assert_eq!(retry["id"], job["id"]);
 
     // The owner reads the queued receipt through the enrollment-bound read.
-    let (status, found) = owner_router_request(
-        &f,
-        "POST",
-        &format!("/api/owner-servers/55/actions/{action_id}"),
-        "",
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{found}");
+    let found = f
+        .owner_post(&format!("/api/owner-servers/55/actions/{action_id}"), "")
+        .await;
     assert_eq!(found["id"], job["id"]);
 
     // The directory receipt surface serves departures only: an admin's unban
     // receipt is not readable through it even with its exact id.
-    // Reuse the timestamp embedded in this fixture's fresh request key.
-    let unban_key = fresh_request_key("unban-row");
+    let unban_key = action_key("unban-row");
     let unban_at = unban_key.split_once('_').unwrap().0.parse().unwrap();
     let unban = db::enqueue_bot_action(
         &f.app.db,
@@ -12182,72 +10937,59 @@ async fn owner_leave_admits_only_the_owner_against_an_active_enrollment() {
     )
     .await
     .unwrap();
-    let (status, hidden) = owner_router_request(
-        &f,
+    f.owner_is(
         "POST",
         &format!("/api/owner-servers/55/actions/{}", unban.id),
         "",
-        &f.cookie,
+        404,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
 
     // Another guild cannot read the row through its own path.
     f.enroll(56).await;
-    let (status, missing) = owner_router_request(
-        &f,
-        "POST",
+    f.owner_post_is(
         &format!("/api/owner-servers/56/actions/{action_id}"),
         "",
-        &f.cookie,
+        404,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
 
     // A malformed request key never reaches the queue.
-    let (status, invalid) = owner_router_request_for(
-        &f,
-        "POST",
-        "/api/owner-servers/55/leave",
-        r#"{"request_id":"bogus"}"#,
-        &f.cookie,
-        Some(&token),
-    )
-    .await;
+    let (status, invalid) = f
+        .owner_for(
+            &f.cookie,
+            "POST",
+            "/api/owner-servers/55/leave",
+            r#"{"request_id":"bogus"}"#,
+            Some(&token),
+        )
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     assert_eq!(invalid["code"], "action_request_invalid");
 }
 
 #[tokio::test]
 async fn owner_leave_is_bound_to_the_membership_the_directory_showed() {
-    let f = Fixture::new(true).await;
-    f.enroll(55).await;
-    let shown = db::guild_enrollment(&f.app.db, 55)
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
-    let body = format!(r#"{{"request_id":"{}"}}"#, fresh_request_key("stale"));
+    let f = Fixture::enrolled(true, &[55]).await;
+    let shown = f.enrollment(55).await.id;
+    let body = format!(r#"{{"request_id":"{}"}}"#, action_key("stale"));
     let path = "/api/owner-servers/55/leave";
 
-    // No membership token: the request is refused before it can bind to
-    // whichever enrollment happens to be active.
-    let (status, refused) =
-        owner_router_request_for(&f, "POST", path, &body, &f.cookie, None).await;
+    // No membership token: refused before binding to whichever enrollment is active.
+    let (status, refused) = f.owner_for(&f.cookie, "POST", path, &body, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], "action_enrollment_changed");
 
     // The owner loaded membership A; the bot then left and rejoined as B.
-    db::retire_guild_enrollment(&f.app.db, 55, 100)
-        .await
-        .unwrap();
+    f.retire(55, 100).await;
     db::enroll_test_dashboard_guild(&f.app.db, 55, 200)
         .await
         .unwrap();
-    let current = db::guild_enrollment(&f.app.db, 55).await.unwrap().unwrap();
+    let current = f.enrollment(55).await;
     assert_ne!(current.id, shown);
-    let (status, stale) =
-        owner_router_request_for(&f, "POST", path, &body, &f.cookie, Some(&shown)).await;
+    let (status, stale) = f
+        .owner_for(&f.cookie, "POST", path, &body, Some(&shown))
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["code"], "action_enrollment_changed");
     assert!(
@@ -12256,51 +10998,30 @@ async fn owner_leave_is_bound_to_the_membership_the_directory_showed() {
     );
 
     // After a refresh the owner's deliberate request for B is admitted.
-    let (status, admitted) =
-        owner_router_request_for(&f, "POST", path, &body, &f.cookie, Some(&current.id)).await;
+    let (status, admitted) = f
+        .owner_for(&f.cookie, "POST", path, &body, Some(&current.id))
+        .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
-}
-
-#[tokio::test]
-async fn owner_leave_and_receipt_reject_non_owner_sessions() {
-    let f = Fixture::new(false).await;
-    f.enroll(55).await;
-    for (method, path, body) in [
-        (
-            "POST",
-            "/api/owner-servers/55/leave",
-            r#"{"request_id":"1700000000_x"}"#,
-        ),
-        ("POST", "/api/owner-servers/55/actions/anything", ""),
-    ] {
-        let (status, body_value) = owner_router_request(&f, method, path, body, &f.cookie).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body_value}");
-        assert_eq!(body_value["error"], "bot owner required");
-    }
 }
 
 #[tokio::test]
 async fn platform_member_totals_distinguish_empty_unavailable_and_incomplete_fleets() {
     let f = Fixture::new(true).await;
-    let read_members =
-        || owner_router_request(&f, "POST", "/api/platform/analytics/members", "", &f.cookie);
-    let (status, empty) = read_members().await;
-    assert_eq!(status, StatusCode::OK, "{empty}");
+    let members_path = "/api/platform/analytics/members";
+    let empty = f.owner_post(members_path, "").await;
     assert_eq!(empty["status"], "complete", "{empty}");
     assert_eq!(empty["servers"], 0);
     assert_eq!(empty["current"], 0);
-    assert_eq!(empty["snapshot_guild_ids"], serde_json::json!([]));
+    assert_eq!(empty["snapshot_guild_ids"], json!([]));
 
     f.enroll(10).await;
-    let (status, unavailable) = read_members().await;
-    assert_eq!(status, StatusCode::OK, "{unavailable}");
+    let unavailable = f.owner_post(members_path, "").await;
     assert_eq!(unavailable["status"], "unavailable", "{unavailable}");
     assert_eq!(unavailable["guilds_unavailable"], 1);
-    assert_eq!(unavailable["snapshot_guild_ids"], serde_json::json!(["10"]));
+    assert_eq!(unavailable["snapshot_guild_ids"], json!(["10"]));
 
     let enrollment = f.activate(10).await;
-    let (status, not_started) = read_members().await;
-    assert_eq!(status, StatusCode::OK, "{not_started}");
+    let not_started = f.owner_post(members_path, "").await;
     assert_eq!(not_started["status"], "partial", "{not_started}");
     assert_eq!(not_started["guilds_counted"], 1);
     assert_eq!(not_started["guilds_unavailable"], 0);
@@ -12308,9 +11029,10 @@ async fn platform_member_totals_distinguish_empty_unavailable_and_incomplete_fle
     assert_eq!(not_started["by_guild"]["10"]["current"], 0);
     assert_eq!(not_started["by_guild"]["10"]["coverage"], "not_started");
 
-    let (status, analytics) = f.request("POST", "/api/guilds/10/analytics", "").await;
-    assert_eq!(status, StatusCode::OK, "{analytics}");
-    assert_eq!(analytics["members"]["coverage"], "not_started");
+    assert_eq!(
+        f.post_ok("/api/guilds/10/analytics", "").await["members"]["coverage"],
+        "not_started"
+    );
 
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     // Keep the queued fixture below the stall age regardless of when the test runs.
@@ -12318,8 +11040,7 @@ async fn platform_member_totals_distinguish_empty_unavailable_and_incomplete_fle
         .initialize_member_directory(scope, 42, i64::MAX)
         .await
         .unwrap();
-    let (status, importing) = read_members().await;
-    assert_eq!(status, StatusCode::OK, "{importing}");
+    let importing = f.owner_post(members_path, "").await;
     assert_eq!(importing["by_guild"]["10"]["coverage"], "importing");
 }
 
@@ -12344,47 +11065,45 @@ pub(super) async fn before_platform_directory_totals() {
 async fn platform_history_skips_tenant_reads_while_member_totals_are_pending() {
     let sql = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&sql)));
-    let f = Fixture::new(true).await;
-    f.enroll_and_activate(10).await;
-    let guild_statements = || {
-        sql.primary_labels()
-            .iter()
-            .filter(|label| label.starts_with("guild "))
-            .map(|label| sql.primary_statements(label))
-            .sum::<u64>()
-    };
+    let f = Fixture::activated(true, &[10]).await;
 
     let (reached, started) = tokio::sync::oneshot::channel();
     let (release, resume) = tokio::sync::oneshot::channel();
     PLATFORM_DIRECTORY_HOLD.with_borrow_mut(|slot| {
         *slot = Some(PlatformDirectoryHold { reached, resume });
     });
-    let before_members = guild_statements();
-    let read = |path| owner_router_request(&f, "POST", path, "", &f.cookie);
-    let mut members = Box::pin(read("/api/platform/analytics/members"));
+    let before_members = probe_statements(&sql, "guild ");
+    let mut members = Box::pin(f.owner_for(
+        &f.cookie,
+        "POST",
+        "/api/platform/analytics/members",
+        "",
+        None,
+    ));
     tokio::select! {
         result = &mut members => panic!("the directory query should wait: {result:?}"),
         started = tokio::time::timeout(std::time::Duration::from_secs(5), started) => {
             started.expect("the request did not reach the guild store").unwrap();
         }
     }
-    let pending_members = guild_statements();
+    let pending_members = probe_statements(&sql, "guild ");
     assert!(
         pending_members > before_members,
         "the member request reached the real store"
     );
     for days in [30, 7, 90] {
         let path = format!("/api/platform/analytics?days={days}&include_members=false");
-        let (status, history) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            owner_router_request(&f, "POST", &path, "", &f.cookie),
-        )
-        .await
-        .expect("history should return before the member request finishes");
-        assert_eq!(status, StatusCode::OK, "{history}");
+        let history =
+            tokio::time::timeout(std::time::Duration::from_secs(5), f.owner_post(&path, ""))
+                .await
+                .expect("history should return before the member request finishes");
         assert_eq!(history["series"].as_array().unwrap().len(), days);
         assert!(history.get("members").is_none());
-        assert_eq!(guild_statements(), pending_members, "range {days}");
+        assert_eq!(
+            probe_statements(&sql, "guild "),
+            pending_members,
+            "range {days}"
+        );
     }
 
     release.send(()).unwrap();
@@ -12393,40 +11112,36 @@ async fn platform_history_skips_tenant_reads_while_member_totals_are_pending() {
     assert_eq!(totals["status"], "partial");
     assert_eq!(
         totals.as_object_mut().unwrap().remove("snapshot_guild_ids"),
-        Some(serde_json::json!(["10"]))
+        Some(json!(["10"]))
     );
     assert!(
-        guild_statements() > pending_members,
+        probe_statements(&sql, "guild ") > pending_members,
         "the released store query was observed"
     );
 
-    let (status, legacy) = read("/api/platform/analytics?days=7").await;
-    assert_eq!(status, StatusCode::OK, "{legacy}");
+    let legacy = f.owner_post("/api/platform/analytics?days=7", "").await;
     assert_eq!(legacy["series"].as_array().unwrap().len(), 7);
     assert_eq!(legacy["members"], totals);
 }
 
 #[tokio::test]
 async fn platform_analytics_accepts_only_dashboard_ranges() {
-    let f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let f = Fixture::enrolled(true, &[10]).await;
     for days in [7, 30, 90] {
-        let path = format!("/api/platform/analytics?days={days}");
-        let (status, body) = owner_router_request(&f, "POST", &path, "", &f.cookie).await;
-        assert_eq!(status, StatusCode::OK, "{days}: {body}");
+        let body = f
+            .owner_post(&format!("/api/platform/analytics?days={days}"), "")
+            .await;
         assert_eq!(body["window_days"], days);
         assert_eq!(body["series"].as_array().unwrap().len() as i64, days);
         assert_eq!(body["guilds"][0]["guild_id"], "10", "{body}");
         assert_eq!(body["guilds"][0]["active"], true);
         assert!(body["previous"].is_object(), "{body}");
     }
-    let (status, body) =
-        owner_router_request(&f, "POST", "/api/platform/analytics", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.owner_post("/api/platform/analytics", "").await;
     assert_eq!(body["window_days"], 30, "the default range is 30 days");
-    let (status, body) =
-        owner_router_request(&f, "POST", "/api/platform/analytics?days=14", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let body = f
+        .owner_post_is("/api/platform/analytics?days=14", "", 400)
+        .await;
     assert_eq!(body["error"], "analytics range must be 7, 30 or 90 days");
 
     let other = Fixture::new(false).await;
@@ -12434,8 +11149,7 @@ async fn platform_analytics_accepts_only_dashboard_ranges() {
         "/api/platform/analytics?days=7",
         "/api/platform/analytics?days=7&include_members=false",
     ] {
-        let (status, body) = owner_router_request(&other, "POST", path, "", &other.cookie).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        other.owner_post_is(path, "", 403).await;
     }
 }
 
@@ -12449,8 +11163,7 @@ fn member_guild(id: u64) -> oauth::DiscordGuild {
 /// Become a plain member (no Manage Server) of both fixture guilds.
 async fn demote_to_member(f: &Fixture) {
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock() = vec![member_guild(10), member_guild(20)];
-    tests::seed_auth_caches(&f.app, 42, vec![member_guild(10), member_guild(20)]);
+    f.set_guilds(vec![member_guild(10), member_guild(20)]);
 }
 
 async fn expire_member_roles(app: &ApiState) {
@@ -12465,11 +11178,7 @@ async fn expire_member_roles(app: &ApiState) {
 }
 
 async fn set_access_roles(f: &Fixture, guild: i64, roles: Vec<db::guild_data::AccessRole>) {
-    let enrollment = db::guild_enrollment(&f.app.db, guild)
-        .await
-        .unwrap()
-        .unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let (store, scope) = f.live(guild).await;
     let revision = store.tenant_settings(scope.clone()).await.unwrap().revision;
     store
         .set_access_roles(scope, &revision, roles)
@@ -12479,63 +11188,52 @@ async fn set_access_roles(f: &Fixture, guild: i64, roles: Vec<db::guild_data::Ac
 
 #[tokio::test]
 async fn dashboard_role_cannot_use_settings_routes() {
-    use db::guild_data::{AccessLevel, AccessRole};
+    use db::guild_data::AccessLevel;
     use serde_json::json;
 
     let f = Fixture::new(false).await;
     let enrollment = f.enroll_and_activate(10).await;
 
-    let request = |method, path: &str, body: serde_json::Value| {
-        let path = format!("/api/guilds/10/{path}");
-        let body = if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        };
-        let f = &f;
-        async move { f.request(method, &path, &body).await }
-    };
-    let (status, badword) = request("POST", "badwords", json!({"pattern":"saved"})).await;
-    assert_eq!(status, StatusCode::OK, "{badword}");
-    let (status, spam) = request(
-        "POST",
-        "known-spam",
-        json!({"kind":"sample","value":"a saved spam sample"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{spam}");
+    let badword = f
+        .json_ok(
+            "POST",
+            "/api/guilds/10/badwords",
+            &json!({"pattern":"saved"}),
+        )
+        .await;
+    let spam = f
+        .json_ok(
+            "POST",
+            "/api/guilds/10/known-spam",
+            &json!({"kind":"sample","value":"a saved spam sample"}),
+        )
+        .await;
     let saved_hash = "a".repeat(64);
-    let (status, image) = request("POST", "known-bad-images", json!({"hash":saved_hash})).await;
-    assert_eq!(status, StatusCode::OK, "{image}");
-    let (status, action) = request(
-        "PUT",
-        "logchannels/message_edit",
-        json!({"channel_id":"55","request_id":fresh_request_key("cancel")}),
+    f.json_ok(
+        "POST",
+        "/api/guilds/10/known-bad-images",
+        &json!({"hash":saved_hash}),
     )
     .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{action}");
+    let action = f
+        .json_is(
+            "PUT",
+            "/api/guilds/10/logchannels/message_edit",
+            &json!({"channel_id":"55","request_id":action_key("cancel")}),
+            202,
+        )
+        .await;
 
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Dashboard,
-        }],
-    )
-    .await;
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Dashboard)]).await;
 
     let badword_path = format!("badwords/{}", badword["id"]);
     let spam_path = format!("known-spam/{}", spam["id"]);
     let image_path = format!("known-bad-images/{saved_hash}");
     let action_path = format!("actions/{}", action["id"].as_str().unwrap());
     let rules = jmodguard::defaults::default_rules();
-    let rule = rules
-        .iter()
-        .find(|rule| rule.name == "Message velocity")
-        .unwrap();
+    let rule = rules.iter().find(|r| r.name == "Message velocity").unwrap();
     let routes = [
         ("PUT", "settings", json!({"prefix":"?"}), StatusCode::OK),
         (
@@ -12568,13 +11266,13 @@ async fn dashboard_role_cannot_use_settings_routes() {
         (
             "PUT",
             "logchannels/member_leave",
-            json!({"channel_id":"56","request_id":fresh_request_key("set")}),
+            json!({"channel_id":"56","request_id":action_key("set")}),
             StatusCode::ACCEPTED,
         ),
         (
             "DELETE",
             "logchannels/member_join",
-            json!({"request_id":fresh_request_key("clear")}),
+            json!({"request_id":action_key("clear")}),
             StatusCode::ACCEPTED,
         ),
         (
@@ -12617,17 +11315,18 @@ async fn dashboard_role_cannot_use_settings_routes() {
     };
     let before_jobs = jobs().await;
     for (method, path, body, _) in &routes {
-        let (status, response) = request(*method, path, body.clone()).await;
-        if *path == action_path {
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{method} {path}: {response}"
-            );
-            assert_eq!(response["error"], "action not available");
+        let full = format!("/api/guilds/10/{path}");
+        let raw = if body.is_null() {
+            String::new()
         } else {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {response}");
-            assert_eq!(response["code"], "guild_access_denied", "{method} {path}");
+            body.to_string()
+        };
+        if *path == action_path {
+            let reply = f.req_is(method, &full, &raw, 400).await;
+            assert_eq!(reply["error"], "action not available");
+        } else {
+            f.req_err(method, &full, &raw, 403, "guild_access_denied")
+                .await;
         }
         assert_eq!(
             db::get_config_version(&f.app.db).await.unwrap(),
@@ -12637,53 +11336,41 @@ async fn dashboard_role_cannot_use_settings_routes() {
         assert_eq!(jobs().await, before_jobs, "{method} {path}");
     }
 
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Settings,
-        }],
-    )
-    .await;
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
     for (method, path, body, expected) in routes {
-        let (status, response) = request(method, path, body).await;
-        assert_eq!(status, expected, "{method} {path}: {response}");
+        let full = format!("/api/guilds/10/{path}");
+        let raw = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        f.req_is(method, &full, &raw, expected.as_u16()).await;
     }
-    assert_eq!(db::get_settings(&f.app.db, 10).await.unwrap().prefix, "?");
+    assert_eq!(f.prefix(10).await, "?");
     assert_ne!(jobs().await, before_jobs);
 }
 
 #[tokio::test]
 async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
-    use db::guild_data::{AccessLevel, AccessRole};
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    f.enroll(20).await;
-    for guild in [10, 20] {
-        let enrollment = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
-    }
+    use db::guild_data::AccessLevel;
+    let f = Fixture::activated(false, &[10, 20]).await;
 
     // A Manage Server admin maps a role through the API.
-    let (status, loaded) = f.request("POST", "/api/guilds/10/access-roles", "").await;
-    assert_eq!(status, StatusCode::OK, "{loaded}");
-    assert_eq!(loaded["roles"], serde_json::json!([]));
-    let body = serde_json::json!({
-        "roles": [{"role_id": "555", "level": "dashboard"}],
-        "revision": loaded["revision"],
-    });
-    let (status, saved) = f
-        .request("PUT", "/api/guilds/10/access-roles", &body.to_string())
-        .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    let (_, loaded) = f.request("GET", "/api/guilds/10/access-roles", "").await;
+    let loaded = f.post_ok("/api/guilds/10/access-roles", "").await;
+    assert_eq!(loaded["roles"], json!([]));
+    f.json_ok(
+        "PUT",
+        "/api/guilds/10/access-roles",
+        &json!({
+            "roles": [{"role_id": "555", "level": "dashboard"}],
+            "revision": loaded["revision"],
+        }),
+    )
+    .await;
+    let loaded = f.get_ok("/api/guilds/10/access-roles").await;
     assert_eq!(
         loaded["roles"],
-        serde_json::json!([{"role_id": "555", "level": "dashboard"}])
+        json!([{"role_id": "555", "level": "dashboard"}])
     );
 
     // The same account without Manage Server, holding role 555 in both guilds.
@@ -12692,11 +11379,10 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         .member_roles
         .lock()
         .extend([(10, vec!["555".to_owned()]), (20, vec!["555".to_owned()])]);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.me_ok().await;
     assert_eq!(
         me["guilds"],
-        serde_json::json!([{
+        json!([{
             "id": "10", "name": "fixture", "icon": null, "manage": false, "access": "dashboard",
             "can_ban_members": false, "can_delete_cases": false, "can_handle_deletions": false,
             "enrolled": true
@@ -12713,38 +11399,40 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         "/api/guilds/10/events",
         "/api/guilds/10/actions",
     ] {
-        let (status, body) = f.request("POST", path, "").await;
-        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        f.post_ok(path, "").await;
     }
-    let (status, names) = f
-        .request(
-            "POST",
-            "/api/guilds/10/members/names",
-            r#"{"user_ids":["123"]}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{names}");
-    assert_eq!(names, serde_json::json!({}));
-    let (status, denied) = f
-        .request(
-            "POST",
-            "/api/guilds/20/members/names",
-            r#"{"user_ids":["123"]}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
-    assert_eq!(denied["code"], "guild_access_denied");
+    assert_eq!(
+        f.post_ok("/api/guilds/10/members/names", r#"{"user_ids":["123"]}"#)
+            .await,
+        json!({})
+    );
+    f.req_err(
+        "POST",
+        "/api/guilds/20/members/names",
+        r#"{"user_ids":["123"]}"#,
+        400,
+        "guild_access_denied",
+    )
+    .await;
 
     // A hidden control is not enough: the API refuses the edit itself.
-    let (status, denied) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "guild_access_denied");
+    f.req_err(
+        "PUT",
+        "/api/guilds/10/settings",
+        r#"{"prefix":"?"}"#,
+        403,
+        "guild_access_denied",
+    )
+    .await;
     // Picker names serve the rule editors, which need the settings level.
-    let (status, denied) = f.request("POST", "/api/guilds/10/server-names", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "guild_access_denied");
+    f.req_err(
+        "POST",
+        "/api/guilds/10/server-names",
+        "",
+        403,
+        "guild_access_denied",
+    )
+    .await;
     // Another guild, owner-only routes and Manage Server routes stay closed.
     let not_manager = "you cannot manage this server (needs MANAGE_GUILD permission)";
     let not_owner = "global config requires the configured bot owner (bot.owner_id)";
@@ -12765,8 +11453,7 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
             not_manager,
         ),
     ] {
-        let (status, body) = f.request(method, path, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        let body = f.req_is(method, path, body, 400).await;
         assert_eq!(body["error"], error, "{path}");
         if path == "/api/guilds/20/stats" {
             assert_eq!(body["code"], "guild_access_denied");
@@ -12782,50 +11469,35 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
     );
 
     // Settings level may edit configuration, still not Manage Server work.
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Settings,
-        }],
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
+    f.put_ok("/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+        .await;
+    f.post_ok(
+        "/api/guilds/10/badwords",
+        r#"{"scope":"guild","pattern":"settings-role"}"#,
     )
     .await;
-    let (status, body) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = f
-        .request(
-            "POST",
-            "/api/guilds/10/badwords",
-            r#"{"scope":"guild","pattern":"settings-role"}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     // Global targets through a guild path stay owner-only.
-    let (status, body) = f
-        .request(
+    let body = f
+        .req_is(
             "POST",
             "/api/guilds/10/badwords",
             r#"{"scope":"global","pattern":"settings-role-global"}"#,
+            400,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], not_owner);
-    let roles = serde_json::json!({"roles": [], "revision": "0".repeat(32)}).to_string();
-    let grant = serde_json::json!({"scope": "guild", "data": {
+    let roles = json!({"roles": [], "revision": "0".repeat(32)}).to_string();
+    let grant = json!({"scope": "guild", "data": {
         "name": "grant",
         "permission": "everyone",
         "behavior": {"kind": "plan", "params": {"steps": [{"type": "add_role", "role_id": "777"}]}},
     }})
     .to_string();
-    // Granted roles widen who can run a command: adding, changing or clearing
-    // them through a save or a reset needs Manage Server.
     let mut ban = crate::defaults::effective_builtin_command("ban", None).unwrap();
     ban.grant_roles = vec![555];
-    let grant_ban = serde_json::json!({"scope": "guild", "data": ban}).to_string();
-    let note = serde_json::json!({"entry_id": "a".repeat(32), "text": "note"}).to_string();
+    let grant_ban = json!({"scope": "guild", "data": ban}).to_string();
+    let note = json!({"entry_id": "a".repeat(32), "text": "note"}).to_string();
     for (method, path, body) in [
         ("PUT", "/api/guilds/10/access-roles", roles.as_str()),
         ("POST", "/api/guilds/10/commands", grant.as_str()),
@@ -12839,143 +11511,99 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         ("DELETE", "/api/guilds/10/cases/abc", ""),
         ("PUT", "/api/guilds/10/case-delete-roles", roles.as_str()),
     ] {
-        let (status, body) = f.request(method, path, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
-        assert_eq!(body["error"], not_manager, "{path}");
+        let reply = f.req_is(method, path, body, 400).await;
+        assert_eq!(reply["error"], not_manager, "{path}");
     }
 
     // Roles are reused for the TTL, then a removed role loses access.
-    let calls = f.discord.member_calls.load(Ordering::SeqCst);
+    let calls = f.member_calls();
     f.discord.member_roles.lock().insert(10, Vec::new());
-    let (status, _) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls);
+    f.post_ok("/api/guilds/10/stats", "").await;
+    assert_eq!(f.member_calls(), calls);
     expire_member_roles(&f.app).await;
-    let (status, denied) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls + 1);
+    f.post_is("/api/guilds/10/stats", "", 400).await;
+    assert_eq!(f.member_calls(), calls + 1);
 
     // A gateway role change for this member reads the roles again at once.
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     expire_member_roles(&f.app).await;
-    let (status, body) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls + 2);
+    f.post_ok("/api/guilds/10/stats", "").await;
+    assert_eq!(f.member_calls(), calls + 2);
     f.discord.member_roles.lock().insert(10, Vec::new());
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();
-    let (status, denied) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls + 3);
+    f.post_is("/api/guilds/10/stats", "", 400).await;
+    assert_eq!(f.member_calls(), calls + 3);
 }
 
 #[tokio::test]
 async fn role_access_fails_closed_without_the_member_scope() {
-    use db::guild_data::{AccessLevel, AccessRole};
-    let f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Settings,
-        }],
-    )
-    .await;
+    use db::guild_data::AccessLevel;
+    let f = Fixture::activated(false, &[10]).await;
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
     demote_to_member(&f).await;
     f.discord
         .member_roles
         .lock()
         .insert(10, vec!["555".to_owned()]);
-    f.discord.member_unauthorized.store(true, Ordering::SeqCst);
-    let (status, denied) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "member_scope_missing");
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["guilds"], serde_json::json!([]));
+    set_flag(&f.discord.member_unauthorized, true);
+    f.req_err(
+        "POST",
+        "/api/guilds/10/stats",
+        "",
+        403,
+        "member_scope_missing",
+    )
+    .await;
+    let me = f.me_ok().await;
+    assert_eq!(me["guilds"], json!([]));
     assert_eq!(me["role_scope_missing"], true);
     // The session itself stays signed in.
-    assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
+    f.me_ok().await;
 }
 
 #[tokio::test]
 async fn ban_members_moderator_with_a_settings_role_sees_its_log_channel_work() {
-    use db::guild_data::{AccessLevel, AccessRole};
+    use db::guild_data::AccessLevel;
     for can_ban in [false, true] {
-        let f = Fixture::new(false).await;
-        f.enroll_and_activate(10).await;
-        set_access_roles(
-            &f,
-            10,
-            vec![AccessRole {
-                role_id: 555,
-                level: AccessLevel::Settings,
-            }],
-        )
-        .await;
-        let mut moderator = member_guild(10);
-        moderator.permissions = Some(oauth::PermissionsField::Number(if can_ban {
-            1 << 2
-        } else {
-            0
-        }));
+        let f = Fixture::activated(false, &[10]).await;
+        set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
         expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-        *f.discord.guilds.lock() = vec![moderator.clone()];
-        tests::seed_auth_caches(&f.app, 42, vec![moderator]);
+        f.set_guild_perms(&[10], if can_ban { 1 << 2 } else { 0 });
         f.discord
             .member_roles
             .lock()
             .insert(10, vec!["555".to_owned()]);
-        let body = serde_json::json!({"request_id": action_key("log"), "channel_id": "123"});
-        let (status, log) = f
-            .request(
+        let log = f
+            .json_is(
                 "PUT",
                 "/api/guilds/10/logchannels/message_edit",
-                &body.to_string(),
+                &json!({"request_id": action_key("log"), "channel_id": "123"}),
+                202,
             )
             .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{log}");
-        let (status, history) = f.request("POST", "/api/guilds/10/actions", "").await;
-        assert_eq!(status, StatusCode::OK, "{history}");
+        let history = f.post_ok("/api/guilds/10/actions", "").await;
         assert_eq!(history.as_array().unwrap().len(), 1);
         assert_eq!(history[0]["id"], log["id"]);
         let path = format!("/api/guilds/10/actions/{}", log["id"].as_str().unwrap());
         if can_ban {
             // Ban Members alone must neither disclose nor cancel log-channel work.
             set_access_roles(&f, 10, Vec::new()).await;
-            let (status, history) = f.request("POST", "/api/guilds/10/actions", "").await;
-            assert_eq!(status, StatusCode::OK, "{history}");
-            assert_eq!(history, serde_json::json!([]));
-            let (status, denied) = f.request("DELETE", &path, "").await;
-            assert!(status.is_client_error(), "{denied}");
-            set_access_roles(
-                &f,
-                10,
-                vec![AccessRole {
-                    role_id: 555,
-                    level: AccessLevel::Settings,
-                }],
-            )
-            .await;
+            assert_eq!(f.post_ok("/api/guilds/10/actions", "").await, json!([]));
+            assert!(f.request("DELETE", &path, "").await.0.is_client_error());
+            set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
         }
-        let (status, body) = f.request("DELETE", &path, "").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        f.del_ok(&path, "").await;
     }
 }
 
 async fn dashboard_role_fixture() -> Fixture {
-    let f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
+    let f = Fixture::activated(false, &[10]).await;
     set_access_roles(
         &f,
         10,
-        vec![db::guild_data::AccessRole {
-            role_id: 555,
-            level: db::guild_data::AccessLevel::Dashboard,
-        }],
+        vec![access_role(555, db::guild_data::AccessLevel::Dashboard)],
     )
     .await;
     f
@@ -12993,8 +11621,7 @@ async fn role_cache_stays_bounded_with_live_entries() {
             Arc::new(tokio::sync::Mutex::new(Some((cached_at, vec![555], 0)))),
         );
     }
-    let (status, body) = f.request("POST", "/api/guilds/10/stats", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.post_ok("/api/guilds/10/stats", "").await;
     assert!(f.app.member_roles.lock().len() <= MEMBER_ROLES_MAX_ENTRIES);
 }
 
@@ -13003,14 +11630,12 @@ async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
     let f = dashboard_role_fixture().await;
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
-    f.discord.member_failed.store(true, Ordering::SeqCst);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    set_flag(&f.discord.member_failed, true);
+    let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], true);
-    assert_eq!(me["guilds"], serde_json::json!([]));
-    f.discord.member_failed.store(false, Ordering::SeqCst);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"], json!([]));
+    set_flag(&f.discord.member_failed, false);
+    let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], false);
     assert_eq!(me["guilds"][0]["id"], "10");
 }
@@ -13021,36 +11646,31 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
     *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     *f.discord.retry_after.lock() = "120".into();
-    f.discord.member_rate_limited.store(true, Ordering::SeqCst);
+    set_flag(&f.discord.member_rate_limited, true);
 
     login_without_cached_discord_data(&mut f).await;
     for _ in 0..2 {
-        let (status, me) = f.request("POST", "/api/me", "").await;
-        assert_eq!(status, StatusCode::OK, "{me}");
+        let me = f.me_ok().await;
         assert_eq!(me["role_discovery_incomplete"], true);
         assert_eq!(me["guilds"].as_array().unwrap().len(), 1);
         assert_eq!(me["guilds"][0]["id"], "20");
     }
-    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.calls(), 1);
+    assert_eq!(f.member_calls(), 1);
     let deadlines = super::discord_retry::load_deadlines(&f.app.db).unwrap();
     assert_eq!(
         deadlines.keys().map(String::as_str).collect::<Vec<_>>(),
         ["r:42:10"]
     );
-    assert_eq!(
-        f.request("POST", "/api/guilds/10/stats", "").await.0,
-        StatusCode::TOO_MANY_REQUESTS,
-    );
+    f.post_is("/api/guilds/10/stats", "", 429).await;
 
     clear_oauth_budget(&f);
-    f.discord.member_rate_limited.store(false, Ordering::SeqCst);
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    set_flag(&f.discord.member_rate_limited, false);
+    let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], false);
     assert_eq!(me["guilds"][0]["id"], "10");
     assert_eq!(me["guilds"][0]["access"], "dashboard");
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.member_calls(), 2);
 }
 
 #[tokio::test]
@@ -13058,72 +11678,51 @@ async fn role_discovery_has_one_total_deadline() {
     let f = dashboard_role_fixture().await;
     demote_to_member(&f).await;
     f.discord.member_delay.store(15_000, Ordering::SeqCst);
-    let (status, me) = tokio::time::timeout(
-        std::time::Duration::from_secs(7),
-        f.request("POST", "/api/me", ""),
-    )
-    .await
-    .expect("discovery must not wait for each OAuth request timeout");
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = tokio::time::timeout(std::time::Duration::from_secs(7), f.me_ok())
+        .await
+        .expect("discovery must not wait for each OAuth request timeout");
     assert_eq!(me["role_discovery_incomplete"], true);
-    assert_eq!(me["guilds"], serde_json::json!([]));
+    assert_eq!(me["guilds"], json!([]));
 }
 
 #[tokio::test]
 async fn access_role_limit_rejects_oversized_requests_without_changing_mappings() {
-    let f = Fixture::new(false).await;
-    f.enroll_and_activate(10).await;
-    let (_, loaded) = f.request("POST", "/api/guilds/10/access-roles", "").await;
+    let f = Fixture::activated(false, &[10]).await;
+    let loaded = f.post_ok("/api/guilds/10/access-roles", "").await;
     let roles: Vec<_> = (100..133)
-        .map(|id| serde_json::json!({"role_id":id.to_string(), "level":"dashboard"}))
+        .map(|id| json!({"role_id":id.to_string(), "level":"dashboard"}))
         .collect();
-    let body = serde_json::json!({"roles":roles,"revision":loaded["revision"]});
-    let (status, _) = f
-        .request("PUT", "/api/guilds/10/access-roles", &body.to_string())
+    f.json_is(
+        "PUT",
+        "/api/guilds/10/access-roles",
+        &json!({"roles":roles,"revision":loaded["revision"]}),
+        400,
+    )
+    .await;
+    assert_eq!(f.post_ok("/api/guilds/10/access-roles", "").await, loaded);
+    let saved = f
+        .json_ok(
+            "PUT",
+            "/api/guilds/10/access-roles",
+            &json!({"roles":&roles[..32],"revision":loaded["revision"]}),
+        )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        f.request("POST", "/api/guilds/10/access-roles", "").await.1,
-        loaded
-    );
-    let body = serde_json::json!({"roles":&roles[..32],"revision":loaded["revision"]});
-    let (status, saved) = f
-        .request("PUT", "/api/guilds/10/access-roles", &body.to_string())
-        .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["roles"].as_array().unwrap().len(), 32);
 }
 
 #[tokio::test]
 async fn case_removal_role_ids_require_administrator_or_server_owner() {
-    use db::guild_data::{AccessLevel, AccessRole};
+    use db::guild_data::AccessLevel;
     let probe = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-    let settings_statements = || {
-        probe
-            .primary_labels()
-            .iter()
-            .filter(|label| label.starts_with("guild db/guild_data/tenant_settings:"))
-            .map(|label| probe.primary_statements(label))
-            .sum::<u64>()
-    };
-    let f = Fixture::new(false).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let f = Fixture::activated(false, &[10]).await;
+    let (store, scope) = f.live(10).await;
     let revision = store.tenant_settings(scope.clone()).await.unwrap().revision;
     store
         .set_case_delete_roles(scope, &revision, vec![777])
         .await
         .unwrap();
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Settings,
-        }],
-    )
-    .await;
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Settings)]).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     for kind in [
         "administrator",
@@ -13134,15 +11733,7 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
         "dashboard",
     ] {
         if kind == "dashboard" {
-            set_access_roles(
-                &f,
-                10,
-                vec![AccessRole {
-                    role_id: 555,
-                    level: AccessLevel::Dashboard,
-                }],
-            )
-            .await;
+            set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Dashboard)]).await;
         }
         let mut guild = member_guild(10);
         guild.owner = kind == "owner";
@@ -13153,51 +11744,56 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
             _ => 0,
         }));
         expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-        *f.discord.guilds.lock() = vec![guild.clone()];
-        tests::seed_auth_caches(&f.app, 42, vec![guild]);
+        f.set_guilds(vec![guild]);
         let privileged = matches!(kind, "administrator" | "administrator_manager" | "owner");
         let expected_case_roles = if privileged {
-            serde_json::json!(["777"])
+            json!(["777"])
         } else {
-            serde_json::json!([])
+            json!([])
         };
-        let mut case_revision = serde_json::Value::Null;
+        let mut case_revision = Value::Null;
         for method in ["GET", "POST"] {
-            let (status, body) = f
-                .request(method, "/api/guilds/10/case-delete-roles", "")
+            let body = f
+                .req_is(method, "/api/guilds/10/case-delete-roles", "", 200u16)
                 .await;
-            assert_eq!(status, StatusCode::OK, "{kind}: {body}");
             assert_eq!(body["can_delete"], privileged);
             assert_eq!(body["roles"], expected_case_roles, "{kind}");
             case_revision = body["revision"].clone();
         }
 
         let combined_path = "/api/guilds/10/access-roles?include_case_delete_roles=true";
-        let before = settings_statements();
+        let before = probe_statements(&probe, "guild db/guild_data/tenant_settings:");
         let (status, combined) = f.request("POST", combined_path, "").await;
-        let combined_statements = settings_statements() - before;
+        let combined_statements =
+            probe_statements(&probe, "guild db/guild_data/tenant_settings:") - before;
         if matches!(kind, "administrator_manager" | "owner" | "manage") {
             assert_eq!(status, StatusCode::OK, "{kind}: {combined}");
             assert_eq!(combined["case_delete_roles"], expected_case_roles, "{kind}");
             assert_eq!(combined["revision"], case_revision);
-            let before = settings_statements();
-            let (status, legacy) = f.request("POST", "/api/guilds/10/access-roles", "").await;
-            assert_eq!(status, StatusCode::OK, "{kind}: {legacy}");
+            let before = probe_statements(&probe, "guild db/guild_data/tenant_settings:");
+            let legacy = f.post_ok("/api/guilds/10/access-roles", "").await;
             assert!(legacy.get("case_delete_roles").is_none());
             assert_eq!(combined["roles"], legacy["roles"]);
             assert_eq!(
                 combined["roles"],
-                serde_json::json!([{"role_id":"555","level":"settings"}])
+                json!([{"role_id":"555","level":"settings"}])
             );
             assert_eq!(combined["ttl_secs"], legacy["ttl_secs"]);
             assert_eq!(combined["revision"], legacy["revision"]);
             assert!(combined_statements > 0);
-            assert_eq!(combined_statements, settings_statements() - before);
-            let (status, stale) = f
-                .request_token("POST", combined_path, "", Some("earlier-membership"))
-                .await;
-            assert_eq!(status, StatusCode::CONFLICT);
-            assert_eq!(stale["code"], "guild_enrollment_changed");
+            assert_eq!(
+                combined_statements,
+                probe_statements(&probe, "guild db/guild_data/tenant_settings:") - before
+            );
+            f.token_err(
+                "POST",
+                combined_path,
+                "",
+                Some("earlier-membership"),
+                409,
+                "guild_enrollment_changed",
+            )
+            .await;
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {combined}");
             assert_eq!(combined["code"], "guild_access_denied");
@@ -13208,10 +11804,9 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
 
 #[tokio::test]
 async fn member_names_read_one_bounded_batch_from_the_loaded_guild() {
-    use db::guild_data::MemberObservation;
     use serde_json::json;
 
-    let f = Fixture::new(false).await;
+    let f = Fixture::activated(false, &[10, 20]).await;
     let named = 9_007_199_254_740_993_i64;
     let nameless = named + 1;
     let other_guild_only = named + 2;
@@ -13225,43 +11820,25 @@ async fn member_names_read_one_bounded_batch_from_the_loaded_guild() {
             ],
         ),
     ] {
-        f.enroll(guild).await;
-        let enrollment = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        f.app
-            .tenant
-            .activate(enrollment.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        let (store, scope) = f.live(guild).await;
         store
             .initialize_member_directory(scope.clone(), 42, 1_000)
             .await
             .unwrap();
         for (user_id, nickname) in rows {
-            store
-                .observe_member(
-                    scope.clone(),
-                    MemberObservation {
-                        user_id,
-                        username: Some(Some(String::new())),
-                        global_name: Some(Some(String::new())),
-                        nickname: Some(Some(nickname.into())),
-                        joined_at_ms: Some(900),
-                        observed_at_ms: 1_500,
-                        is_join: true,
-                    },
-                )
-                .await
-                .unwrap();
+            observe_test_member(
+                &store,
+                &scope,
+                user_id,
+                (Some(""), Some(""), Some(nickname)),
+                (900, 1_500),
+            )
+            .await;
         }
     }
 
     let path = "/api/guilds/10/members/names";
-    let before = f.discord.member_calls.load(Ordering::SeqCst);
+    let before = f.member_calls();
     let mut ids = vec![
         named.to_string(),
         nameless.to_string(),
@@ -13272,8 +11849,7 @@ async fn member_names_read_one_bounded_batch_from_the_loaded_guild() {
     ];
     ids.extend((100..119).map(|id| id.to_string()));
     let request = json!({"user_ids": ids}).to_string();
-    let (status, names) = f.request("POST", path, &request).await;
-    assert_eq!(status, StatusCode::OK, "{names}");
+    let names = f.post_ok(path, &request).await;
     assert_eq!(
         names,
         json!({
@@ -13281,64 +11857,51 @@ async fn member_names_read_one_bounded_batch_from_the_loaded_guild() {
             nameless.to_string(): nameless.to_string(),
         })
     );
-    let (_, detail) = f
-        .request("POST", &format!("/api/guilds/10/members/{nameless}"), "")
+    let detail = f
+        .post_ok(&format!("/api/guilds/10/members/{nameless}"), "")
         .await;
     assert_eq!(names[nameless.to_string()], detail["display_name"]);
-    let (status, other_names) = f
-        .request("POST", "/api/guilds/20/members/names", &request)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{other_names}");
     assert_eq!(
-        other_names,
+        f.post_ok("/api/guilds/20/members/names", &request).await,
         json!({
             named.to_string(): "Different nickname",
             other_guild_only.to_string(): "Other member",
         })
     );
-    assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), before);
+    assert_eq!(f.member_calls(), before);
 
     let empty_bodies = [
         r#"{"user_ids":[]}"#,
         r#"{"user_ids":["0","18446744073709551615"]}"#,
     ];
     for body in empty_bodies {
-        let (status, empty) = f.request("POST", path, body).await;
-        assert_eq!(status, StatusCode::OK, "{empty}");
-        assert_eq!(empty, json!({}));
+        assert_eq!(f.post_ok(path, body).await, json!({}));
     }
-    let oversized = json!({"user_ids": vec![named.to_string(); 26]}).to_string();
-    assert_eq!(
-        f.request("POST", path, &oversized).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    let oversized = json!({"user_ids": vec![named.to_string(); 26]});
+    f.json_is("POST", path, &oversized, 400).await;
 
-    let wrong_guild = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let wrong_guild = f.enrollment(20).await;
     for token in [None, Some(wrong_guild.id.as_str())] {
         for body in [request.as_str()].into_iter().chain(empty_bodies) {
-            let (status, denied) = f.request_token("POST", path, body, token).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{denied}");
-            assert_eq!(denied["code"], "guild_enrollment_changed");
+            f.token_err("POST", path, body, token, 409, "guild_enrollment_changed")
+                .await;
         }
     }
 }
 
 #[tokio::test]
 async fn server_names_serve_the_bot_snapshot_with_string_ids_and_no_discord_call() {
-    let f = Fixture::new(true).await;
-    let enrollment = f.enroll_and_activate(10).await;
-    let (status, body) = f.request("POST", "/api/guilds/10/server-names", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let f = Fixture::activated(true, &[10]).await;
     assert_eq!(
-        body,
-        serde_json::json!({
+        f.post_ok("/api/guilds/10/server-names", "").await,
+        json!({
             "roles": [],
             "channels": [],
             "media_preset_channel_kinds": ["text", "announcement", "voice", "stage"],
         })
     );
 
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let (store, scope) = f.live(10).await;
     let names = db::guild_data::ServerNames {
         roles: vec![db::guild_data::ServerRoleName {
             id: "9007199254740993".into(),
@@ -13368,15 +11931,12 @@ async fn server_names_serve_the_bot_snapshot_with_string_ids_and_no_discord_call
             .await
             .unwrap()
     );
-    let discord_calls = f.discord.member_calls.load(Ordering::SeqCst)
-        + f.discord.me_calls.load(Ordering::SeqCst)
-        + f.discord.token_calls.load(Ordering::SeqCst);
+    let discord_calls = f.member_calls() + f.me_calls() + f.token_calls();
     for method in ["GET", "POST"] {
-        let (status, body) = f.request(method, "/api/guilds/10/server-names", "").await;
-        assert_eq!(status, StatusCode::OK, "{method}: {body}");
         assert_eq!(
-            body,
-            serde_json::json!({
+            f.req_is(method, "/api/guilds/10/server-names", "", 200u16)
+                .await,
+            json!({
                 "roles": [{"id": "9007199254740993", "name": "Moderators", "color": 3447003, "position": 3, "managed": false}],
                 "channels": [{"id": "9007199254740995", "name": "general", "kind": "text", "parent_id": null, "position": 0}],
                 "observed_at_ms": 1700,
@@ -13391,17 +11951,14 @@ async fn server_names_serve_the_bot_snapshot_with_string_ids_and_no_discord_call
         );
     }
     assert_eq!(
-        f.discord.member_calls.load(Ordering::SeqCst)
-            + f.discord.me_calls.load(Ordering::SeqCst)
-            + f.discord.token_calls.load(Ordering::SeqCst),
+        f.member_calls() + f.me_calls() + f.token_calls(),
         discord_calls
     );
 }
 
 #[tokio::test]
 async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types() {
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
+    let mut f = Fixture::enrolled(true, &[10]).await;
     let bot = f.attach_save_writer().await;
     let enrollment = db::guild_enrollment(&bot.db, 10).await.unwrap().unwrap();
     bot.tenant
@@ -13412,7 +11969,7 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     let (store, scope) = bot.tenant.live(enrollment).await.unwrap();
     let id = "custom:01234567";
     let path = format!("/api/guilds/10/rules/{id}");
-    let mut rule: crate::types::RuleDef = serde_json::from_value(serde_json::json!({
+    let mut rule: crate::types::RuleDef = serde_json::from_value(json!({
         "name": "No links or media",
         "description": "Block links in selected channels.",
         "enabled": true,
@@ -13425,33 +11982,26 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     }))
     .unwrap();
     db::upsert_rule(&bot.db, 10, id, &rule).await.unwrap();
-    let save = |rule: &crate::types::RuleDef| {
-        serde_json::json!({ "scope": "guild", "data": rule }).to_string()
-    };
+    let save = |rule: &crate::types::RuleDef| json!({ "scope": "guild", "data": rule });
 
     // No snapshot has arrived yet. Disabling an existing selection still works.
     rule.enabled = false;
-    let (status, body) = f.request("PUT", &path, &save(&rule)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.json_ok("PUT", &path, &save(&rule)).await;
     assert_eq!(
         body["config_patch"]["value"]["include_channels"],
-        serde_json::json!(["70", "71"])
+        json!(["70", "71"])
     );
     assert_eq!(body["config_patch"]["value"]["enabled"], false);
     rule.enabled = true;
-    let (status, body) = f.request("PUT", &path, &save(&rule)).await;
     assert_ne!(
-        status,
-        StatusCode::OK,
-        "cannot enable while the channel list is unavailable: {body}"
+        f.request("PUT", &path, &save(&rule).to_string()).await.0,
+        StatusCode::OK
     );
     rule.enabled = false;
     rule.include_channels.push(74);
-    let (status, body) = f.request("PUT", &path, &save(&rule)).await;
     assert_ne!(
-        status,
-        StatusCode::OK,
-        "cannot add a selection while the list is unavailable: {body}"
+        f.request("PUT", &path, &save(&rule).to_string()).await.0,
+        StatusCode::OK
     );
     rule.include_channels.pop();
 
@@ -13475,13 +12025,10 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
         .await
         .unwrap();
     for enabled in [true, false] {
-        // Recreate the saved state with both channels selected, then edit it
-        // using the stale selections the dashboard initially loaded.
         rule.enabled = true;
         db::upsert_rule(&bot.db, 10, id, &rule).await.unwrap();
         rule.enabled = enabled;
-        let (status, body) = f.request("PUT", &path, &save(&rule)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = f.json_ok("PUT", &path, &save(&rule)).await;
         let saved = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
         assert_eq!(saved.enabled, enabled);
         assert_eq!(saved.include_channels, [71]);
@@ -13491,20 +12038,16 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
             "thread exceptions survive the server-channel snapshot"
         );
         assert_eq!(saved.whitelist_roles, [7]);
-        assert_eq!(body["config_patch"]["value"], serde_json::json!(saved));
+        assert_eq!(body["config_patch"]["value"], json!(saved));
     }
     rule.enabled = true;
     rule.include_channels = vec![70, 74];
-    let (status, body) = f.request("PUT", &path, &save(&rule)).await;
+    let (status, body) = f.request("PUT", &path, &save(&rule).to_string()).await;
     assert_ne!(status, StatusCode::OK);
     assert!(body.to_string().contains("unsupported"), "{body}");
     rule.include_channels = vec![70];
-    let (status, body) = f.request("PUT", &path, &save(&rule)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["config_patch"]["value"]["include_channels"],
-        serde_json::json!([])
-    );
+    let body = f.json_ok("PUT", &path, &save(&rule)).await;
+    assert_eq!(body["config_patch"]["value"]["include_channels"], json!([]));
     assert_eq!(body["config_patch"]["value"]["enabled"], false);
 }
 
@@ -13518,42 +12061,28 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
         .await
         .unwrap();
     let moderator = 9_007_199_254_740_993_i64;
-    store
-        .observe_member(
-            scope,
-            db::guild_data::MemberObservation {
-                user_id: moderator,
-                username: Some(Some("mod-user".into())),
-                global_name: Some(Some("Moderator One".into())),
-                nickname: Some(None),
-                joined_at_ms: Some(900),
-                observed_at_ms: 1_500,
-                is_join: true,
-            },
-        )
-        .await
-        .unwrap();
+    observe_test_member(
+        &store,
+        &scope,
+        moderator,
+        (Some("mod-user"), Some("Moderator One"), None),
+        (900, 1_500),
+    )
+    .await;
     db::insert_enrolled_event(
         &f.app.db,
         Some(enrollment.clone()),
         "mod_action",
         Some(7),
         Some(moderator),
-        &serde_json::json!({"action": "ban"}),
+        &json!({"action": "ban"}),
     )
     .await
     .unwrap();
     // Only the user's authorization guild-list snapshot reaches Discord; the
     // API has no bot token and the panels never call Discord.
-    let other_discord_calls = |f: &Fixture| {
-        f.discord.member_calls.load(Ordering::SeqCst)
-            + f.discord.me_calls.load(Ordering::SeqCst)
-            + f.discord.token_calls.load(Ordering::SeqCst)
-    };
-    let (guild_lists, others) = (
-        f.discord.calls.load(Ordering::SeqCst),
-        other_discord_calls(&f),
-    );
+    let other_calls = |f: &Fixture| f.member_calls() + f.me_calls() + f.token_calls();
+    let (guild_lists, others) = (f.calls(), other_calls(&f));
     let request_range = async |days| {
         let response = f
             .router
@@ -13580,22 +12109,20 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
         (30, request_range(30).await),
         (90, request_range(90).await),
     ] {
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["window_days"], days);
         assert_eq!(body["series"].as_array().unwrap().len(), days as usize);
         assert_eq!(body["mod_action_kinds"][0]["key"], "ban");
-        // The moderator name comes from the stored member directory.
         assert_eq!(body["moderators"][0]["moderator_id"], "9007199254740993");
         assert_eq!(body["moderators"][0]["name"], "Moderator One");
         assert_eq!(body["members"]["current"], 1);
     }
-    // The default range keeps the old request shape working.
-    let (status, body) = f.request("POST", "/api/guilds/10/analytics", "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["window_days"], 30);
-    // Four range reads share at most one reused authorization snapshot.
-    assert!(f.discord.calls.load(Ordering::SeqCst) - guild_lists <= 1);
-    assert_eq!(other_discord_calls(&f), others, "no other Discord call");
+    assert_eq!(
+        f.post_ok("/api/guilds/10/analytics", "").await["window_days"],
+        30
+    );
+    assert!(f.calls() - guild_lists <= 1);
+    assert_eq!(other_calls(&f), others, "no other Discord call");
 
     // A cached range answers without rereading new records until it expires.
     db::insert_enrolled_event(
@@ -13604,19 +12131,13 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
         "mod_action",
         Some(7),
         Some(moderator),
-        &serde_json::json!({"action": "kick"}),
+        &json!({"action": "kick"}),
     )
     .await
     .unwrap();
     assert_eq!(request_range(7).await, cold);
-    let (status, _) = f
-        .request_token("POST", "/api/guilds/10/analytics?days=7", "", None)
+    f.token_is("POST", "/api/guilds/10/analytics?days=7", "", None, 409)
         .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "a cache hit still needs a page enrollment"
-    );
     let unauthenticated = f
         .router
         .clone()
@@ -13630,16 +12151,11 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
         .unwrap();
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
     // A new membership never reads the old membership's entry.
-    db::retire_guild_enrollment(&f.app.db, 10, 100)
-        .await
-        .unwrap();
+    f.retire(10, 100).await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
-    let (status, fresh) = f
-        .request("POST", "/api/guilds/10/analytics?days=7", "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let fresh = f.post_ok("/api/guilds/10/analytics?days=7", "").await;
     assert_eq!(fresh["mod_action_kinds"].as_array().unwrap().len(), 2);
     assert!(
         fresh["members"].is_null(),
@@ -13647,37 +12163,24 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
     );
 
     // A partial answer does not hide newly written data on the next read.
-    let replacement = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let replacement = f.enrollment(10).await;
     db::insert_enrolled_event(
         &f.app.db,
         Some(replacement),
         "mod_action",
         Some(7),
         Some(moderator),
-        &serde_json::json!({"action": "warn"}),
+        &json!({"action": "warn"}),
     )
     .await
     .unwrap();
-    let (status, partial) = f
-        .request("POST", "/api/guilds/10/analytics?days=7", "")
-        .await;
-    assert_eq!(status, StatusCode::OK, "{partial}");
+    let partial = f.post_ok("/api/guilds/10/analytics?days=7", "").await;
     assert_eq!(partial["mod_action_kinds"].as_array().unwrap().len(), 3);
 
-    for bad in ["14", "0", "-7", "abc"] {
-        let (status, body) = f
-            .request("POST", &format!("/api/guilds/10/analytics?days={bad}"), "")
+    for bad in ["days=14", "days=0", "days=-7", "days=abc", "range=7"] {
+        f.post_is(&format!("/api/guilds/10/analytics?{bad}"), "", 400)
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "days={bad}: {body}");
     }
-    let (status, _) = f
-        .request("POST", "/api/guilds/10/analytics?range=7", "")
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unknown parameters are refused"
-    );
 }
 
 pub(super) struct AnalyticsLoadProbe {
@@ -13740,36 +12243,21 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
     let f = Fixture::new(false).await;
     let enrollment = f.enroll_and_activate(10).await;
 
-    let second = Session::new(None, Arc::new(f.store.clone()), None);
-    second.insert(SESSION_USER, 99u64).await.unwrap();
-    second
-        .insert(SESSION_TOKEN, "other-user-token")
-        .await
-        .unwrap();
-    second.save().await.unwrap();
-    let cookie = format!("{SESSION_COOKIE_NAME}={}", second.id().unwrap());
+    let cookie = f.session_cookie(99, Some("other-user-token"), None).await;
     let key = (10, enrollment.id.clone(), 7);
-    let request = |cookie| {
-        owner_router_request_for(
-            &f,
+    let request = |c| {
+        f.owner_for(
+            c,
             "POST",
             "/api/guilds/10/analytics?days=7",
             "",
-            cookie,
             Some(&enrollment.id),
         )
     };
     let sql_counts = || {
-        let counts = |prefix: &str| {
-            sql.primary_labels()
-                .iter()
-                .filter(|label| label.starts_with(prefix))
-                .map(|label| sql.primary_statements(label))
-                .sum::<u64>()
-        };
         (
-            counts("db/analytics:"),
-            counts("guild db/guild_data/member_directory:"),
+            probe_statements(&sql, "db/analytics:"),
+            probe_statements(&sql, "guild db/guild_data/member_directory:"),
         )
     };
 
@@ -13786,13 +12274,12 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
                 let before_other = sql_counts();
                 let other_days = if expired { 90 } else { 30 };
                 let other_path = format!("/api/guilds/10/analytics?days={other_days}");
-                let (status, other) = tokio::time::timeout(
+                let other = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    f.request_token("POST", &other_path, "", Some(&enrollment.id)),
+                    f.token_is("POST", &other_path, "", Some(&enrollment.id), 200),
                 )
                 .await
                 .expect("another range must progress while the 7-day load is blocked");
-                assert_eq!(status, StatusCode::OK, "{other}");
                 assert_eq!(other["window_days"], other_days);
                 assert!(!other["members"].is_null());
                 let after_other = sql_counts();
@@ -13801,15 +12288,14 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
                     after_other.1 - before_other.1,
                 );
 
-                let (status, _) = f
-                    .request_token(
-                        "POST",
-                        "/api/guilds/10/analytics?days=7",
-                        "",
-                        Some("older-enrollment"),
-                    )
-                    .await;
-                assert_eq!(status, StatusCode::CONFLICT);
+                f.token_is(
+                    "POST",
+                    "/api/guilds/10/analytics?days=7",
+                    "",
+                    Some("older-enrollment"),
+                    409,
+                )
+                .await;
                 load.release.add_permits(1);
                 other_cost
             });
@@ -13819,10 +12305,7 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
         assert!(!first.1["members"].is_null());
         assert_eq!(load.aggregates.available_permits(), 1);
         let after = sql_counts();
-        // BEGIN/end, one enrollment check and one core aggregate.
         assert_eq!(after.0 - before.0 - other_cost.0, 4);
-        // Compare the directory query plus scope validation to a single cold
-        // read made by the same handler for the other range.
         assert!(other_cost.1 > 0);
         assert_eq!(after.1 - before.1 - other_cost.1, other_cost.1);
     }
@@ -13833,25 +12316,23 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
         _ = &mut old_membership => panic!("old membership must wait at the aggregate"),
         _ = load.wait_for_requests(1) => {}
     }
-    db::retire_guild_enrollment(&f.app.db, 10, 100)
-        .await
-        .unwrap();
+    f.retire(10, 100).await;
     db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
         .await
         .unwrap();
-    let replacement = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (status, current) = tokio::time::timeout(
+    let replacement = f.enrollment(10).await;
+    let current = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        f.request_token(
+        f.token_is(
             "POST",
             "/api/guilds/10/analytics?days=7",
             "",
             Some(&replacement.id),
+            200,
         ),
     )
     .await
     .expect("a replacement enrollment must progress while the old one is blocked");
-    assert_eq!(status, StatusCode::OK, "{current}");
     assert!(
         current["members"].is_null(),
         "the directory still belongs to the old enrollment"
@@ -13863,35 +12344,31 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
 #[tokio::test]
 async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_updates() {
     let f = Fixture::new(false).await;
-    let session = Session::new(None, Arc::new(f.store.clone()), None);
-    session.insert(SESSION_USER, 99u64).await.unwrap();
-    session.save().await.unwrap();
-    let owner = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
-    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
-
+    let owner = f.session_cookie(99, None, None).await;
     let grant = r#"{"user_id":"42"}"#;
     for (path, body) in [
         ("/api/system-admins", ""),
         ("/api/system-admins/grant", grant),
         ("/api/server-enrollments/pending", ""),
     ] {
-        assert_eq!(post(path, body, &f.cookie).await.0, StatusCode::FORBIDDEN);
+        f.owner_post_is(path, body, 403).await;
     }
-    let (status, body) = post("/api/system-admins/grant", grant, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["changed"], true);
     assert_eq!(
-        post("/api/system-admins/grant", grant, &owner).await.1["changed"],
+        f.as_post_ok(&owner, "/api/system-admins/grant", grant)
+            .await["changed"],
+        true
+    );
+    assert_eq!(
+        f.as_post_ok(&owner, "/api/system-admins/grant", grant)
+            .await["changed"],
         false
     );
-    let (status, list) = post("/api/system-admins", "", &owner).await;
-    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = f.as_post_ok(&owner, "/api/system-admins", "").await;
     assert_eq!(list["admins"].as_array().unwrap().len(), 1);
     assert_eq!(list["admins"][0]["user_id"], "42");
-    let revoke_body = serde_json::json!({"grant_id": list["admins"][0]["grant_id"]}).to_string();
+    let revoke_body = json!({"grant_id": list["admins"][0]["grant_id"]}).to_string();
 
-    let (status, me) = post("/api/me", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    let me = f.owner_post("/api/me", "").await;
     assert_eq!(me["is_bot_owner"], false);
     assert_eq!(me["is_system_admin"], true);
     assert_eq!(me["can_enroll_server"], false);
@@ -13899,19 +12376,14 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
         me["install_url"].as_str(),
         oauth::guild_install_url("42").as_deref()
     );
+    f.post_is("/api/server-admins/grant", r#"{"user_id":"55"}"#, 403)
+        .await;
     assert_eq!(
-        f.request("POST", "/api/server-admins/grant", r#"{"user_id":"55"}"#)
-            .await
-            .0,
-        StatusCode::FORBIDDEN,
-        "the approval grant does not bypass the trusted origin requirement"
+        f.owner_post("/api/server-admins/grant", r#"{"user_id":"55"}"#)
+            .await["changed"],
+        true
     );
-    let (status, body) = post("/api/server-admins/grant", r#"{"user_id":"55"}"#, &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["changed"], true);
 
-    // Set up a second account's pending application for a newly observed
-    // Discord installation. The approval itself must go through the router.
     let observed = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
     let (server_admin, _) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
     db::request_server_enrollment(
@@ -13923,19 +12395,12 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     )
     .await
     .unwrap();
-    let (status, pending) = post("/api/server-enrollments/pending", "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{pending}");
+    let pending = f.owner_post("/api/server-enrollments/pending", "").await;
     assert_eq!(pending["requests"][0]["guild_id"], "10");
     assert_eq!(pending["requests"][0]["user_id"], "55");
-    let review_body =
-        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
-    let (status, approved) = post(
-        "/api/server-enrollments/10/approve",
-        &review_body,
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
+    let review_body = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    f.owner_post("/api/server-enrollments/10/approve", &review_body)
+        .await;
     let (_, requests) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
     db::finish_server_enrollment(&f.app.db, 10, 55, requests[0].request_id.clone())
         .await
@@ -13945,10 +12410,9 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
         Some((observed, db::GuildDashboardAccess::Delegated(55)))
     );
 
-    let server_revoke_body = serde_json::json!({"grant_id": server_admin.grant_id}).to_string();
-    let limit_body =
-        serde_json::json!({"grant_id": server_admin.grant_id, "server_limit": 0}).to_string();
-    let assignment_revoke_body = serde_json::json!({
+    let server_revoke = json!({"grant_id": server_admin.grant_id}).to_string();
+    let limit_body = json!({"grant_id": server_admin.grant_id, "server_limit": 0}).to_string();
+    let assignment_revoke = json!({
         "grant_id": server_admin.grant_id,
         "request_id": requests[0].request_id,
     })
@@ -13958,16 +12422,12 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
         ("POST", "/api/system-admins/grant", r#"{"user_id":"55"}"#),
         ("DELETE", "/api/system-admins/42", revoke_body.as_str()),
         ("POST", "/api/server-admins", ""),
-        (
-            "DELETE",
-            "/api/server-admins/55",
-            server_revoke_body.as_str(),
-        ),
+        ("DELETE", "/api/server-admins/55", server_revoke.as_str()),
         ("PUT", "/api/server-admins/55", limit_body.as_str()),
         (
             "DELETE",
             "/api/server-admins/55/servers/10",
-            assignment_revoke_body.as_str(),
+            assignment_revoke.as_str(),
         ),
         ("GET", "/api/updates", ""),
         ("POST", "/api/updates", ""),
@@ -13996,59 +12456,47 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
         ),
         ("POST", "/api/service-upgrade/cancel", r#"{"id":"fixture"}"#),
     ] {
-        let (status, response) = owner_router_request(&f, method, path, body, &f.cookie).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {response}");
+        f.owner_is(method, path, body, 403).await;
     }
-    let (status, response) = owner_router_request(
-        &f,
-        "PUT",
-        "/api/guilds/0/settings",
-        r#"{"prefix":"~"}"#,
-        &f.cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    let response = f
+        .owner_is("PUT", "/api/guilds/0/settings", r#"{"prefix":"~"}"#, 400)
+        .await;
     assert_eq!(
         response["error"],
         "global config requires the configured bot owner (bot.owner_id)"
     );
 
-    let (status, removed) =
-        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke_body, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{removed}");
-    assert_eq!(removed["changed"], true);
     assert_eq!(
-        post("/api/me", "", &f.cookie).await.1["is_system_admin"],
-        false
+        f.owner_as_ok(&owner, "DELETE", "/api/system-admins/42", &revoke_body)
+            .await["changed"],
+        true
     );
+    assert_eq!(f.owner_post("/api/me", "").await["is_system_admin"], false);
     for (path, body) in [
         ("/api/server-admins/grant", r#"{"user_id":"56"}"#),
         ("/api/server-enrollments/pending", ""),
         ("/api/server-enrollments/10/approve", review_body.as_str()),
     ] {
-        let (status, response) = post(path, body, &f.cookie).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {response}");
+        f.owner_post_is(path, body, 403).await;
     }
 
     assert_eq!(
-        post("/api/system-admins/grant", grant, &owner).await.1["changed"],
+        f.as_post_ok(&owner, "/api/system-admins/grant", grant)
+            .await["changed"],
         true
     );
-    let (status, stale) =
-        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke_body, &owner).await;
-    assert_eq!(status, StatusCode::OK, "{stale}");
-    assert_eq!(stale["changed"], false);
     assert_eq!(
-        post("/api/me", "", &f.cookie).await.1["is_system_admin"],
-        true
+        f.owner_as_ok(&owner, "DELETE", "/api/system-admins/42", &revoke_body)
+            .await["changed"],
+        false
     );
+    assert_eq!(f.owner_post("/api/me", "").await["is_system_admin"], true);
 }
 
 #[tokio::test]
 async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let request = || {
         f.request_token(
             "POST",
@@ -14061,7 +12509,6 @@ async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
     let (first, second, ()) = tokio::join!(request(), request(), async {
         load.wait_for_requests(2).await;
         assert_eq!(load.aggregates.available_permits(), 1);
-        // Let a duplicate load finish so the test can count it.
         load.release.add_permits(2);
     });
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
@@ -14107,212 +12554,138 @@ async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
     ANALYTICS_PROBE.with(|slot| *slot.borrow_mut() = None);
 }
 
-async fn activate_guilds(f: &Fixture, guilds: &[i64]) {
-    for guild in guilds {
-        f.enroll(*guild).await;
-        let enrollment = db::guild_enrollment(&f.app.db, *guild)
-            .await
-            .unwrap()
-            .unwrap();
-        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
-    }
-}
-
-fn use_guild_permissions(f: &Fixture, permissions: u64) {
-    let guilds: Vec<_> = [10, 20]
-        .into_iter()
-        .map(|id| oauth::DiscordGuild {
-            permissions: Some(oauth::PermissionsField::Number(permissions)),
-            ..managed_guild(id)
-        })
-        .collect();
-    *f.discord.guilds.lock() = guilds.clone();
-    tests::seed_auth_caches(&f.app, 42, guilds);
-}
-
 #[tokio::test]
 async fn deletion_requests_follow_verify_preview_confirm_and_stay_in_their_server() {
-    let f = Fixture::new(false).await;
-    activate_guilds(&f, &[10, 20]).await;
+    let f = Fixture::activated(false, &[10, 20]).await;
     let id = "a".repeat(32);
     let path = format!("/api/guilds/10/deletions/{id}");
-    let (status, created) = f.request("PUT", &path, r#"{"subject_id":"4242"}"#).await;
-    assert_eq!(status, StatusCode::OK, "{created}");
+    let created = f.put_ok(&path, r#"{"subject_id":"4242"}"#).await;
     assert_eq!(created["request"]["state"], "verifying");
     assert_eq!(created["request"]["subject_id"], "4242");
     // An entered ID alone neither previews nor starts the erasure.
-    let (status, early) = f.request("POST", &format!("{path}/preview"), "").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{early}");
-    let (status, early) = f.request("POST", &format!("{path}/confirm"), "").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{early}");
-    assert_eq!(early["code"], "deletion_state");
-    let (status, duplicate) = f
-        .request(
+    f.post_is(&format!("{path}/preview"), "", 409).await;
+    f.req_err(
+        "POST",
+        &format!("{path}/confirm"),
+        "",
+        409,
+        "deletion_state",
+    )
+    .await;
+    let duplicate = f
+        .req_is(
             "PUT",
             &format!("/api/guilds/10/deletions/{}", "b".repeat(32)),
             r#"{"subject_id":"4242"}"#,
+            409,
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
     assert_eq!(duplicate["request_id"], id);
 
-    let (status, verified) = f
-        .request(
-            "POST",
-            &format!("{path}/verify"),
-            r#"{"method":"discord_dm"}"#,
-        )
+    let verified = f
+        .post_ok(&format!("{path}/verify"), r#"{"method":"discord_dm"}"#)
         .await;
-    assert_eq!(status, StatusCode::OK, "{verified}");
     assert_eq!(verified["request"]["state"], "verified");
-    let (status, preview) = f.request("POST", &format!("{path}/preview"), "").await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
+    let preview = f.post_ok(&format!("{path}/preview"), "").await;
     assert_eq!(preview["guild"]["cases_about"], 0);
     assert_eq!(preview["core"]["warnings"], 0);
 
     // Another server never sees this request, its status or its preview.
     let other = format!("/api/guilds/20/deletions/{id}");
-    for (method, route) in [
-        ("POST", other.clone()),
-        ("POST", format!("{other}/preview")),
-        ("POST", format!("{other}/confirm")),
+    for route in [
+        other.clone(),
+        format!("{other}/preview"),
+        format!("{other}/confirm"),
     ] {
-        let (status, body) = f.request(method, &route, "").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {route}: {body}");
+        f.post_is(&route, "", 404).await;
     }
-    let (status, list) = f.request("POST", "/api/guilds/20/deletions", "").await;
-    assert_eq!(status, StatusCode::OK, "{list}");
-    assert_eq!(list["requests"], serde_json::json!([]));
+    let list = f.post_ok("/api/guilds/20/deletions", "").await;
+    assert_eq!(list["requests"], json!([]));
 
-    let (status, queued) = f.request("POST", &format!("{path}/confirm"), "").await;
-    assert_eq!(status, StatusCode::OK, "{queued}");
+    let queued = f.post_ok(&format!("{path}/confirm"), "").await;
     assert_eq!(queued["request"]["state"], "queued");
     assert_eq!(
         db::pending_user_erasures(&f.app.db).await.unwrap().len(),
         1,
         "confirmation hands the request to the bot"
     );
-    let (status, list) = f.request("POST", "/api/guilds/10/deletions", "").await;
-    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = f.post_ok("/api/guilds/10/deletions", "").await;
     assert_eq!(list["requests"][0]["request_id"], id);
     assert_eq!(list["retention"]["completed_days"], 90);
-    let (status, cancelled) = f.request("DELETE", &path, "").await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "confirmed work cannot be cancelled: {cancelled}"
-    );
+    f.req_is("DELETE", &path, "", 409).await;
 }
 
 #[tokio::test]
 async fn deletion_requests_need_a_current_moderator() {
-    use db::guild_data::{AccessLevel, AccessRole};
-    let f = Fixture::new(false).await;
-    activate_guilds(&f, &[10]).await;
+    use db::guild_data::AccessLevel;
+    let f = Fixture::activated(false, &[10]).await;
     let list = "/api/guilds/10/deletions";
 
     // A plain member and a read-only dashboard role are not moderators.
     demote_to_member(&f).await;
-    let (status, denied) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "moderator_required");
+    f.req_err("POST", list, "", 403, "moderator_required").await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Dashboard,
-        }],
-    )
-    .await;
-    let (status, denied) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Dashboard)]).await;
+    f.post_is(list, "", 403).await;
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["access"], "dashboard", "{me}");
     assert_eq!(me["guilds"][0]["can_handle_deletions"], false, "{me}");
 
     // A moderator role opens Deletions; removing it revokes access.
-    set_access_roles(
-        &f,
-        10,
-        vec![AccessRole {
-            role_id: 555,
-            level: AccessLevel::Moderator,
-        }],
-    )
-    .await;
+    set_access_roles(&f, 10, vec![access_role(555, AccessLevel::Moderator)]).await;
     expire_member_roles(&f.app).await;
-    let (status, body) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    f.post_ok(list, "").await;
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["access"], "moderator", "{me}");
     assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
     // The moderator level does not reach settings.
-    let (status, denied) = f
-        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+    f.req_is("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#, 403)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     f.discord.member_roles.lock().insert(10, Vec::new());
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();
-    let (status, denied) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    f.post_is(list, "", 403).await;
 
     // A Discord moderation permission alone opens Deletions and nothing else.
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    use_guild_permissions(&f, 1 << 1);
-    let (status, body) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, denied) = f.request("POST", "/api/guilds/10/cases", "").await;
-    assert!(status.is_client_error(), "{denied}");
-    let (status, me) = f.request("POST", "/api/me", "").await;
-    assert_eq!(status, StatusCode::OK, "{me}");
+    f.set_guild_perms(&[10, 20], 1 << 1);
+    let body = f.post_ok(list, "").await;
+    assert!(
+        f.request("POST", "/api/guilds/10/cases", "")
+            .await
+            .0
+            .is_client_error()
+    );
+    let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["access"], "none", "{me}");
     assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
     // The list hands the page its membership token, which writes then require.
-    assert_eq!(
-        body["enrollment_id"].as_str().map(str::len),
-        Some(32),
-        "{body}"
-    );
-    let token = body["enrollment_id"].as_str().unwrap().to_owned();
+    let token = body["enrollment_id"].as_str().unwrap();
+    assert_eq!(token.len(), 32, "{body}");
     let path = format!("/api/guilds/10/deletions/{}", "e".repeat(32));
-    let (status, missing) = f
-        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, None)
+    f.token_is("PUT", &path, r#"{"subject_id":"4343"}"#, None, 409)
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{missing}");
-    let (status, created) = f
-        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, Some(&token))
+    f.token_is("PUT", &path, r#"{"subject_id":"4343"}"#, Some(token), 200)
         .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
     // Losing that permission revokes it on the next fresh check.
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    use_guild_permissions(&f, 0);
-    let (status, denied) = f.request("POST", list, "").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    f.set_guild_perms(&[10, 20], 0);
+    f.post_is(list, "", 403).await;
 }
 
 #[tokio::test]
 async fn view_as_reads_deletions_but_cannot_change_them() {
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10]).await;
-    let (status, launched) = f
-        .request(
-            "POST",
+    let f = Fixture::activated(true, &[10]).await;
+    let launched = f
+        .post_ok(
             "/api/preview",
             r#"{"guild_id":"10","profile":"administrator"}"#,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{launched}");
     let token = launched["token"].as_str().unwrap();
-    let (status, list) = f
-        .request_preview("POST", "/api/guilds/10/deletions", "", token)
+    f.preview_ok("POST", "/api/guilds/10/deletions", "", token)
         .await;
-    assert_eq!(status, StatusCode::OK, "{list}");
     let path = format!("/api/guilds/10/deletions/{}", "a".repeat(32));
     for (method, route, body) in [
         ("PUT", path.clone(), r#"{"subject_id":"4242"}"#),
@@ -14325,82 +12698,31 @@ async fn view_as_reads_deletions_but_cannot_change_them() {
         ("POST", format!("{path}/retry"), ""),
         ("DELETE", path.clone(), ""),
     ] {
-        let (status, denied) = f.request_preview(method, &route, body, token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {route}: {denied}");
-        assert_eq!(denied["code"], "preview_read_only");
+        f.preview_err(method, &route, body, token, 403, "preview_read_only")
+            .await;
     }
 }
 
 #[tokio::test]
 async fn operator_requests_cover_every_hosted_server_and_stay_private() {
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10, 20]).await;
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let owner_request = |method: &'static str, path: String, body: &'static str| {
-        let f = &f;
-        let origin = origin.clone();
-        async move {
-            let response = f
-                .router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header("cookie", &f.cookie)
-                        .header("origin", origin)
-                        .header("content-type", "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-                .await
-                .unwrap();
-            (
-                status,
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-            )
-        }
-    };
+    let f = Fixture::activated(true, &[10, 20]).await;
     let id = "c".repeat(32);
-    let (status, created) = owner_request(
-        "PUT",
-        format!("/api/owner/deletions/{id}"),
-        r#"{"subject_id":"4242"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(created["guilds"].as_array().unwrap().len(), 2, "{created}");
-    assert!(
-        created["guilds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|g| g["error"].is_null()),
-        "{created}"
-    );
-    let (status, verified) = owner_request(
-        "POST",
-        format!("/api/owner/deletions/{id}/verify"),
+    let base = format!("/api/owner/deletions/{id}");
+    let created = f.owner_ok("PUT", &base, r#"{"subject_id":"4242"}"#).await;
+    let guilds = created["guilds"].as_array().unwrap();
+    assert_eq!(guilds.len(), 2, "{created}");
+    assert!(guilds.iter().all(|g| g["error"].is_null()), "{created}");
+    f.owner_post(
+        &format!("{base}/verify"),
         r#"{"method":"signed_in_ticket"}"#,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{verified}");
-    let (status, preview) =
-        owner_request("POST", format!("/api/owner/deletions/{id}/preview"), "").await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
+    let preview = f.owner_post(&format!("{base}/preview"), "").await;
     assert_eq!(
         preview["guilds"][0]["ok"]["guild"]["cases_about"], 0,
         "{preview}"
     );
-    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
-    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = f.owner_post("/api/owner/deletions", "").await;
     assert_eq!(list["requests"][0]["request_id"], id);
     // Every row of one request records the same start time.
     let starts: std::collections::BTreeSet<_> = list["requests"][0]["guilds"]
@@ -14414,13 +12736,10 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
     assert_eq!(list["requests"][0]["guilds"].as_array().unwrap().len(), 2);
 
     // A server's moderators never see the operator's request.
-    let (status, guild_list) = f.request("POST", "/api/guilds/10/deletions", "").await;
-    assert_eq!(status, StatusCode::OK, "{guild_list}");
-    assert_eq!(guild_list["requests"], serde_json::json!([]));
-    let (status, hidden) = f
-        .request("POST", &format!("/api/guilds/10/deletions/{id}"), "")
+    let guild_list = f.post_ok("/api/guilds/10/deletions", "").await;
+    assert_eq!(guild_list["requests"], json!([]));
+    f.post_is(&format!("/api/guilds/10/deletions/{id}"), "", 404)
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
 
     assert_eq!(
         list["hosted_guilds"]
@@ -14433,93 +12752,61 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         "{list}"
     );
     // The same request ID cannot be paired with another account.
-    let (status, conflict) = owner_request(
-        "PUT",
-        format!("/api/owner/deletions/{id}"),
-        r#"{"subject_id":"5353"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
-
-    let (status, cancelled) =
-        owner_request("DELETE", format!("/api/owner/deletions/{id}"), "").await;
-    assert_eq!(status, StatusCode::OK, "{cancelled}");
-    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
-    assert_eq!(status, StatusCode::OK, "{list}");
-    assert_eq!(list["requests"], serde_json::json!([]));
+    f.owner_is("PUT", &base, r#"{"subject_id":"5353"}"#, 409)
+        .await;
+    f.owner_ok("DELETE", &base, "").await;
+    assert_eq!(
+        f.owner_post("/api/owner/deletions", "").await["requests"],
+        json!([])
+    );
 
     // Confirmation reaches only the servers named from the preview.
     let id = "e".repeat(32);
-    for (path, body) in [
-        (
-            format!("/api/owner/deletions/{id}"),
-            r#"{"subject_id":"4242"}"#,
-        ),
-        (
-            format!("/api/owner/deletions/{id}/verify"),
-            r#"{"method":"signed_in_ticket"}"#,
-        ),
-    ] {
-        let method = if body.contains("subject_id") {
-            "PUT"
-        } else {
-            "POST"
-        };
-        let (status, stepped) = owner_request(method, path, body).await;
-        assert_eq!(status, StatusCode::OK, "{stepped}");
-    }
+    let base = format!("/api/owner/deletions/{id}");
+    f.owner_ok("PUT", &base, r#"{"subject_id":"4242"}"#).await;
+    f.owner_post(
+        &format!("{base}/verify"),
+        r#"{"method":"signed_in_ticket"}"#,
+    )
+    .await;
+    let confirm = format!("{base}/confirm");
     // Confirmation must name the previewed servers.
-    let (status, unscoped) = owner_request(
+    f.owner_err(
         "POST",
-        format!("/api/owner/deletions/{id}/confirm"),
+        &confirm,
         r#"{"guilds":[],"subject_id":"4242"}"#,
+        400,
+        "deletion_invalid",
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{unscoped}");
-    assert_eq!(unscoped["code"], "deletion_invalid", "{unscoped}");
     // A selected server the bot has left reports a failure, alone or not.
-    let (status, gone) = owner_request(
-        "POST",
-        format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["30"],"subject_id":"4242"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{gone}");
+    let gone = f
+        .owner_post(&confirm, r#"{"guilds":["30"],"subject_id":"4242"}"#)
+        .await;
     assert_eq!(gone["guilds"][0]["guild_id"], "30", "{gone}");
     assert!(gone["guilds"][0]["error"].is_string(), "{gone}");
     // Confirmation for an account other than the request's queues nothing.
-    let (status, wrong) = owner_request(
-        "POST",
-        format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["20"],"subject_id":"5353"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{wrong}");
+    let wrong = f
+        .owner_post(&confirm, r#"{"guilds":["20"],"subject_id":"5353"}"#)
+        .await;
     assert_eq!(wrong["guilds"][0]["code"], "deletion_conflict", "{wrong}");
-    let (status, confirmed) = owner_request(
-        "POST",
-        format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["20","30"],"subject_id":"4242"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let confirmed = f
+        .owner_post(&confirm, r#"{"guilds":["20","30"],"subject_id":"4242"}"#)
+        .await;
     let guilds = confirmed["guilds"].as_array().unwrap();
     assert_eq!(guilds.len(), 2, "{confirmed}");
     assert_eq!(guilds[0]["guild_id"], "30", "{confirmed}");
     assert!(guilds[0]["error"].is_string(), "{confirmed}");
     assert_eq!(guilds[1]["guild_id"], "20", "{confirmed}");
     assert_eq!(guilds[1]["ok"]["state"], "queued", "{confirmed}");
-    let (_, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    let list = f.owner_post("/api/owner/deletions", "").await;
     let states: Vec<_> = list["requests"][0]["guilds"]
         .as_array()
         .unwrap()
         .iter()
         .map(|g| (g["guild_id"].clone(), g["request"]["state"].clone()))
         .collect();
-    assert!(
-        states.contains(&(serde_json::json!("10"), serde_json::json!("verified"))),
-        "{list}"
-    );
+    assert!(states.contains(&(json!("10"), json!("verified"))), "{list}");
 }
 
 #[tokio::test]
@@ -14527,26 +12814,14 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
     use crate::db::guild_data::{
         DeletionOrigin, DeletionRequestId, DeletionStep, VerificationMethod,
     };
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10, 20]).await;
+    let f = Fixture::activated(true, &[10, 20]).await;
     let id = "f".repeat(32);
     // A fixed time well ahead, so the finished row is still retained when read.
     let now = 4_102_444_800_000;
     // The first create reached only server 10, which has since finished.
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    seed_operator_deletion(&f, 10, &id, 4242, now).await;
+    let (store, scope) = f.live(10).await;
     let request = DeletionRequestId::try_from(id.clone()).unwrap();
-    store
-        .create_deletion_request(
-            scope.clone(),
-            DeletionOrigin::Operator,
-            request.clone(),
-            4242,
-            1,
-            now,
-        )
-        .await
-        .unwrap();
     for step in [
         DeletionStep::Verify(VerificationMethod::SignedInTicket),
         DeletionStep::Confirm,
@@ -14568,30 +12843,16 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
         .await
         .unwrap();
 
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
     for subject in ["5353", "4242"] {
-        let response = f
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/owner/deletions/{id}"))
-                    .header("cookie", &f.cookie)
-                    .header("origin", origin.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{subject}");
+        f.owner_is(
+            "PUT",
+            &format!("/api/owner/deletions/{id}"),
+            &format!(r#"{{"subject_id":"{subject}"}}"#),
+            409,
+        )
+        .await;
     }
-    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let (store, scope) = f.live(20).await;
     assert!(
         store
             .deletion_requests(scope, DeletionOrigin::Operator, 0)
@@ -14602,26 +12863,12 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
     );
 
     // Repeating the confirmation after the server finished is not a conflict.
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/owner/deletions/{id}/confirm"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"guilds":["10"],"subject_id":"4242"}"#))
-                .unwrap(),
+    let repeated = f
+        .owner_post(
+            &format!("/api/owner/deletions/{id}/confirm"),
+            r#"{"guilds":["10"],"subject_id":"4242"}"#,
         )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let repeated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        .await;
     assert_eq!(
         repeated["guilds"][0]["ok"]["state"], "complete",
         "{repeated}"
@@ -14630,34 +12877,11 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
 
 #[tokio::test]
 async fn an_unplaced_server_does_not_block_an_operator_request() {
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10]).await;
+    let f = Fixture::activated(true, &[10]).await;
     // Server 20 is enrolled but has no guild store yet.
     f.enroll(20).await;
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/owner/deletions/{}", "b".repeat(32)))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"subject_id":"4242"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let base = format!("/api/owner/deletions/{}", "b".repeat(32));
+    let created = f.owner_ok("PUT", &base, r#"{"subject_id":"4242"}"#).await;
     let guilds = created["guilds"].as_array().unwrap();
     let ok: Vec<_> = guilds.iter().filter(|g| g["ok"].is_object()).collect();
     assert_eq!(ok.len(), 1, "{created}");
@@ -14673,26 +12897,7 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
         ("preview", ""),
         ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
     ] {
-        let response = f
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/owner/deletions/{}/{step}", "b".repeat(32)))
-                    .header("cookie", &f.cookie)
-                    .header("origin", origin.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{step}");
-        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-            .await
-            .unwrap();
-        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let result = f.owner_post(&format!("{base}/{step}"), body).await;
         for guild in result["guilds"].as_array().unwrap() {
             match guild["guild_id"].as_str().unwrap() {
                 "10" => assert!(guild["ok"].is_object(), "{step}: {result}"),
@@ -14708,64 +12913,34 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
 
 #[tokio::test]
 async fn an_unreadable_server_stops_an_operator_request_everywhere() {
-    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10]).await;
+    let f = Fixture::activated(true, &[10]).await;
     // Server 20 is placed on a store this API cannot open.
     f.enroll(20).await;
-    let store = StoreId::new();
-    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
-        .await
-        .unwrap();
-    assign_initial_placement(&f.app.db, 20, store)
-        .await
-        .unwrap();
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
+    f.place_unreadable_store(20).await;
     let id = "9".repeat(32);
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/owner/deletions/{id}"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"subject_id":"4242"}"#))
-                .unwrap(),
+    let base = format!("/api/owner/deletions/{id}");
+    let refused = f
+        .owner_err(
+            "PUT",
+            &base,
+            r#"{"subject_id":"4242"}"#,
+            503,
+            "deletion_unreadable",
         )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(refused["code"], "deletion_unreadable", "{refused}");
+        .await;
     assert_eq!(refused["written"], false, "{refused}");
-    assert_eq!(
-        refused["existing_guilds"],
-        serde_json::json!([]),
-        "{refused}"
-    );
+    assert_eq!(refused["existing_guilds"], json!([]), "{refused}");
     assert_eq!(refused["guilds"][0]["guild_id"], "20", "{refused}");
-    assert!(
-        refused["error"].as_str().unwrap().contains("20"),
-        "{refused}"
-    );
-    assert!(
-        refused["error"].as_str().unwrap().contains("unknown"),
-        "an unreadable server may already hold the request: {refused}"
-    );
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let msg = refused["error"].as_str().unwrap();
+    assert!(msg.contains("20") && msg.contains("unknown"), "{refused}");
+    let (store, scope) = f.live(10).await;
     assert!(
         store
-            .deletion_requests(scope, crate::db::guild_data::DeletionOrigin::Operator, 0)
+            .deletion_requests(
+                scope.clone(),
+                crate::db::guild_data::DeletionOrigin::Operator,
+                0
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -14773,48 +12948,11 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
     );
 
     // A same-ID retry after an earlier attempt reached server 10 says so.
-    let (store, scope) = f
-        .app
-        .tenant
-        .live(db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap())
-        .await
-        .unwrap();
-    store
-        .create_deletion_request(
-            scope,
-            crate::db::guild_data::DeletionOrigin::Operator,
-            crate::db::guild_data::DeletionRequestId::try_from(id.clone()).unwrap(),
-            4242,
-            1,
-            4_102_444_800_000,
-        )
-        .await
-        .unwrap();
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/owner/deletions/{id}"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"subject_id":"4242"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let retried: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        retried["existing_guilds"],
-        serde_json::json!(["10"]),
-        "{retried}"
-    );
+    seed_operator_deletion(&f, 10, &id, 4242, 4_102_444_800_000).await;
+    let retried = f
+        .owner_is("PUT", &base, r#"{"subject_id":"4242"}"#, 503)
+        .await;
+    assert_eq!(retried["existing_guilds"], json!(["10"]), "{retried}");
     assert!(
         retried["error"]
             .as_str()
@@ -14824,26 +12962,12 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
     );
 
     // Owner steps act only where the request could be checked.
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/owner/deletions/{id}/verify"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"method":"signed_in_ticket"}"#))
-                .unwrap(),
+    let verified = f
+        .owner_post(
+            &format!("{base}/verify"),
+            r#"{"method":"signed_in_ticket"}"#,
         )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let verified: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        .await;
     for guild in verified["guilds"].as_array().unwrap() {
         match guild["guild_id"].as_str().unwrap() {
             "10" => assert_eq!(guild["ok"]["state"], "verified", "{verified}"),
@@ -14854,81 +12978,47 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
 
 #[tokio::test]
 async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
-    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10, 20]).await;
+    use crate::db::guild_data::DeletionOrigin;
+    let f = Fixture::activated(true, &[10, 20]).await;
     let id = "8".repeat(32);
     // However it happened, the same ID names a different account per server.
     for (guild, subject) in [(10, 4242), (20, 5353)] {
-        let enrollment = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
-        store
-            .create_deletion_request(
-                scope,
-                DeletionOrigin::Operator,
-                DeletionRequestId::try_from(id.clone()).unwrap(),
-                subject,
-                1,
-                4_102_444_800_000,
-            )
-            .await
-            .unwrap();
+        seed_operator_deletion(&f, guild, &id, subject, 4_102_444_800_000).await;
     }
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
+    let base = format!("/api/owner/deletions/{id}");
     for (step, body) in [
         ("verify", r#"{"method":"signed_in_ticket"}"#),
         ("preview", ""),
         ("confirm", r#"{"guilds":["10","20"],"subject_id":"4242"}"#),
         ("retry", ""),
     ] {
-        let response = f
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/owner/deletions/{id}/{step}"))
-                    .header("cookie", &f.cookie)
-                    .header("origin", origin.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{step}");
+        f.owner_post_is(&format!("{base}/{step}"), body, 409).await;
     }
     // Two concurrent creates for one fresh ID and different accounts: one wins.
     let fresh = "7".repeat(32);
-    let put = |subject: &'static str| {
-        f.router.clone().oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/owner/deletions/{fresh}"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
-                .unwrap(),
-        )
-    };
-    let (a, b) = tokio::join!(put("4242"), put("5353"));
-    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    let fresh_path = format!("/api/owner/deletions/{fresh}");
+    let ((sa, _), (sb, _)) = tokio::join!(
+        f.owner_for(
+            &f.cookie,
+            "PUT",
+            &fresh_path,
+            r#"{"subject_id":"4242"}"#,
+            None
+        ),
+        f.owner_for(
+            &f.cookie,
+            "PUT",
+            &fresh_path,
+            r#"{"subject_id":"5353"}"#,
+            None
+        ),
+    );
+    let mut statuses = [sa, sb];
     statuses.sort();
     assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
     let mut subjects = std::collections::BTreeSet::new();
     for guild in [10, 20] {
-        let enrollment = db::guild_enrollment(&f.app.db, guild)
-            .await
-            .unwrap()
-            .unwrap();
-        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        let (store, scope) = f.live(guild).await;
         for row in store
             .deletion_requests(scope, DeletionOrigin::Operator, 0)
             .await
@@ -14946,60 +13036,22 @@ async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
     );
 
     // Cancelling the mixed request still works.
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/owner/deletions/{id}"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    f.owner_ok("DELETE", &base, "").await;
 }
 
 #[tokio::test]
 async fn recording_an_operator_request_again_fills_only_its_original_servers() {
-    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
-    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    use crate::db::guild_data::DeletionOrigin;
     use db::SqlExecutor;
-    let f = Fixture::new(true).await;
-    activate_guilds(&f, &[10, 20]).await;
+    let f = Fixture::activated(true, &[10, 20]).await;
     // Server 30 is placed on a store this API cannot open.
     f.enroll(30).await;
-    let store = StoreId::new();
-    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
-        .await
-        .unwrap();
-    assign_initial_placement(&f.app.db, 30, store)
-        .await
-        .unwrap();
+    f.place_unreadable_store(30).await;
     let recorded_at = 4_102_444_800_000_i64;
     let id = "6".repeat(32);
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
-    store
-        .create_deletion_request(
-            scope,
-            DeletionOrigin::Operator,
-            DeletionRequestId::try_from(id.clone()).unwrap(),
-            4242,
-            1,
-            recorded_at,
-        )
-        .await
-        .unwrap();
+    seed_operator_deletion(&f, 10, &id, 4242, recorded_at).await;
     // Servers 20 and 30 joined after the request was recorded.
-    let joined_20 = db::guild_enrollment(&f.app.db, 20)
-        .await
-        .unwrap()
-        .unwrap()
-        .joined_at_ns;
+    let joined_20 = f.enrollment(20).await.joined_at_ns;
     let later = (recorded_at + 1) * 1_000_000;
     f.app
         .db
@@ -15012,31 +13064,9 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         })
         .await
         .unwrap();
-    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let response = f
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/owner/deletions/{id}"))
-                .header("cookie", &f.cookie)
-                .header("origin", origin.as_str())
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"subject_id":"4242"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let base = format!("/api/owner/deletions/{id}");
     // The later server's outage does not block, and nothing is written there.
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let recorded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let recorded = f.owner_ok("PUT", &base, r#"{"subject_id":"4242"}"#).await;
     let guilds: Vec<_> = recorded["guilds"]
         .as_array()
         .unwrap()
@@ -15056,26 +13086,7 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         ("preview", ""),
         ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
     ] {
-        let response = f
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/owner/deletions/{id}/{step}"))
-                    .header("cookie", &f.cookie)
-                    .header("origin", origin.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{step}");
-        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
-            .await
-            .unwrap();
-        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let result = f.owner_post(&format!("{base}/{step}"), body).await;
         let guilds = result["guilds"].as_array().unwrap();
         assert_eq!(guilds.len(), 1, "{step}: {result}");
         assert_eq!(guilds[0]["guild_id"], "10", "{step}: {result}");
@@ -15093,8 +13104,7 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         })
         .await
         .unwrap();
-    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
-    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let (store, scope) = f.live(20).await;
     assert!(
         store
             .deletion_requests(scope, DeletionOrigin::Operator, 0)
@@ -15107,51 +13117,35 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
 
 #[tokio::test]
 async fn system_log_routes_require_current_platform_authority_and_hide_guild_mapping() {
-    let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let f = Fixture::enrolled(false, &[10]).await;
+    let enrollment = f.enrollment(10).await;
     let owner = enrollment_approver_cookie(&f).await;
     let list = "/api/system-log-channels";
     let save = "/api/system-log-channels/10";
     let channel = "123456789012345678";
-    let body =
-        serde_json::json!({"enrollment_id": enrollment.id, "channel_id": channel}).to_string();
-    let revoke_body =
-        serde_json::json!({"enrollment_id": enrollment.id, "channel_id": null}).to_string();
-    let request = |method, path, body, cookie| owner_router_request(&f, method, path, body, cookie);
+    let body = json!({"enrollment_id": enrollment.id, "channel_id": channel}).to_string();
+    let revoke_body = json!({"enrollment_id": enrollment.id, "channel_id": null}).to_string();
 
-    assert_eq!(
-        request("POST", list, "", &f.cookie).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request("PUT", save, &body, &f.cookie).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(request("POST", list, "", &owner).await.0, StatusCode::OK);
-    assert_eq!(
-        request(
-            "POST",
-            "/api/system-admins/grant",
-            r#"{"user_id":"42"}"#,
-            &owner
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(f.request("POST", list, "").await.0, StatusCode::FORBIDDEN);
+    f.owner_post_is(list, "", 403).await;
+    f.owner_is("PUT", save, &body, 403).await;
+    f.as_post_ok(&owner, list, "").await;
+    f.as_post_ok(&owner, "/api/system-admins/grant", r#"{"user_id":"42"}"#)
+        .await;
+    f.post_is(list, "", 403).await;
 
-    let (status, response) = request("PUT", save, &body, &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    let (status, response) = request("POST", list, "", &f.cookie).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
+    f.owner_ok("PUT", save, &body).await;
+    let response = f.owner_post(list, "").await;
     assert_eq!(response["destinations"][0]["channel_id"], channel);
     assert_eq!(response["destinations"][0]["approved"], true);
-    let (status, cfg) = f
-        .request_token("POST", "/api/guilds/10/config", "", Some(&enrollment.id))
+    let cfg = f
+        .token_is(
+            "POST",
+            "/api/guilds/10/config",
+            "",
+            Some(&enrollment.id),
+            200,
+        )
         .await;
-    assert_eq!(status, StatusCode::OK, "{cfg}");
     assert!(
         !cfg["log_channels"]
             .as_array()
@@ -15166,16 +13160,16 @@ async fn system_log_routes_require_current_platform_authority_and_hide_guild_map
             .iter()
             .any(|row| row["event"] == "system")
     );
-    let (status, guild_routes) = f
-        .request_token(
+    let guild_routes = f
+        .token_is(
             "GET",
             "/api/guilds/10/logchannels",
             "",
             Some(&enrollment.id),
+            200,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{guild_routes}");
-    assert_eq!(guild_routes["guild"], serde_json::json!([]));
+    assert_eq!(guild_routes["guild"], json!([]));
     for (method, endpoint, body) in [
         ("POST", "/api/guilds/10/logchannels/system", ""),
         (
@@ -15211,25 +13205,12 @@ async fn system_log_routes_require_current_platform_authority_and_hide_guild_map
         .unwrap()
         .remove(0)
         .grant_id;
-    let remove_grant = serde_json::json!({"grant_id": grant_id}).to_string();
-    assert_eq!(
-        request("DELETE", "/api/system-admins/42", &remove_grant, &owner)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        request("POST", list, "", &f.cookie).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request("PUT", save, &revoke_body, &f.cookie).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request("PUT", save, &revoke_body, &owner).await.0,
-        StatusCode::OK
-    );
+    let remove_grant = json!({"grant_id": grant_id}).to_string();
+    f.owner_as_ok(&owner, "DELETE", "/api/system-admins/42", &remove_grant)
+        .await;
+    f.owner_post_is(list, "", 403).await;
+    f.owner_is("PUT", save, &revoke_body, 403).await;
+    f.owner_as_ok(&owner, "PUT", save, &revoke_body).await;
     assert!(
         db::approved_system_log_destination(&f.app.db, 10)
             .await
