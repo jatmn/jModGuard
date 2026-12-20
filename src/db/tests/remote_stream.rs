@@ -479,7 +479,7 @@ impl HranaFixture {
         delay: Duration,
         limit: Duration,
     ) -> (Self, Db) {
-        Self::backed_database(path, Some(ProviderModel::new(delay, limit))).await
+        Self::backed_database(path, Some(ProviderModel::new(delay, limit)), None).await
     }
 
     /// Account for each Hrana round trip without charging host scheduling to
@@ -497,17 +497,19 @@ impl HranaFixture {
                 limit,
                 ProviderClock::Modeled(elapsed),
             )),
+            None,
         )
         .await
     }
 
     pub(in crate::db) async fn sqlite_backed_database(path: &std::path::Path) -> (Self, Db) {
-        Self::backed_database(path, None).await
+        Self::backed_database(path, None, None).await
     }
 
     async fn backed_database(
         path: &std::path::Path,
         provider: Option<Arc<ProviderModel>>,
+        timeout: Option<Duration>,
     ) -> (Self, Db) {
         let fixture = Self::start().await;
         {
@@ -515,7 +517,10 @@ impl HranaFixture {
             state.backing = Some(open_backing(path));
             state.provider = provider;
         }
-        let db = fixture.db();
+        let db = match timeout {
+            Some(timeout) => fixture.db_with_operation_timeout(timeout),
+            None => fixture.db(),
+        };
         (fixture, db)
     }
 
@@ -897,9 +902,13 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
             if let Some((clock, runtime, batch, clear_after)) = advance_clock {
                 let target = runtime.open_release_count() + u64::try_from(batch).unwrap();
                 clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
-                while runtime.open_release_count() < target {
-                    tokio::task::yield_now().await;
-                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while runtime.open_release_count() < target {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("stalled read never entered short release");
                 clock.advance(Duration::from_secs(1));
                 if clear_after {
                     runtime.install_manual_clock(None);
@@ -1169,20 +1178,22 @@ struct TmpRemote {
 
 impl TmpRemote {
     async fn sqlite(label: &str) -> Self {
+        Self::sqlite_with_timeout(label, None).await
+    }
+
+    async fn sqlite_timeout(label: &str, timeout: Duration) -> Self {
+        Self::sqlite_with_timeout(label, Some(timeout)).await
+    }
+
+    async fn sqlite_with_timeout(label: &str, timeout: Option<Duration>) -> Self {
         let (path, local) = super::open_tmp_db(label);
-        let (fixture, remote) = HranaFixture::sqlite_backed_database(&path).await;
+        let (fixture, remote) = HranaFixture::backed_database(&path, None, timeout).await;
         Self {
             remote,
             fixture,
             local,
             cleanup: CleanupPath(path),
         }
-    }
-
-    async fn sqlite_timeout(label: &str, timeout: Duration) -> Self {
-        let mut h = Self::sqlite(label).await;
-        h.remote = h.fixture.db_with_operation_timeout(timeout);
-        h
     }
 
     async fn modeled(label: &str, delay: Duration, limit: Duration) -> Self {
