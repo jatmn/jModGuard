@@ -165,9 +165,9 @@ impl<'a> BanScope<'a> {
         assert_eq!(active[0].id, expected_id, "{label}: active ban id");
         if let Some(events) = expected_events {
             assert_eq!(
-                self.ban_event_count(Some(55)).await,
+                self.ban_event_count(None).await,
                 events,
-                "{label}: member_ban event count"
+                "{label}: guild-wide member_ban event count"
             );
         }
         active[0].clone()
@@ -2061,13 +2061,15 @@ async fn command_ban_record_binds_its_expiry_only_to_the_captured_ban() {
     mark_unbanned(&f.db, 10, 22).await.unwrap();
     record_ban(&f.db, 10, 22, None, "permanent").await.unwrap();
     let replaced = record(22, "timed", Some(captured)).await;
-    assert!(replaced.published.is_some() && replaced.expiry_ban.is_none());
+    assert!(replaced.published.is_some());
+    assert_eq!(replaced.expiry_ban, None);
 
     record_ban(&f.db, 10, 23, None, "spam").await.unwrap();
     let captured = active_ban_row(&f.db, 10, 23).await.unwrap();
     mark_unbanned(&f.db, 10, 23).await.unwrap();
     let lifted = record(23, "timed", Some(captured)).await;
-    assert!(lifted.published.is_some() && lifted.expiry_ban.is_none());
+    assert!(lifted.published.is_some());
+    assert_eq!(lifted.expiry_ban, None);
 
     // No ban at capture: command row takes deadline unless another ban appeared meanwhile.
     let unrecorded = record(24, "timed", Some(None)).await;
@@ -2075,10 +2077,12 @@ async fn command_ban_record_binds_its_expiry_only_to_the_captured_ban() {
     assert_eq!(unrecorded.expiry_ban, unrecorded.published);
     record_ban(&f.db, 10, 25, None, "permanent").await.unwrap();
     let appeared = record(25, "timed", Some(None)).await;
-    assert!(appeared.published.is_some() && appeared.expiry_ban.is_none());
+    assert!(appeared.published.is_some());
+    assert_eq!(appeared.expiry_ban, None);
     // An unknown capture never binds; plain recording binds nothing.
     let unknown = record(26, "timed", None).await;
-    assert!(unknown.published.is_some() && unknown.expiry_ban.is_none());
+    assert!(unknown.published.is_some());
+    assert_eq!(unknown.expiry_ban, None);
 }
 
 #[tokio::test]
