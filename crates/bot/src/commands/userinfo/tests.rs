@@ -3,12 +3,243 @@ use crate::commands::Args;
 use crate::commands::mod_reason_dm::fixture_context_for_dm_order_test as test_context;
 use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseLimits, CaseOutcome, CaseSource,
-    MemberHistoryEntry, MemberHistoryPage, MemberObservation,
+    GuildDataScope, GuildDataStore, MemberObservation,
 };
+use crate::logging::CoreTemplate;
 use crate::state::BotState;
+use crate::types::{Behavior, CommandDef, PlanStep};
 use serenity::all::{Cache, Guild, GuildCreateEvent, Member, Role, RoleId, User, UserId};
-use serenity::model::id::{ChannelId, GuildId};
+use serenity::model::channel::{
+    ChannelType, GuildChannel, Message, MessageFlags, PermissionOverwrite, PermissionOverwriteType,
+};
+use serenity::model::id::{ChannelId, GuildId, InteractionId, MessageId};
+use serenity::model::permissions::Permissions;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const GUILD: u64 = 10;
+const ACTOR: u64 = 7;
+const TARGET: u64 = 91;
+const ROLE: u64 = 50;
+const DM: u64 = 80;
+// The joined timestamp deliberately contains the same digits as a hidden channel.
+const JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS: &str = "2024-01-01T00:00:00.802Z";
+
+struct TempDbPath(PathBuf);
+
+impl Drop for TempDbPath {
+    fn drop(&mut self) {
+        crate::tenant::remove_sidecars(&self.0);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
+struct EnrolledTemplate(TempDbPath);
+
+impl EnrolledTemplate {
+    async fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "userinfo_enrolled_tpl_{:032x}.db",
+            rand::random::<u128>()
+        ));
+        {
+            let app =
+                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+            app.activation.mark_lock_held(true);
+            let enrollment = crate::db::enroll_guild(&app.db, GUILD as i64, 100)
+                .await
+                .unwrap()
+                .unwrap();
+            app.tenant.activate(enrollment).await.unwrap();
+        }
+        Self(TempDbPath(path))
+    }
+
+    fn copy_to(&self, dest: &std::path::Path) {
+        let copy_db = |src: &std::path::Path, dst: &std::path::Path| {
+            std::fs::copy(src, dst).unwrap();
+            let wal = format!("{}-wal", src.display());
+            if std::path::Path::new(&wal).exists() {
+                std::fs::copy(wal, format!("{}-wal", dst.display())).unwrap();
+            }
+        };
+        fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            std::fs::set_permissions(dst, std::fs::metadata(src).unwrap().permissions()).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                    std::fs::set_permissions(&target, entry.metadata().unwrap().permissions())
+                        .unwrap();
+                }
+            }
+        }
+        copy_db(&self.0.0, dest);
+        copy_db(
+            &PathBuf::from(format!("{}.guild.db", self.0.0.display())),
+            &PathBuf::from(format!("{}.guild.db", dest.display())),
+        );
+        let src_evidence = PathBuf::from(format!("{}.evidence", self.0.0.display()));
+        if src_evidence.exists() {
+            copy_dir(
+                &src_evidence,
+                &PathBuf::from(format!("{}.evidence", dest.display())),
+            );
+        }
+    }
+}
+
+struct TempApp {
+    // Field drop order matters: drop BotState handles before TempDbPath unlinks files.
+    app: Arc<BotState>,
+    _cleanup: TempDbPath,
+}
+
+impl TempApp {
+    fn open(core: Option<&CoreTemplate>, prefix: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
+        if let Some(core) = core {
+            core.copy_to(&path);
+        }
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        app.activation.mark_lock_held(true);
+        Self {
+            app,
+            _cleanup: TempDbPath(path),
+        }
+    }
+
+    fn open_enrolled(template: &EnrolledTemplate, prefix: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
+        template.copy_to(&path);
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        app.activation.mark_lock_held(true);
+        Self {
+            app,
+            _cleanup: TempDbPath(path),
+        }
+    }
+
+    async fn enroll_active(&self) -> crate::db::GuildEnrollment {
+        let enrollment = crate::db::enroll_guild(&self.app.db, GUILD as i64, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        self.app.tenant.activate(enrollment.clone()).await.unwrap();
+        enrollment
+    }
+
+    async fn enroll_ready(&self) -> (crate::db::GuildEnrollment, GuildDataStore, GuildDataScope) {
+        let enrollment = self.enroll_active().await;
+        let (store, scope) = self.app.tenant.live(enrollment.clone()).await.unwrap();
+        store
+            .initialize_member_directory(scope.clone(), 100, 1_000)
+            .await
+            .unwrap();
+        while !store
+            .backfill_member_case_index(scope.clone(), 100, 100)
+            .await
+            .unwrap()
+        {}
+        (enrollment, store, scope)
+    }
+
+    async fn record_case(
+        &self,
+        enrollment: &crate::db::GuildEnrollment,
+        action: CaseAction,
+        subject: u64,
+        reason: &str,
+    ) {
+        crate::cases::record(
+            &self.app,
+            Some(enrollment.clone()),
+            crate::cases::CaseEntry {
+                action,
+                outcome: CaseOutcome::Succeeded,
+                subject,
+                actor: Some(ACTOR),
+                reason: Some(reason.into()),
+                evidence: CaseEvidence::Unavailable,
+            },
+            crate::cases::application_source(),
+        )
+        .await;
+    }
+}
+
+fn default_cmd(name: &str) -> CommandDef {
+    jmodguard::defaults::default_commands()
+        .into_iter()
+        .find(|cmd| cmd.name == name)
+        .unwrap_or_else(|| panic!("missing default command {name}"))
+}
+
+fn custom_plan_cmd(
+    name: &str,
+    permission: &str,
+    log_event: &str,
+    steps: Vec<PlanStep>,
+) -> CommandDef {
+    let mut cmd = default_cmd("warn");
+    cmd.name = name.into();
+    cmd.permission = permission.into();
+    cmd.log_event = log_event.into();
+    cmd.behavior = Behavior::Plan { steps };
+    cmd
+}
+
+fn make_role(guild_id: u64, id: u64, name: &str, permissions: Permissions) -> Role {
+    let mut role = Role::default();
+    role.id = RoleId::new(id);
+    role.guild_id = GuildId::new(guild_id);
+    role.name = name.into();
+    role.permissions = permissions;
+    role
+}
+
+fn make_channel(guild_id: u64, id: u64, kind: ChannelType, name: &str) -> GuildChannel {
+    let mut channel = GuildChannel::default();
+    channel.id = ChannelId::new(id);
+    channel.guild_id = GuildId::new(guild_id);
+    channel.kind = kind;
+    channel.name = name.into();
+    channel
+}
+
+fn cache_guild(cache: &Cache, guild: Guild) {
+    let mut event: GuildCreateEvent =
+        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+    cache.update(&mut event);
+}
+
+fn voice_state(
+    guild_id: Option<u64>,
+    channel_id: u64,
+    user_id: u64,
+) -> serenity::model::voice::VoiceState {
+    let mut payload = serde_json::json!({
+        "channel_id": channel_id.to_string(), "user_id": user_id.to_string(),
+        "session_id": "sess", "deaf": false, "mute": false, "self_deaf": false,
+        "self_mute": false, "self_video": false, "suppress": false
+    });
+    if let Some(guild_id) = guild_id {
+        payload["guild_id"] = serde_json::json!(guild_id.to_string());
+    }
+    serde_json::from_value(payload).unwrap()
+}
 
 fn remember_guild(
     cache: &Cache,
@@ -19,16 +250,15 @@ fn remember_guild(
     let mut guild = Guild::default();
     guild.id = GuildId::new(guild_id);
     guild.owner_id = UserId::new(99);
-    let mut everyone = Role::default();
-    everyone.id = RoleId::new(guild_id);
-    everyone.guild_id = guild.id;
-    everyone.permissions = serenity::model::permissions::Permissions::VIEW_CHANNEL;
-    guild.roles.insert(everyone.id, everyone);
-    let mut role = Role::default();
-    role.id = RoleId::new(50);
-    role.guild_id = guild.id;
-    role.name = "Mod".into();
-    guild.roles.insert(role.id, role);
+    guild.name = "fixture".into();
+    guild.roles.insert(
+        RoleId::new(guild_id),
+        make_role(guild_id, guild_id, "", Permissions::VIEW_CHANNEL),
+    );
+    guild.roles.insert(
+        RoleId::new(ROLE),
+        make_role(guild_id, ROLE, "Mod", Permissions::empty()),
+    );
     if let Some(member) = member {
         guild.members.insert(member.user.id, member);
     }
@@ -36,16 +266,13 @@ fn remember_guild(
         let channel_id = voice.channel_id;
         guild.voice_states.insert(voice.user_id, voice);
         if let Some(channel_id) = channel_id {
-            let mut channel = serenity::model::channel::GuildChannel::default();
-            channel.id = channel_id;
-            channel.guild_id = guild.id;
-            channel.name = "Lobby".into();
-            guild.channels.insert(channel_id, channel);
+            guild.channels.insert(
+                channel_id,
+                make_channel(guild_id, channel_id.get(), ChannelType::Text, "Lobby"),
+            );
         }
     }
-    let mut event: GuildCreateEvent =
-        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-    cache.update(&mut event);
+    cache_guild(cache, guild);
 }
 
 fn target_member(guild_id: u64, user_id: u64, nick: Option<&str>) -> Member {
@@ -57,42 +284,931 @@ fn target_member(guild_id: u64, user_id: u64, nick: Option<&str>) -> Member {
     member.user = user;
     member.guild_id = GuildId::new(guild_id);
     member.nick = nick.map(str::to_string);
-    member.roles = vec![RoleId::new(50)];
+    member.roles = vec![RoleId::new(ROLE)];
     member.joined_at = Some(serenity::model::prelude::Timestamp::now());
     member
 }
 
+fn snapshot_for(user_id: u64, roles: Vec<String>) -> MemberSnapshot {
+    MemberSnapshot {
+        user_id,
+        username: Some("u".into()),
+        global_name: None,
+        nick: None,
+        joined_at: None,
+        roles,
+        roles_cached: true,
+        voice: VoiceSnapshot::NotInChannel,
+        member_cached: true,
+        guild_cached: true,
+    }
+}
+
+fn cmd_env<'a>(
+    app: &'a Arc<BotState>,
+    ctx: &'a serenity::client::Context,
+    cmd: &'a CommandDef,
+    actor: u64,
+    actor_member: Member,
+    args: &str,
+) -> crate::commands::CmdEnv<'a> {
+    crate::commands::CmdEnv {
+        app,
+        ctx,
+        cmd,
+        guild_id: GuildId::new(GUILD),
+        channel_id: ChannelId::new(1),
+        actor: UserId::new(actor),
+        actor_member,
+        args: Args::new(args),
+        dm: false,
+        source_message: None,
+    }
+}
+
+fn slash_ctx(name: &str) -> super::super::SlashCtx {
+    super::super::SlashCtx {
+        id: InteractionId::new(1),
+        token: "token".into(),
+        channel_id: ChannelId::new(2),
+        guild_id: GuildId::new(GUILD),
+        actor: UserId::new(ACTOR),
+        member: None,
+        name: name.into(),
+        options: Vec::new(),
+    }
+}
+
+fn outcome_ctx(cmd: &CommandDef) -> super::super::OutcomeContext<'_> {
+    super::super::OutcomeContext {
+        cmd,
+        guild_id: GuildId::new(GUILD),
+        channel_id: ChannelId::new(2),
+        actor_id: UserId::new(ACTOR),
+    }
+}
+
+fn simple_outcome(
+    response: Option<String>,
+    embed: Option<jmodguard::log_embeds::LogEmbed>,
+) -> super::super::BehaviorOutcome {
+    super::super::BehaviorOutcome {
+        response,
+        vars: BTreeMap::new(),
+        emitted_log_events: Vec::new(),
+        suppress_response: false,
+        embed,
+    }
+}
+
+fn contains_unescaped(text: &str, needle: &str) -> bool {
+    text.match_indices(needle)
+        .any(|(index, _)| !text[..index].ends_with('\\'))
+}
+
+fn request_json(raw: &str) -> serde_json::Value {
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("request had no body: {raw}"));
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("{error} in {body}"))
+}
+
+/// Channel posts and deferred edits put the message at the top level. The
+/// initial interaction callback wraps that same object in `data`.
+fn message_fields(raw: &str) -> serde_json::Value {
+    let payload = request_json(raw);
+    payload
+        .get("data")
+        .filter(|data| data.is_object())
+        .cloned()
+        .unwrap_or(payload)
+}
+
+fn custom_stats_command(name: &str, response: &str) -> CommandDef {
+    let mut command = default_cmd("stats");
+    command.name = name.into();
+    command.aliases.clear();
+    command.usage = format!("!{name}");
+    command.response = response.into();
+    command
+}
+
+fn assert_plain_stats(text: &str) {
+    for part in [
+        "**📊 Stats (this server)**\n\n**⏱️ Uptime:** `",
+        "\n**📋 Cases:** `unavailable`\n**⚠️ Warns:** `0`\n**🔨 Bans:** `0`",
+        "\n\n**Release status**\n**bot:** ",
+        "\n**api:** ",
+        "\n**webui:** ",
+        "\n\n**Container use**\n**Bot CPU:** `",
+        "\n**Bot memory (real program use):** `",
+        "\n**API CPU:** `unavailable`",
+        "\n**API memory (real program use):** `unavailable`",
+    ] {
+        assert!(text.contains(part), "{part:?} missing from {text}");
+    }
+    assert!(!text.contains("pid"), "{text}");
+}
+
+fn has_embed(payload: &serde_json::Value) -> bool {
+    payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
+}
+
+#[derive(Default)]
+struct StatusDmFixture {
+    hold_open: AtomicBool,
+    opened: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    reject_messages: AtomicBool,
+    slash_ack: tokio::sync::Notify,
+    leave_public_defer_loading: AtomicBool,
+}
+
+#[derive(Default)]
+struct ProxyConfig {
+    reject_all: bool,
+    reject_embeds: bool,
+    reject_user_lookup: bool,
+    deleted: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    messages: Vec<Message>,
+    status_dm: Option<Arc<StatusDmFixture>>,
+    banned: Arc<AtomicBool>,
+}
+
+/// `reject_embeds` answers any request carrying an embed with Discord's
+/// Missing Permissions (403/50013), as a channel without Embed Links does.
+async fn capturing_proxy_with(
+    config: ProxyConfig,
+) -> (
+    serenity::http::Http,
+    Arc<parking_lot::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let slot = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut header_end = None;
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                header_end = header_end.or_else(|| {
+                    request
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| i + 4)
+                });
+                if let Some(end) = header_end {
+                    let length = String::from_utf8_lossy(&request[..end])
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let route = request.lines().next().unwrap_or_default();
+            let is_callback = route.contains("/interactions/1/token/callback");
+            if !config.reject_all
+                && !config.reject_user_lookup
+                && let Some(response) =
+                    crate::commands::mod_reason_dm::fixture_owned_guild_response(route, ACTOR)
+            {
+                let _ = stream.write_all(response.as_bytes()).await;
+                continue;
+            }
+            let (status, body) = if config.reject_all {
+                ("403 Forbidden", "{}".into())
+            } else if config.reject_user_lookup {
+                (
+                    "404 Not Found",
+                    r#"{"code":10013,"message":"fixture"}"#.into(),
+                )
+            } else if route.starts_with("POST ")
+                && route.contains("/users/@me/channels")
+                && let Some(dm) = &config.status_dm
+            {
+                if dm.hold_open.swap(false, Ordering::SeqCst) {
+                    dm.opened.notify_one();
+                    dm.resume.notified().await;
+                }
+                assert_eq!(
+                    &request_json(&request)["recipient_id"],
+                    &serde_json::json!(ACTOR.to_string())
+                );
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "id": DM.to_string(),
+                        "type": 1,
+                        "recipients": [StatsDispatch::author()],
+                    })
+                    .to_string(),
+                )
+            } else if route.starts_with("POST ")
+                && route.contains("/channels/80/messages")
+                && config
+                    .status_dm
+                    .as_ref()
+                    .is_some_and(|dm| dm.reject_messages.load(Ordering::SeqCst))
+            {
+                (
+                    "403 Forbidden",
+                    r#"{"code":50007,"message":"Cannot send messages to this user"}"#.into(),
+                )
+            } else if config.reject_embeds && request.contains("\"embeds\":[{") {
+                (
+                    "403 Forbidden",
+                    r#"{"code":50013,"message":"Missing Permissions"}"#.into(),
+                )
+            } else if route.starts_with("GET ") && route.contains("/bans/") {
+                if config.banned.load(Ordering::SeqCst) {
+                    (
+                        "200 OK",
+                        serde_json::json!({"user": target_member(GUILD, TARGET, None).user, "reason": "test reason"}).to_string(),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        r#"{"code":10026,"message":"Unknown Ban"}"#.into(),
+                    )
+                }
+            } else if route.starts_with("PATCH ") && route.contains("/members/") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&target_member(GUILD, TARGET, None)).unwrap(),
+                )
+            } else if route.starts_with("PATCH ") && route.contains("/channels/") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&make_channel(GUILD, 1, ChannelType::Text, "")).unwrap(),
+                )
+            } else if route.starts_with("POST ") && route.contains("/messages/bulk-delete") {
+                ("204 No Content", String::new())
+            } else if (route.starts_with("POST ") && route.contains("/messages"))
+                || route.contains("/webhooks/")
+                    && (route.starts_with("PATCH ") || route.starts_with("POST "))
+            {
+                let mut message = Message::default();
+                message.id = MessageId::new(77);
+                if route.contains("/webhooks/") {
+                    let payload = request_json(&request);
+                    message.content = payload["content"].as_str().unwrap_or_default().to_owned();
+                    message.flags = payload["flags"]
+                        .as_u64()
+                        .map(MessageFlags::from_bits_retain);
+                    if message.content == super::super::PRIVATE_STATUS_NOTICE
+                        && config
+                            .status_dm
+                            .as_ref()
+                            .is_some_and(|t| t.leave_public_defer_loading.load(Ordering::SeqCst))
+                    {
+                        message.flags = Some(MessageFlags::LOADING);
+                    }
+                }
+                ("200 OK", serde_json::to_string(&message).unwrap())
+            } else if route.starts_with("GET ") && route.contains("/messages") {
+                ("200 OK", serde_json::to_string(&config.messages).unwrap())
+            } else if route.starts_with("GET ") && route.contains("/users/93 ") {
+                let mut user = target_member(GUILD, 93, None).user;
+                user.name = "restidentity".into();
+                ("200 OK", serde_json::to_string(&user).unwrap())
+            } else {
+                ("204 No Content", String::new())
+            };
+            if route.contains("/bans/") {
+                if route.starts_with("PUT ") {
+                    config.banned.store(true, Ordering::SeqCst);
+                } else if route.starts_with("DELETE ") {
+                    config.banned.store(false, Ordering::SeqCst);
+                }
+            }
+            if route.starts_with("DELETE ")
+                && let Some(deleted) = &config.deleted
+            {
+                let _ = deleted.send(route.to_owned());
+            }
+            slot.lock().push(request);
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            if is_callback && let Some(transport) = &config.status_dm {
+                transport.slash_ack.notify_one();
+            }
+        }
+    });
+    let http = serenity::http::HttpBuilder::new("fixture")
+        .proxy(format!("http://{address}"))
+        .application_id(serenity::model::id::ApplicationId::new(1))
+        .ratelimiter_disabled(true)
+        .build();
+    (http, captured, server)
+}
+
+/// One guild, one caller and the payload-capturing Discord proxy for the
+/// real prefix (`handle_prefix`) and slash (`handle_interaction`) dispatch.
+struct StatsDispatch {
+    server: tokio::task::JoinHandle<()>,
+    ctx: serenity::client::Context,
+    http: Arc<serenity::http::Http>,
+    cache: Arc<Cache>,
+    captured: Arc<parking_lot::Mutex<Vec<String>>>,
+    deleted: tokio::sync::mpsc::UnboundedReceiver<String>,
+    status_dm: Arc<StatusDmFixture>,
+    cfg: Arc<crate::state::CachedGuildConfig>,
+    temp: TempApp,
+}
+
+impl Drop for StatsDispatch {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl StatsDispatch {
+    async fn open(
+        core: Option<&CoreTemplate>,
+        reject_embeds: bool,
+        custom: Vec<CommandDef>,
+    ) -> Self {
+        let temp = TempApp::open(core, "stats_embed_dispatch");
+        Self::open_temp(temp, reject_embeds, custom).await
+    }
+
+    async fn open_temp(temp: TempApp, reject_embeds: bool, custom: Vec<CommandDef>) -> Self {
+        let mut commands = jmodguard::defaults::default_commands()
+            .into_iter()
+            .map(|cmd| (cmd.name.clone(), cmd))
+            .collect::<HashMap<_, _>>();
+        for custom in custom {
+            if custom.behavior.is_system_admin_only() {
+                // A custom Stats row could have been saved by an older build.
+                use crate::db::SqlExecutor;
+                let (name, data) = (custom.name.clone(), serde_json::to_string(&custom).unwrap());
+                temp.app
+                    .db
+                    .with_conn(move |conn| {
+                        conn.execute_bounded(
+                            "INSERT INTO commands (guild_id, name, data) VALUES (?1, ?2, ?3)",
+                            crate::db::params![GUILD as i64, name, data],
+                            64 * 1024 * 1024,
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                crate::db::upsert_command(&temp.app.db, GUILD as i64, &custom.name, &custom)
+                    .await
+                    .unwrap();
+            }
+            commands.insert(custom.name.clone(), custom);
+        }
+        let cache = Arc::new(Cache::new());
+        let (deletions, deleted) = tokio::sync::mpsc::unbounded_channel();
+        let status_dm = Arc::new(StatusDmFixture::default());
+        let (http, captured, server) = capturing_proxy_with(ProxyConfig {
+            reject_embeds,
+            deleted: Some(deletions),
+            status_dm: Some(Arc::clone(&status_dm)),
+            banned: Arc::new(AtomicBool::new(false)),
+            ..Default::default()
+        })
+        .await;
+        let http = Arc::new(http);
+        let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
+        let cfg = Arc::new(crate::state::CachedGuildConfig {
+            version: 1,
+            durable_version: 1,
+            loaded_at: std::time::Instant::now(),
+            settings: crate::types::GuildSettings {
+                prefix: "!".into(),
+                ..Default::default()
+            },
+            rules: Default::default(),
+            commands,
+            templates: Default::default(),
+            log_channels: Default::default(),
+            known_bad_hashes: Default::default(),
+            known_spam: Default::default(),
+            log_filters: Default::default(),
+            regexes: crate::state::BadwordMatcher::default(),
+            custom_words: Default::default(),
+            custom_patterns: Default::default(),
+        });
+        Self {
+            server,
+            ctx,
+            http,
+            cache,
+            captured,
+            deleted,
+            status_dm,
+            cfg,
+            temp,
+        }
+    }
+
+    fn app(&self) -> &Arc<BotState> {
+        &self.temp.app
+    }
+
+    async fn approve_guild(&self) {
+        crate::db::enroll_test_dashboard_guild(&self.app().db, GUILD as i64, 10)
+            .await
+            .unwrap();
+    }
+
+    async fn grant_system_admin(&self) {
+        crate::db::apply_control(
+            &self.app().db,
+            None,
+            crate::db::ControlOp::GrantSystemAdmin {
+                user_id: ACTOR as i64,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn revoke_system_admin(&self) {
+        let grant = crate::db::list_system_admins(&self.app().db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|grant| grant.user_id == ACTOR as i64)
+            .unwrap();
+        crate::db::apply_control(
+            &self.app().db,
+            None,
+            crate::db::ControlOp::RevokeSystemAdmin {
+                user_id: grant.user_id,
+                grant_id: grant.grant_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn setup_approved_admin(&self, permissions: Permissions) {
+        self.install(permissions);
+        self.approve_guild().await;
+        self.grant_system_admin().await;
+    }
+
+    fn install(&self, permissions: Permissions) {
+        self.install_with(Permissions::empty(), permissions, true, |_| {});
+    }
+
+    fn install_with(
+        &self,
+        everyone_perms: Permissions,
+        role_perms: Permissions,
+        cache_actor: bool,
+        configure: impl FnOnce(&mut Guild),
+    ) {
+        let mut guild = Guild::default();
+        guild.id = GuildId::new(GUILD);
+        guild.owner_id = UserId::new(99);
+        guild.name = "fixture".into();
+        guild.roles.insert(
+            RoleId::new(GUILD),
+            make_role(GUILD, GUILD, "", everyone_perms),
+        );
+        guild.roles.insert(
+            RoleId::new(ROLE),
+            make_role(GUILD, ROLE, "Staff", role_perms),
+        );
+        if cache_actor {
+            let mut caller = target_member(GUILD, ACTOR, None);
+            caller.user.name = "mod".into();
+            caller.roles = vec![RoleId::new(ROLE)];
+            guild.members.insert(caller.user.id, caller);
+        }
+        configure(&mut guild);
+        cache_guild(&self.cache, guild);
+    }
+
+    fn author() -> User {
+        let mut author = User::default();
+        author.id = UserId::new(ACTOR);
+        author.name = "mod".into();
+        author
+    }
+
+    async fn prefix(&self, content: &str) {
+        self.prefix_with_mentions(content, Vec::new()).await;
+    }
+
+    async fn prefix_with_mentions(&self, content: &str, mentions: Vec<User>) {
+        let partial: serenity::model::guild::PartialMember =
+            serde_json::from_value(serde_json::json!({
+                "deaf": false, "joined_at": null, "mute": false, "nick": null,
+                "roles": [ROLE.to_string()], "pending": false, "premium_since": null,
+                "guild_id": GUILD.to_string(), "user": null, "permissions": null,
+                "unusual_dm_activity_until": null, "avatar": null, "banner": null,
+                "avatar_decoration_data": null,
+            }))
+            .unwrap();
+        let mut message = Message::default();
+        message.id = MessageId::new(9);
+        message.content = content.into();
+        message.guild_id = Some(GuildId::new(GUILD));
+        message.channel_id = ChannelId::new(2);
+        message.author = Self::author();
+        message.mentions = mentions;
+        message.member = Some(Box::new(partial));
+        crate::commands::handle_prefix(
+            self.app(),
+            self.http.as_ref(),
+            &self.cache,
+            Arc::clone(&self.cfg),
+            &message,
+            Some(&self.ctx),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn slash(&self, name: &str) {
+        self.slash_with_options(name, serde_json::json!([])).await;
+    }
+
+    async fn slash_with_options(&self, name: &str, options: serde_json::Value) {
+        self.slash_with_resolved(name, options, serde_json::json!({}))
+            .await;
+    }
+
+    async fn slash_help(&self, command: &str) -> String {
+        self.slash_with_options(
+            "help",
+            serde_json::json!([{"name": "command", "type": 3, "value": command}]),
+        )
+        .await;
+        self.sent(&format!("slash help {command}"))["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn slash_with_resolved(
+        &self,
+        name: &str,
+        options: serde_json::Value,
+        resolved: serde_json::Value,
+    ) {
+        let mut member = Member::default();
+        member.user = Self::author();
+        member.guild_id = GuildId::new(GUILD);
+        member.roles = vec![RoleId::new(ROLE)];
+        let interaction: serenity::model::application::Interaction =
+            serde_json::from_value(serde_json::json!({
+                "id": "1", "application_id": "1", "type": 2, "token": "token", "version": 1,
+                "guild_id": GUILD.to_string(), "channel_id": "2", "locale": "en-US",
+                "app_permissions": "0", "entitlements": [],
+                "authorizing_integration_owners": {}, "attachment_size_limit": 10000000,
+                "user": Self::author(), "member": member,
+                "data": {"id": "3", "name": name, "type": 1, "options": options, "resolved": resolved}
+            }))
+            .unwrap();
+        // Keep the future on the heap so nested debug frames fit on the test thread.
+        Box::pin(crate::commands::handle_interaction(
+            self.app(),
+            &self.ctx,
+            interaction,
+        ))
+        .await;
+    }
+
+    async fn userinfo_reports(&self, target: u64, label: &str) -> (String, String) {
+        let extract = |kind: &str| {
+            let requests = std::mem::take(&mut *self.captured.lock());
+            let report = requests
+                .iter()
+                .find(|raw| raw.contains("**🔊 Voice:**"))
+                .unwrap_or_else(|| {
+                    panic!("{label} {kind} produced no userinfo report: {requests:?}")
+                });
+            message_fields(report)["content"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{label} {kind} had no content"))
+                .to_string()
+        };
+        self.captured.lock().clear();
+        self.prefix(&format!("!userinfo {target}")).await;
+        let prefix = extract("prefix");
+        self.slash_with_options(
+            "userinfo",
+            serde_json::json!([{"name": "user", "type": 6, "value": target.to_string()}]),
+        )
+        .await;
+        let slash = extract("slash");
+        (prefix, slash)
+    }
+
+    /// Reply bodies sent to Discord (non-empty content or embeds), in order,
+    /// with the HTTP route; the slash defer callback is left out.
+    fn replies(&self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut *self.captured.lock())
+            .iter()
+            .filter(|raw| raw.starts_with("POST ") || raw.starts_with("PATCH "))
+            .map(|raw| {
+                (
+                    raw.lines().next().unwrap_or_default().to_string(),
+                    message_fields(raw),
+                )
+            })
+            .filter(|(_, payload)| {
+                payload["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                    || payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
+            })
+            .collect()
+    }
+
+    fn sent(&self, label: &str) -> serde_json::Value {
+        let replies = self.replies();
+        assert_eq!(replies.len(), 1, "{label}: {replies:?}");
+        replies.into_iter().next().unwrap().1
+    }
+
+    fn assert_slash_visibility(&self, ephemeral: bool) {
+        let requests = self.captured.lock();
+        let callbacks: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r.lines()
+                    .next()
+                    .is_some_and(|route| route.contains("/interactions/1/token/callback"))
+            })
+            .map(|r| request_json(r))
+            .collect();
+        assert_eq!(callbacks.len(), 1, "{callbacks:?}");
+        assert_eq!(callbacks[0]["type"], 5, "{callbacks:?}");
+        let flags = callbacks[0]["data"]["flags"].as_u64().unwrap_or(0);
+        assert_eq!(
+            flags & MessageFlags::EPHEMERAL.bits() != 0,
+            ephemeral,
+            "{callbacks:?}"
+        );
+    }
+
+    fn private_reply(&self, slash: bool, label: &str) -> serde_json::Value {
+        if slash {
+            self.assert_slash_visibility(true);
+        }
+        let replies = self.replies();
+        assert_eq!(replies.len(), 1, "{label}: {replies:?}");
+        let (route, payload) = replies.into_iter().next().unwrap();
+        let expected_route = if slash {
+            route.starts_with("PATCH ") && route.contains("/webhooks/")
+        } else {
+            route.starts_with("POST ") && route.contains("/channels/80/messages")
+        };
+        assert!(expected_route, "{label}: {route}");
+        payload
+    }
+
+    async fn slash_after_cold_config(&self, name: &str) {
+        async fn hold(
+            db: &crate::db::Db,
+        ) -> (
+            std::sync::mpsc::Sender<()>,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+        ) {
+            let (ready, acquired) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let db = db.clone();
+            let task = tokio::spawn(async move {
+                db.with_conn(move |_| {
+                    let _ = ready.send(());
+                    released.recv_timeout(std::time::Duration::from_secs(10))?;
+                    Ok(())
+                })
+                .await
+            });
+            acquired.await.unwrap();
+            (release, task)
+        }
+
+        assert!(self.app().configs.last_known(GUILD).is_none());
+        let held = [hold(&self.app().db).await, hold(&self.app().db).await];
+        let release_after_ack = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.status_dm.slash_ack.notified(),
+            )
+            .await
+            .expect("slash command must be acknowledged while the cold config read is blocked");
+            self.assert_slash_visibility(false);
+            for (release, task) in held {
+                release.send(()).unwrap();
+                task.await.unwrap().unwrap();
+            }
+        };
+        tokio::join!(self.slash(name), release_after_ack);
+    }
+
+    async fn status_access(&self) -> super::super::StatusAccess<'_> {
+        super::super::StatusAccess::capture(self.app(), GuildId::new(GUILD), UserId::new(ACTOR))
+            .await
+            .unwrap()
+    }
+
+    async fn deliver_initial_stats(
+        &self,
+        stats: &CommandDef,
+        outcome: &super::super::BehaviorOutcome,
+        access: &super::super::StatusAccess<'_>,
+    ) {
+        super::super::deliver_slash_success(
+            &self.app().activation,
+            self.http.as_ref(),
+            &slash_ctx("stats"),
+            super::super::SlashResponseState::Initial,
+            stats,
+            outcome,
+            Some(access),
+        )
+        .await;
+    }
+
+    async fn for_command_logs(template: &EnrolledTemplate) -> Self {
+        let temp = TempApp::open_enrolled(template, "command_log_row");
+        let fx = Self::open_temp(temp, false, vec![]).await;
+        fx.install_with(
+            Permissions::VIEW_CHANNEL,
+            Permissions::empty(),
+            false,
+            |guild| {
+                guild
+                    .members
+                    .insert(UserId::new(TARGET), target_member(GUILD, TARGET, None));
+            },
+        );
+        fx
+    }
+
+    fn log_posts(&self) -> Vec<serde_json::Value> {
+        self.captured
+            .lock()
+            .iter()
+            .filter(|r| {
+                r.lines().next().unwrap().starts_with("POST ")
+                    && r.contains("/channels/999/messages")
+            })
+            .map(|r| request_json(r))
+            .collect()
+    }
+
+    // Real behavior execution, SQLite enrollment and REST serialization; only the
+    // Discord service is a local HTTP fixture. Prefix and slash share log_outcome.
+    async fn assert_command_reports(
+        template: &EnrolledTemplate,
+        cmd: CommandDef,
+        args: &str,
+        targeted: bool,
+        invocations: usize,
+        event: &str,
+        custom: Option<(&str, &[&str])>,
+    ) {
+        let fx = Self::for_command_logs(template).await;
+        crate::db::upsert_log_channel(&fx.app().db, GUILD as i64, event, 999)
+            .await
+            .unwrap();
+        if let Some((template, _)) = custom {
+            crate::db::upsert_template(&fx.app().db, GUILD as i64, event, template)
+                .await
+                .unwrap();
+        }
+        fx.app().configs.invalidate();
+
+        let per_inv = custom.map_or(1, |(_, expected)| expected.len());
+        let name = &cmd.name;
+        let mut actor = target_member(GUILD, ACTOR, Some("Moderator"));
+        actor.user.name = "Moderator".into();
+        for invocation in 1..=invocations {
+            let env = cmd_env(fx.app(), &fx.ctx, &cmd, ACTOR, actor.clone(), args);
+            let outcome = crate::commands::behaviors::run(&env).await.unwrap();
+            assert_eq!(
+                outcome.vars["user"], "Moderator",
+                "{name}: reply user must remain the actor"
+            );
+            crate::commands::log_outcome(
+                fx.app(),
+                fx.ctx.http.as_ref(),
+                &fx.ctx.cache,
+                crate::commands::OutcomeContext {
+                    cmd: &cmd,
+                    guild_id: GuildId::new(GUILD),
+                    channel_id: ChannelId::new(1),
+                    actor_id: UserId::new(ACTOR),
+                },
+                outcome,
+            )
+            .await;
+            assert_eq!(
+                fx.log_posts().len(),
+                invocation * per_inv,
+                "{name}: expected reports without extra outcome/automatic duplicates"
+            );
+        }
+        let payloads = fx.log_posts();
+        assert_eq!(
+            payloads.len(),
+            invocations * per_inv,
+            "{name}: {payloads:?}"
+        );
+        for (index, payload) in payloads.iter().enumerate() {
+            let embed = &payload["embeds"][0];
+            if let Some((_, expected)) = custom {
+                let desc = embed["description"].as_str().unwrap();
+                assert_eq!(desc, expected[index % per_inv], "{name}");
+                assert!(!desc.contains(['{', '}']), "{name}: {desc}");
+                continue;
+            }
+            let fields = embed["fields"].as_array().unwrap();
+            let field = |label_name: &str| {
+                let label = format!(
+                    "{} {label_name}",
+                    jmodguard::emoji::label(label_name).unwrap()
+                );
+                fields.iter().find(|f| f["name"] == label).unwrap()["value"]
+                    .as_str()
+                    .unwrap()
+            };
+            if event == "plan_executed" {
+                assert_eq!(field("Command"), format!("`{name}`"));
+            } else {
+                let expected_user = if targeted {
+                    "targetuser · <@91>"
+                } else {
+                    "Moderator · <@7>"
+                };
+                assert_eq!(field("User"), expected_user, "{name}");
+                assert_eq!(field("Moderator"), "Moderator (<@7>)");
+            }
+            for text in fields.iter().map(|f| f["value"].as_str().unwrap()) {
+                assert!(
+                    !text.contains(['{', '}']),
+                    "{name}: unresolved placeholder: {text}"
+                );
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Userinfo unit tests: snapshots, formatting, sanitization, and clipping
+// ============================================================================
+
 #[test]
-fn cached_member_renders_profile_warns_and_cases() {
+fn cached_and_uncached_member_snapshots_and_rendering() {
+    let empty_snap = capture_member_snapshot(
+        GuildId::new(GUILD),
+        UserId::new(TARGET),
+        UserId::new(8),
+        &[],
+        &Cache::new(),
+    );
+    assert!(!empty_snap.guild_cached && !snapshot_has_cached_user(&empty_snap));
+    assert_eq!(format_voice(&empty_snap.voice), VOICE_NOT_CACHED);
+
+    // Cached member + GuildCreate voice state without `guild_id`.
     let cache = Cache::new();
-    let member = target_member(10, 91, Some("Nick"));
     remember_guild(
         &cache,
-        10,
-        Some(member),
-        Some(
-            serde_json::from_value(serde_json::json!({
-                "channel_id": "700",
-                "user_id": "91",
-                "session_id": "sess",
-                "deaf": false,
-                "mute": false,
-                "self_deaf": false,
-                "self_mute": false,
-                "self_video": false,
-                "suppress": false
-            }))
-            .unwrap(),
-        ),
+        GUILD,
+        Some(target_member(GUILD, TARGET, Some("Nick"))),
+        Some(voice_state(None, 700, TARGET)),
     );
     let snapshot = capture_member_snapshot(
-        GuildId::new(10),
-        UserId::new(91),
+        GuildId::new(GUILD),
+        UserId::new(TARGET),
         UserId::new(8),
         &[],
         &cache,
     );
-    assert!(snapshot.member_cached);
+    assert!(snapshot.member_cached && snapshot_has_cached_user(&snapshot));
     assert_eq!(snapshot.nick.as_deref(), Some("Nick"));
     assert_eq!(snapshot.roles, vec!["Mod".to_string()]);
     assert!(matches!(
@@ -110,33 +1226,73 @@ fn cached_member_renders_profile_warns_and_cases() {
         &WarnsField::Count(2),
         lines,
     );
-    assert!(body.contains("`91`"));
-    assert!(body.contains("targetuser"));
-    assert!(body.contains("Nick"));
-    assert!(body.contains("Lobby"));
-    assert!(body.contains("**Warnings:** 2"));
-    assert!(body.contains("`ban`"));
-    assert!(body.contains("`warn`"));
-}
+    for expected in [
+        "`91`",
+        "targetuser",
+        "Nick",
+        "Lobby",
+        "**Warnings:** 2",
+        "`ban`",
+        "`warn`",
+    ] {
+        assert!(body.contains(expected), "missing {expected} in {body}");
+    }
 
-#[test]
-fn case_reason_strips_ban_tag() {
     let tag = jmodguard::ban_reason::BanAttemptTag::new();
-    let reason = jmodguard::ban_reason::discord_reason("spam links", Some(&tag));
+    let tagged = jmodguard::ban_reason::discord_reason("spam links", Some(&tag));
     let line = format_case_line(
         "ban",
         Some("succeeded"),
         Some(1_700_000_000_000),
-        Some(&reason),
+        Some(&tagged),
     );
-    assert!(line.contains("spam links"));
-    assert!(!line.contains("jmg:"));
+    assert!(line.contains("spam links") && !line.contains("jmg:"));
+
+    assert!(!jmodguard::defaults::USER_INFO_TEMPLATE.contains('/'));
+    for (label, user_id, warns, cases, must_contain, must_not_contain) in [
+        (
+            "history unavailable",
+            TARGET,
+            0,
+            CasesField::Unavailable,
+            CASES_UNAVAILABLE,
+            Some("none"),
+        ),
+        (
+            "empty history",
+            TARGET,
+            0,
+            CasesField::None,
+            CASES_NONE,
+            None,
+        ),
+        (
+            "default template id",
+            5,
+            1,
+            CasesField::None,
+            "**ID:** `5`",
+            None,
+        ),
+    ] {
+        let body = render_userinfo_with_cases(
+            jmodguard::defaults::USER_INFO_TEMPLATE,
+            &snapshot_for(user_id, vec![]),
+            &WarnsField::Count(warns),
+            cases,
+            vec![],
+        );
+        assert!(body.contains(must_contain), "{label}: {body}");
+        if let Some(forbidden) = must_not_contain {
+            assert!(!body.to_lowercase().contains(forbidden), "{label}: {body}");
+        }
+    }
 }
 
 #[test]
 fn profile_and_case_text_is_sanitized_like_rejoin_reports() {
     let snapshot = MemberSnapshot {
-        user_id: 91,
+        user_id: TARGET,
         username: Some("ada <@123>".into()),
         global_name: Some("Ada @everyone".into()),
         nick: Some("nick\n<@123> @everyone".into()),
@@ -164,27 +1320,28 @@ fn profile_and_case_text_is_sanitized_like_rejoin_reports() {
     );
     let nick = body
         .lines()
-        .find(|line| line.contains("**Nick:**"))
+        .find(|l| l.contains("**Nick:**"))
         .expect("nick line");
-    assert!(nick.contains("\\<\\@123\\>"), "{nick}");
-    assert!(nick.contains("\\@everyone"), "{nick}");
     assert!(
-        !contains_unescaped(nick, "<@123>"),
+        nick.contains("nick \\<\\@123\\>") && nick.contains("\\@everyone"),
+        "{nick}"
+    );
+    assert!(
+        !contains_unescaped(nick, "<@123>") && !contains_unescaped(nick, "@everyone"),
         "nickname must not keep a live mention: {nick}"
     );
-    assert!(!contains_unescaped(nick, "@everyone"), "{nick}");
-    assert!(
-        nick.contains("nick \\<\\@123\\>"),
-        "a newline in the nickname must collapse onto the nick line: {nick}"
-    );
-    assert!(body.contains("\\@everyone"));
-    assert!(body.contains("crew \\<\\@&55\\> \\@here"), "{body}");
-    assert!(body.contains("room \\<\\@8\\> \\@here"), "{body}");
-    assert!(body.contains("Case \\#99"), "{body}");
-    assert!(body.contains("\\`break\\`"), "{body}");
-    assert!(!contains_unescaped(&body, "<@123>"), "{body}");
-    assert!(!contains_unescaped(&body, "@everyone"), "{body}");
-    assert!(!contains_unescaped(&body, "@here"), "{body}");
+    for escaped in [
+        "\\@everyone",
+        "crew \\<\\@&55\\> \\@here",
+        "room \\<\\@8\\> \\@here",
+        "Case \\#99",
+        "\\`break\\`",
+    ] {
+        assert!(body.contains(escaped), "missing {escaped} in {body}");
+    }
+    for raw in ["<@123>", "@everyone", "@here"] {
+        assert!(!contains_unescaped(&body, raw), "unescaped {raw} in {body}");
+    }
     let vars = userinfo_template_vars(
         &snapshot,
         &WarnsField::Count(0),
@@ -200,9 +1357,285 @@ fn profile_and_case_text_is_sanitized_like_rejoin_reports() {
     assert_eq!(vars["roles"], "crew \\<\\@&55\\> \\@here");
 }
 
-fn contains_unescaped(text: &str, needle: &str) -> bool {
-    text.match_indices(needle)
-        .any(|(index, _)| !text[..index].ends_with('\\'))
+#[test]
+fn userinfo_clipping_ladder_enforces_utf16_budget() {
+    let mut long_snap = snapshot_for(
+        42,
+        (0..80)
+            .map(|i| format!("role-{i}-with-long-name"))
+            .collect(),
+    );
+    long_snap.joined_at = Some("2020-01-01T00:00:00Z".into());
+    let case_lines = (0..8)
+        .map(|i| format_case_line("ban", Some("succeeded"), Some(1_700_000_000_000 + i), None))
+        .collect();
+    let body = render_userinfo_message(
+        jmodguard::defaults::USER_INFO_TEMPLATE,
+        &long_snap,
+        &WarnsField::Count(0),
+        case_lines,
+    );
+    assert!(body.contains("`42`") && body.contains("clipped"));
+
+    let exact = format!("a{}…", "🦀".repeat(999));
+    let over = format!("ab{}…", "🦀".repeat(999));
+    for (label, role, expected) in [
+        ("exact 2000", exact.clone(), exact),
+        ("over 2000", over, format!("{MISSING}{CLIPPED_SUFFIX}")),
+    ] {
+        assert_eq!(
+            render_userinfo_message(
+                "{roles}{clipped}",
+                &snapshot_for(42, vec![role]),
+                &WarnsField::Count(0),
+                vec![],
+            ),
+            expected,
+            "{label}"
+        );
+    }
+
+    let template = "{roles} {cases}{cases}{clipped}";
+    let newest = format!("{}…", "🦀".repeat(247));
+    let older = format!("{}…", "x".repeat(494));
+    let roles = vec!["r".repeat(100)];
+    let two = format!("{newest}\n{older}");
+    for (label, cases, expected, exact_len) in [
+        (
+            "drops roles and oldest case",
+            vec![newest.clone(), older.clone(), "oldest".into()],
+            format!("{MISSING} {two}{two}{CLIPPED_SUFFIX}"),
+            Some(2000),
+        ),
+        (
+            "drops second case when 1 unit over",
+            vec![newest.clone(), format!("{older}y"), "oldest".into()],
+            format!("{MISSING} {newest}{newest}{CLIPPED_SUFFIX}"),
+            None,
+        ),
+        (
+            "falls back to unavailable when single case overflows",
+            vec!["🦀".repeat(1000)],
+            format!("{MISSING} {CASES_UNAVAILABLE}{CASES_UNAVAILABLE}{CLIPPED_SUFFIX}"),
+            None,
+        ),
+    ] {
+        let rendered = render_userinfo_message(
+            template,
+            &snapshot_for(42, roles.clone()),
+            &WarnsField::Count(0),
+            cases,
+        );
+        assert_eq!(rendered, expected, "{label}");
+        if let Some(len) = exact_len {
+            assert_eq!(rendered.encode_utf16().count(), len, "{label}");
+        }
+    }
+}
+
+// ============================================================================
+// Userinfo store, REST fallback, mention safety, and visibility tests
+// ============================================================================
+
+#[tokio::test]
+async fn userinfo_store_case_loading_handles_noise_and_oversize_budget() {
+    let temp = TempApp::open(None, "userinfo_store_cases");
+    let (enrollment, store, scope) = temp.enroll_ready().await;
+
+    // 1. Indexed cases remain visible past 12 join/depart stay rounds (> CASE_LINE_LIMIT).
+    temp.record_case(&enrollment, CaseAction::Ban, TARGET, "indexed ban")
+        .await;
+    temp.record_case(&enrollment, CaseAction::Warning, TARGET, "indexed warn")
+        .await;
+    for round in 0..12_i64 {
+        store
+            .observe_member(
+                scope.clone(),
+                MemberObservation {
+                    user_id: TARGET as i64,
+                    username: Some(Some("targetuser".into())),
+                    global_name: None,
+                    nickname: None,
+                    joined_at_ms: Some(500 + round),
+                    observed_at_ms: 10_000 + round,
+                    is_join: true,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .depart_member(scope.clone(), TARGET as i64, 20_000 + round)
+            .await
+            .unwrap();
+    }
+    let CasesField::Lines(lines) =
+        load_case_lines_from_store(&store, scope.clone(), UserId::new(TARGET), None).await
+    else {
+        panic!("expected case lines");
+    };
+    assert_eq!(
+        lines.len(),
+        2,
+        "both indexed cases must survive join/depart noise: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("`ban`"))
+            && lines.iter().any(|line| line.contains("`warning`")),
+        "both ban and warning cases must appear despite join/depart history: {lines:?}"
+    );
+    let body = render_userinfo_message(
+        jmodguard::defaults::USER_INFO_TEMPLATE,
+        &snapshot_for(TARGET, vec![]),
+        &WarnsField::Count(0),
+        lines,
+    );
+    assert!(
+        !body.contains(CASES_NONE) && body.contains("`ban`") && body.contains("`warning`"),
+        "{body}"
+    );
+
+    // 2. Oversize indexed payload is rejected under CaseLimits::default().
+    const OVERSIZE_TARGET: u64 = 92;
+    store
+        .record_case(
+            scope.clone(),
+            CaseId::new(),
+            CaseData {
+                redacted: Default::default(),
+                ban_attempt_tag: None,
+                source: CaseSource::Application {
+                    operation_id: CaseId::new(),
+                },
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Succeeded,
+                subject_id: OVERSIZE_TARGET as i64,
+                actor_id: Some(ACTOR as i64),
+                occurred_at_ms: 3_000,
+                reason: Some("z".repeat(262_144)),
+                evidence: CaseEvidence::Unavailable,
+            },
+            CaseLimits {
+                max_record_bytes: 1_048_576,
+                ..CaseLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cases = load_case_lines_from_store(&store, scope, UserId::new(OVERSIZE_TARGET), None).await;
+    assert!(
+        matches!(cases, CasesField::Unavailable),
+        "oversize indexed case must not surface through userinfo: {cases:?}"
+    );
+}
+
+#[tokio::test]
+async fn userinfo_run_resolves_targets_and_renders_warns_cases_and_rest_fallback() {
+    let core = CoreTemplate::new();
+    let cmd = default_cmd("userinfo");
+    let (http, requested, server) = capturing_proxy_with(ProxyConfig {
+        reject_user_lookup: true,
+        ..Default::default()
+    })
+    .await;
+    let http = Arc::new(http);
+
+    let run_case =
+        |action: CaseAction, reason: &'static str, cached: bool, actor: u64, args: &'static str| {
+            let core = &core;
+            let cmd = &cmd;
+            let http = Arc::clone(&http);
+            async move {
+                let temp = TempApp::open(Some(core), "userinfo_run");
+                let (enrollment, _, _) = temp.enroll_ready().await;
+                crate::db::add_warn(
+                    &temp.app.db,
+                    GUILD as i64,
+                    TARGET as i64,
+                    ACTOR as i64,
+                    reason,
+                )
+                .await
+                .unwrap();
+                temp.record_case(&enrollment, action, TARGET, reason).await;
+                let cache = Arc::new(Cache::new());
+                remember_guild(
+                    &cache,
+                    GUILD,
+                    cached.then(|| target_member(GUILD, TARGET, Some("Nick"))),
+                    None,
+                );
+                let ctx = test_context(http, cache).await;
+                if cached {
+                    let actor_env = cmd_env(
+                        &temp.app,
+                        &ctx,
+                        cmd,
+                        ACTOR,
+                        target_member(GUILD, ACTOR, Some("Mod")),
+                        "",
+                    );
+                    assert_eq!(
+                        super::resolve_userinfo_target(&actor_env, &mut actor_env.args.clone())
+                            .await
+                            .unwrap(),
+                        UserId::new(ACTOR)
+                    );
+                    assert_eq!(
+                        super::resolve_userinfo_target(&actor_env, &mut Args::new("91"))
+                            .await
+                            .unwrap(),
+                        UserId::new(TARGET)
+                    );
+                }
+                let actor_member = target_member(GUILD, actor, cached.then_some("Nick"));
+                let env = cmd_env(&temp.app, &ctx, cmd, actor, actor_member, args);
+                let mut vars = crate::commands::behaviors::behaviors_base_vars(&env);
+                super::run(&env, Some(enrollment), &mut vars, None)
+                    .await
+                    .unwrap()
+                    .response
+                    .unwrap()
+            }
+        };
+
+    // 1. Omitted user defaults to actor, numeric ID resolves locally, and cached member renders
+    //    warns, emoji labels, ban case, and ID without calling Discord.
+    let body = run_case(CaseAction::Ban, "visible", true, TARGET, "").await;
+    assert!(
+        body.contains("**⚠️ Warnings:** 1") && body.starts_with("**👤 User info**\n"),
+        "{body}"
+    );
+    for line in jmodguard::defaults::USER_INFO_TEMPLATE.lines().skip(1) {
+        if let Some(name) = jmodguard::emoji::line_label(line) {
+            let emoji = jmodguard::emoji::label(name).unwrap();
+            assert_eq!(
+                body.matches(&format!("**{emoji} {name}:**")).count(),
+                1,
+                "{name}: {body}"
+            );
+        }
+    }
+    assert!(body.contains("`ban`") && body.contains("`91`"));
+    assert!(
+        requested.lock().is_empty(),
+        "resolving or rendering a cached member must not call Discord"
+    );
+
+    // 2. Uncached member with failing REST lookup still renders warns and cases.
+    let body = run_case(CaseAction::Warning, "logged", false, ACTOR, "91").await;
+    assert!(
+        body.contains(MISSING)
+            && body.contains("**⚠️ Warnings:** 1")
+            && body.contains("`warning`")
+            && !body.contains("Discord API error"),
+        "{body}"
+    );
+    let hits = requested.lock().clone();
+    assert!(
+        hits.iter().any(|req| req.contains("/users/91")),
+        "user lookup must hit the local proxy, got {hits:?}"
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -210,7 +1643,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
     const USER_MENTION: &str = "<@123456789012345678>";
     const ROLE_MENTION: &str = "<@&50>";
     let snapshot = MemberSnapshot {
-        user_id: 91,
+        user_id: TARGET,
         username: Some("ada".into()),
         global_name: Some("Ada".into()),
         nick: Some(format!("{USER_MENTION} @everyone")),
@@ -236,100 +1669,57 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         &WarnsField::Count(1),
         vec![line],
     );
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_mentions_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    app.activation.mark_lock_held(true);
-    let (http, captured, server) = capturing_proxy().await;
-    let http = Arc::new(http);
+    let temp = TempApp::open(None, "userinfo_mentions");
     let cache = Cache::new();
-    let mut userinfo = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| matches!(cmd.behavior, jmodguard::types::Behavior::UserInfo))
-        .unwrap();
+    let (http, captured, server) = capturing_proxy_with(ProxyConfig {
+        reject_all: true,
+        ..Default::default()
+    })
+    .await;
+    let http = Arc::new(http);
+    let mut userinfo = default_cmd("userinfo");
     userinfo.log_event.clear();
-    let outcome = super::super::BehaviorOutcome {
-        response: Some(body),
-        vars: std::collections::BTreeMap::new(),
-        emitted_log_events: Vec::new(),
-        suppress_response: false,
-        embed: None,
-    };
-    let slash = super::super::SlashCtx {
-        id: serenity::model::id::InteractionId::new(1),
-        token: "token".into(),
-        channel_id: ChannelId::new(2),
-        guild_id: GuildId::new(10),
-        actor: UserId::new(7),
-        member: None,
-        name: "userinfo".into(),
-        options: Vec::new(),
-    };
-    super::super::deliver_slash_success(
-        &app.activation,
-        http.as_ref(),
-        &slash,
+    let outcome = simple_outcome(Some(body), None);
+    let slash = slash_ctx("userinfo");
+    for state in [
         super::super::SlashResponseState::DeferredPublic,
-        &userinfo,
-        &outcome,
-        None,
-    )
-    .await;
-    super::super::deliver_slash_success(
-        &app.activation,
-        http.as_ref(),
-        &slash,
         super::super::SlashResponseState::Initial,
-        &userinfo,
-        &outcome,
-        None,
-    )
-    .await;
+    ] {
+        super::super::deliver_slash_success(
+            &temp.app.activation,
+            http.as_ref(),
+            &slash,
+            state,
+            &userinfo,
+            &outcome,
+            None,
+        )
+        .await;
+    }
     super::super::send_outcome(
-        &app,
+        &temp.app,
         http.as_ref(),
         &cache,
-        super::super::OutcomeContext {
-            cmd: &userinfo,
-            guild_id: GuildId::new(10),
-            channel_id: ChannelId::new(2),
-            actor_id: UserId::new(7),
-        },
+        outcome_ctx(&userinfo),
         outcome,
         None,
     )
     .await;
-    let mut say = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| matches!(cmd.behavior, jmodguard::types::Behavior::Say))
-        .unwrap();
+    let mut say = default_cmd("say");
     say.response.clear();
     say.log_event.clear();
     super::super::send_outcome(
-        &app,
+        &temp.app,
         http.as_ref(),
         &cache,
-        super::super::OutcomeContext {
-            cmd: &say,
-            guild_id: GuildId::new(10),
-            channel_id: ChannelId::new(2),
-            actor_id: UserId::new(7),
-        },
-        super::super::BehaviorOutcome {
-            response: Some(format!("{USER_MENTION} @everyone")),
-            vars: std::collections::BTreeMap::new(),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        },
+        outcome_ctx(&say),
+        simple_outcome(Some(format!("{USER_MENTION} @everyone")), None),
         None,
     )
     .await;
+
     let requests = captured.lock().clone();
+    server.abort();
     assert_eq!(
         requests.len(),
         4,
@@ -358,2014 +1748,669 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
     );
     let say_content = say_payload["content"].as_str().unwrap();
     assert!(
-        contains_unescaped(say_content, USER_MENTION),
+        contains_unescaped(say_content, USER_MENTION)
+            && contains_unescaped(say_content, "@everyone"),
         "{say_content}"
     );
-    assert!(
-        contains_unescaped(say_content, "@everyone"),
-        "{say_content}"
-    );
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-fn request_json(raw: &str) -> serde_json::Value {
-    let (_, body) = raw
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("request had no body: {raw}"));
-    serde_json::from_str(body).unwrap_or_else(|error| panic!("{error} in {body}"))
-}
-
-/// Channel posts and deferred edits put the message at the top level. The
-/// initial interaction callback wraps that same object in `data`.
-fn message_fields(raw: &str) -> serde_json::Value {
-    let payload = request_json(raw);
-    payload
-        .get("data")
-        .filter(|data| data.is_object())
-        .cloned()
-        .unwrap_or(payload)
-}
-
-async fn capturing_proxy() -> (
-    serenity::http::Http,
-    Arc<parking_lot::Mutex<Vec<String>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    capturing_proxy_for_commands(false).await
-}
-
-async fn capturing_proxy_for_commands(
-    success: bool,
-) -> (
-    serenity::http::Http,
-    Arc<parking_lot::Mutex<Vec<String>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    capturing_proxy_with(success, false, None, Vec::new(), None).await
-}
-
-#[derive(Default)]
-struct StatusDmFixture {
-    hold_open: std::sync::atomic::AtomicBool,
-    opened: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
-    reject_messages: std::sync::atomic::AtomicBool,
-    slash_ack: tokio::sync::Notify,
-    leave_public_defer_loading: std::sync::atomic::AtomicBool,
-}
-
-/// `reject_embeds` answers any request carrying an embed with Discord's
-/// Missing Permissions (403/50013), as a channel without Embed Links does.
-async fn capturing_proxy_with(
-    success: bool,
-    reject_embeds: bool,
-    deleted: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    messages: Vec<serenity::model::channel::Message>,
-    status_dm: Option<Arc<StatusDmFixture>>,
-) -> (
-    serenity::http::Http,
-    Arc<parking_lot::Mutex<Vec<String>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let slot = Arc::clone(&captured);
-    let server = tokio::spawn(async move {
-        let mut banned = false;
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = Vec::new();
-            let mut header_end = None;
-            loop {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    header_end = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                        .map(|index| index + 4);
-                }
-                if let Some(end) = header_end {
-                    let headers = String::from_utf8_lossy(&request[..end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= end + length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&request).into_owned();
-            let route = request.lines().next().unwrap_or_default();
-            let is_callback = route.contains("/interactions/1/token/callback");
-            if success
-                && let Some(response) =
-                    crate::commands::mod_reason_dm::fixture_owned_guild_response(route, 7)
-            {
-                let _ = stream.write_all(response.as_bytes()).await;
-                continue;
-            }
-            let (status, body) = if !success {
-                ("403 Forbidden", "{}".to_string())
-            } else if route.starts_with("POST ")
-                && route.contains("/users/@me/channels")
-                && let Some(dm) = &status_dm
-            {
-                if dm
-                    .hold_open
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
-                    dm.opened.notify_one();
-                    dm.resume.notified().await;
-                }
-                let recipient = &request_json(&request)["recipient_id"];
-                assert_eq!(
-                    recipient,
-                    &serde_json::json!(StatsDispatch::ACTOR.to_string())
-                );
-                (
-                    "200 OK",
-                    serde_json::json!({
-                        "id": StatsDispatch::DM.to_string(),
-                        "type": 1,
-                        "recipients": [StatsDispatch::author()],
-                    })
-                    .to_string(),
-                )
-            } else if route.starts_with("POST ")
-                && route.contains("/channels/80/messages")
-                && status_dm
-                    .as_ref()
-                    .is_some_and(|dm| dm.reject_messages.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                (
-                    "403 Forbidden",
-                    r#"{"code":50007,"message":"Cannot send messages to this user"}"#.into(),
-                )
-            } else if reject_embeds && request.contains("\"embeds\":[{") {
-                (
-                    "403 Forbidden",
-                    r#"{"code":50013,"message":"Missing Permissions"}"#.into(),
-                )
-            } else if route.starts_with("GET ") && route.contains("/bans/") && banned {
-                ("200 OK", serde_json::json!({"user": target_member(10, 91, None).user, "reason": "test reason"}).to_string())
-            } else if route.starts_with("GET ") && route.contains("/bans/") {
-                (
-                    "404 Not Found",
-                    r#"{"code":10026,"message":"Unknown Ban"}"#.into(),
-                )
-            } else if route.starts_with("PATCH ") && route.contains("/members/") {
-                (
-                    "200 OK",
-                    serde_json::to_string(&target_member(10, 91, None)).unwrap(),
-                )
-            } else if route.starts_with("PATCH ") && route.contains("/channels/") {
-                let mut channel = serenity::model::channel::GuildChannel::default();
-                channel.id = ChannelId::new(1);
-                channel.guild_id = GuildId::new(10);
-                ("200 OK", serde_json::to_string(&channel).unwrap())
-            } else if route.starts_with("POST ") && route.contains("/messages/bulk-delete") {
-                ("204 No Content", String::new())
-            } else if (route.starts_with("POST ") && route.contains("/messages"))
-                || route.contains("/webhooks/")
-                    && (route.starts_with("PATCH ") || route.starts_with("POST "))
-            {
-                use serenity::model::channel::MessageFlags;
-
-                let mut message = serenity::model::channel::Message::default();
-                message.id = serenity::model::id::MessageId::new(77);
-                if route.contains("/webhooks/") {
-                    let payload = request_json(&request);
-                    message.content = payload["content"].as_str().unwrap_or_default().to_owned();
-                    message.flags = payload["flags"]
-                        .as_u64()
-                        .map(MessageFlags::from_bits_retain);
-                    if message.content == super::super::PRIVATE_STATUS_NOTICE
-                        && status_dm.as_ref().is_some_and(|transport| {
-                            transport
-                                .leave_public_defer_loading
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                        })
-                    {
-                        message.flags = Some(MessageFlags::LOADING);
-                    }
-                }
-                ("200 OK", serde_json::to_string(&message).unwrap())
-            } else if route.starts_with("GET ") && route.contains("/messages") {
-                ("200 OK", serde_json::to_string(&messages).unwrap())
-            } else if route.starts_with("GET ") && route.contains("/users/93 ") {
-                let mut user = target_member(10, 93, None).user;
-                user.name = "restidentity".into();
-                ("200 OK", serde_json::to_string(&user).unwrap())
-            } else {
-                ("204 No Content", String::new())
-            };
-            if route.starts_with("PUT ") && route.contains("/bans/") {
-                banned = true;
-            }
-            if route.starts_with("DELETE ") && route.contains("/bans/") {
-                banned = false;
-            }
-            if route.starts_with("DELETE ")
-                && let Some(deleted) = &deleted
-            {
-                let _ = deleted.send(route.to_owned());
-            }
-            slot.lock().push(request);
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            if is_callback && let Some(transport) = &status_dm {
-                transport.slash_ack.notify_one();
-            }
-        }
-    });
-    let http = serenity::http::HttpBuilder::new("fixture")
-        .proxy(format!("http://{address}"))
-        .application_id(serenity::model::id::ApplicationId::new(1))
-        .ratelimiter_disabled(true)
-        .build();
-    (http, captured, server)
-}
-
-#[test]
-fn history_unavailable_does_not_say_none() {
-    let snapshot = MemberSnapshot {
-        user_id: 91,
-        username: Some("u".into()),
-        global_name: None,
-        nick: None,
-        joined_at: None,
-        roles: vec![],
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    };
-    let body = render_userinfo_with_cases(
-        jmodguard::defaults::USER_INFO_TEMPLATE,
-        &snapshot,
-        &WarnsField::Count(0),
-        CasesField::Unavailable,
-        vec![],
-    );
-    assert!(body.contains(CASES_UNAVAILABLE));
-    assert!(!body.to_lowercase().contains("none"));
-}
-
-fn stay_row(at: i64, stay_id: &str) -> MemberHistoryEntry {
-    MemberHistoryEntry {
-        kind: "join".into(),
-        occurred_at_ms: Some(at),
-        observed_at_ms: None,
-        stay_id: Some(stay_id.into()),
-        observation_id: None,
-        case_id: None,
-        joined_at_ms: Some(at),
-        departed_at_ms: None,
-        moderator_id: None,
-        reason: None,
-        outcome: None,
-        source_kind: None,
-    }
-}
-
-fn case_row(at: i64, case_id: &str) -> MemberHistoryEntry {
-    MemberHistoryEntry {
-        kind: "ban".into(),
-        occurred_at_ms: Some(at),
-        observed_at_ms: None,
-        stay_id: None,
-        observation_id: None,
-        case_id: Some(case_id.into()),
-        joined_at_ms: None,
-        departed_at_ms: None,
-        moderator_id: None,
-        reason: None,
-        outcome: Some("succeeded".into()),
-        source_kind: None,
-    }
-}
-
-fn absorb_case_page(
-    cases: &mut Vec<MemberHistoryEntry>,
-    page: &MemberHistoryPage,
-    limit: usize,
-) -> bool {
-    for entry in &page.entries {
-        if entry.case_id.is_none() {
-            continue;
-        }
-        if cases.len() < limit {
-            cases.push(entry.clone());
-        } else {
-            return true;
-        }
-    }
-    false
-}
-
-fn collect_case_entries_from_pages(pages: &[MemberHistoryPage]) -> Vec<MemberHistoryEntry> {
-    let limit = CASE_LINE_LIMIT as usize;
-    let mut entries = Vec::new();
-    for page in pages {
-        if absorb_case_page(&mut entries, page, limit) {
-            break;
-        }
-    }
-    entries
 }
 
 #[tokio::test]
-async fn load_case_lines_from_store_past_stay_rows_on_first_page() {
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_store_cases_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::cases::record(
-        &app,
-        Some(enrollment.clone()),
-        crate::cases::CaseEntry {
-            action: CaseAction::Ban,
-            outcome: CaseOutcome::Succeeded,
-            subject: 91,
-            actor: Some(7),
-            reason: Some("indexed ban".into()),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    for round in 0..8_i64 {
-        store
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: 91,
-                    username: Some(Some("targetuser".into())),
-                    global_name: None,
-                    nickname: None,
-                    joined_at_ms: Some(500 + round),
-                    observed_at_ms: 10_000 + round,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .depart_member(scope.clone(), 91, 20_000 + round)
-            .await
-            .unwrap();
-    }
-    let cases = load_case_lines_from_store(&store, scope, UserId::new(91), None).await;
-    let lines = match cases {
-        CasesField::Lines(lines) => lines,
-        other => panic!("expected case lines, got {other:?}"),
-    };
-    assert!(lines.iter().any(|line| line.contains("`ban`")));
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn load_case_lines_from_store_rejects_default_budget_oversize_payload() {
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_store_budget_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    store
-        .backfill_member_case_index(scope.clone(), 100, 100)
-        .await
-        .unwrap();
-    let write_limits = CaseLimits {
-        max_record_bytes: 1_048_576,
-        ..CaseLimits::default()
-    };
-    store
-        .record_case(
-            scope.clone(),
-            CaseId::new(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::Application {
-                    operation_id: CaseId::new(),
-                },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Succeeded,
-                subject_id: 91,
-                actor_id: Some(7),
-                occurred_at_ms: 3_000,
-                reason: Some("z".repeat(262_144)),
-                evidence: CaseEvidence::Unavailable,
-            },
-            write_limits,
-        )
-        .await
-        .unwrap();
-    let cases = load_case_lines_from_store(&store, scope, UserId::new(91), None).await;
-    assert!(
-        matches!(cases, CasesField::Unavailable),
-        "oversize indexed case must not surface through userinfo: {cases:?}"
-    );
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn paginate_case_lines_past_stay_rows_on_first_page() {
-    let page1 = MemberHistoryPage {
-        entries: vec![
-            stay_row(9_000, "stay-a"),
-            stay_row(8_000, "stay-b"),
-            stay_row(7_000, "stay-c"),
-            stay_row(6_000, "stay-d"),
-            stay_row(5_000, "stay-e"),
-            stay_row(4_000, "stay-f"),
-            stay_row(3_000, "stay-g"),
-            case_row(2_000, "case-one"),
-        ],
-        next_cursor: Some("2000:ban:case-one".into()),
-    };
-    let page2 = MemberHistoryPage {
-        entries: vec![case_row(1_000, "case-two")],
-        next_cursor: None,
-    };
-    let entries = collect_case_entries_from_pages(&[page1, page2]);
-    assert_eq!(entries.len(), 2);
-    let lines = case_lines_from_entries(&entries, None);
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("`ban`"));
-    let snapshot = MemberSnapshot {
-        user_id: 91,
-        username: Some("u".into()),
-        global_name: None,
-        nick: None,
-        joined_at: None,
-        roles: vec![],
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    };
-    let body = render_userinfo_message(
-        jmodguard::defaults::USER_INFO_TEMPLATE,
-        &snapshot,
-        &WarnsField::Count(0),
-        lines,
-    );
-    assert!(!body.contains(CASES_NONE));
-    assert!(body.contains("`ban`"));
-}
-
-#[tokio::test]
-async fn rest_lookup_failure_still_renders_warns_and_cases() {
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_rest_fail_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::db::add_warn(&app.db, 10, 91, 7, "warned")
-        .await
-        .unwrap();
-    crate::cases::record(
-        &app,
-        Some(enrollment.clone()),
-        crate::cases::CaseEntry {
-            action: CaseAction::Warning,
-            outcome: CaseOutcome::Succeeded,
-            subject: 91,
-            actor: Some(7),
-            reason: Some("logged".into()),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    let cache = Arc::new(Cache::new());
-    remember_guild(&cache, 10, None, None);
-    let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(Arc::new(http), cache).await;
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
-        .unwrap();
-    let actor = target_member(10, 7, None);
-    let env = crate::commands::CmdEnv {
-        app: &app,
-        ctx: &ctx,
-        cmd: &cmd,
-        guild_id: GuildId::new(10),
-        channel_id: ChannelId::new(1),
-        actor: UserId::new(7),
-        actor_member: actor,
-        args: Args::new("91"),
-        dm: false,
-        source_message: None,
-    };
-    let mut vars = crate::commands::behaviors::behaviors_base_vars(&env);
-    let outcome = super::run(&env, Some(enrollment), &mut vars, None)
-        .await
-        .unwrap();
-    let body = outcome.response.unwrap();
-    assert!(body.contains(MISSING));
-    assert!(body.contains("**⚠️ Warnings:** 1"));
-    assert!(body.contains("`warning`"));
-    assert!(!body.contains("Discord API error"));
-    let requested = requested.lock().clone();
-    assert!(
-        requested.contains("/users/91"),
-        "user lookup must hit the local proxy, got {requested:?}"
-    );
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn empty_history_says_none() {
-    let snapshot = MemberSnapshot {
-        user_id: 91,
-        username: Some("u".into()),
-        global_name: None,
-        nick: None,
-        joined_at: None,
-        roles: vec![],
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    };
-    let body = render_userinfo_with_cases(
-        jmodguard::defaults::USER_INFO_TEMPLATE,
-        &snapshot,
-        &WarnsField::Count(0),
-        CasesField::None,
-        vec![],
-    );
-    assert!(body.contains(CASES_NONE));
-}
-
-#[test]
-fn empty_guild_cache_marks_voice_not_cached() {
-    let cache = Cache::new();
-    let snapshot = capture_member_snapshot(
-        GuildId::new(10),
-        UserId::new(91),
-        UserId::new(8),
-        &[],
-        &cache,
-    );
-    assert!(!snapshot.guild_cached);
-    assert_eq!(format_voice(&snapshot.voice), VOICE_NOT_CACHED);
-}
-
-#[test]
-fn cached_member_does_not_need_rest_lookup() {
-    let cache = Cache::new();
-    remember_guild(&cache, 10, Some(target_member(10, 91, None)), None);
-    let snapshot = capture_member_snapshot(
-        GuildId::new(10),
-        UserId::new(91),
-        UserId::new(8),
-        &[],
-        &cache,
-    );
-    assert!(snapshot_has_cached_user(&snapshot));
-}
-
-#[test]
-fn uncached_user_requires_rest_lookup() {
-    let cache = Cache::new();
-    let snapshot = capture_member_snapshot(
-        GuildId::new(10),
-        UserId::new(91),
-        UserId::new(8),
-        &[],
-        &cache,
-    );
-    assert!(!snapshot_has_cached_user(&snapshot));
-}
-
-#[test]
-fn clip_drops_roles_but_keeps_user_id() {
-    let roles: Vec<String> = (0..80)
-        .map(|i| format!("role-{i}-with-long-name"))
-        .collect();
-    let snapshot = MemberSnapshot {
-        user_id: 42,
-        username: Some("u".into()),
-        global_name: None,
-        nick: None,
-        joined_at: Some("2020-01-01T00:00:00Z".into()),
-        roles,
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    };
-    let case_lines = (0..8)
-        .map(|i| format_case_line("ban", Some("succeeded"), Some(1_700_000_000_000 + i), None))
-        .collect();
-    let body = render_userinfo_message(
-        jmodguard::defaults::USER_INFO_TEMPLATE,
-        &snapshot,
-        &WarnsField::Count(0),
-        case_lines,
-    );
-    assert!(body.contains("`42`"));
-    assert!(body.contains("clipped"));
-}
-
-fn limit_snapshot(roles: Vec<String>) -> MemberSnapshot {
-    MemberSnapshot {
-        user_id: 42,
-        username: Some("u".into()),
-        global_name: None,
-        nick: None,
-        joined_at: None,
-        roles,
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    }
-}
-
-#[test]
-fn reply_at_exact_limit_keeps_roles_and_one_unit_more_clips_them() {
-    // One role of 1 + 999 surrogate pairs + a literal "…" is exactly 2,000 UTF-16 units.
-    let exact = format!("a{}…", "🦀".repeat(999));
-    let body = render_userinfo_message(
-        "{roles}{clipped}",
-        &limit_snapshot(vec![exact.clone()]),
-        &WarnsField::Count(0),
-        vec![],
-    );
-    assert_eq!(body, exact);
-    let over = format!("ab{}…", "🦀".repeat(999));
-    let body = render_userinfo_message(
-        "{roles}{clipped}",
-        &limit_snapshot(vec![over]),
-        &WarnsField::Count(0),
-        vec![],
-    );
-    assert_eq!(body, format!("{MISSING}{CLIPPED_SUFFIX}"));
-}
-
-#[test]
-fn repeated_case_placeholder_clips_roles_before_dropping_oldest_cases() {
-    // Without roles, "missing " (8) + two copies of two cases (2 × 991) + the
-    // clipped marker (10) is exactly 2,000 UTF-16 units.
-    let template = "{roles} {cases}{cases}{clipped}";
-    let newest = format!("{}…", "🦀".repeat(247));
-    let older = format!("{}…", "x".repeat(494));
-    let roles = vec!["r".repeat(100)];
-    let body = render_userinfo_message(
-        template,
-        &limit_snapshot(roles.clone()),
-        &WarnsField::Count(0),
-        vec![newest.clone(), older.clone(), "oldest".into()],
-    );
-    let two = format!("{newest}\n{older}");
-    assert_eq!(body, format!("{MISSING} {two}{two}{CLIPPED_SUFFIX}"));
-    assert_eq!(body.encode_utf16().count(), 2000);
-
-    let older_by_one = format!("{older}y");
-    let body = render_userinfo_message(
-        template,
-        &limit_snapshot(roles.clone()),
-        &WarnsField::Count(0),
-        vec![newest.clone(), older_by_one, "oldest".into()],
-    );
-    assert_eq!(body, format!("{MISSING} {newest}{newest}{CLIPPED_SUFFIX}"));
-
-    let body = render_userinfo_message(
-        template,
-        &limit_snapshot(roles),
-        &WarnsField::Count(0),
-        vec!["🦀".repeat(1000)],
-    );
-    assert_eq!(
-        body,
-        format!("{MISSING} {CASES_UNAVAILABLE}{CASES_UNAVAILABLE}{CLIPPED_SUFFIX}")
-    );
-}
-
-#[tokio::test]
-async fn omitted_user_argument_defaults_to_actor() {
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_actor_default_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    let cache = Arc::new(Cache::new());
-    remember_guild(&cache, 10, Some(target_member(10, 7, None)), None);
-    let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(Arc::new(http), cache).await;
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
-        .unwrap();
-    let actor = target_member(10, 7, Some("Mod"));
-    let env = crate::commands::CmdEnv {
-        app: &app,
-        ctx: &ctx,
-        cmd: &cmd,
-        guild_id: GuildId::new(10),
-        channel_id: ChannelId::new(1),
-        actor: UserId::new(7),
-        actor_member: actor,
-        args: Args::new(""),
-        dm: false,
-        source_message: None,
-    };
-    let target = super::resolve_userinfo_target(&env, &mut env.args.clone())
-        .await
-        .unwrap();
-    assert_eq!(target, UserId::new(7));
-    let mut args_other = Args::new("91");
-    let other = super::resolve_userinfo_target(&env, &mut args_other)
-        .await
-        .unwrap();
-    assert_eq!(other, UserId::new(91));
-    assert!(
-        requested.lock().is_empty(),
-        "resolving a cached or numeric user must not call Discord"
-    );
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn default_template_renders_without_embedded_paths() {
-    let snapshot = MemberSnapshot {
-        user_id: 5,
-        username: Some("name".into()),
-        global_name: None,
-        nick: None,
-        joined_at: None,
-        roles: vec![],
-        roles_cached: true,
-        voice: VoiceSnapshot::NotInChannel,
-        member_cached: true,
-        guild_cached: true,
-    };
-    let template = jmodguard::defaults::USER_INFO_TEMPLATE;
-    assert!(!template.contains("/"));
-    let body = render_userinfo_with_cases(
-        template,
-        &snapshot,
-        &WarnsField::Count(1),
-        CasesField::None,
-        vec![],
-    );
-    assert!(body.contains("**ID:** `5`"));
-}
-
-async fn ready_userinfo_case_index(app: &BotState, enrollment: &crate::db::GuildEnrollment) {
-    let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-    store
-        .initialize_member_directory(scope.clone(), 100, 1_000)
-        .await
-        .unwrap();
-    while !store
-        .backfill_member_case_index(scope.clone(), 100, 100)
-        .await
-        .unwrap()
-    {}
-}
-
-#[tokio::test]
-async fn integration_warn_and_case_rows() {
-    let path = std::env::temp_dir().join(format!("userinfo_db_{:032x}.db", rand::random::<u128>()));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::db::add_warn(&app.db, 10, 91, 7, "first")
-        .await
-        .unwrap();
-    crate::cases::record(
-        &app,
-        Some(enrollment.clone()),
-        crate::cases::CaseEntry {
-            action: CaseAction::Ban,
-            outcome: CaseOutcome::Succeeded,
-            subject: 91,
-            actor: Some(7),
-            reason: Some("visible".into()),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    let cache = Arc::new(Cache::new());
-    remember_guild(&cache, 10, Some(target_member(10, 91, Some("Nick"))), None);
-    let (http, requested, server) = rejecting_user_proxy().await;
-    let ctx = test_context(Arc::new(http), cache).await;
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|c| matches!(c.behavior, jmodguard::types::Behavior::UserInfo))
-        .unwrap();
-    let actor = target_member(10, 91, Some("Nick"));
-    let env = crate::commands::CmdEnv {
-        app: &app,
-        ctx: &ctx,
-        cmd: &cmd,
-        guild_id: GuildId::new(10),
-        channel_id: ChannelId::new(1),
-        actor: UserId::new(91),
-        actor_member: actor,
-        args: Args::new(""),
-        dm: false,
-        source_message: None,
-    };
-    let mut vars = crate::commands::behaviors::behaviors_base_vars(&env);
-    let outcome = super::run(&env, Some(enrollment), &mut vars, None)
-        .await
-        .unwrap();
-    let body = outcome.response.unwrap();
-    assert!(body.contains("**⚠️ Warnings:** 1"));
-    // Shipped !userinfo: one map emoji on the title and on each label, values untouched.
-    assert!(body.starts_with("**👤 User info**\n"), "{body}");
-    for line in jmodguard::defaults::USER_INFO_TEMPLATE.lines().skip(1) {
-        if let Some(name) = jmodguard::emoji::line_label(line) {
-            let emoji = jmodguard::emoji::label(name).unwrap();
-            assert_eq!(
-                body.matches(&format!("**{emoji} {name}:**")).count(),
-                1,
-                "{name}: {body}"
-            );
-        }
-    }
-    assert!(body.contains("`ban`"));
-    assert!(body.contains("`91`"));
-    assert!(
-        requested.lock().is_empty(),
-        "a cached member must not call Discord"
-    );
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn retained_case_visible_after_join_depart_noise() {
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_cases_db_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-    store
-        .initialize_member_directory(scope.clone(), 100, 1_000)
-        .await
-        .unwrap();
-    while !store
-        .backfill_member_case_index(scope.clone(), 100, 100)
-        .await
-        .unwrap()
-    {}
-    crate::cases::record(
-        &app,
-        Some(enrollment.clone()),
-        crate::cases::CaseEntry {
-            action: CaseAction::Ban,
-            outcome: CaseOutcome::Succeeded,
-            subject: 91,
-            actor: Some(7),
-            reason: Some("still visible".into()),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    for round in 0..12_i64 {
-        store
-            .observe_member(
-                scope.clone(),
-                MemberObservation {
-                    user_id: 91,
-                    username: Some(Some("targetuser".into())),
-                    global_name: None,
-                    nickname: None,
-                    joined_at_ms: Some(500 + round),
-                    observed_at_ms: 10_000 + round,
-                    is_join: true,
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .depart_member(scope.clone(), 91, 20_000 + round)
-            .await
-            .unwrap();
-    }
-    let cases = load_case_lines_from_store(&store, scope, UserId::new(91), None).await;
-    let lines = match cases {
-        CasesField::Lines(lines) => lines,
-        other => panic!("expected case lines, got {other:?}"),
-    };
-    assert!(
-        lines.iter().any(|line| line.contains("`ban`")),
-        "ban case must appear despite join/depart history: {lines:?}"
-    );
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn guild_create_voice_without_guild_id_is_not_rejected() {
-    let cache = Cache::new();
-    remember_guild(
-        &cache,
-        10,
-        Some(target_member(10, 91, None)),
-        Some(
-            serde_json::from_value(serde_json::json!({
-                "channel_id": "700",
-                "user_id": "91",
-                "session_id": "sess",
-                "deaf": false,
-                "mute": false,
-                "self_deaf": false,
-                "self_mute": false,
-                "self_video": false,
-                "suppress": false
-            }))
-            .unwrap(),
-        ),
-    );
-    let snapshot = capture_member_snapshot(
-        GuildId::new(10),
-        UserId::new(91),
-        UserId::new(8),
-        &[],
-        &cache,
-    );
-    assert!(matches!(
-        snapshot.voice,
-        VoiceSnapshot::Channel { id: 700, .. }
-    ));
-}
-
-async fn rejecting_user_proxy() -> (
-    serenity::http::Http,
-    Arc<parking_lot::Mutex<String>>,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let captured = Arc::new(parking_lot::Mutex::new(String::new()));
-    let slot = Arc::clone(&captured);
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = Vec::new();
-            loop {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-                if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            *slot.lock() = String::from_utf8_lossy(&request).into_owned();
-            let body = r#"{"code":10013,"message":"fixture"}"#;
-            let response = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-        }
-    });
-    let http = serenity::http::HttpBuilder::new("fixture")
-        .proxy(format!("http://{address}"))
-        .application_id(serenity::model::id::ApplicationId::new(1))
-        .ratelimiter_disabled(true)
-        .build();
-    (http, captured, server)
-}
-
-fn userinfo_command_inputs(
-    guild: u64,
-    actor: u64,
-    target: u64,
-    role: u64,
-) -> (
-    serenity::model::channel::Message,
-    serenity::model::application::Interaction,
-) {
-    let mut author = User::default();
-    author.id = UserId::new(actor);
-    author.name = "mod".into();
-    let partial: serenity::model::guild::PartialMember =
-        serde_json::from_value(serde_json::json!({
-            "deaf": false,
-            "joined_at": null,
-            "mute": false,
-            "nick": null,
-            "roles": [role.to_string()],
-            "pending": false,
-            "premium_since": null,
-            "guild_id": guild.to_string(),
-            "user": null,
-            "permissions": null,
-            "unusual_dm_activity_until": null,
-            "avatar": null,
-            "banner": null,
-            "avatar_decoration_data": null,
-        }))
-        .unwrap();
-    let mut message = serenity::model::channel::Message::default();
-    message.id = serenity::model::id::MessageId::new(9);
-    message.content = format!("!userinfo {target}");
-    message.guild_id = Some(GuildId::new(guild));
-    message.channel_id = ChannelId::new(2);
-    message.author = author.clone();
-    message.member = Some(Box::new(partial));
-    let mut slash_member = Member::default();
-    slash_member.user = author.clone();
-    slash_member.guild_id = GuildId::new(guild);
-    slash_member.roles = vec![RoleId::new(role)];
-    let interaction: serenity::model::application::Interaction =
-        serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "1",
-            "type": 2,
-            "token": "token",
-            "version": 1,
-            "guild_id": guild.to_string(),
-            "channel_id": "2",
-            "locale": "en-US",
-            "app_permissions": "0",
-            "entitlements": [],
-            "authorizing_integration_owners": {},
-            "attachment_size_limit": 10000000,
-            "user": author,
-            "member": slash_member,
-            "data": {
-                "id": "3",
-                "name": "userinfo",
-                "type": 1,
-                "options": [{"name": "user", "type": 6, "value": target.to_string()}]
-            }
-        }))
-        .unwrap();
-    (message, interaction)
-}
-
-// The joined timestamp deliberately contains the same digits as a hidden channel.
-const JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS: &str = "2024-01-01T00:00:00.802Z";
-
-#[tokio::test]
-async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
+async fn userinfo_visibility_redacts_voice_invalid_mentions_and_private_threads() {
     use crate::commands::voice_lookup::{VoiceLookupSnapshot, snapshot_cached_voice};
-    use serenity::model::channel::{
-        ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-    };
-    use serenity::model::permissions::Permissions;
-    const GUILD: u64 = 10;
-    const ACTOR: u64 = 7;
-    const TARGET: u64 = 91;
-    const ROLE: u64 = 50;
     const VOICE: u64 = 700;
+    const PARENT: u64 = 800;
     const VISIBLE_CASE_CHANNEL: u64 = 801;
     const HIDDEN_CASE_CHANNEL: u64 = 802;
+    const PUBLIC_ARCHIVED: u64 = 803;
+    const PRIVATE_ARCHIVED: u64 = 804;
+    const OVERFLOW: &str = "18446744073709551616";
+    const VOICE_TARGET: u64 = 91;
+    const INVALID_TARGET: u64 = 92;
+    const THREAD_TARGET: u64 = 93;
 
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_voice_view_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    app.activation.mark_lock_held(true);
-    let enrollment = crate::db::enroll_guild(&app.db, GUILD as i64, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::cases::record(
-        &app,
-        Some(enrollment),
-        crate::cases::CaseEntry {
-            action: CaseAction::Warning,
-            outcome: CaseOutcome::Succeeded,
-            subject: TARGET,
-            actor: Some(ACTOR),
-            reason: Some(format!(
-                "see <#{VISIBLE_CASE_CHANNEL}> and <#{HIDDEN_CASE_CHANNEL}>"
-            )),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    let cache = Arc::new(Cache::new());
-    let (http, captured, server) = capturing_proxy().await;
-    let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
-    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
+    let fx = StatsDispatch::open(None, false, vec![]).await;
+    let (enrollment, _, _) = fx.temp.enroll_ready().await;
+    for (subject, reason) in [
+        (
+            VOICE_TARGET,
+            format!("see <#{VISIBLE_CASE_CHANNEL}> and <#{HIDDEN_CASE_CHANNEL}>"),
+        ),
+        (
+            INVALID_TARGET,
+            format!("<#0> <@0> <@&0> <#{OVERFLOW}> <@{OVERFLOW}> <@&{OVERFLOW}> <#{VOICE}>"),
+        ),
+        (
+            THREAD_TARGET,
+            format!(
+                "see <#{PARENT}> <#{HIDDEN_CASE_CHANNEL}> <#{PUBLIC_ARCHIVED}> <#{PRIVATE_ARCHIVED}>"
+            ),
+        ),
+    ] {
+        fx.temp
+            .record_case(&enrollment, CaseAction::Warning, subject, &reason)
+            .await;
+    }
 
-    let install = |name: Option<&str>, hidden: bool| {
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(99);
-        guild.name = "fixture".into();
-        let mut everyone = Role::default();
-        everyone.id = RoleId::new(GUILD);
-        everyone.guild_id = guild.id;
-        everyone.permissions = Permissions::empty();
-        guild.roles.insert(everyone.id, everyone);
-        let mut mod_role = Role::default();
-        mod_role.id = RoleId::new(ROLE);
-        mod_role.guild_id = guild.id;
-        mod_role.name = "Mod".into();
-        mod_role.permissions = Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL;
-        guild.roles.insert(mod_role.id, mod_role);
-        let mut notes = GuildChannel::default();
-        notes.id = ChannelId::new(VISIBLE_CASE_CHANNEL);
-        notes.guild_id = guild.id;
-        notes.name = "notes".into();
-        guild.channels.insert(notes.id, notes);
-        if let Some(name) = name {
-            let mut voice = GuildChannel::default();
-            voice.id = ChannelId::new(VOICE);
-            voice.guild_id = guild.id;
-            voice.kind = ChannelType::Voice;
-            voice.name = name.into();
-            if hidden {
-                voice.permission_overwrites = vec![PermissionOverwrite {
-                    kind: PermissionOverwriteType::Member(UserId::new(ACTOR)),
-                    allow: Permissions::empty(),
-                    deny: Permissions::VIEW_CHANNEL,
-                }];
-            }
-            guild.channels.insert(voice.id, voice);
-        }
-        let mut target = target_member(GUILD, TARGET, Some("Nick"));
+    let case_reason = |content: &str| {
+        content
+            .lines()
+            .find_map(|line| line.split_once(" — see ").map(|(_, reason)| reason))
+            .unwrap_or_else(|| panic!("no fixture case reason in {content}"))
+            .to_string()
+    };
+    let voice_line = |content: &str| {
+        content
+            .lines()
+            .find(|line| line.contains("**🔊 Voice:**"))
+            .unwrap_or_else(|| panic!("no voice line in {content}"))
+            .to_string()
+    };
+    let add_target_with_voice = |guild: &mut Guild, target_id: u64| {
+        let mut target = target_member(GUILD, target_id, Some("Nick"));
         target.joined_at = Some(JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS.parse().unwrap());
         guild.members.insert(target.user.id, target);
-        let mut caller = target_member(GUILD, ACTOR, None);
-        caller.user.name = "mod".into();
-        caller.roles = vec![RoleId::new(ROLE)];
-        guild.members.insert(caller.user.id, caller);
         guild.voice_states.insert(
-            UserId::new(TARGET),
-            serde_json::from_value(serde_json::json!({
-                "channel_id": VOICE.to_string(),
-                "user_id": TARGET.to_string(),
-                "guild_id": GUILD.to_string(),
-                "session_id": "sess",
-                "deaf": false,
-                "mute": false,
-                "self_deaf": false,
-                "self_mute": false,
-                "self_video": false,
-                "suppress": false
-            }))
-            .unwrap(),
+            UserId::new(target_id),
+            voice_state(Some(GUILD), VOICE, target_id),
         );
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-        cache.update(&mut event);
     };
 
-    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
-
-    let report_from = |label: &str| {
-        let report = report_content(label, &captured);
-        assert!(
-            report.contains("**👤 User info**"),
-            "{label} did not pass command authorization: {report}"
+    // 1. Voice channel visibility (visible, hidden via member deny overwrite, uncached).
+    for (label, voice_name, hidden, expect_visible) in [
+        ("visible", Some("Lobby"), false, true),
+        ("hidden", Some("Secret staff room"), true, false),
+        ("uncached", None, false, false),
+    ] {
+        fx.install_with(
+            Permissions::empty(),
+            Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL,
+            true,
+            |guild| {
+                guild.channels.insert(
+                    ChannelId::new(VISIBLE_CASE_CHANNEL),
+                    make_channel(GUILD, VISIBLE_CASE_CHANNEL, ChannelType::Text, "notes"),
+                );
+                if let Some(name) = voice_name {
+                    let mut voice = make_channel(GUILD, VOICE, ChannelType::Voice, name);
+                    if hidden {
+                        voice.permission_overwrites = vec![PermissionOverwrite {
+                            kind: PermissionOverwriteType::Member(UserId::new(ACTOR)),
+                            allow: Permissions::empty(),
+                            deny: Permissions::VIEW_CHANNEL,
+                        }];
+                    }
+                    guild.channels.insert(voice.id, voice);
+                }
+                add_target_with_voice(guild, VOICE_TARGET);
+            },
         );
-        assert_eq!(
-            rendered_test_case_reason(&report),
-            format!(r"\<\#{VISIBLE_CASE_CHANNEL}\> and {VOICE_UNAVAILABLE}"),
-            "{label} must retain the visible case channel and redact the uncached one"
-        );
-        report
-    };
-
-    install(Some("Lobby"), false);
-    crate::commands::handle_prefix(
-        &app,
-        http.as_ref(),
-        &cache,
-        Arc::clone(&cfg),
-        &message,
-        Some(&ctx),
-    )
-    .await
-    .unwrap();
-    let prefix = report_from("visible prefix");
-    crate::commands::handle_interaction(&app, &ctx, interaction.clone()).await;
-    let slash = report_from("visible slash");
-    for report in [&prefix, &slash] {
-        let voice = voice_line_from_content(report);
-        assert!(voice.contains("Lobby"), "{voice}");
-        assert!(voice.contains("`700`") || voice.contains("700"), "{voice}");
+        if hidden {
+            let guild = fx.cache.guild(GuildId::new(GUILD)).unwrap();
+            assert_eq!(
+                crate::commands::permission_level(0, &guild.roles, ACTOR, [ROLE]),
+                crate::commands::PermLevel::Mod
+            );
+            assert!(!crate::commands::member_can_view_channel(
+                &guild,
+                UserId::new(ACTOR),
+                &[RoleId::new(ROLE)],
+                ChannelId::new(VOICE),
+            ));
+            assert_eq!(
+                snapshot_cached_voice(
+                    &fx.cache,
+                    GuildId::new(GUILD),
+                    UserId::new(ACTOR),
+                    &[RoleId::new(ROLE)],
+                    UserId::new(VOICE_TARGET),
+                ),
+                VoiceLookupSnapshot::ChannelUnavailable
+            );
+        }
+        let (prefix, slash) = fx.userinfo_reports(VOICE_TARGET, label).await;
+        for report in [&prefix, &slash] {
+            assert!(report.contains("**👤 User info**"), "{label}: {report}");
+            assert_eq!(
+                case_reason(report),
+                format!(r"\<\#{VISIBLE_CASE_CHANNEL}\> and {VOICE_UNAVAILABLE}"),
+                "{label}"
+            );
+            let voice = voice_line(report);
+            if expect_visible {
+                assert!(voice.contains("Lobby") && voice.contains("700"), "{voice}");
+            } else {
+                assert!(voice.contains(VOICE_UNAVAILABLE), "{label}: {voice}");
+                for leaked in ["Secret", "700"] {
+                    assert!(!voice.contains(leaked), "{label}: {voice}");
+                }
+                for leaked in ["Secret staff room", "Ghost", &format!("`{VOICE}`")] {
+                    assert!(!report.contains(leaked), "{label}: {report}");
+                }
+            }
+        }
     }
 
-    install(Some("Secret staff room"), true);
-    {
-        let guild = cache.guild(GuildId::new(GUILD)).unwrap();
-        assert_eq!(
-            crate::commands::permission_level(0, &guild.roles, ACTOR, [ROLE]),
-            crate::commands::PermLevel::Mod
-        );
-        assert!(!crate::commands::member_can_view_channel(
-            &guild,
-            UserId::new(ACTOR),
-            &[RoleId::new(ROLE)],
-            ChannelId::new(VOICE),
-        ));
-    }
-    assert_eq!(
-        snapshot_cached_voice(
-            &cache,
-            GuildId::new(GUILD),
-            UserId::new(ACTOR),
-            &[RoleId::new(ROLE)],
-            UserId::new(TARGET),
-        ),
-        VoiceLookupSnapshot::ChannelUnavailable
-    );
-    crate::commands::handle_prefix(
-        &app,
-        http.as_ref(),
-        &cache,
-        Arc::clone(&cfg),
-        &message,
-        Some(&ctx),
-    )
-    .await
-    .unwrap();
-    let prefix = report_from("hidden prefix");
-    crate::commands::handle_interaction(&app, &ctx, interaction.clone()).await;
-    let slash = report_from("hidden slash");
-    for report in [&prefix, &slash] {
-        let voice = voice_line_from_content(report);
-        assert!(voice.contains(VOICE_UNAVAILABLE), "{voice}");
-        assert!(!voice.contains("Secret"), "{voice}");
-        assert!(!voice.contains("700"), "{voice}");
-        assert!(!report.contains("Secret staff room"), "{report}");
-    }
-
-    install(None, false);
-    crate::commands::handle_prefix(&app, http.as_ref(), &cache, cfg, &message, Some(&ctx))
-        .await
-        .unwrap();
-    let prefix = report_from("uncached prefix");
-    crate::commands::handle_interaction(&app, &ctx, interaction).await;
-    let slash = report_from("uncached slash");
-    for report in [&prefix, &slash] {
-        let voice = voice_line_from_content(report);
-        assert!(voice.contains(VOICE_UNAVAILABLE), "{voice}");
-        assert!(!voice.contains("700"), "{voice}");
-        assert!(!report.contains("Ghost"), "{report}");
-        assert!(!report.contains(&format!("`{VOICE}`")), "{report}");
-    }
-
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
-    use serenity::model::channel::GuildChannel;
-    use serenity::model::permissions::Permissions;
-    const GUILD: u64 = 10;
-    const ACTOR: u64 = 7;
-    const TARGET: u64 = 91;
-    const ROLE: u64 = 50;
-    const VISIBLE: u64 = 700;
-    const OVERFLOW: &str = "18446744073709551616";
-    let reason = format!("<#0> <@0> <@&0> <#{OVERFLOW}> <@{OVERFLOW}> <@&{OVERFLOW}> <#{VISIBLE}>");
-
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_bad_ids_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    app.activation.mark_lock_held(true);
-    let enrollment = crate::db::enroll_guild(&app.db, GUILD as i64, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::cases::record(
-        &app,
-        Some(enrollment),
-        crate::cases::CaseEntry {
-            action: CaseAction::Warning,
-            outcome: CaseOutcome::Succeeded,
-            subject: TARGET,
-            actor: Some(ACTOR),
-            reason: Some(reason),
-            evidence: CaseEvidence::Unavailable,
+    // 2. Invalid/zero/overflow mention IDs are redacted and never resolve.
+    fx.install_with(
+        Permissions::VIEW_CHANNEL,
+        Permissions::MANAGE_MESSAGES,
+        false,
+        |guild| {
+            guild.channels.insert(
+                ChannelId::new(VOICE),
+                make_channel(GUILD, VOICE, ChannelType::Text, "notes"),
+            );
+            guild.members.insert(
+                UserId::new(INVALID_TARGET),
+                target_member(GUILD, INVALID_TARGET, Some("Nick")),
+            );
         },
-        crate::cases::application_source(),
-    )
-    .await;
-    let cache = Arc::new(Cache::new());
-    let mut guild = Guild::default();
-    guild.id = GuildId::new(GUILD);
-    guild.owner_id = UserId::new(99);
-    guild.name = "fixture".into();
-    let mut everyone = Role::default();
-    everyone.id = RoleId::new(GUILD);
-    everyone.guild_id = guild.id;
-    everyone.permissions = Permissions::VIEW_CHANNEL;
-    guild.roles.insert(everyone.id, everyone);
-    let mut mod_role = Role::default();
-    mod_role.id = RoleId::new(ROLE);
-    mod_role.guild_id = guild.id;
-    mod_role.name = "Mod".into();
-    mod_role.permissions = Permissions::MANAGE_MESSAGES;
-    guild.roles.insert(mod_role.id, mod_role);
-    let mut visible = GuildChannel::default();
-    visible.id = ChannelId::new(VISIBLE);
-    visible.guild_id = guild.id;
-    visible.name = "notes".into();
-    guild.channels.insert(visible.id, visible);
-    guild.members.insert(
-        UserId::new(TARGET),
-        target_member(GUILD, TARGET, Some("Nick")),
     );
-    let mut event: GuildCreateEvent =
-        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-    cache.update(&mut event);
-    let (http, captured, server) = capturing_proxy().await;
-    let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
     for token in ["0", "<@0>", OVERFLOW, &format!("<@{OVERFLOW}>")] {
         assert_eq!(
-            crate::commands::resolve_user_name(&ctx, GuildId::new(GUILD), token),
+            crate::commands::resolve_user_name(&fx.ctx, GuildId::new(GUILD), token),
             crate::commands::UserNameMatch::NotFound,
             "{token}"
         );
     }
-    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
-    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
-
-    crate::commands::handle_prefix(
-        &app,
-        http.as_ref(),
-        &cache,
-        Arc::clone(&cfg),
-        &message,
-        Some(&ctx),
-    )
-    .await
-    .unwrap();
-    let prefix = report_content("prefix", &captured);
-    crate::commands::handle_interaction(&app, &ctx, interaction).await;
-    let slash = report_content("slash", &captured);
+    let (prefix, slash) = fx.userinfo_reports(INVALID_TARGET, "invalid ids").await;
     for content in [prefix, slash] {
         let cases = content
             .lines()
             .find(|line| line.contains('`') && line.contains("unavailable"))
             .unwrap_or_else(|| panic!("no case line in {content}"));
-        assert!(cases.matches("unavailable").count() >= 6, "{cases}");
-        assert!(cases.contains("700"), "{cases}");
-        assert!(!cases.contains("#0"), "{cases}");
-        assert!(!cases.contains("<@0"), "{cases}");
-        assert!(!cases.contains("<@&0"), "{cases}");
-        assert!(!cases.contains(OVERFLOW), "{cases}");
+        assert!(
+            cases.matches("unavailable").count() >= 6 && cases.contains("700"),
+            "{cases}"
+        );
+        for forbidden in ["#0", "<@0", "<@&0", OVERFLOW] {
+            assert!(!cases.contains(forbidden), "{forbidden} in {cases}");
+        }
         assert!(content.contains("**👤 User info**"), "{content}");
     }
 
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
-    use serenity::model::channel::{
-        ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-    };
-    use serenity::model::permissions::Permissions;
-    const GUILD: u64 = 10;
-    const ACTOR: u64 = 7;
-    const TARGET: u64 = 91;
-    const ROLE: u64 = 50;
-    const VOICE: u64 = 700;
-    const PARENT: u64 = 800;
-    const PRIVATE: u64 = 802;
-    const PUBLIC_ARCHIVED: u64 = 803;
-    const PRIVATE_ARCHIVED: u64 = 804;
-    let reason = format!("see <#{PARENT}> <#{PRIVATE}> <#{PUBLIC_ARCHIVED}> <#{PRIVATE_ARCHIVED}>");
-
-    let path = std::env::temp_dir().join(format!(
-        "userinfo_private_thread_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = Arc::new(
-        BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap(),
-    );
-    app.activation.mark_lock_held(true);
-    let enrollment = crate::db::enroll_guild(&app.db, GUILD as i64, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment.clone()).await.unwrap();
-    ready_userinfo_case_index(&app, &enrollment).await;
-    crate::cases::record(
-        &app,
-        Some(enrollment),
-        crate::cases::CaseEntry {
-            action: CaseAction::Warning,
-            outcome: CaseOutcome::Succeeded,
-            subject: TARGET,
-            actor: Some(ACTOR),
-            reason: Some(reason),
-            evidence: CaseEvidence::Unavailable,
-        },
-        crate::cases::application_source(),
-    )
-    .await;
-    let cache = Arc::new(Cache::new());
-    let (http, captured, server) = capturing_proxy().await;
-    let http = Arc::new(http);
-    let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
-    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
-
+    // 3. Private thread visibility: requires Manage Threads (not denied on parent).
     let thread = |id: u64, kind: ChannelType, name: &str, archived: bool| {
-        let mut channel = GuildChannel::default();
-        channel.id = ChannelId::new(id);
-        channel.guild_id = GuildId::new(GUILD);
+        let mut channel = make_channel(GUILD, id, kind, name);
         channel.parent_id = Some(ChannelId::new(PARENT));
-        channel.kind = kind;
-        channel.name = name.into();
         channel.thread_metadata = Some(
             serde_json::from_value(serde_json::json!({
-                "archived": archived,
-                "auto_archive_duration": 60,
-                "locked": false
+                "archived": archived, "auto_archive_duration": 60, "locked": false
             }))
             .unwrap(),
         );
         channel.member = Some(
             serde_json::from_value(serde_json::json!({
-                "join_timestamp": "2024-01-01T00:00:00.000000+00:00",
-                "flags": 0
+                "join_timestamp": "2024-01-01T00:00:00.000000+00:00", "flags": 0
             }))
             .unwrap(),
         );
         channel
     };
-    let install = |manage_threads: bool, deny_manage_threads: bool| {
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(99);
-        guild.name = "fixture".into();
-        let mut everyone = Role::default();
-        everyone.id = RoleId::new(GUILD);
-        everyone.guild_id = guild.id;
-        everyone.permissions = Permissions::empty();
-        guild.roles.insert(everyone.id, everyone);
-        let mut mod_role = Role::default();
-        mod_role.id = RoleId::new(ROLE);
-        mod_role.guild_id = guild.id;
-        mod_role.name = "Mod".into();
-        mod_role.permissions = Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL;
-        if manage_threads {
-            mod_role.permissions |= Permissions::MANAGE_THREADS;
-        }
-        guild.roles.insert(mod_role.id, mod_role);
-        let mut parent = GuildChannel::default();
-        parent.id = ChannelId::new(PARENT);
-        parent.guild_id = guild.id;
-        parent.kind = ChannelType::Text;
-        parent.name = "notes".into();
-        if deny_manage_threads {
-            parent.permission_overwrites = vec![PermissionOverwrite {
-                kind: PermissionOverwriteType::Role(RoleId::new(ROLE)),
-                allow: Permissions::empty(),
-                deny: Permissions::MANAGE_THREADS,
-            }];
-        }
-        guild.channels.insert(parent.id, parent);
-        let mut voice = GuildChannel::default();
-        voice.id = ChannelId::new(VOICE);
-        voice.guild_id = guild.id;
-        voice.kind = ChannelType::Voice;
-        voice.name = "Lobby".into();
-        guild.channels.insert(voice.id, voice);
-        guild.threads.push(thread(
-            PRIVATE,
-            ChannelType::PrivateThread,
-            "secret-thread",
-            false,
-        ));
-        guild.threads.push(thread(
-            PUBLIC_ARCHIVED,
-            ChannelType::PublicThread,
-            "open-archive",
-            true,
-        ));
-        guild.threads.push(thread(
-            PRIVATE_ARCHIVED,
-            ChannelType::PrivateThread,
-            "old-secret",
-            true,
-        ));
-        let mut target = target_member(GUILD, TARGET, Some("Nick"));
-        target.joined_at = Some(JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS.parse().unwrap());
-        guild.members.insert(target.user.id, target);
-        let mut caller = target_member(GUILD, ACTOR, None);
-        caller.user.name = "mod".into();
-        caller.roles = vec![RoleId::new(ROLE)];
-        guild.members.insert(caller.user.id, caller);
-        guild.voice_states.insert(
-            UserId::new(TARGET),
-            serde_json::from_value(serde_json::json!({
-                "channel_id": VOICE.to_string(),
-                "user_id": TARGET.to_string(),
-                "guild_id": GUILD.to_string(),
-                "session_id": "sess",
-                "deaf": false,
-                "mute": false,
-                "self_deaf": false,
-                "self_mute": false,
-                "self_video": false,
-                "suppress": false
-            }))
-            .unwrap(),
-        );
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-        cache.update(&mut event);
-    };
-
-    let (message, interaction) = userinfo_command_inputs(GUILD, ACTOR, TARGET, ROLE);
-
-    let run = |label: &str| {
-        captured.lock().clear();
-        let prefix_label = format!("{label} prefix");
-        let slash_label = format!("{label} slash");
-        let app = Arc::clone(&app);
-        let http = Arc::clone(&http);
-        let cache = Arc::clone(&cache);
-        let cfg = Arc::clone(&cfg);
-        let message = message.clone();
-        let ctx = ctx.clone();
-        let interaction = interaction.clone();
-        let captured = Arc::clone(&captured);
-        async move {
-            crate::commands::handle_prefix(&app, http.as_ref(), &cache, cfg, &message, Some(&ctx))
-                .await
-                .unwrap();
-            let prefix = report_content(&prefix_label, &captured);
-            crate::commands::handle_interaction(&app, &ctx, interaction).await;
-            let slash = report_content(&slash_label, &captured);
-            (prefix, slash)
-        }
-    };
-
-    install(false, false);
-    {
-        let guild = cache.guild(GuildId::new(GUILD)).unwrap();
-        let roles = [RoleId::new(ROLE)];
-        assert_eq!(
-            crate::commands::permission_level(0, &guild.roles, ACTOR, [ROLE]),
-            crate::commands::PermLevel::Mod
-        );
-        assert!(
-            guild
-                .threads
-                .iter()
-                .any(|thread| thread.id == ChannelId::new(PRIVATE)
-                    && thread.kind == ChannelType::PrivateThread
-                    && thread.member.is_some()),
-            "the private thread must be cached with the bot's membership"
-        );
-        assert!(crate::commands::member_can_view_channel(
-            &guild,
-            UserId::new(ACTOR),
-            &roles,
-            ChannelId::new(PRIVATE),
-        ));
-        assert!(!crate::commands::private_thread_visible_to(
-            &guild,
-            UserId::new(ACTOR),
-            &roles,
-            ChannelId::new(PRIVATE),
-        ));
-        assert!(crate::commands::private_thread_visible_to(
-            &guild,
-            UserId::new(ACTOR),
-            &roles,
-            ChannelId::new(PUBLIC_ARCHIVED),
-        ));
-    }
-    let (prefix, slash) = run("hidden").await;
     let redacted =
         format!(r"\<\#{PARENT}\> {VOICE_UNAVAILABLE} \<\#{PUBLIC_ARCHIVED}\> {VOICE_UNAVAILABLE}");
-    for content in [&prefix, &slash] {
-        assert_eq!(rendered_test_case_reason(content), redacted, "{content}");
-        assert!(!content.contains("secret-thread"), "{content}");
-        assert!(!content.contains("old-secret"), "{content}");
-        let voice = voice_line_from_content(content);
-        assert!(voice.contains("Lobby"), "{voice}");
-        assert!(voice.contains("700"), "{voice}");
-    }
+    let full = format!(
+        r"\<\#{PARENT}\> \<\#{HIDDEN_CASE_CHANNEL}\> \<\#{PUBLIC_ARCHIVED}\> \<\#{PRIVATE_ARCHIVED}\>"
+    );
 
-    install(true, false);
-    let (prefix, slash) = run("manage threads").await;
-    for content in [&prefix, &slash] {
-        assert_eq!(
-            rendered_test_case_reason(content),
-            format!(
-                r"\<\#{PARENT}\> \<\#{PRIVATE}\> \<\#{PUBLIC_ARCHIVED}\> \<\#{PRIVATE_ARCHIVED}\>"
-            ),
-            "{content}"
+    for (label, manage_threads, deny_manage_threads, expect_visible) in [
+        ("hidden", false, false, false),
+        ("manage threads", true, false, true),
+        ("manage threads denied", true, true, false),
+    ] {
+        let mut role_perms = Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL;
+        if manage_threads {
+            role_perms |= Permissions::MANAGE_THREADS;
+        }
+        fx.install_with(Permissions::empty(), role_perms, true, |guild| {
+            let mut parent = make_channel(GUILD, PARENT, ChannelType::Text, "notes");
+            if deny_manage_threads {
+                parent.permission_overwrites = vec![PermissionOverwrite {
+                    kind: PermissionOverwriteType::Role(RoleId::new(ROLE)),
+                    allow: Permissions::empty(),
+                    deny: Permissions::MANAGE_THREADS,
+                }];
+            }
+            guild.channels.insert(parent.id, parent);
+            guild.channels.insert(
+                ChannelId::new(VOICE),
+                make_channel(GUILD, VOICE, ChannelType::Voice, "Lobby"),
+            );
+            guild.threads.extend([
+                thread(
+                    HIDDEN_CASE_CHANNEL,
+                    ChannelType::PrivateThread,
+                    "secret-thread",
+                    false,
+                ),
+                thread(
+                    PUBLIC_ARCHIVED,
+                    ChannelType::PublicThread,
+                    "open-archive",
+                    true,
+                ),
+                thread(
+                    PRIVATE_ARCHIVED,
+                    ChannelType::PrivateThread,
+                    "old-secret",
+                    true,
+                ),
+            ]);
+            add_target_with_voice(guild, THREAD_TARGET);
+        });
+        if !manage_threads {
+            let guild = fx.cache.guild(GuildId::new(GUILD)).unwrap();
+            let roles = [RoleId::new(ROLE)];
+            assert_eq!(
+                crate::commands::permission_level(0, &guild.roles, ACTOR, [ROLE]),
+                crate::commands::PermLevel::Mod
+            );
+            assert!(
+                guild
+                    .threads
+                    .iter()
+                    .any(|t| t.id == ChannelId::new(HIDDEN_CASE_CHANNEL)
+                        && t.kind == ChannelType::PrivateThread
+                        && t.member.is_some()),
+                "the private thread must be cached with the bot's membership"
+            );
+            assert!(crate::commands::member_can_view_channel(
+                &guild,
+                UserId::new(ACTOR),
+                &roles,
+                ChannelId::new(HIDDEN_CASE_CHANNEL),
+            ));
+            assert!(!crate::commands::private_thread_visible_to(
+                &guild,
+                UserId::new(ACTOR),
+                &roles,
+                ChannelId::new(HIDDEN_CASE_CHANNEL),
+            ));
+            assert!(crate::commands::private_thread_visible_to(
+                &guild,
+                UserId::new(ACTOR),
+                &roles,
+                ChannelId::new(PUBLIC_ARCHIVED),
+            ));
+        }
+        let (prefix, slash) = fx.userinfo_reports(THREAD_TARGET, label).await;
+        let expected = if expect_visible { &full } else { &redacted };
+        for content in [&prefix, &slash] {
+            assert_eq!(case_reason(content), *expected, "{label}: {content}");
+            if !expect_visible {
+                assert!(
+                    !content.contains("secret-thread") && !content.contains("old-secret"),
+                    "{label}: {content}"
+                );
+            }
+            if !manage_threads {
+                let voice = voice_line(content);
+                assert!(voice.contains("Lobby") && voice.contains("700"), "{voice}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
+    let fx = StatsDispatch::open(None, false, vec![]).await;
+    fx.install_with(
+        Permissions::empty(),
+        Permissions::MANAGE_MESSAGES,
+        false,
+        |_| {},
+    );
+    let target = target_member(GUILD, TARGET, None).user;
+    let user_options = serde_json::json!([{"name": "user", "type": 6, "value": "91"}]);
+    let mut observed = Vec::new();
+    let mut observe = || {
+        let reads: Vec<_> = fx
+            .captured
+            .lock()
+            .iter()
+            .filter_map(|r| r.lines().next())
+            .filter(|route| route.starts_with("GET ") && route.contains("/users/"))
+            .map(str::to_owned)
+            .collect();
+        observed.push((
+            reads,
+            fx.sent("userinfo")["content"].as_str().unwrap().to_owned(),
+        ));
+    };
+
+    fx.slash_with_resolved(
+        "userinfo",
+        user_options.clone(),
+        serde_json::json!({"users": {"91": target}}),
+    )
+    .await;
+    observe();
+    fx.slash("userinfo").await;
+    fx.assert_slash_visibility(false);
+    observe();
+    fx.prefix_with_mentions("!userinfo <@91>", vec![target])
+        .await;
+    observe();
+    fx.prefix("!userinfo").await;
+    observe();
+    fx.prefix_with_mentions("!userinfo 93", vec![StatsDispatch::author()])
+        .await;
+    observe();
+    let wrong = target_member(GUILD, 92, None).user;
+    fx.slash_with_resolved(
+        "userinfo",
+        user_options,
+        serde_json::json!({"users": {"91": wrong}}),
+    )
+    .await;
+    observe();
+
+    assert_eq!(
+        observed.iter().map(|(r, _)| r.len()).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 1, 1],
+        "slash target, slash self, prefix mention, prefix self, raw ID, mismatched resolved ID"
+    );
+    assert!(observed[4].0[0].contains("/users/93 ") && observed[5].0[0].contains("/users/91 "));
+    for ((_, reply), name) in observed.iter().zip([
+        "targetuser",
+        "mod",
+        "targetuser",
+        "mod",
+        "restidentity",
+        MISSING,
+    ]) {
+        assert!(
+            reply.contains(&format!("Username:** {name}")) && reply.contains("Roles:** missing"),
+            "{reply}"
         );
     }
-
-    install(true, true);
-    let (prefix, slash) = run("manage threads denied").await;
-    for content in [&prefix, &slash] {
-        assert_eq!(rendered_test_case_reason(content), redacted, "{content}");
-        assert!(!content.contains("secret-thread"), "{content}");
-        assert!(!content.contains("old-secret"), "{content}");
+    for index in [0, 2] {
+        assert!(observed[index].1.contains("Global name:** Target Display"));
     }
-
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
 }
 
-fn rendered_test_case_reason(content: &str) -> &str {
-    content
-        .lines()
-        .find_map(|line| line.split_once(" — see ").map(|(_, reason)| reason))
-        .unwrap_or_else(|| panic!("no fixture case reason in {content}"))
-}
+// ============================================================================
+// Command moderation actions, log context, plans, and purge
+// ============================================================================
 
-fn voice_line_from_content(content: &str) -> String {
-    content
-        .lines()
-        .find(|line| line.contains("**🔊 Voice:**"))
-        .unwrap_or_else(|| panic!("no voice line in {content}"))
-        .to_string()
-}
-
-fn report_content(label: &str, captured: &Arc<parking_lot::Mutex<Vec<String>>>) -> String {
-    let requests = std::mem::take(&mut *captured.lock());
-    let report = requests
-        .iter()
-        .find(|raw| raw.contains("**🔊 Voice:**"))
-        .unwrap_or_else(|| panic!("{label} produced no userinfo report: {requests:?}"));
-    let message = message_fields(report);
-    message["content"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{label} had no content in {message}"))
-        .to_string()
-}
-
-// Real behavior execution, SQLite enrollment and REST serialization; only the
-// Discord service is a local HTTP fixture. Prefix and slash share log_outcome.
-async fn assert_command_mod_action(name: &str, args: &str, targeted: bool) {
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == name)
-        .unwrap();
-    assert_configured_command_mod_action(cmd, args, targeted, 1).await;
-}
-
-async fn assert_configured_command_mod_action(
-    cmd: crate::types::CommandDef,
-    args: &str,
-    targeted: bool,
-    invocations: usize,
-) {
-    assert_command_report(cmd, args, targeted, invocations, "mod_action", None).await;
-}
-
-async fn assert_command_report(
-    cmd: crate::types::CommandDef,
-    args: &str,
-    targeted: bool,
-    invocations: usize,
-    event: &str,
-    custom: Option<(&str, &str)>,
-) {
-    let expected = custom.map(|(_, expected)| [expected]);
-    assert_command_reports(
-        cmd,
-        args,
-        targeted,
-        invocations,
-        event,
-        custom.map(|(template, _)| (template, expected.as_ref().unwrap().as_slice())),
+#[tokio::test]
+async fn command_mod_action_shipped_and_plan_matrix() {
+    let template = EnrolledTemplate::new().await;
+    for (name, args, targeted, invocations) in [
+        ("warn", "91 test reason", true, 1),
+        ("kick", "91 test reason", true, 1),
+        ("ban", "91 test reason", true, 1),
+        ("timeout", "91 5 test reason", true, 1),
+        ("timeout", "91 0 test reason", true, 1),
+        ("warns", "91", true, 1),
+        ("userinfo", "91", true, 1),
+        ("banlist", "", false, 1),
+        ("softban", "91 test reason", true, 1),
+        ("unban", "91 test reason", true, 1),
+        ("warnclear", "91", true, 1),
+        ("ban", "91 test reason", true, 2),
+    ] {
+        StatsDispatch::assert_command_reports(
+            &template,
+            default_cmd(name),
+            args,
+            targeted,
+            invocations,
+            "mod_action",
+            None,
+        )
+        .await;
+    }
+    for explicit_log in [true, false] {
+        let mut steps = vec![PlanStep::AddRole { role_id: ROLE }];
+        if explicit_log {
+            steps.push(PlanStep::Log {
+                event: "mod_action".into(),
+                template: "custom {user}".into(),
+            });
+        }
+        StatsDispatch::assert_command_reports(
+            &template,
+            custom_plan_cmd("custom-plan", "mod", "mod_action", steps),
+            "91",
+            true,
+            1,
+            "mod_action",
+            None,
+        )
+        .await;
+    }
+    StatsDispatch::assert_command_reports(
+        &template,
+        custom_plan_cmd(
+            "review-plan",
+            "mod",
+            "plan_executed",
+            vec![PlanStep::Reply {
+                template: "hello {user}".into(),
+            }],
+        ),
+        "",
+        false,
+        1,
+        "plan_executed",
+        None,
     )
     .await;
 }
 
-async fn assert_command_reports(
-    cmd: crate::types::CommandDef,
-    args: &str,
-    targeted: bool,
-    invocations: usize,
-    event: &str,
-    custom: Option<(&str, &[&str])>,
-) {
-    let reports_per_invocation = custom.map_or(1, |(_, expected)| expected.len());
-    let name = &cmd.name;
-    let path = std::env::temp_dir().join(format!("command_log_{:032x}.db", rand::random::<u128>()));
-    let app = BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-    app.activation.mark_lock_held(true);
-    let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    app.tenant.activate(enrollment).await.unwrap();
-    crate::db::upsert_log_channel(&app.db, 10, event, 999)
-        .await
-        .unwrap();
-    if let Some((template, _)) = custom {
-        crate::db::upsert_template(&app.db, 10, event, template)
-            .await
-            .unwrap();
-    }
-    let cache = Arc::new(Cache::new());
-    remember_guild(&cache, 10, Some(target_member(10, 91, None)), None);
-    let (http, requests, server) = capturing_proxy_for_commands(true).await;
-    let ctx = test_context(Arc::new(http), cache).await;
-    let mut actor = target_member(10, 7, Some("Moderator"));
-    actor.user.name = "Moderator".into();
-    for invocation in 1..=invocations {
-        let env = crate::commands::CmdEnv {
-            app: &app,
-            ctx: &ctx,
-            cmd: &cmd,
-            guild_id: GuildId::new(10),
-            channel_id: ChannelId::new(1),
-            actor: UserId::new(7),
-            actor_member: actor.clone(),
-            args: Args::new(args),
-            dm: false,
-            source_message: None,
-        };
-        let outcome = crate::commands::behaviors::run(&env).await.unwrap();
-        assert_eq!(
-            outcome.vars["user"], "Moderator",
-            "reply user must remain the actor"
+#[tokio::test]
+async fn command_log_context_custom_and_plan_matrix() {
+    let template = EnrolledTemplate::new().await;
+    const STD_TPL: &str = "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{action}|{reason}";
+    const PLAN_TPL: &str =
+        "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{content}|{response}";
+    const PLAN_HEAD: &str = "review-plan|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)";
+
+    // Command alias must not replace the behavior's action.
+    for (name, args) in [
+        ("warn", "91 test reason"),
+        ("ban", "91 test reason"),
+        ("timeout", "91 5 test reason"),
+        ("kick", "91 test reason"),
+        ("softban", "91 test reason"),
+        ("unban", "91 test reason"),
+    ] {
+        let mut cmd = default_cmd(name);
+        cmd.name = format!("review-{name}");
+        let expected = format!(
+            "review-{name}|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{name}|test reason"
         );
-        crate::commands::log_outcome(
-            &app,
-            ctx.http.as_ref(),
-            &ctx.cache,
-            crate::commands::OutcomeContext {
-                cmd: &cmd,
-                guild_id: GuildId::new(10),
-                channel_id: ChannelId::new(1),
-                actor_id: UserId::new(7),
-            },
-            outcome,
+        StatsDispatch::assert_command_reports(
+            &template,
+            cmd,
+            args,
+            true,
+            1,
+            "mod_action",
+            Some((STD_TPL, &[expected.as_str()])),
         )
         .await;
-        let count = requests
-            .lock()
-            .iter()
-            .filter(|request| {
-                request.lines().next().unwrap().starts_with("POST ")
-                    && request.contains("/channels/999/messages")
-            })
-            .count();
-        assert_eq!(
-            count,
-            invocation * reports_per_invocation,
-            "{name}: expected reports without extra outcome/automatic duplicates"
+    }
+
+    for (name, alias, args, targeted, tpl, expected) in [
+        (
+            "warnclear",
+            "review-clear",
+            "91",
+            true,
+            "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{action}|{reason}|{count}|{response}",
+            "review-clear|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)|warnclear|0|0|Cleared 0 warnings for targetuser.",
+        ),
+        (
+            "purge",
+            "review-purge",
+            "2",
+            false,
+            "{command}|{channel}|{actor}|{action}|{reason}|{count}",
+            "review-purge|<#1>|Moderator (<@7>)|purge|0 deleted|0",
+        ),
+        (
+            "slowmode",
+            "review-slowmode",
+            "75",
+            false,
+            "{command}|{channel}|{actor}|{action}|{reason}|{seconds}|{duration}",
+            "review-slowmode|<#1>|Moderator (<@7>)|slowmode|1m 15s|75|1m 15s",
+        ),
+    ] {
+        let mut cmd = default_cmd(name);
+        cmd.name = alias.into();
+        StatsDispatch::assert_command_reports(
+            &template,
+            cmd,
+            args,
+            targeted,
+            1,
+            "mod_action",
+            Some((tpl, &[expected])),
+        )
+        .await;
+    }
+
+    for (minutes, duration, event) in [
+        (5, "5m", "timeout_add"),
+        (0, "0s", "timeout_remove"),
+        (5, "5m", "mod_action"),
+        (0, "0s", "mod_action"),
+    ] {
+        let mut cmd = default_cmd("timeout");
+        cmd.name = "review-timeout".into();
+        cmd.log_event = event.into();
+        let expected = format!(
+            "review-timeout|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{minutes}|{duration}|test reason"
         );
+        StatsDispatch::assert_command_reports(
+            &template,
+            cmd,
+            &format!("91 {minutes} test reason"),
+            true,
+            1,
+            event,
+            Some((
+                "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{minutes}|{duration}|{reason}",
+                &[expected.as_str()],
+            )),
+        )
+        .await;
     }
-    let payloads: Vec<serde_json::Value> = requests
-        .lock()
-        .iter()
-        .filter(|request| {
-            request.lines().next().unwrap().starts_with("POST ")
-                && request.contains("/channels/999/messages")
-        })
-        .map(|request| serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap())
-        .collect();
-    assert_eq!(
-        payloads.len(),
-        invocations * reports_per_invocation,
-        "{name}: expected reports without extra outcome/automatic duplicates; payloads={payloads:?}"
-    );
-    for (index, payload) in payloads.iter().enumerate() {
-        let embed = &payload["embeds"][0];
-        if let Some((_, expected)) = custom {
-            let description = embed["description"].as_str().unwrap();
-            assert_eq!(
-                description,
-                expected[index % reports_per_invocation],
-                "{name}"
-            );
-            assert!(!description.contains(['{', '}']));
-            continue;
-        }
-        let fields = embed["fields"].as_array().unwrap();
-        // Shipped labels carry their map emoji in Discord.
-        let field = |name: &str| {
-            let label = format!("{} {name}", jmodguard::emoji::label(name).unwrap());
-            fields.iter().find(|field| field["name"] == label).unwrap()["value"]
-                .as_str()
-                .unwrap()
-        };
-        if event == "plan_executed" {
-            assert_eq!(field("Command"), format!("`{name}`"));
-        } else if targeted {
-            assert_eq!(
-                field("User"),
-                "targetuser · <@91>",
-                "{name}: target, not moderator"
-            );
-            assert!(field("User").contains("91"));
-        } else {
-            assert_eq!(field("User"), "Moderator · <@7>");
-        }
-        if event != "plan_executed" {
-            assert_eq!(field("Moderator"), "Moderator (<@7>)");
-        }
-        for text in fields.iter().map(|field| field["value"].as_str().unwrap()) {
-            assert!(
-                !text.contains(['{', '}']),
-                "{name}: unresolved placeholder: {text}"
-            );
-        }
+
+    for event in ["plan_executed", "mod_action"] {
+        let cmd = custom_plan_cmd(
+            "review-plan",
+            "mod",
+            event,
+            vec![
+                PlanStep::AddRole { role_id: ROLE },
+                PlanStep::Reply {
+                    template: "hello {user}".into(),
+                },
+                PlanStep::Log {
+                    event: event.into(),
+                    template: "step {command}: {target}".into(),
+                },
+                PlanStep::Log {
+                    event: event.into(),
+                    template: "duplicate".into(),
+                },
+            ],
+        );
+        let first = format!("{PLAN_HEAD}|step review-plan: targetuser|hello Moderator");
+        let second = format!("{PLAN_HEAD}|duplicate|hello Moderator");
+        StatsDispatch::assert_command_reports(
+            &template,
+            cmd,
+            "91",
+            true,
+            2,
+            event,
+            Some((PLAN_TPL, &[first.as_str(), second.as_str()])),
+        )
+        .await;
     }
-    server.abort();
-    drop(ctx);
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+
+    for log_event in ["", "plan_executed"] {
+        let cmd = custom_plan_cmd(
+            "review-plan",
+            "mod",
+            log_event,
+            vec![
+                PlanStep::Log {
+                    event: "plan_executed".into(),
+                    template: "FIRST {command}: {user} in {channel}".into(),
+                },
+                PlanStep::Reply {
+                    template: "hello {user}".into(),
+                },
+                PlanStep::Log {
+                    event: "plan_executed".into(),
+                    template: "SECOND {command}: {response}".into(),
+                },
+            ],
+        );
+        StatsDispatch::assert_command_reports(
+            &template,
+            cmd,
+            "",
+            false,
+            1,
+            "plan_executed",
+            Some((
+                "{content}|{command}|{channel}|{user}|{mention}|{actor}",
+                &[
+                    "FIRST review-plan: Moderator in <#1>|review-plan|<#1>|Moderator|<@7>|Moderator (<@7>)",
+                    "SECOND review-plan: hello Moderator|review-plan|<#1>|Moderator|<@7>|Moderator (<@7>)",
+                ],
+            )),
+        )
+        .await;
     }
+
+    let auto_expected = format!("{PLAN_HEAD}|hello Moderator|hello Moderator");
+    StatsDispatch::assert_command_reports(
+        &template,
+        custom_plan_cmd(
+            "review-plan",
+            "mod",
+            "plan_executed",
+            vec![
+                PlanStep::AddRole { role_id: ROLE },
+                PlanStep::Reply {
+                    template: "hello {user}".into(),
+                },
+            ],
+        ),
+        "91",
+        true,
+        1,
+        "plan_executed",
+        Some((PLAN_TPL, &[auto_expected.as_str()])),
+    )
+    .await;
 }
 
-#[tokio::test]
-async fn command_mod_action_warn_once() {
-    assert_command_mod_action("warn", "91 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_kick_once() {
-    assert_command_mod_action("kick", "91 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_ban_once() {
-    assert_command_mod_action("ban", "91 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_timeout_once() {
-    assert_command_mod_action("timeout", "91 5 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_timeout_remove_once() {
-    assert_command_mod_action("timeout", "91 0 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_warns_target() {
-    assert_command_mod_action("warns", "91", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_userinfo_target() {
-    assert_command_mod_action("userinfo", "91", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_without_target() {
-    assert_command_mod_action("banlist", "", false).await;
-}
-
-#[tokio::test]
-async fn command_mod_action_softban_once() {
-    assert_command_mod_action("softban", "91 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_unban_once() {
-    assert_command_mod_action("unban", "91 test reason", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_warnclear_once() {
-    assert_command_mod_action("warnclear", "91", true).await;
-}
-#[tokio::test]
-async fn command_mod_action_existing_ban_keeps_outcome_row() {
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "ban")
-        .unwrap();
-    assert_configured_command_mod_action(cmd, "91 test reason", true, 2).await;
-}
 #[tokio::test]
 async fn command_plan_requires_moderator_permission_and_a_target_where_applicable() {
-    use crate::types::{Behavior, PlanStep};
-
-    let path =
-        std::env::temp_dir().join(format!("targeted-plan-{:032x}.db", rand::random::<u128>()));
-    let app = BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-    app.activation.mark_lock_held(true);
-    let cache = Arc::new(Cache::new());
-    remember_guild(&cache, 10, Some(target_member(10, 91, None)), None);
-    let mut guild = cache.guild(GuildId::new(10)).unwrap().clone();
-    guild
-        .members
-        .insert(UserId::new(7), target_member(10, 7, None));
-    let mut event: GuildCreateEvent =
-        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-    cache.update(&mut event);
-    let (http, requests, server) = capturing_proxy_for_commands(true).await;
-    let ctx = test_context(Arc::new(http), cache).await;
+    let fx = StatsDispatch::open(None, false, vec![]).await;
+    fx.install_with(
+        Permissions::VIEW_CHANNEL,
+        Permissions::empty(),
+        true,
+        |guild| {
+            guild
+                .members
+                .insert(UserId::new(TARGET), target_member(GUILD, TARGET, None));
+        },
+    );
 
     for (step, permission, args, expected_error, expected_write) in [
         (
-            PlanStep::AddRole { role_id: 50 },
+            PlanStep::AddRole { role_id: ROLE },
             "everyone",
             "91",
             Some("targeted action plans require the command permission to be mod or higher"),
@@ -2386,14 +2431,14 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
             None,
         ),
         (
-            PlanStep::AddRole { role_id: 50 },
+            PlanStep::AddRole { role_id: ROLE },
             "everyone",
             "",
             None,
             Some(("PUT", "/guilds/10/members/7/roles/50")),
         ),
         (
-            PlanStep::AddRole { role_id: 50 },
+            PlanStep::AddRole { role_id: ROLE },
             "mod",
             "91",
             None,
@@ -2407,26 +2452,16 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
             Some(("DELETE", "/guilds/10/members/91")),
         ),
     ] {
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "warn")
-            .unwrap();
-        cmd.name = "custom-plan".into();
-        cmd.permission = permission.into();
-        cmd.behavior = Behavior::Plan { steps: vec![step] };
-        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv {
-            app: &app,
-            ctx: &ctx,
-            cmd: &cmd,
-            guild_id: GuildId::new(10),
-            channel_id: ChannelId::new(1),
-            actor: UserId::new(7),
-            actor_member: target_member(10, 7, None),
-            args: Args::new(args),
-            dm: false,
-            source_message: None,
-        })
-        .await;
+        let cmd = custom_plan_cmd("custom-plan", permission, "mod_action", vec![step]);
+        let env = cmd_env(
+            fx.app(),
+            &fx.ctx,
+            &cmd,
+            ACTOR,
+            target_member(GUILD, ACTOR, None),
+            args,
+        );
+        let outcome = crate::commands::behaviors::run(&env).await;
         if let Some(error) = expected_error {
             assert_eq!(
                 outcome.err().expect("plan must be denied").to_string(),
@@ -2435,182 +2470,58 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
         } else {
             assert!(outcome.is_ok(), "{:?}", outcome.err());
         }
-        let captured = std::mem::take(&mut *requests.lock());
-        let writes: Vec<_> = captured
-            .iter()
+        let writes: Vec<_> = std::mem::take(&mut *fx.captured.lock())
+            .into_iter()
             .filter_map(|request| {
                 let mut line = request.lines().next()?.split_whitespace();
-                let method = line.next()?;
+                let method = line.next()?.to_owned();
                 let uri = line.next()?;
-                let path = uri.split_once("/api/v10").map_or(uri, |(_, path)| path);
+                let path = uri
+                    .split_once("/api/v10")
+                    .map_or(uri, |(_, p)| p)
+                    .to_owned();
                 (method != "GET").then_some((method, path))
             })
             .collect();
-        assert_eq!(writes, expected_write.into_iter().collect::<Vec<_>>());
-    }
-    server.abort();
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn command_mod_action_targeted_plan_with_and_without_log_step() {
-    use crate::types::{Behavior, PlanStep};
-    for explicit_log in [true, false] {
-        let mut cmd = jmodguard::defaults::default_commands()
+        let expected: Vec<_> = expected_write
             .into_iter()
-            .find(|cmd| cmd.name == "warn")
-            .unwrap();
-        cmd.name = "custom-plan".into();
-        let mut steps = vec![PlanStep::AddRole { role_id: 50 }];
-        if explicit_log {
-            steps.push(PlanStep::Log {
-                event: "mod_action".into(),
-                template: "custom {user}".into(),
-            });
-        }
-        cmd.behavior = Behavior::Plan { steps };
-        assert_configured_command_mod_action(cmd, "91", true, 1).await;
-    }
-}
-
-#[tokio::test]
-async fn command_log_context_reply_plan_shipped_command() {
-    use crate::types::{Behavior, PlanStep};
-    let mut cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "warn")
-        .unwrap();
-    cmd.name = "review-plan".into();
-    cmd.log_event = "plan_executed".into();
-    cmd.behavior = Behavior::Plan {
-        steps: vec![PlanStep::Reply {
-            template: "hello {user}".into(),
-        }],
-    };
-    assert_command_report(cmd, "", false, 1, "plan_executed", None).await;
-}
-
-async fn assert_custom_command_log_context(name: &str, args: &str) {
-    let mut cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == name)
-        .unwrap();
-    // The command alias must not replace the behavior's action.
-    cmd.name = format!("review-{name}");
-    let template = "{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{action}|{reason}";
-    let expected = format!(
-        "review-{name}|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{name}|test reason"
-    );
-    assert_command_report(
-        cmd,
-        args,
-        true,
-        1,
-        "mod_action",
-        Some((template, &expected)),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn command_log_context_warn_custom() {
-    assert_custom_command_log_context("warn", "91 test reason").await;
-}
-#[tokio::test]
-async fn command_log_context_ban_custom() {
-    assert_custom_command_log_context("ban", "91 test reason").await;
-}
-#[tokio::test]
-async fn command_log_context_timeout_custom() {
-    assert_custom_command_log_context("timeout", "91 5 test reason").await;
-}
-
-#[tokio::test]
-async fn command_log_context_other_moderation_custom() {
-    for name in ["kick", "softban", "unban"] {
-        assert_custom_command_log_context(name, "91 test reason").await;
-    }
-}
-
-#[tokio::test]
-async fn command_log_context_warnclear_response_and_count() {
-    let mut cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "warnclear")
-        .unwrap();
-    cmd.name = "review-clear".into();
-    assert_command_report(
-        cmd, "91", true, 1, "mod_action",
-        Some(("{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{action}|{reason}|{count}|{response}",
-        "review-clear|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)|warnclear|0|0|Cleared 0 warnings for targetuser.")),
-    ).await;
-}
-
-#[tokio::test]
-async fn command_log_context_timeout_events_and_duration() {
-    for (minutes, duration, event) in [
-        (5, "5m", "timeout_add"),
-        (0, "0s", "timeout_remove"),
-        (5, "5m", "mod_action"),
-        (0, "0s", "mod_action"),
-    ] {
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "timeout")
-            .unwrap();
-        cmd.name = "review-timeout".into();
-        cmd.log_event = event.into();
-        let expected = format!(
-            "review-timeout|<#1>|targetuser|91|targetuser|<@91>|91|Moderator (<@7>)|7|{minutes}|{duration}|test reason"
-        );
-        assert_command_report(
-            cmd, &format!("91 {minutes} test reason"), true, 1, event,
-            Some(("{command}|{channel}|{target}|{target_id}|{user}|{mention}|{user_id}|{actor}|{actor_id}|{minutes}|{duration}|{reason}", &expected)),
-        ).await;
+            .map(|(m, p)| (m.to_owned(), p.to_owned()))
+            .collect();
+        assert_eq!(writes, expected);
     }
 }
 
 #[tokio::test]
 async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
-    let path =
-        std::env::temp_dir().join(format!("command-purge-{:032x}.db", rand::random::<u128>()));
-    let app = BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-    app.activation.mark_lock_held(true);
-    let cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "purge")
-        .unwrap();
+    let temp = TempApp::open(None, "command-purge");
+    let cmd = default_cmd("purge");
 
     // 256 would wrap to zero when passed to Serenity as u8 without the clamp.
     for (count, ids) in [("256", &[41, 42][..]), ("1", &[41][..])] {
         let messages = ids
             .iter()
             .map(|&id| {
-                let mut message = serenity::model::channel::Message::default();
-                message.id = serenity::model::id::MessageId::new(id);
+                let mut message = Message::default();
+                message.id = MessageId::new(id);
                 message.channel_id = ChannelId::new(1);
                 message
             })
             .collect();
-        let (http, requests, server) =
-            capturing_proxy_with(true, false, None, messages, None).await;
-        let ctx = test_context(Arc::new(http), Arc::new(Cache::new())).await;
-        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv {
-            app: &app,
-            ctx: &ctx,
-            cmd: &cmd,
-            guild_id: GuildId::new(10),
-            channel_id: ChannelId::new(1),
-            actor: UserId::new(7),
-            actor_member: target_member(10, 7, None),
-            args: Args::new(count),
-            dm: false,
-            source_message: None,
+        let (http, requests, server) = capturing_proxy_with(ProxyConfig {
+            messages,
+            ..Default::default()
         })
-        .await
-        .unwrap();
+        .await;
+        let ctx = test_context(Arc::new(http), Arc::new(Cache::new())).await;
+        let env = cmd_env(
+            &temp.app,
+            &ctx,
+            &cmd,
+            ACTOR,
+            target_member(GUILD, ACTOR, None),
+            count,
+        );
+        let outcome = crate::commands::behaviors::run(&env).await.unwrap();
         assert_eq!(outcome.vars["count"], ids.len().to_string());
         let requests = requests.lock();
         assert_eq!(requests.len(), 2, "{requests:?}");
@@ -2645,760 +2556,131 @@ async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
         }
         server.abort();
     }
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    let _ = std::fs::remove_file(path);
 }
+
+// ============================================================================
+// Command access settings, grant_roles, and usage / help dispatch
+// ============================================================================
 
 #[tokio::test]
-async fn command_log_context_purge_count_and_slowmode_duration() {
-    for (name, args, template, expected) in [
-        (
-            "purge",
-            "2",
-            "{command}|{channel}|{actor}|{action}|{reason}|{count}",
-            "review-purge|<#1>|Moderator (<@7>)|purge|0 deleted|0",
-        ),
-        (
-            "slowmode",
-            "75",
-            "{command}|{channel}|{actor}|{action}|{reason}|{seconds}|{duration}",
-            "review-slowmode|<#1>|Moderator (<@7>)|slowmode|1m 15s|75|1m 15s",
-        ),
-    ] {
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == name)
-            .unwrap();
-        cmd.name = format!("review-{name}");
-        assert_command_report(
-            cmd,
-            args,
-            false,
-            1,
-            "mod_action",
-            Some((template, expected)),
-        )
-        .await;
-    }
-}
-
-#[tokio::test]
-async fn command_log_context_plan_explicit_events_once() {
-    use crate::types::{Behavior, PlanStep};
-    for event in ["plan_executed", "mod_action"] {
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "warn")
-            .unwrap();
-        cmd.name = "review-plan".into();
-        cmd.log_event = event.into();
-        cmd.behavior = Behavior::Plan {
-            steps: vec![
-                PlanStep::AddRole { role_id: 50 },
-                PlanStep::Reply {
-                    template: "hello {user}".into(),
-                },
-                PlanStep::Log {
-                    event: event.into(),
-                    template: "step {command}: {target}".into(),
-                },
-                PlanStep::Log {
-                    event: event.into(),
-                    template: "duplicate".into(),
-                },
-            ],
-        };
-        assert_command_reports(cmd, "91", true, 2, event,
-            Some(("{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{content}|{response}", &[
-                "review-plan|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)|step review-plan: targetuser|hello Moderator",
-                "review-plan|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)|duplicate|hello Moderator",
-            ])),
-        ).await;
-    }
-}
-
-#[tokio::test]
-async fn command_log_context_plan_same_event_distinct_templates() {
-    use crate::types::{Behavior, PlanStep};
-    for log_event in ["", "plan_executed"] {
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "warn")
-            .unwrap();
-        cmd.name = "review-plan".into();
-        cmd.log_event = log_event.into();
-        cmd.behavior = Behavior::Plan {
-            steps: vec![
-                PlanStep::Log {
-                    event: "plan_executed".into(),
-                    template: "FIRST {command}: {user} in {channel}".into(),
-                },
-                PlanStep::Reply {
-                    template: "hello {user}".into(),
-                },
-                PlanStep::Log {
-                    event: "plan_executed".into(),
-                    template: "SECOND {command}: {response}".into(),
-                },
-            ],
-        };
-        assert_command_reports(
-            cmd,
-            "",
-            false,
-            1,
-            "plan_executed",
-            Some((
-                "{content}|{command}|{channel}|{user}|{mention}|{actor}",
-                &[
-                    "FIRST review-plan: Moderator in <#1>|review-plan|<#1>|Moderator|<@7>|Moderator (<@7>)",
-                    "SECOND review-plan: hello Moderator|review-plan|<#1>|Moderator|<@7>|Moderator (<@7>)",
-                ],
-            )),
-        )
-        .await;
-    }
-}
-
-#[tokio::test]
-async fn command_log_context_targeted_plan_automatic() {
-    use crate::types::{Behavior, PlanStep};
-    let mut cmd = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "warn")
-        .unwrap();
-    cmd.name = "review-plan".into();
-    cmd.log_event = "plan_executed".into();
-    cmd.behavior = Behavior::Plan {
-        steps: vec![
-            PlanStep::AddRole { role_id: 50 },
-            PlanStep::Reply {
-                template: "hello {user}".into(),
-            },
-        ],
-    };
-    assert_command_report(cmd, "91", true, 1, "plan_executed",
-        Some(("{command}|{channel}|{target}|{target_id}|{user}|{mention}|{actor}|{content}|{response}",
-        "review-plan|<#1>|targetuser|91|targetuser|<@91>|Moderator (<@7>)|hello Moderator|hello Moderator")),
-    ).await;
-}
-
-/// One guild, one caller and the payload-capturing Discord proxy for the
-/// real prefix (`handle_prefix`) and slash (`handle_interaction`) dispatch.
-struct StatsDispatch {
-    app: Arc<BotState>,
-    path: std::path::PathBuf,
-    cache: Arc<Cache>,
-    http: Arc<serenity::http::Http>,
-    captured: Arc<parking_lot::Mutex<Vec<String>>>,
-    deleted: tokio::sync::mpsc::UnboundedReceiver<String>,
-    status_dm: Arc<StatusDmFixture>,
-    server: tokio::task::JoinHandle<()>,
-    ctx: serenity::client::Context,
-    cfg: Arc<crate::state::CachedGuildConfig>,
-}
-
-impl StatsDispatch {
-    const GUILD: u64 = 10;
-    const ACTOR: u64 = 7;
-    const ROLE: u64 = 50;
-    const DM: u64 = 80;
-
-    /// `custom` adds guild commands (prefix config and stored rows for slash).
-    async fn new(reject_embeds: bool, custom: Vec<crate::types::CommandDef>) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "stats_embed_dispatch_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        app.activation.mark_lock_held(true);
-        let mut commands = jmodguard::defaults::default_commands()
-            .into_iter()
-            .map(|cmd| (cmd.name.clone(), cmd))
-            .collect::<std::collections::HashMap<_, _>>();
-        for custom in custom {
-            if custom.behavior.is_system_admin_only() {
-                // A custom Stats row could have been saved by an older build.
-                use crate::db::SqlExecutor;
-                let name = custom.name.clone();
-                let data = serde_json::to_string(&custom).unwrap();
-                app.db
-                    .with_conn(move |conn| {
-                        conn.execute_bounded(
-                            "INSERT INTO commands (guild_id, name, data) VALUES (?1, ?2, ?3)",
-                            crate::db::params![Self::GUILD as i64, name, data],
-                            64 * 1024 * 1024,
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            } else {
-                crate::db::upsert_command(&app.db, Self::GUILD as i64, &custom.name, &custom)
-                    .await
-                    .unwrap();
-            }
-            commands.insert(custom.name.clone(), custom);
-        }
-        let cache = Arc::new(Cache::new());
-        let (deletions, deleted) = tokio::sync::mpsc::unbounded_channel();
-        let status_dm = Arc::new(StatusDmFixture::default());
-        let (http, captured, server) = capturing_proxy_with(
-            true,
-            reject_embeds,
-            Some(deletions),
-            Vec::new(),
-            Some(Arc::clone(&status_dm)),
-        )
-        .await;
-        let http = Arc::new(http);
-        let ctx = test_context(Arc::clone(&http), Arc::clone(&cache)).await;
-        let cfg = Arc::new(crate::state::CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: std::time::Instant::now(),
-            settings: crate::types::GuildSettings {
-                prefix: "!".into(),
-                ..Default::default()
-            },
-            rules: Default::default(),
-            commands,
-            templates: Default::default(),
-            log_channels: Default::default(),
-            known_bad_hashes: Default::default(),
-            known_spam: Default::default(),
-            log_filters: Default::default(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: Default::default(),
-        });
-        Self {
-            app,
-            path,
-            cache,
-            http,
-            captured,
-            deleted,
-            status_dm,
-            server,
-            ctx,
-            cfg,
-        }
-    }
-
-    async fn approve_guild(&self) {
-        crate::db::enroll_test_dashboard_guild(&self.app.db, Self::GUILD as i64, 10)
-            .await
-            .unwrap();
-    }
-
-    async fn grant_system_admin(&self) {
-        crate::db::apply_control(
-            &self.app.db,
-            None,
-            crate::db::ControlOp::GrantSystemAdmin {
-                user_id: Self::ACTOR as i64,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn revoke_system_admin(&self) {
-        let grant = crate::db::list_system_admins(&self.app.db)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|grant| grant.user_id == Self::ACTOR as i64)
-            .unwrap();
-        crate::db::apply_control(
-            &self.app.db,
-            None,
-            crate::db::ControlOp::RevokeSystemAdmin {
-                user_id: grant.user_id,
-                grant_id: grant.grant_id,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    }
-
-    fn install(&self, permissions: serenity::model::permissions::Permissions) {
-        self.install_guild(permissions, true);
-    }
-
-    fn install_guild(
-        &self,
-        permissions: serenity::model::permissions::Permissions,
-        cache_actor: bool,
-    ) {
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(Self::GUILD);
-        guild.owner_id = UserId::new(99);
-        guild.name = "fixture".into();
-        let mut everyone = Role::default();
-        everyone.id = RoleId::new(Self::GUILD);
-        everyone.guild_id = guild.id;
-        everyone.permissions = serenity::model::permissions::Permissions::empty();
-        guild.roles.insert(everyone.id, everyone);
-        let mut role = Role::default();
-        role.id = RoleId::new(Self::ROLE);
-        role.guild_id = guild.id;
-        role.name = "Staff".into();
-        role.permissions = permissions;
-        guild.roles.insert(role.id, role);
-        if cache_actor {
-            let mut caller = target_member(Self::GUILD, Self::ACTOR, None);
-            caller.user.name = "mod".into();
-            caller.roles = vec![RoleId::new(Self::ROLE)];
-            guild.members.insert(caller.user.id, caller);
-        }
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-        self.cache.update(&mut event);
-    }
-
-    fn author() -> User {
-        let mut author = User::default();
-        author.id = UserId::new(Self::ACTOR);
-        author.name = "mod".into();
-        author
-    }
-
-    async fn prefix(&self, content: &str) {
-        self.prefix_with_mentions(content, Vec::new()).await;
-    }
-
-    async fn prefix_with_mentions(&self, content: &str, mentions: Vec<User>) {
-        let partial: serenity::model::guild::PartialMember =
-            serde_json::from_value(serde_json::json!({
-                "deaf": false,
-                "joined_at": null,
-                "mute": false,
-                "nick": null,
-                "roles": [Self::ROLE.to_string()],
-                "pending": false,
-                "premium_since": null,
-                "guild_id": Self::GUILD.to_string(),
-                "user": null,
-                "permissions": null,
-                "unusual_dm_activity_until": null,
-                "avatar": null,
-                "banner": null,
-                "avatar_decoration_data": null,
-            }))
-            .unwrap();
-        let mut message = serenity::model::channel::Message::default();
-        message.id = serenity::model::id::MessageId::new(9);
-        message.content = content.into();
-        message.guild_id = Some(GuildId::new(Self::GUILD));
-        message.channel_id = ChannelId::new(2);
-        message.author = Self::author();
-        message.mentions = mentions;
-        message.member = Some(Box::new(partial));
-        crate::commands::handle_prefix(
-            &self.app,
-            self.http.as_ref(),
-            &self.cache,
-            Arc::clone(&self.cfg),
-            &message,
-            Some(&self.ctx),
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn slash(&self, name: &str) {
-        self.slash_with_options(name, serde_json::json!([])).await;
-    }
-
-    async fn slash_with_options(&self, name: &str, options: serde_json::Value) {
-        self.slash_with_resolved(name, options, serde_json::json!({}))
-            .await;
-    }
-
-    async fn slash_with_resolved(
-        &self,
-        name: &str,
-        options: serde_json::Value,
-        resolved: serde_json::Value,
-    ) {
-        let mut member = Member::default();
-        member.user = Self::author();
-        member.guild_id = GuildId::new(Self::GUILD);
-        member.roles = vec![RoleId::new(Self::ROLE)];
-        let interaction: serenity::model::application::Interaction =
-            serde_json::from_value(serde_json::json!({
-                "id": "1",
-                "application_id": "1",
-                "type": 2,
-                "token": "token",
-                "version": 1,
-                "guild_id": Self::GUILD.to_string(),
-                "channel_id": "2",
-                "locale": "en-US",
-                "app_permissions": "0",
-                "entitlements": [],
-                "authorizing_integration_owners": {},
-                "attachment_size_limit": 10000000,
-                "user": Self::author(),
-                "member": member,
-                "data": {"id": "3", "name": name, "type": 1, "options": options, "resolved": resolved}
-            }))
-            .unwrap();
-        // Several fixture helpers await this dispatch. Keep its future on the heap
-        // so their nested debug frames fit on the normal Rust test thread.
-        Box::pin(crate::commands::handle_interaction(
-            &self.app,
-            &self.ctx,
-            interaction,
-        ))
-        .await;
-    }
-
-    /// Reply bodies sent to Discord (non-empty content or embeds), in order,
-    /// with the HTTP route; the slash defer callback is left out.
-    fn replies(&self) -> Vec<(String, serde_json::Value)> {
-        std::mem::take(&mut *self.captured.lock())
-            .iter()
-            .filter(|raw| raw.starts_with("POST ") || raw.starts_with("PATCH "))
-            .map(|raw| {
-                let route = raw.lines().next().unwrap_or_default().to_string();
-                (route, message_fields(raw))
-            })
-            .filter(|(_, payload)| {
-                payload["content"]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty())
-                    || payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
-            })
-            .collect()
-    }
-
-    fn sent(&self, label: &str) -> serde_json::Value {
-        let replies = self.replies();
-        assert_eq!(replies.len(), 1, "{label}: {replies:?}");
-        replies.into_iter().next().unwrap().1
-    }
-
-    fn assert_slash_visibility(&self, ephemeral: bool) {
-        let requests = self.captured.lock();
-        let callbacks: Vec<_> = requests
-            .iter()
-            .filter(|request| {
-                request
-                    .lines()
-                    .next()
-                    .is_some_and(|route| route.contains("/interactions/1/token/callback"))
-            })
-            .map(|request| request_json(request))
-            .collect();
-        assert_eq!(callbacks.len(), 1, "{callbacks:?}");
-        assert_eq!(callbacks[0]["type"], 5, "{callbacks:?}");
-        let flags = callbacks[0]["data"]["flags"].as_u64().unwrap_or(0);
-        let ephemeral_flag = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
-        assert_eq!(flags & ephemeral_flag != 0, ephemeral, "{callbacks:?}");
-    }
-
-    fn private_reply(&self, slash: bool, label: &str) -> serde_json::Value {
-        if slash {
-            self.assert_slash_visibility(true);
-        }
-        let replies = self.replies();
-        assert_eq!(replies.len(), 1, "{label}: {replies:?}");
-        let (route, payload) = replies.into_iter().next().unwrap();
-        if slash {
-            assert!(
-                route.starts_with("PATCH ") && route.contains("/webhooks/"),
-                "{label}: {route}"
-            );
-        } else {
-            assert!(
-                route.starts_with("POST ") && route.contains("/channels/80/messages"),
-                "{label}: {route}"
-            );
-        }
-        payload
-    }
-
-    async fn slash_after_cold_config(&self, name: &str) {
-        async fn hold(
-            db: &crate::db::Db,
-        ) -> (
-            std::sync::mpsc::Sender<()>,
-            tokio::task::JoinHandle<anyhow::Result<()>>,
-        ) {
-            let (ready, acquired) = tokio::sync::oneshot::channel();
-            let (release, released) = std::sync::mpsc::channel();
-            let db = db.clone();
-            let task = tokio::spawn(async move {
-                db.with_conn(move |_| {
-                    let _ = ready.send(());
-                    released.recv_timeout(std::time::Duration::from_secs(10))?;
-                    Ok(())
-                })
-                .await
-            });
-            acquired.await.unwrap();
-            (release, task)
-        }
-
-        assert!(self.app.configs.last_known(Self::GUILD).is_none());
-        let held = [hold(&self.app.db).await, hold(&self.app.db).await];
-        let release_after_ack = async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                self.status_dm.slash_ack.notified(),
-            )
-            .await
-            .expect("slash command must be acknowledged while the cold config read is blocked");
-            self.assert_slash_visibility(false);
-            for (release, task) in held {
-                release.send(()).unwrap();
-                task.await.unwrap().unwrap();
-            }
-        };
-        tokio::join!(self.slash(name), release_after_ack);
-    }
-
-    async fn status_access(&self) -> super::super::StatusAccess<'_> {
-        super::super::StatusAccess::capture(
-            &self.app,
-            GuildId::new(Self::GUILD),
-            UserId::new(Self::ACTOR),
-        )
-        .await
-        .unwrap()
-    }
-
-    fn finish(self) {
-        self.server.abort();
-        drop(self.app);
-        crate::tenant::remove_sidecars(&self.path);
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-#[tokio::test]
-async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
-    use serenity::model::permissions::Permissions;
-
-    let fx = StatsDispatch::new(false, vec![]).await;
-    fx.install_guild(Permissions::MANAGE_MESSAGES, false);
-    let target = target_member(StatsDispatch::GUILD, 91, None).user;
-    let user_options = serde_json::json!([{"name": "user", "type": 6, "value": "91"}]);
-    let mut observed = Vec::new();
-    let mut observe = || {
-        let reads = fx
-            .captured
-            .lock()
-            .iter()
-            .filter_map(|request| request.lines().next())
-            .filter(|route| route.starts_with("GET ") && route.contains("/users/"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let reply = fx.sent("userinfo");
-        observed.push((reads, reply["content"].as_str().unwrap().to_owned()));
-    };
-
-    fx.slash_with_resolved(
-        "userinfo",
-        user_options.clone(),
-        serde_json::json!({"users": {"91": target}}),
-    )
-    .await;
-    observe();
-    fx.slash("userinfo").await;
-    fx.assert_slash_visibility(false);
-    observe();
-    fx.prefix_with_mentions("!userinfo <@91>", vec![target])
-        .await;
-    observe();
-    fx.prefix("!userinfo").await;
-    observe();
-    fx.prefix_with_mentions("!userinfo 93", vec![StatsDispatch::author()])
-        .await;
-    observe();
-    let wrong = target_member(StatsDispatch::GUILD, 92, None).user;
-    fx.slash_with_resolved(
-        "userinfo",
-        user_options,
-        serde_json::json!({"users": {"91": wrong}}),
-    )
-    .await;
-    observe();
-
-    assert_eq!(
-        observed
-            .iter()
-            .map(|(reads, _)| reads.len())
-            .collect::<Vec<_>>(),
-        [0, 0, 0, 0, 1, 1],
-        "slash target, slash self, prefix mention, prefix self, raw ID, mismatched resolved ID"
-    );
-    assert!(observed[4].0[0].contains("/users/93 "));
-    assert!(observed[5].0[0].contains("/users/91 "));
-    for ((_, reply), name) in observed.iter().zip([
-        "targetuser",
-        "mod",
-        "targetuser",
-        "mod",
-        "restidentity",
-        MISSING,
-    ]) {
-        assert!(reply.contains(&format!("Username:** {name}")), "{reply}");
-        assert!(reply.contains("Roles:** missing"), "{reply}");
-    }
-    for index in [0, 2] {
-        assert!(observed[index].1.contains("Global name:** Target Display"));
-    }
-    fx.finish();
-}
-
-#[tokio::test]
-async fn prefix_enforces_command_enabled_role_and_channel_settings() {
-    use crate::types::{Behavior, CommandDef, PlanStep};
-    use serenity::model::permissions::Permissions;
-
-    const PLAN_REPLY: &str = "custom plan ran";
-    let cases: [(_, _, &[_], &[_], _); 5] = [
-        (
-            "disabled",
-            false,
-            &[],
-            &[],
-            Some("that command is disabled"),
-        ),
-        (
-            "wrong-role",
-            true,
-            &[60],
-            &[],
-            Some("this command is restricted to specific roles"),
-        ),
-        ("matching-role", true, &[60, StatsDispatch::ROLE], &[], None),
-        (
-            "wrong-channel",
-            true,
-            &[],
-            &[3],
-            Some("this command is restricted to specific channels"),
-        ),
-        ("matching-channel", true, &[], &[2], None),
-    ];
-    let commands = cases
-        .iter()
-        .map(|&(name, enabled, roles, channels, _)| CommandDef {
-            name: name.into(),
-            aliases: Vec::new(),
-            category: "Moderation".into(),
-            description: String::new(),
-            usage: String::new(),
-            enabled,
-            permission: "mod".into(),
-            roles: roles.to_vec(),
-            grant_roles: vec![],
-            channels: channels.to_vec(),
-            cooldown_secs: 0,
-            behavior: Behavior::Plan {
-                steps: vec![PlanStep::Reply {
-                    template: PLAN_REPLY.into(),
-                }],
-            },
-            response: String::new(),
-            log_event: String::new(),
-            builtin_override: false,
-        })
-        .collect();
-    let fx = StatsDispatch::new(false, commands).await;
-    fx.install(Permissions::BAN_MEMBERS);
-
-    for (name, _, _, _, expected_denial) in cases {
-        fx.prefix(&format!("!{name}")).await;
-        let reply = fx.sent(name);
-        let content = reply["content"].as_str().unwrap();
-        if let Some(reason) = expected_denial {
-            assert!(
-                content.ends_with(&format!(" — {reason}")),
-                "{name}: {reply}"
-            );
-        } else {
-            assert_eq!(content, PLAN_REPLY, "{name}: {reply}");
-        }
-    }
-    fx.finish();
-}
-
-#[tokio::test]
-async fn granted_roles_admit_prefix_and_slash_callers_without_the_level() {
-    use crate::types::{Behavior, CommandDef, PlanStep};
-    use serenity::model::permissions::Permissions;
-
+async fn prefix_and_slash_command_access_settings_and_grant_roles() {
     const PLAN_REPLY: &str = "custom plan ran";
     const DENIED: &str = "you don't have permission to use that command";
-    let cases = [
-        ("granted", "mod", vec![StatsDispatch::ROLE], None),
-        ("granted-admin", "admin", vec![StatsDispatch::ROLE], None),
-        ("ungranted", "mod", vec![60], Some(DENIED)),
-        (
-            "owner-only",
-            "owner",
-            vec![StatsDispatch::ROLE],
-            Some(DENIED),
-        ),
-    ];
-    for slash in [false, true] {
+    let core = CoreTemplate::new();
+    let reply_plan = || Behavior::Plan {
+        steps: vec![PlanStep::Reply {
+            template: PLAN_REPLY.into(),
+        }],
+    };
+
+    // 1. Prefix enforces enabled, roles, and channels settings.
+    {
+        let cases: [(_, _, &[_], &[_], _); 5] = [
+            (
+                "disabled",
+                false,
+                &[],
+                &[],
+                Some("that command is disabled"),
+            ),
+            (
+                "wrong-role",
+                true,
+                &[60],
+                &[],
+                Some("this command is restricted to specific roles"),
+            ),
+            ("matching-role", true, &[60, ROLE], &[], None),
+            (
+                "wrong-channel",
+                true,
+                &[],
+                &[3],
+                Some("this command is restricted to specific channels"),
+            ),
+            ("matching-channel", true, &[], &[2], None),
+        ];
+        let commands = cases
+            .iter()
+            .map(|&(name, enabled, roles, channels, _)| CommandDef {
+                name: name.into(),
+                enabled,
+                permission: "mod".into(),
+                roles: roles.to_vec(),
+                channels: channels.to_vec(),
+                behavior: reply_plan(),
+                ..jmodguard::defaults::custom_command_fixture(name)
+            })
+            .collect();
+        let fx = StatsDispatch::open(Some(&core), false, commands).await;
+        fx.install(Permissions::BAN_MEMBERS);
+        for (name, _, _, _, expected_denial) in cases {
+            fx.prefix(&format!("!{name}")).await;
+            let reply = fx.sent(name);
+            let content = reply["content"].as_str().unwrap();
+            if let Some(reason) = expected_denial {
+                assert!(
+                    content.ends_with(&format!(" — {reason}")),
+                    "{name}: {reply}"
+                );
+            } else {
+                assert_eq!(content, PLAN_REPLY, "{name}: {reply}");
+            }
+        }
+    }
+
+    // 2. grant_roles admit prefix and slash callers without the permission level (except owner).
+    {
+        let cases = [
+            ("granted", "mod", vec![ROLE], None),
+            ("granted-admin", "admin", vec![ROLE], None),
+            ("ungranted", "mod", vec![60], Some(DENIED)),
+            ("owner-only", "owner", vec![ROLE], Some(DENIED)),
+        ];
         let commands = cases
             .iter()
             .map(|(name, permission, grant_roles, _)| CommandDef {
                 name: (*name).into(),
                 permission: (*permission).into(),
                 grant_roles: grant_roles.clone(),
-                behavior: Behavior::Plan {
-                    steps: vec![PlanStep::Reply {
-                        template: PLAN_REPLY.into(),
-                    }],
-                },
+                behavior: reply_plan(),
                 ..jmodguard::defaults::custom_command_fixture(name)
             })
             .collect();
-        let fx = StatsDispatch::new(false, commands).await;
-        // The caller's only role carries no moderation permission.
+        let fx = StatsDispatch::open(Some(&core), false, commands).await;
         fx.install(Permissions::empty());
-        for (name, _, _, denial) in &cases {
-            if slash {
-                fx.slash(name).await;
-            } else {
-                fx.prefix(&format!("!{name}")).await;
-            }
-            let replies: Vec<String> = fx
-                .replies()
-                .into_iter()
-                .filter_map(|(_, payload)| payload["content"].as_str().map(str::to_owned))
-                .collect();
-            match denial {
-                Some(reason) => assert!(
-                    replies.iter().any(|text| text.contains(reason))
-                        && !replies.iter().any(|text| text == PLAN_REPLY),
-                    "{name} slash={slash}: {replies:?}"
-                ),
-                None => assert!(
-                    replies.iter().any(|text| text == PLAN_REPLY),
-                    "{name} slash={slash}: {replies:?}"
-                ),
+        for slash in [false, true] {
+            for (name, _, _, denial) in &cases {
+                if slash {
+                    fx.slash(name).await;
+                } else {
+                    fx.prefix(&format!("!{name}")).await;
+                }
+                let replies: Vec<String> = fx
+                    .replies()
+                    .into_iter()
+                    .filter_map(|(_, payload)| payload["content"].as_str().map(str::to_owned))
+                    .collect();
+                match denial {
+                    Some(reason) => assert!(
+                        replies.iter().any(|t| t.contains(reason))
+                            && !replies.iter().any(|t| t == PLAN_REPLY),
+                        "{name} slash={slash}: {replies:?}"
+                    ),
+                    None => assert!(
+                        replies.iter().any(|t| t == PLAN_REPLY),
+                        "{name} slash={slash}: {replies:?}"
+                    ),
+                }
             }
         }
-        fx.finish();
     }
 }
 
 #[tokio::test]
-async fn malformed_moderation_commands_send_usage_in_the_invocation_channel() {
-    use serenity::model::permissions::Permissions;
+async fn usage_prefix_errors_and_help_agree() {
+    let mut fx = StatsDispatch::open(None, false, Vec::new()).await;
+    fx.install(Permissions::MANAGE_GUILD);
 
     for (input, problem, usage, example, help) in [
         (
@@ -3437,49 +2719,70 @@ async fn malformed_moderation_commands_send_usage_in_the_invocation_channel() {
             "`!help logchannel`",
         ),
     ] {
-        let mut fx = StatsDispatch::new(false, Vec::new()).await;
         Arc::get_mut(&mut fx.cfg).unwrap().settings.prefix = input[..1].to_owned();
-        fx.install(Permissions::MANAGE_GUILD);
         fx.prefix(input).await;
         assert_eq!(fx.captured.lock().len(), 1, "{input}");
         let replies = fx.replies();
-        fx.finish();
-
         let [(route, payload)] = replies.as_slice() else {
             panic!("{input} should send one usage reply: {replies:?}");
         };
         assert!(route.contains("/channels/2/messages"), "{route}");
         let content = payload["content"].as_str().unwrap();
-        assert!(content.contains(problem), "{input}: {content}");
-        assert!(content.contains(&format!("Usage: {usage}")), "{content}");
         assert!(
-            content.contains(&format!("Example: {example}")),
-            "{content}"
+            content.contains(problem)
+                && content.contains(&format!("Usage: {usage}"))
+                && content.contains(&format!("Example: {example}"))
+                && content.contains(help),
+            "{input}: {content}"
         );
-        assert!(content.contains(help), "{content}");
         assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
     }
+
+    Arc::get_mut(&mut fx.cfg).unwrap().settings.prefix = "!".into();
+    for input in ["!warn", "!help warn"] {
+        fx.prefix(input).await;
+        let text = fx.sent(input)["content"].as_str().unwrap().to_owned();
+        assert!(
+            text.contains("Usage: `!warn <user> [reason]`"),
+            "{input}: {text}"
+        );
+    }
+
+    fx.install(Permissions::MODERATE_MEMBERS);
+    fx.prefix("!mute 42 repeated spam").await;
+    let content = fx.sent("timeout reason without minutes")["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        content.contains("Invalid argument `minutes`.")
+            && content.contains("Usage: `!mute <user> [minutes [reason]]`"),
+        "{content}"
+    );
 }
 
 #[tokio::test]
 async fn public_usage_replies_expire_in_prefix_and_deferred_slash_dispatch() {
-    use serenity::model::permissions::Permissions;
-
+    let core = CoreTemplate::new();
     for slash in [false, true] {
-        let mut fx = StatsDispatch::new(false, Vec::new()).await;
+        let mut fx = StatsDispatch::open(Some(&core), false, Vec::new()).await;
         fx.install(Permissions::BAN_MEMBERS);
         if slash {
             fx.slash("ban").await;
         } else {
             fx.prefix("!ban").await;
         }
-        let reply = fx.sent("missing ban user");
         let help = if slash {
             "`/help command:ban`"
         } else {
             "`!help ban`"
         };
-        assert!(reply["content"].as_str().unwrap().contains(help));
+        assert!(
+            fx.sent("missing ban user")["content"]
+                .as_str()
+                .unwrap()
+                .contains(help)
+        );
         assert!(
             fx.deleted.try_recv().is_err(),
             "the reply was removed immediately"
@@ -3498,17 +2801,16 @@ async fn public_usage_replies_expire_in_prefix_and_deferred_slash_dispatch() {
             "/channels/2/messages/77"
         };
         assert!(route.contains(path), "{route}");
-        fx.finish();
     }
 }
 
 #[tokio::test]
-async fn usage_review_rejects_zero_purge_without_fetching_messages() {
-    use serenity::model::permissions::Permissions;
+async fn usage_slash_errors_help_and_zero_purge() {
+    let fx = StatsDispatch::open(None, false, Vec::new()).await;
 
+    // 1. Zero purge rejected in both prefix and slash without GET/DELETE requests.
+    fx.install(Permissions::MANAGE_MESSAGES);
     for slash in [false, true] {
-        let fx = StatsDispatch::new(false, Vec::new()).await;
-        fx.install(Permissions::MANAGE_MESSAGES);
         if slash {
             fx.slash_with_options(
                 "purge",
@@ -3518,103 +2820,34 @@ async fn usage_review_rejects_zero_purge_without_fetching_messages() {
         } else {
             fx.prefix("!purge 0").await;
         }
-
-        let valid_requests_only = fx.captured.lock().iter().all(|raw| {
-            let route = raw.lines().next().unwrap_or_default();
-            !route.starts_with("GET ") && !route.starts_with("DELETE ")
-        });
         assert!(
-            valid_requests_only,
-            "zero count reached Discord message retrieval"
+            fx.captured.lock().iter().all(|raw| {
+                let route = raw.lines().next().unwrap_or_default();
+                !route.starts_with("GET ") && !route.starts_with("DELETE ")
+            }),
+            "zero count reached Discord message retrieval (slash={slash})"
         );
-        let reply = fx.sent("zero purge count");
-        fx.finish();
-        let content = reply["content"].as_str().unwrap();
+        let content = fx.sent("zero purge count")["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(content.contains("Invalid argument `count`."), "{content}");
     }
-}
 
-#[tokio::test]
-async fn usage_review_slash_errors_and_help_show_registered_options() {
-    use serenity::model::permissions::Permissions;
-
-    let fx = StatsDispatch::new(false, Vec::new()).await;
+    // 2. Slash errors keep the failed action and show registered options; /help agrees.
     fx.install(Permissions::MANAGE_GUILD);
-    fx.slash_with_options(
-        "testregex",
-        serde_json::json!([
-            {"name": "pattern", "type": 3, "value": "["},
-            {"name": "sample", "type": 3, "value": "example spam"}
-        ]),
-    )
-    .await;
-    let error = fx.sent("invalid regex");
-    fx.slash_with_options(
-        "help",
-        serde_json::json!([{"name": "command", "type": 3, "value": "testregex"}]),
-    )
-    .await;
-    let help = fx.sent("slash help");
-    fx.finish();
-
-    let content = error["content"].as_str().unwrap();
-    assert!(content.contains("Invalid argument `pattern`."), "{content}");
-    assert!(
-        content.contains("Example: `/testregex pattern:spam sample:example spam`"),
-        "{content}"
-    );
-    assert!(content.contains("`/help command:testregex`"), "{content}");
-    for payload in [&error, &help] {
-        let text = payload["content"].as_str().unwrap();
-        assert!(
-            text.contains("Usage: `/testregex pattern:<pattern> sample:<sample>`"),
-            "{text}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn usage_review_prefix_timeout_requires_minutes_before_reason() {
-    use serenity::model::permissions::Permissions;
-
-    let fx = StatsDispatch::new(false, Vec::new()).await;
-    fx.install(Permissions::MODERATE_MEMBERS);
-    fx.prefix("!mute 42 repeated spam").await;
-    let reply = fx.sent("timeout reason without minutes");
-    fx.finish();
-    let content = reply["content"].as_str().unwrap();
-    assert!(content.contains("Invalid argument `minutes`."), "{content}");
-    assert!(
-        content.contains("Usage: `!mute <user> [minutes [reason]]`"),
-        "{content}"
-    );
-}
-
-#[tokio::test]
-async fn usage_review_prefix_help_agrees_with_shipped_error_syntax() {
-    use serenity::model::permissions::Permissions;
-
-    let fx = StatsDispatch::new(false, Vec::new()).await;
-    fx.install(Permissions::MANAGE_GUILD);
-    fx.prefix("!warn").await;
-    let error = fx.sent("missing warn user");
-    fx.prefix("!help warn").await;
-    let help = fx.sent("prefix help");
-    fx.finish();
-
-    for payload in [&error, &help] {
-        let text = payload["content"].as_str().unwrap();
-        assert!(text.contains("Usage: `!warn <user> [reason]`"), "{text}");
-    }
-}
-
-#[tokio::test]
-async fn usage_followup_slash_errors_keep_the_failed_action() {
-    use serenity::model::permissions::Permissions;
-
-    let fx = StatsDispatch::new(false, Vec::new()).await;
-    fx.install(Permissions::MANAGE_GUILD);
-    for (command, options, problem, usage, example) in [
+    for (command, options, problem, usage, example, help_cmd) in [
+        (
+            "testregex",
+            serde_json::json!([
+                {"name": "pattern", "type": 3, "value": "["},
+                {"name": "sample", "type": 3, "value": "example spam"}
+            ]),
+            "Invalid argument `pattern`.",
+            "/testregex pattern:<pattern> sample:<sample>",
+            "/testregex pattern:spam sample:example spam",
+            Some("`/help command:testregex`"),
+        ),
         (
             "template",
             serde_json::json!([
@@ -3624,6 +2857,7 @@ async fn usage_followup_slash_errors_keep_the_failed_action() {
             "Missing argument `text`.",
             "/template action:set event:<event> text:<text>",
             "/template action:set event:mod_action text:Please read the rules",
+            None,
         ),
         (
             "logchannel",
@@ -3634,6 +2868,7 @@ async fn usage_followup_slash_errors_keep_the_failed_action() {
             "Missing argument `channel`.",
             "/logchannel action:set event:<event> channel:<channel>",
             "/logchannel action:set event:mod_action channel:<#42>",
+            None,
         ),
         (
             "rule",
@@ -3645,91 +2880,86 @@ async fn usage_followup_slash_errors_keep_the_failed_action() {
             "Invalid argument `value`.",
             "/rule name:<name> action:dryrun [value:<value>]",
             "/rule name:mention_spam action:dryrun value:on",
+            None,
         ),
     ] {
         fx.slash_with_options(command, options).await;
-        let reply = fx.sent(command);
-        let text = reply["content"].as_str().unwrap();
-        assert!(text.contains(problem), "{text}");
-        assert!(text.contains(&format!("Usage: `{usage}`")), "{text}");
-        assert!(text.contains(&format!("Example: `{example}`")), "{text}");
+        let text = fx.sent(command)["content"].as_str().unwrap().to_owned();
+        assert!(
+            text.contains(problem)
+                && text.contains(&format!("Usage: `{usage}`"))
+                && text.contains(&format!("Example: `{example}`")),
+            "{command}: {text}"
+        );
+        if let Some(expected_help) = help_cmd {
+            assert!(text.contains(expected_help), "{command}: {text}");
+            let help = fx.slash_help(command).await;
+            assert!(help.contains(&format!("Usage: `{usage}`")), "{help}");
+        }
     }
-    fx.finish();
 }
 
 #[tokio::test]
-async fn usage_followup_custom_slash_help_matches_required_plan_target() {
-    use serenity::model::permissions::Permissions;
+async fn usage_custom_and_self_service_plans_advertise_valid_targets() {
+    let core = CoreTemplate::new();
 
+    // 1. Custom slash help matches required plan target regardless of saved prefix usage.
     for saved_usage in ["!cleanup <member-name>", ""] {
-        let mut cleanup = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "kick")
-            .unwrap();
+        let mut cleanup = default_cmd("kick");
         cleanup.name = "cleanup".into();
         cleanup.aliases.clear();
         cleanup.usage = saved_usage.into();
-        cleanup.behavior = crate::types::Behavior::Plan {
-            steps: vec![crate::types::PlanStep::Kick],
+        cleanup.behavior = Behavior::Plan {
+            steps: vec![PlanStep::Kick],
         };
-        let fx = StatsDispatch::new(false, vec![cleanup]).await;
+        let fx = StatsDispatch::open(Some(&core), false, vec![cleanup]).await;
         fx.install(Permissions::MANAGE_GUILD);
         fx.slash("cleanup").await;
         let error = fx.sent("custom slash usage error");
-        fx.slash_with_options(
-            "help",
-            serde_json::json!([{"name": "command", "type": 3, "value": "cleanup"}]),
-        )
-        .await;
-        let slash_help = fx.sent("custom slash help");
+        let slash_help = fx.slash_help("cleanup").await;
         fx.prefix("!help cleanup").await;
         let prefix_help = fx.sent("custom prefix help");
-        fx.finish();
 
-        let help = slash_help["content"].as_str().unwrap();
-        assert!(help.contains("Usage: `/cleanup user:<user>`"), "{help}");
-        let content = error["content"].as_str().unwrap();
-        assert!(content.contains("Missing argument `user`."), "{content}");
         assert!(
-            content.contains("Usage: `/cleanup user:<user>`"),
+            slash_help.contains("Usage: `/cleanup user:<user>`"),
+            "{slash_help}"
+        );
+        let content = error["content"].as_str().unwrap();
+        assert!(
+            content.contains("Missing argument `user`.")
+                && content.contains("Usage: `/cleanup user:<user>`")
+                && content.contains("`/help command:cleanup`"),
             "{content}"
         );
-        assert!(content.contains("`/help command:cleanup`"), "{content}");
-        let help = prefix_help["content"].as_str().unwrap();
-        assert!(help.contains(&format!("Usage: `{saved_usage}`")), "{help}");
+        let prefix_text = prefix_help["content"].as_str().unwrap();
+        assert!(
+            prefix_text.contains(&format!("Usage: `{saved_usage}`")),
+            "{prefix_text}"
+        );
     }
-}
 
-#[tokio::test]
-async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
-    use serenity::model::permissions::Permissions;
-
-    let mut self_service = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| cmd.name == "kick")
-        .unwrap();
+    // 2. Self-service plans only advertise usable targets and reject explicit target overrides.
+    let mut self_service = default_cmd("kick");
     self_service.name = "join-role".into();
     self_service.aliases.clear();
     self_service.permission = "everyone".into();
     self_service.response.clear();
     self_service.log_event.clear();
-    self_service.behavior = crate::types::Behavior::Plan {
-        steps: vec![crate::types::PlanStep::AddRole { role_id: 51 }],
+    self_service.behavior = Behavior::Plan {
+        steps: vec![PlanStep::AddRole { role_id: 51 }],
     };
     let mut targeted = self_service.clone();
     targeted.name = "grant-role".into();
     targeted.permission = "mod".into();
-    let fx = StatsDispatch::new(false, vec![self_service, targeted]).await;
+    let fx = StatsDispatch::open(Some(&core), false, vec![self_service, targeted]).await;
     fx.install(Permissions::MANAGE_GUILD);
 
-    let mut help = Vec::new();
-    for name in ["join-role", "grant-role"] {
-        fx.slash_with_options(
-            "help",
-            serde_json::json!([{"name": "command", "type": 3, "value": name}]),
-        )
-        .await;
-        help.push(fx.sent(name));
+    for (name, expected_usage) in [
+        ("join-role", "Usage: `/join-role`"),
+        ("grant-role", "Usage: `/grant-role [user:<user>]`"),
+    ] {
+        let text = fx.slash_help(name).await;
+        assert!(text.contains(expected_usage), "{name}: {text}");
     }
     fx.slash_with_options(
         "join-role",
@@ -3740,9 +2970,8 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
         !fx.captured.lock().iter().any(|raw| raw.starts_with("PUT ")),
         "an explicit target reached role assignment"
     );
-    let denied = fx.sent("explicit target on self-service command");
     assert!(
-        denied["content"]
+        fx.sent("explicit target on self-service command")["content"]
             .as_str()
             .unwrap()
             .contains("targeted action plans require the command permission to be mod or higher")
@@ -3756,54 +2985,48 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
         .filter_map(|raw| {
             raw.lines()
                 .next()
-                .filter(|route| route.starts_with("PUT "))
+                .filter(|r| r.starts_with("PUT "))
                 .map(str::to_owned)
         })
         .collect();
-    fx.finish();
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert!(
         writes[0].contains("/guilds/10/members/7/roles/51"),
         "{writes:?}"
     );
-
-    let self_help = help[0]["content"].as_str().unwrap();
-    assert!(self_help.contains("Usage: `/join-role`"), "{self_help}");
-    let mod_help = help[1]["content"].as_str().unwrap();
-    assert!(
-        mod_help.contains("Usage: `/grant-role [user:<user>]`"),
-        "{mod_help}"
-    );
 }
+
+// ============================================================================
+// Stats / status authorization, embeds, DM security, cold config, and fallback
+// ============================================================================
 
 /// Both prefix labels and the slash command require a current system grant
 /// and server approval. An admitted invocation sends one log-style embed.
 #[tokio::test]
 async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
-    use serenity::model::permissions::Permissions;
     const DENIED: &str = "you don't have permission to use that command";
-    let fx = StatsDispatch::new(false, Vec::new()).await;
+    let fx = StatsDispatch::open(None, false, Vec::new()).await;
+    async fn assert_stats_denied(fx: &StatsDispatch, reason: &str) {
+        for (slash, input) in [(false, "!stats"), (false, "!status"), (true, "stats")] {
+            if slash {
+                fx.slash(input).await;
+            } else {
+                fx.prefix(input).await;
+            }
+            let denied = fx.sent(&format!("{input}: {reason}"));
+            assert_eq!(denied["content"], DENIED, "{input} ({reason}): {denied}");
+            assert!(!has_embed(&denied), "{input} ({reason}): {denied}");
+        }
+    }
 
-    let assert_denied = |label| {
-        let denied = fx.sent(label);
-        assert_eq!(denied["content"], DENIED, "{label}: {denied}");
-        assert!(!has_embed(&denied), "{label}: {denied}");
-    };
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
-    crate::db::enroll_guild(&fx.app.db, StatsDispatch::GUILD as i64, 10)
+    crate::db::enroll_guild(&fx.app().db, GUILD as i64, 10)
         .await
         .unwrap();
     fx.grant_system_admin().await;
-    for name in ["!stats", "!status"] {
-        fx.prefix(name).await;
-        assert_denied("prefix from system admin in unapproved server");
-    }
-    fx.slash("stats").await;
-    assert_denied("slash from system admin in unapproved server");
+    assert_stats_denied(&fx, "system admin in unapproved server").await;
 
-    let db = &fx.app.db;
-    let actor = StatsDispatch::ACTOR as i64;
-    let guild = StatsDispatch::GUILD as i64;
+    let (db, actor, guild) = (&fx.app().db, ACTOR as i64, GUILD as i64);
     crate::db::grant_server_admin(db, actor).await.unwrap();
     let (grant, _) = crate::db::server_admin_enrollments(db, actor)
         .await
@@ -3823,12 +3046,7 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         .unwrap();
 
     fx.revoke_system_admin().await;
-    for name in ["!stats", "!status"] {
-        fx.prefix(name).await;
-        assert_denied("prefix from a server admin without a current system grant");
-    }
-    fx.slash("stats").await;
-    assert_denied("slash from a server admin without a current system grant");
+    assert_stats_denied(&fx, "server admin without a current system grant").await;
 
     fx.grant_system_admin().await;
     fx.install(Permissions::VIEW_CHANNEL);
@@ -3847,6 +3065,22 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         "Server ID: `10`\n**Server stats**"
     );
     assert_eq!(slash["embeds"][0]["description"], "**Server stats**");
+
+    let expected_layout = [
+        ("Uptime", true),
+        ("Cases", true),
+        ("Warns", true),
+        ("Bans", true),
+        ("Release status", false),
+        ("Container use", false),
+    ]
+    .map(|(name, inline)| {
+        (
+            format!("{} {name}", jmodguard::emoji::label(name).unwrap()),
+            inline,
+        )
+    });
+    let cases_label = format!("{} Cases", jmodguard::emoji::label("Cases").unwrap());
     for payload in [&prefix, &alias, &slash] {
         assert!(
             payload["content"].as_str().is_none_or(str::is_empty),
@@ -3860,10 +3094,9 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
             embed["title"],
             format!("{} Status", jmodguard::emoji::STATUS)
         );
-        // A fresh database has no release observations: attention accent.
         assert_eq!(embed["color"], jmodguard::log_embeds::YELLOW);
         let fields = embed["fields"].as_array().unwrap();
-        let layout = fields
+        let layout: Vec<_> = fields
             .iter()
             .map(|f| {
                 (
@@ -3871,26 +3104,12 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
                     f["inline"].as_bool().unwrap(),
                 )
             })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            layout,
-            [
-                ("Uptime", true),
-                ("Cases", true),
-                ("Warns", true),
-                ("Bans", true),
-                ("Release status", false),
-                ("Container use", false),
-            ]
-            .map(|(name, inline)| (
-                format!("{} {name}", jmodguard::emoji::label(name).unwrap()),
-                inline
-            ))
-        );
+            .collect();
+        assert_eq!(layout, expected_layout);
         for field in &fields[1..4] {
             assert_eq!(
                 field["value"],
-                if field["name"] == format!("{} Cases", jmodguard::emoji::label("Cases").unwrap()) {
+                if field["name"] == cases_label {
                     "`unavailable`"
                 } else {
                     "`0`"
@@ -3898,10 +3117,8 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
             );
         }
         let value = |name: &str| {
-            fields
-                .iter()
-                .find(|f| f["name"] == format!("{} {name}", jmodguard::emoji::label(name).unwrap()))
-                .unwrap()["value"]
+            let label = format!("{} {name}", jmodguard::emoji::label(name).unwrap());
+            fields.iter().find(|f| f["name"] == label).unwrap()["value"]
                 .as_str()
                 .unwrap()
                 .to_string()
@@ -3912,7 +3129,7 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
             assert!(
                 releases
                     .lines()
-                    .any(|line| line.starts_with(&format!("**{component}:** "))),
+                    .any(|l| l.starts_with(&format!("**{component}:** "))),
                 "{releases}"
             );
         }
@@ -3939,10 +3156,7 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     assert_eq!(report_fields(&prefix), report_fields(&slash));
 
     // A non-deferred slash answer and an oversized embed use the same bounds.
-    let mut stats = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| matches!(cmd.behavior, jmodguard::types::Behavior::Stats))
-        .unwrap();
+    let mut stats = default_cmd("stats");
     stats.log_event.clear();
     let mut embed = crate::templates::stats_embed(0, Some(0), 0, 0, None, 0);
     embed.fields[4].value = format!("`{}`", "🦀".repeat(900));
@@ -3951,51 +3165,21 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         value: "名".repeat(2000),
         inline: false,
     });
-    let outcome = super::super::BehaviorOutcome {
-        response: None,
-        vars: std::collections::BTreeMap::new(),
-        emitted_log_events: Vec::new(),
-        suppress_response: false,
-        embed: Some(embed),
-    };
-    let slash_ctx = super::super::SlashCtx {
-        id: serenity::model::id::InteractionId::new(1),
-        token: "token".into(),
-        channel_id: ChannelId::new(2),
-        guild_id: GuildId::new(StatsDispatch::GUILD),
-        actor: UserId::new(StatsDispatch::ACTOR),
-        member: None,
-        name: "stats".into(),
-        options: Vec::new(),
-    };
+    let outcome = simple_outcome(None, Some(embed));
     let access = fx.status_access().await;
-    super::super::deliver_slash_success(
-        &fx.app.activation,
-        fx.http.as_ref(),
-        &slash_ctx,
-        super::super::SlashResponseState::Initial,
-        &stats,
-        &outcome,
-        Some(&access),
-    )
-    .await;
+    fx.deliver_initial_stats(&stats, &outcome, &access).await;
     let initial = fx.sent("initial slash");
     super::super::send_outcome(
-        &fx.app,
+        fx.app(),
         fx.http.as_ref(),
         &fx.cache,
-        super::super::OutcomeContext {
-            cmd: &stats,
-            guild_id: GuildId::new(StatsDispatch::GUILD),
-            channel_id: ChannelId::new(2),
-            actor_id: UserId::new(StatsDispatch::ACTOR),
-        },
+        outcome_ctx(&stats),
         outcome,
         Some(&access),
     )
     .await;
     let prefix = fx.private_reply(false, "oversized prefix");
-    let ephemeral = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
+    let ephemeral = MessageFlags::EPHEMERAL.bits();
     assert_eq!(
         initial["flags"].as_u64().unwrap_or(0) & ephemeral,
         ephemeral,
@@ -4012,8 +3196,10 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     let units = |value: &serde_json::Value| value.as_str().unwrap().encode_utf16().count();
     let mut total = units(&embed["title"]) + units(&embed["description"]);
     for field in embed["fields"].as_array().unwrap() {
-        assert!(units(&field["name"]) <= 256);
-        assert!(units(&field["value"]) <= 1024, "{field}");
+        assert!(
+            units(&field["name"]) <= 256 && units(&field["value"]) <= 1024,
+            "{field}"
+        );
         total += units(&field["name"]) + units(&field["value"]);
     }
     assert!(total <= 6000);
@@ -4029,367 +3215,285 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     );
     let containers = embed["fields"][5]["value"].as_str().unwrap();
     assert!(containers.trim_end_matches('…').chars().all(|c| c == '名'));
-
-    fx.finish();
 }
 
 #[tokio::test]
-async fn stats_membership_replacement_between_render_and_dm_blocks_delivery() {
-    use serenity::model::permissions::Permissions;
-    use std::sync::atomic::Ordering;
+async fn stats_dm_security_blocks_replacement_and_guild_fallback() {
+    let core = CoreTemplate::new();
 
-    let fx = StatsDispatch::new(false, Vec::new()).await;
-    fx.install(Permissions::VIEW_CHANNEL);
-    fx.approve_guild().await;
-    fx.grant_system_admin().await;
-    let original = fx.status_access().await.enrollment;
-    fx.status_dm.hold_open.store(true, Ordering::SeqCst);
-    let replace = async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            fx.status_dm.opened.notified(),
-        )
-        .await
-        .expect("the status command reaches Discord's DM channel lookup");
-        let db = &fx.app.db;
-        let guild = StatsDispatch::GUILD as i64;
-        crate::db::retire_guild_enrollment(db, guild, original.joined_at_ns)
+    // 1. Membership replacement between render and DM blocks delivery of the old request.
+    {
+        let fx = StatsDispatch::open(Some(&core), false, Vec::new()).await;
+        fx.setup_approved_admin(Permissions::VIEW_CHANNEL).await;
+        let original = fx.status_access().await.enrollment;
+        fx.status_dm.hold_open.store(true, Ordering::SeqCst);
+        let replace = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fx.status_dm.opened.notified(),
+            )
             .await
-            .unwrap();
-        // An independently approved replacement must not authorize the old request.
-        let replacement = crate::db::enroll_test_dashboard_guild(db, guild, 20)
-            .await
-            .unwrap();
-        assert_ne!(original, replacement);
-        fx.status_dm.resume.notify_one();
-    };
-    tokio::join!(fx.prefix("!stats"), replace);
-    assert!(
-        fx.replies().is_empty(),
-        "the old request must send no status data"
-    );
+            .expect("the status command reaches Discord's DM channel lookup");
+            let db = &fx.app().db;
+            crate::db::retire_guild_enrollment(db, GUILD as i64, original.joined_at_ns)
+                .await
+                .unwrap();
+            let replacement = crate::db::enroll_test_dashboard_guild(db, GUILD as i64, 20)
+                .await
+                .unwrap();
+            assert_ne!(original, replacement);
+            fx.status_dm.resume.notify_one();
+        };
+        tokio::join!(fx.prefix("!stats"), replace);
+        assert!(
+            fx.replies().is_empty(),
+            "the old request must send no status data"
+        );
 
-    fx.prefix("!stats").await;
-    assert!(has_embed(&fx.private_reply(
-        false,
-        "new request in the approved replacement"
-    )));
-    fx.finish();
-}
-
-#[tokio::test]
-async fn blocked_status_dm_never_falls_back_to_a_guild_channel() {
-    use serenity::model::permissions::Permissions;
-    use std::sync::atomic::Ordering;
-
-    let fx = StatsDispatch::new(false, Vec::new()).await;
-    fx.install(Permissions::VIEW_CHANNEL);
-    fx.approve_guild().await;
-    fx.grant_system_admin().await;
-    fx.status_dm.reject_messages.store(true, Ordering::SeqCst);
-    fx.prefix("!status").await;
-    let replies = fx.replies();
-    assert_eq!(replies.len(), 1, "{replies:?}");
-    assert!(
-        replies[0].0.contains("/channels/80/messages"),
-        "{replies:?}"
-    );
-    assert!(has_embed(&replies[0].1), "{replies:?}");
-    fx.finish();
-}
-
-/// A custom command with the Stats behavior.
-fn custom_stats_command(name: &str, response: &str) -> crate::types::CommandDef {
-    let mut command = jmodguard::defaults::default_commands()
-        .into_iter()
-        .find(|cmd| matches!(cmd.behavior, jmodguard::types::Behavior::Stats))
-        .unwrap();
-    command.name = name.into();
-    command.aliases.clear();
-    command.usage = format!("!{name}");
-    command.response = response.into();
-    command
-}
-
-fn assert_plain_stats(text: &str) {
-    for part in [
-        "**📊 Stats (this server)**\n\n**⏱️ Uptime:** `",
-        "\n**📋 Cases:** `unavailable`\n**⚠️ Warns:** `0`\n**🔨 Bans:** `0`",
-        "\n\n**Release status**\n**bot:** ",
-        "\n**api:** ",
-        "\n**webui:** ",
-        "\n\n**Container use**\n**Bot CPU:** `",
-        "\n**Bot memory (real program use):** `",
-        "\n**API CPU:** `unavailable`",
-        "\n**API memory (real program use):** `unavailable`",
-    ] {
-        assert!(text.contains(part), "{part:?} missing from {text}");
+        fx.prefix("!stats").await;
+        assert!(has_embed(&fx.private_reply(
+            false,
+            "new request in the approved replacement"
+        )));
     }
-    assert!(!text.contains("pid"), "{text}");
-}
 
-fn has_embed(payload: &serde_json::Value) -> bool {
-    payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
+    // 2. A blocked status DM (403/50007) never falls back to a guild channel.
+    {
+        let fx = StatsDispatch::open(Some(&core), false, Vec::new()).await;
+        fx.setup_approved_admin(Permissions::VIEW_CHANNEL).await;
+        fx.status_dm.reject_messages.store(true, Ordering::SeqCst);
+        fx.prefix("!status").await;
+        let replies = fx.replies();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(
+            replies[0].0.contains("/channels/80/messages") && has_embed(&replies[0].1),
+            "{replies:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn slow_custom_slash_command_completes_the_same_public_response() {
-    use serenity::model::permissions::Permissions;
-
     let mut help = jmodguard::defaults::custom_command_fixture("delayed-help");
-    help.behavior = crate::types::Behavior::Help;
+    help.behavior = Behavior::Help;
     help.response.clear();
-    let fx = StatsDispatch::new(false, vec![help]).await;
+    let fx = StatsDispatch::open(None, false, vec![help]).await;
     fx.install(Permissions::MANAGE_GUILD);
     fx.slash_after_cold_config("delayed-help").await;
 
     let replies = fx.replies();
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert!(
-        replies[0].0.starts_with("PATCH ") && replies[0].0.contains("/messages/@original"),
+        replies[0].0.starts_with("PATCH ")
+            && replies[0].0.contains("/messages/@original")
+            && replies[0].1["content"]
+                .as_str()
+                .unwrap()
+                .contains("`delayed-help`"),
         "{replies:?}"
     );
-    assert!(
-        replies[0].1["content"]
-            .as_str()
-            .unwrap()
-            .contains("`delayed-help`"),
-        "{replies:?}"
-    );
-    fx.finish();
 }
 
 #[tokio::test]
 async fn slow_legacy_slash_stats_follows_the_confirmed_public_notice_privately() {
-    use serenity::model::channel::MessageFlags;
-    use serenity::model::permissions::Permissions;
-    use std::sync::atomic::Ordering;
+    let core = CoreTemplate::new();
+    let run_case = |edit_confirmed: bool| {
+        let core = &core;
+        async move {
+            let fx = StatsDispatch::open(
+                Some(core),
+                true,
+                vec![custom_stats_command("late-report", "")],
+            )
+            .await;
+            fx.setup_approved_admin(Permissions::MANAGE_GUILD).await;
+            fx.status_dm
+                .leave_public_defer_loading
+                .store(!edit_confirmed, Ordering::SeqCst);
+            fx.slash_after_cold_config("late-report").await;
 
-    for edit_confirmed in [true, false] {
-        let fx = StatsDispatch::new(true, vec![custom_stats_command("late-report", "")]).await;
-        fx.install(Permissions::MANAGE_GUILD);
+            let replies = fx.replies();
+            assert_eq!(
+                replies.len(),
+                if edit_confirmed { 3 } else { 1 },
+                "edit_confirmed={edit_confirmed}: {replies:?}"
+            );
+            let (route, notice) = &replies[0];
+            assert!(
+                route.starts_with("PATCH ") && route.contains("/messages/@original"),
+                "{route}"
+            );
+            assert_eq!(notice["content"], super::super::PRIVATE_STATUS_NOTICE);
+            assert!(!has_embed(notice), "{notice}");
+            if edit_confirmed {
+                for (route, reply) in &replies[1..] {
+                    assert!(
+                        route.starts_with("POST ")
+                            && route.contains("/webhooks/1/token ")
+                            && !route.contains("/messages/"),
+                        "{route}"
+                    );
+                    assert_eq!(
+                        reply["flags"].as_u64().unwrap() & MessageFlags::EPHEMERAL.bits(),
+                        MessageFlags::EPHEMERAL.bits(),
+                        "{reply}"
+                    );
+                }
+                assert!(has_embed(&replies[1].1) && !has_embed(&replies[2].1));
+                assert_plain_stats(replies[2].1["content"].as_str().unwrap());
+            }
+        }
+    };
+    tokio::join!(run_case(true), run_case(false));
+}
+
+#[tokio::test]
+async fn custom_stats_response_utf16_header_and_embed_fallback() {
+    let core = CoreTemplate::new();
+
+    // 1. Custom `{response}` gets plain-text stats without embed; other custom text sits above embed.
+    {
+        let mut report = custom_stats_command("report", "Server report:\n{response}");
+        report.aliases = vec!["report-old".into()];
+        let fx = StatsDispatch::open(
+            Some(&core),
+            false,
+            vec![report, custom_stats_command("numbers", "Latest numbers:")],
+        )
+        .await;
+        fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
         fx.approve_guild().await;
-        fx.grant_system_admin().await;
-        fx.status_dm
-            .leave_public_defer_loading
-            .store(!edit_confirmed, Ordering::SeqCst);
-        fx.slash_after_cold_config("late-report").await;
+        for (is_slash, label) in [
+            (false, "legacy custom prefix is also protected"),
+            (true, "legacy custom slash is also protected"),
+        ] {
+            if is_slash {
+                fx.slash("report").await;
+            } else {
+                fx.prefix("!report").await;
+            }
+            let denied = fx.sent(label);
+            assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
+            assert!(!has_embed(&denied));
+        }
 
-        let replies = fx.replies();
-        assert_eq!(
-            replies.len(),
-            if edit_confirmed { 3 } else { 1 },
-            "{replies:?}"
-        );
-        let (route, notice) = &replies[0];
-        assert!(
-            route.starts_with("PATCH ") && route.contains("/messages/@original"),
-            "{route}"
-        );
-        assert_eq!(notice["content"], super::super::PRIVATE_STATUS_NOTICE);
-        assert!(!has_embed(notice), "{notice}");
-        if edit_confirmed {
-            for (route, reply) in &replies[1..] {
+        fx.grant_system_admin().await;
+        fx.prefix("!report-old").await;
+        let prefix = fx.private_reply(false, "prefix alias {response}");
+        fx.slash("report").await;
+        let slash = fx.private_reply(true, "slash {response}");
+        for (payload, source) in [(&prefix, "Server ID: `10`\n"), (&slash, "")] {
+            let content = payload["content"].as_str().unwrap();
+            assert!(
+                content.starts_with(&format!(
+                    "{source}Server report:\n**📊 Stats (this server)**"
+                )),
+                "{content}"
+            );
+            assert_plain_stats(content);
+            assert!(!has_embed(payload), "stats shown twice: {payload}");
+        }
+
+        fx.prefix("!numbers").await;
+        let prefix = fx.private_reply(false, "prefix custom text");
+        fx.slash("numbers").await;
+        let slash = fx.private_reply(true, "slash custom text");
+        for payload in [&prefix, &slash] {
+            assert_eq!(payload["content"], "Latest numbers:");
+            assert_eq!(
+                payload["embeds"][0]["title"],
+                format!("{} Status", jmodguard::emoji::STATUS)
+            );
+            assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        }
+    }
+
+    // 2. Status DM reserves UTF-16 space for the source header, and refused embeds fall back
+    //    to plain text without parking the channel across prefix, deferred slash, and initial slash.
+    {
+        let emoji = "🚀".repeat(1024);
+        let fx = StatsDispatch::open(
+            Some(&core),
+            true,
+            vec![
+                custom_stats_command("wide-report", &format!("{emoji}{{response}}")),
+                custom_stats_command("wide-caption", &emoji),
+            ],
+        )
+        .await;
+        fx.setup_approved_admin(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL)
+            .await;
+
+        for (command, attempts) in [("!wide-report", 1), ("!wide-caption", 2)] {
+            fx.prefix(command).await;
+            let replies = fx.replies();
+            assert_eq!(replies.len(), attempts, "{command}: {replies:?}");
+            let (route, plain) = replies.last().unwrap();
+            assert!(
+                route.contains("/channels/80/messages") && !has_embed(plain),
+                "{route}"
+            );
+            let content = plain["content"].as_str().unwrap();
+            assert!(content.starts_with("Server ID: `10`\n"), "{command}");
+            let units = content.encode_utf16().count();
+            assert!(units <= 2000, "{command} used {units} UTF-16 units");
+        }
+
+        let assert_fallback = |label: &str, method: &str| {
+            let replies = fx.replies();
+            assert_eq!(replies.len(), 2, "{label}: {replies:?}");
+            let (embed_route, embed) = &replies[0];
+            let (text_route, text) = &replies[1];
+            assert!(has_embed(embed) && !has_embed(text), "{label}: {replies:?}");
+            assert!(
+                embed_route.starts_with(method) && embed_route == text_route,
+                "{label}"
+            );
+            if label.ends_with("prefix") {
                 assert!(
-                    route.starts_with("POST ")
-                        && route.contains("/webhooks/1/token ")
-                        && !route.contains("/messages/"),
-                    "{route}"
-                );
-                assert_eq!(
-                    reply["flags"].as_u64().unwrap() & MessageFlags::EPHEMERAL.bits(),
-                    MessageFlags::EPHEMERAL.bits(),
-                    "{reply}"
+                    text_route.contains("/channels/80/messages"),
+                    "{label}: {text_route}"
                 );
             }
-            assert!(has_embed(&replies[1].1));
-            assert!(!has_embed(&replies[2].1));
-            assert_plain_stats(replies[2].1["content"].as_str().unwrap());
-        }
-        fx.finish();
-    }
-}
-
-/// A customized Stats response using `{response}` gets the plain-text stats,
-/// as before the embed, and no embed; other custom text sits above the embed.
-#[tokio::test]
-async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() {
-    use serenity::model::permissions::Permissions;
-    let mut report = custom_stats_command("report", "Server report:\n{response}");
-    report.aliases = vec!["report-old".into()];
-    let fx = StatsDispatch::new(
-        false,
-        vec![report, custom_stats_command("numbers", "Latest numbers:")],
-    )
-    .await;
-    fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
-    fx.approve_guild().await;
-    fx.prefix("!report").await;
-    let denied = fx.sent("legacy custom prefix is also protected");
-    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
-    assert!(!has_embed(&denied));
-    fx.slash("report").await;
-    let denied = fx.sent("legacy custom slash is also protected");
-    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
-    assert!(!has_embed(&denied));
-
-    fx.grant_system_admin().await;
-    fx.prefix("!report-old").await;
-    let prefix = fx.private_reply(false, "prefix alias {response}");
-    fx.slash("report").await;
-    let slash = fx.private_reply(true, "slash {response}");
-    for (payload, source) in [(&prefix, "Server ID: `10`\n"), (&slash, "")] {
-        let content = payload["content"].as_str().unwrap();
-        assert!(
-            content.starts_with(&format!(
-                "{source}Server report:\n**📊 Stats (this server)**"
-            )),
-            "{content}"
-        );
-        assert_plain_stats(content);
-        assert!(!has_embed(payload), "stats shown twice: {payload}");
-    }
-
-    fx.prefix("!numbers").await;
-    let prefix = fx.private_reply(false, "prefix custom text");
-    fx.slash("numbers").await;
-    let slash = fx.private_reply(true, "slash custom text");
-    for payload in [&prefix, &slash] {
-        assert_eq!(payload["content"], "Latest numbers:");
-        assert_eq!(
-            payload["embeds"][0]["title"],
-            format!("{} Status", jmodguard::emoji::STATUS)
-        );
-        assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
-    }
-    fx.finish();
-}
-
-#[tokio::test]
-async fn status_dm_reserves_utf16_space_for_the_source_header() {
-    use serenity::model::permissions::Permissions;
-
-    let emoji = "🚀".repeat(1024);
-    let fx = StatsDispatch::new(
-        true,
-        vec![
-            custom_stats_command("wide-report", &format!("{emoji}{{response}}")),
-            custom_stats_command("wide-caption", &emoji),
-        ],
-    )
-    .await;
-    fx.install(Permissions::MANAGE_GUILD);
-    fx.approve_guild().await;
-    fx.grant_system_admin().await;
-
-    for (command, attempts) in [("!wide-report", 1), ("!wide-caption", 2)] {
-        fx.prefix(command).await;
-        let replies = fx.replies();
-        assert_eq!(replies.len(), attempts, "{command}: {replies:?}");
-        let (route, plain) = replies.last().unwrap();
-        assert!(route.contains("/channels/80/messages"), "{route}");
-        assert!(!has_embed(plain));
-        let content = plain["content"].as_str().unwrap();
-        assert!(content.starts_with("Server ID: `10`\n"), "{command}");
-        let units = content.encode_utf16().count();
-        assert!(units <= 2000, "{command} used {units} UTF-16 units");
-    }
-    fx.finish();
-}
-
-/// Without Embed Links Discord refuses the embed with 403/50013; the same
-/// reply is then sent once as plain text, and the channel is not parked.
-#[tokio::test]
-async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
-    use serenity::model::permissions::Permissions;
-    let fx = StatsDispatch::new(true, Vec::new()).await;
-    fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
-    fx.approve_guild().await;
-    fx.grant_system_admin().await;
-    let assert_fallback = |label: &str, method: &str| {
-        let replies = fx.replies();
-        assert_eq!(replies.len(), 2, "{label}: {replies:?}");
-        let (embed_route, embed) = &replies[0];
-        let (text_route, text) = &replies[1];
-        assert!(has_embed(embed), "{label}: {embed}");
-        assert!(embed_route.starts_with(method), "{label}: {embed_route}");
-        assert_eq!(embed_route, text_route, "{label}");
-        if label.ends_with("prefix") {
+            let mut content = text["content"].as_str().unwrap();
+            if label.ends_with("prefix") {
+                content = content
+                    .strip_prefix("Server ID: `10`\n")
+                    .expect("DM fallback names the source");
+            }
             assert!(
-                text_route.contains("/channels/80/messages"),
-                "{label}: {text_route}"
+                content.starts_with("**📊 Stats (this server)**"),
+                "{content}"
             );
-        }
-        assert!(!has_embed(text), "{label}: {text}");
-        let mut content = text["content"].as_str().unwrap();
-        if label.ends_with("prefix") {
-            content = content
-                .strip_prefix("Server ID: `10`\n")
-                .expect("DM fallback names the source");
-        }
-        assert!(
-            content.starts_with("**📊 Stats (this server)**"),
-            "{content}"
-        );
-        assert_plain_stats(content);
-        text.clone()
-    };
-    // Twice: a fallback that was delivered must not silence the next reply.
-    for round in ["first", "second"] {
-        fx.prefix("!status").await;
-        assert_fallback(&format!("{round} prefix"), "POST");
-    }
-    fx.slash("stats").await;
-    fx.assert_slash_visibility(true);
-    assert_fallback("deferred slash", "PATCH");
+            assert_plain_stats(content);
+            text.clone()
+        };
 
-    let stats = custom_stats_command("stats", "");
-    let (embed, text) = {
-        let embed = crate::templates::stats_embed(5, None, 0, 0, Some(&[]), 0);
+        // Twice: a fallback that was delivered must not silence the next reply.
+        for round in ["first", "second"] {
+            fx.prefix("!status").await;
+            assert_fallback(&format!("{round} prefix"), "POST");
+        }
+        fx.slash("stats").await;
+        fx.assert_slash_visibility(true);
+        assert_fallback("deferred slash", "PATCH");
+
+        let stats = custom_stats_command("stats", "");
+        let embed = crate::templates::stats_with_container_use(
+            crate::templates::stats_embed(5, None, 0, 0, Some(&[]), 0),
+            &jmodguard::cgroup::ContainerSample::unavailable(),
+            None,
+        );
         let text = crate::templates::stats_text_with_container_use(
             crate::templates::stats_response_with_update_availability(5, None, 0, 0, Some(&[]), 0),
             &jmodguard::cgroup::ContainerSample::unavailable(),
             None,
         );
-        (
-            crate::templates::stats_with_container_use(
-                embed,
-                &jmodguard::cgroup::ContainerSample::unavailable(),
-                None,
-            ),
-            text,
-        )
-    };
-    let outcome = super::super::BehaviorOutcome {
-        response: Some(text),
-        vars: std::collections::BTreeMap::new(),
-        emitted_log_events: Vec::new(),
-        suppress_response: false,
-        embed: Some(embed),
-    };
-    let slash = super::super::SlashCtx {
-        id: serenity::model::id::InteractionId::new(1),
-        token: "token".into(),
-        channel_id: ChannelId::new(2),
-        guild_id: GuildId::new(StatsDispatch::GUILD),
-        actor: UserId::new(StatsDispatch::ACTOR),
-        member: None,
-        name: "stats".into(),
-        options: Vec::new(),
-    };
-    let access = fx.status_access().await;
-    super::super::deliver_slash_success(
-        &fx.app.activation,
-        fx.http.as_ref(),
-        &slash,
-        super::super::SlashResponseState::Initial,
-        &stats,
-        &outcome,
-        Some(&access),
-    )
-    .await;
-    let text = assert_fallback("initial slash", "POST");
-    let ephemeral = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
-    assert_eq!(text["flags"].as_u64().unwrap_or(0) & ephemeral, ephemeral);
-    fx.finish();
+        let outcome = simple_outcome(Some(text), Some(embed));
+        let access = fx.status_access().await;
+        fx.deliver_initial_stats(&stats, &outcome, &access).await;
+        let text = assert_fallback("initial slash", "POST");
+        let ephemeral = MessageFlags::EPHEMERAL.bits();
+        assert_eq!(text["flags"].as_u64().unwrap_or(0) & ephemeral, ephemeral);
+    }
 }
