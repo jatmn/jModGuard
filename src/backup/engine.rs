@@ -1026,10 +1026,13 @@ fn record_journal_step(step: &'static str) {
 
 /// Arm `meta.restore_fence` through the core handle, bounded like every other
 /// backup statement so a stalled database cannot hang a rollback or recovery.
-async fn arm_restore_fence(core: &Db) -> Result<()> {
-    tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(true))
-        .await
-        .map_err(|_| anyhow::anyhow!("arming restore_fence timed out"))?
+async fn arm_restore_fence(core: &Db, owner: &str) -> Result<()> {
+    tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        core.set_restore_fence(owner, true),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("arming restore_fence timed out"))?
 }
 
 /// Status of a journal whose restore, rollback or startup recovery finished.
@@ -1060,11 +1063,14 @@ fn mark_journal_finished(dir: &Path, journal: &PendingRestoreJournal) -> Result<
 }
 
 /// Clear restore_fence through the core handle, retried once.
-async fn clear_restore_fence(core: &Db) -> Result<()> {
+async fn clear_restore_fence(core: &Db, owner: &str) -> Result<()> {
     let mut last = None;
     for attempt in 1..=2 {
-        match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
-            .await
+        match tokio::time::timeout(
+            super::sql::BACKUP_OP_TIMEOUT,
+            core.set_restore_fence(owner, false),
+        )
+        .await
         {
             Ok(Ok(())) => {
                 last = None;
@@ -1113,7 +1119,7 @@ async fn finish_journal_fenced(
     dir: &Path,
     journal: &PendingRestoreJournal,
 ) -> Result<()> {
-    let armed = arm_restore_fence(core).await;
+    let armed = arm_restore_fence(core, &journal.id).await;
     #[cfg(test)]
     let armed = if RESTORE_TEST_HOOKS
         .try_with(|hooks| {
@@ -1123,7 +1129,7 @@ async fn finish_journal_fenced(
         })
         .unwrap_or(false)
     {
-        core.set_restore_fence(false).await?;
+        core.set_restore_fence(&journal.id, false).await?;
         Err(anyhow::anyhow!("injected restore_fence arm failure"))
     } else {
         armed
@@ -1141,7 +1147,7 @@ async fn finish_journal_fenced(
     }
     if let Err(error) = mark_journal_finished(dir, journal) {
         if armed.is_err()
-            && let Err(arm_error) = arm_restore_fence(core).await
+            && let Err(arm_error) = arm_restore_fence(core, &journal.id).await
         {
             tracing::error!(
                 "could not arm restore_fence after failing to finish the restore journal: {arm_error:#}"
@@ -1151,7 +1157,7 @@ async fn finish_journal_fenced(
             "the recovery journal could not be marked finished, so the next start replays the pre-restore backup",
         ));
     }
-    clear_restore_fence(core).await.context(
+    clear_restore_fence(core, &journal.id).await.context(
         "the recovery journal is marked finished, but restore_fence could not be cleared; the next start clears it",
     )?;
     remove_finished_journal(dir);
@@ -1174,8 +1180,8 @@ fn remove_finished_journal(dir: &Path) {
 
 /// Startup found a finished journal: its restore is complete, so clear the
 /// fence a failed finish left armed, then remove the journal.
-async fn complete_finished_journal(core: &Db, dir: &Path) -> Result<()> {
-    clear_restore_fence(core).await.context(
+async fn complete_finished_journal(core: &Db, dir: &Path, owner: &str) -> Result<()> {
+    clear_restore_fence(core, owner).await.context(
         "could not clear restore_fence for a finished restore journal; refusing to start",
     )?;
     remove_finished_journal(dir);
@@ -1250,13 +1256,37 @@ async fn arm_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
     Ok(())
 }
 
+/// Startup first fences even corrupt journals. Once parsed, bind the
+/// original job to a legacy or newly recreated barrier. Never take over
+/// another backup's reservation, including during the bootstrap window.
+async fn claim_journal_fence(conn: &libsql::Connection, owner: &str) -> Result<()> {
+    ensure!(
+        !owner.starts_with("export:"),
+        "invalid restore journal owner"
+    );
+    let changed = tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        conn.execute(
+            "INSERT INTO meta (key, value)
+             SELECT 'restore_fence_owner', ?1
+             WHERE (SELECT value FROM meta WHERE key='restore_fence')='1'
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value=excluded.value",
+            libsql::params![owner],
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("claiming restore_fence timed out"))??;
+    ensure!(changed == 1, "restore journal does not own this fence");
+    Ok(())
+}
+
 /// Clear `meta.restore_fence` through a raw libSQL connection, retried once.
-async fn clear_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
+async fn clear_raw_restore_fence(conn: &libsql::Connection, owner: &str) -> Result<()> {
     let mut last = None;
     for attempt in 1..=2 {
         match tokio::time::timeout(
             super::sql::BACKUP_OP_TIMEOUT,
-            conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ()),
+            crate::db::set_raw_restore_fence(conn, owner, false),
         )
         .await
         {
@@ -1266,7 +1296,7 @@ async fn clear_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
             }
             Ok(Err(error)) => {
                 tracing::warn!(attempt, "could not clear restore_fence: {error:#}");
-                last = Some(anyhow::Error::new(error));
+                last = Some(error);
             }
             Err(_) => {
                 tracing::warn!(attempt, "clearing restore_fence timed out");
@@ -1513,6 +1543,7 @@ pub enum RestorePhase {
 
 /// Parameters for [`apply_restore_to_deployment`].
 pub struct RestoreOptions<'a> {
+    pub fence_owner: &'a str,
     pub archive_path: &'a Path,
     pub pre_restore_path: &'a Path,
     pub password: Option<&'a str>,
@@ -1521,6 +1552,7 @@ pub struct RestoreOptions<'a> {
 }
 
 struct ArchiveApplyConfig<'a> {
+    fence_owner: &'a str,
     archive_path: &'a Path,
     password: Option<&'a str>,
     default_prefix: &'a str,
@@ -1529,12 +1561,12 @@ struct ArchiveApplyConfig<'a> {
 
 /// Apply a verified archive to the live deployment during maintenance.
 ///
-/// The caller must arm `restore_fence` first (`Db::set_restore_fence(true)`,
-/// as the bot and API restore jobs do) and, after the call, clear it on
-/// success or a plain refusal, or keep it armed when the error
-/// `requires_manual_recovery()`. A restore that cannot confirm the fence is
-/// refused with `RejectedBeforeMutation`. On success the engine has already
-/// tried to clear the fence; the caller's clear is the one that decides.
+/// The caller must arm `restore_fence` for this job first and clear it on
+/// plain refusal. The engine clears it on success and completed rollback.
+/// Manual recovery errors must leave the fence armed for startup.
+///
+/// The job owner doubles as the journal ID so recovery can complete only
+/// this job's fence, including after a bot restart.
 ///
 /// 1. Re-validates the archive and compatibility before any live mutation.
 /// 2. Snapshots live `backup_audit_log` rows and live evidence keys.
@@ -1559,6 +1591,7 @@ where
     F: FnMut(RestorePhase, &str),
 {
     let RestoreOptions {
+        fence_owner,
         archive_path,
         pre_restore_path,
         password,
@@ -1617,12 +1650,15 @@ where
     // Replay runs only behind the durable fence. It blocks receipt-gated writes
     // and the lease renewal CAS in every process until bootstrap clears it.
     // Callers arm it when they enter maintenance; refuse if that did not land.
-    let fenced = tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.is_restore_fenced())
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("confirming restore_fence timed out")));
+    let fenced = tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        core.owns_restore_fence(fence_owner),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("confirming restore_fence timed out")));
     match fenced {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(true) if fence_owner.starts_with("restore:") => {}
+        Ok(_) => {
             return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
                 "restore_fence is not armed; refusing to replay outside maintenance"
             )));
@@ -1706,7 +1742,7 @@ where
     // Persist durable recovery journal outside the replayed database before the
     // first destructive DDL commit so a crash/restart recovers cleanly.
     let journal = PendingRestoreJournal {
-        id: format!("rst-{:016x}", rand::random::<u64>()),
+        id: fence_owner.to_owned(),
         started_at: chrono::Utc::now().timestamp(),
         pre_restore_path: pre_restore_path.to_path_buf(),
         pre_restore_sha256: pre_restore.archive_sha256.clone(),
@@ -1764,10 +1800,13 @@ where
                                 "the journal {} is on disk but could not be synced, so the next start replays the pre-restore backup and clears restore_fence unless a power loss removes it; if the journal is gone, nothing was changed, so clear restore_fence by hand",
                                 pending_journal.display()
                             ),
-                            Ok(found) if found.status == JOURNAL_FINISHED => format!(
-                                "the journal {} on disk is an earlier restore's finished journal, so the next start clears restore_fence and removes it without a replay; nothing was changed",
-                                pending_journal.display()
-                            ),
+                            Ok(found) if found.status == JOURNAL_FINISHED => {
+                                // Our journal never replaced the finished one.
+                                // Only this refused job can release its fence.
+                                return Err(RestoreApplyError::RejectedBeforeMutation(error.context(
+                                    "an earlier restore's finished journal remains on disk; nothing was changed",
+                                )));
+                            }
                             _ => format!(
                                 "the journal {} on disk is not this restore's or cannot be read; the next start acts on it (and refuses to start if it is corrupt), so check it before clearing restore_fence by hand; nothing was changed",
                                 pending_journal.display()
@@ -1798,6 +1837,7 @@ where
         core,
         tenant,
         ArchiveApplyConfig {
+            fence_owner,
             archive_path,
             password,
             default_prefix,
@@ -1905,10 +1945,10 @@ where
             {
                 Err(anyhow::anyhow!("injected restore_fence re-arm failure"))
             } else {
-                arm_restore_fence(core).await
+                arm_restore_fence(core, fence_owner).await
             };
             #[cfg(not(test))]
-            let rearmed = arm_restore_fence(core).await;
+            let rearmed = arm_restore_fence(core, fence_owner).await;
             if let Err(rearm_error) = rearmed {
                 // Nothing is rolled back, evidence included: the live database
                 // keeps the restored rows, which reference the evidence the
@@ -1956,6 +1996,7 @@ where
                 core,
                 tenant,
                 ArchiveApplyConfig {
+                    fence_owner,
                     archive_path: pre_restore_path,
                     password: None,
                     default_prefix,
@@ -1988,7 +2029,7 @@ where
                     let _ = write_pending_journal(journal_dir, &failed_journal);
                     // The fence was re-armed before the rollback and replay keeps the
                     // live row; arm it again in case the failed replay lost it.
-                    if let Err(error) = arm_restore_fence(core).await {
+                    if let Err(error) = arm_restore_fence(core, fence_owner).await {
                         tracing::error!(
                             "failed to keep restore_fence armed after a failed rollback: {error:#}"
                         );
@@ -2062,6 +2103,9 @@ pub async fn recover_interrupted_restore_before_open(
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal = parse_journal_file(&raw)?;
+    if !core_meta_missing {
+        claim_journal_fence(&core_raw.connect()?, &journal.id).await?;
+    }
     if journal.status == JOURNAL_FINISHED {
         // The restore (or an earlier recovery) completed; only its fence clear
         // or journal removal failed. Replaying would discard writes accepted
@@ -2070,7 +2114,7 @@ pub async fn recover_interrupted_restore_before_open(
             restore_id = %journal.id,
             "completing a finished restore journal before DB open"
         );
-        clear_raw_restore_fence(&core_raw.connect()?)
+        clear_raw_restore_fence(&core_raw.connect()?, &journal.id)
             .await
             .context(
                 "could not clear restore_fence for a finished restore journal; refusing to start",
@@ -2299,6 +2343,7 @@ pub async fn recover_interrupted_restore_before_open(
                     .context(
                         "failed to recreate core meta with restore_fence armed before startup restore recovery",
                     )?;
+                    claim_journal_fence(&conn, &journal.id).await?;
                 }
                 #[cfg(test)]
                 if schema.target == DbTarget::Core
@@ -2403,7 +2448,7 @@ pub async fn recover_interrupted_restore_before_open(
     mark_journal_finished(recovery_dir, &journal).context(
         "startup recovery finished, but its journal could not be marked finished; refusing to start (the next start replays it again)",
     )?;
-    clear_raw_restore_fence(&conn).await.context(
+    clear_raw_restore_fence(&conn, &journal.id).await.context(
         "startup recovery finished, but failed to clear restore_fence; refusing to start (the next start clears it)",
     )?;
     remove_finished_journal(recovery_dir);
@@ -2433,18 +2478,24 @@ pub async fn recover_interrupted_restore_on_startup(
     // Fence other processes before reading, verifying and replaying: any write
     // they made from here on would be replaced by the replay, and a journal
     // that cannot be read still means one may be needed.
-    arm_restore_fence(core)
+    ensure!(
+        !core.is_read_only(),
+        "cannot recover a restore on a read-only database"
+    );
+    let conn = core.raw_database().connect()?;
+    arm_raw_restore_fence(&conn)
         .await
         .context("failed to arm restore_fence before startup restore recovery")?;
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal = parse_journal_file(&raw)?;
+    claim_journal_fence(&conn, &journal.id).await?;
     if journal.status == JOURNAL_FINISHED {
         tracing::warn!(
             restore_id = %journal.id,
             "completing a finished restore journal on startup"
         );
-        complete_finished_journal(core, recovery_dir).await?;
+        complete_finished_journal(core, recovery_dir, &journal.id).await?;
         return Ok(false);
     }
     tracing::warn!(
@@ -2466,6 +2517,7 @@ pub async fn recover_interrupted_restore_on_startup(
         core,
         tenant,
         ArchiveApplyConfig {
+            fence_owner: &journal.id,
             archive_path: &journal.pre_restore_path,
             password: None,
             default_prefix,
@@ -2479,7 +2531,7 @@ pub async fn recover_interrupted_restore_on_startup(
     if let Err(error) = applied {
         // Bootstrap may have cleared the fence before the failure. The journal
         // stays for the next start, so keep other writers out until then.
-        if let Err(arm_error) = arm_restore_fence(core).await {
+        if let Err(arm_error) = arm_restore_fence(core, &journal.id).await {
             tracing::error!(
                 "could not re-arm restore_fence after a failed startup recovery: {arm_error:#}"
             );
@@ -2525,6 +2577,7 @@ where
     F: FnMut(RestorePhase, &str),
 {
     let ArchiveApplyConfig {
+        fence_owner,
         archive_path,
         password,
         default_prefix,
@@ -2615,14 +2668,7 @@ where
                 // Re-arm restore_fence immediately after core replay so a crash
                 // before bootstrap finishes still keeps ordinary writers fenced.
                 if is_core {
-                    let _ = active
-                        .conn
-                        .execute(
-                            "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')
-                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            (),
-                        )
-                        .await;
+                    crate::db::set_raw_restore_fence(&active.conn, fence_owner, true).await?;
                 }
             }
             TAG_EVIDENCE_META => {
@@ -2669,9 +2715,13 @@ where
         RestorePhase::Bootstrapping,
         "Running schema migrations and bootstrap verification",
     );
-    core.bootstrap_after_restore(default_prefix.to_owned(), retention_days)
-        .await
-        .context("post-restore core bootstrap failed")?;
+    core.bootstrap_after_restore(
+        fence_owner.to_owned(),
+        default_prefix.to_owned(),
+        retention_days,
+    )
+    .await
+    .context("post-restore core bootstrap failed")?;
     #[cfg(test)]
     if RESTORE_TEST_HOOKS
         .try_with(|hooks| {

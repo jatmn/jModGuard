@@ -6,7 +6,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use jmodguard::config::ApiProcessConfig;
-use jmodguard::db::{self, SqlExecutor};
+use jmodguard::db::{self, ControlOp, ControlReply, SqlExecutor};
 use jmodguard_api::web::state::ApiState;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -89,28 +89,31 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .unwrap()
         .expect("bot control listener bound");
 
-    let api_db = db::Db::open_with(db::DbOpenOptions {
-        path: db_path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 4,
-        migrate: false,
-        read_only: true,
-        default_prefix: "!".to_owned(),
-        retention_days: 30,
-    })
-    .unwrap();
+    let open_api_db = || {
+        db::Db::open_with(db::DbOpenOptions {
+            path: db_path.clone(),
+            url: String::new(),
+            token: String::new(),
+            pool_size: 4,
+            migrate: false,
+            read_only: true,
+            default_prefix: "!".to_owned(),
+            retention_days: 30,
+        })
+        .unwrap()
+    };
+    let api_db = open_api_db();
     assert!(api_db.is_read_only());
 
     let mut api_cfg = ApiProcessConfig::default();
     api_cfg.bot.owner_id = 42;
     api_cfg.bot.control_target = bound.to_string();
     api_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret);
-    api_cfg.db.path = db_path;
+    api_cfg.db.path = db_path.clone();
     api_cfg.web.base_url = "https://panel.example.test".to_owned();
     api_cfg.evidence.backend = "none".to_owned();
 
-    let api_state = ApiState::new(api_cfg, api_db).unwrap();
+    let api_state = ApiState::new(api_cfg.clone(), api_db).unwrap();
     let store = Arc::new(MemoryStore::default());
     let session = Session::new(None, store.clone(), None);
     session.insert("discord_user_id", 42u64).await.unwrap();
@@ -212,6 +215,7 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .unwrap()
         .to_owned();
 
+    let hold = bot_state.activation.hold_rule();
     let (st, body) = send(
         &router,
         "/api/owner/backups/restore/apply",
@@ -225,6 +229,55 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .as_str()
         .unwrap()
         .to_owned();
+    // Hold the restore at its initial drain: the bot owns maintenance but
+    // the SQL barrier is down, as during post-replay bootstrap.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !bot_state.activation.is_backup_paused() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for source in ["second API", "restarted API"] {
+        let other = ApiState::new(api_cfg.clone(), open_api_db()).unwrap();
+        other.install_session_store((*store).clone());
+        let (status, response) = send(
+            &jmodguard_api::web::router(other.clone()),
+            "/api/owner/backups/export",
+            &owner_cookie,
+            "application/json",
+            b"{}".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{source}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let export = serde_json::from_slice::<Value>(&response).unwrap();
+        let job = other
+            .backups
+            .wait_for_job_finished(export["job"]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(job.state, "failed", "{source}: {job:?}");
+        assert!(job.error.unwrap().contains("restore"), "{source}");
+        assert!(bot_state.activation.is_backup_paused());
+    }
+    let foreign_resume = || {
+        api_state.commit_actor(
+            42,
+            ControlOp::BackupResumeWrites {
+                pause_id: "foreign".to_owned(),
+            },
+        )
+    };
+    assert!(
+        matches!(foreign_resume().await.unwrap(), ControlReply::Failed {message, ..} if message.contains("restore"))
+    );
+    assert!(bot_state.activation.is_backup_paused());
+    drop(hold);
     let done_restore = api_state
         .backups
         .wait_for_job_finished(&rjob_id)
@@ -304,8 +357,22 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     // Explicitly exercise lease renewal while backup maintenance (restore_fence='1') is armed!
     let lease_until_ms: i64 = lease_val.rsplit_once(' ').unwrap().1.parse().unwrap();
     let probe_now_ms = lease_until_ms.saturating_sub(30_000);
-    bot_state.activation.set_backup_paused(true);
-    bot_db.set_restore_fence(true).await.unwrap();
+    let pause_id = "export-pause".to_owned();
+    api_state
+        .commit_json_actor(
+            42,
+            ControlOp::BackupPauseWrites {
+                pause_id: pause_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        foreign_resume().await.unwrap(),
+        ControlReply::Failed { .. }
+    ));
+    assert!(bot_state.activation.is_backup_paused());
+    assert!(bot_db.is_restore_fenced().await.unwrap());
     let renewed = db::renew_active_bot_during_backup_maintenance(
         &bot_db,
         bot_state.activation.instance(),
@@ -317,8 +384,12 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         renewed,
         "backup maintenance lease renewal must succeed while restore_fence='1'"
     );
-    bot_db.set_restore_fence(false).await.unwrap();
-    bot_state.activation.set_backup_paused(false);
+    api_state
+        .commit_json_actor(42, ControlOp::BackupResumeWrites { pause_id })
+        .await
+        .unwrap();
+    assert!(!bot_state.activation.is_backup_paused());
+    assert!(!bot_db.is_restore_fenced().await.unwrap());
 
     // Now test a failed apply through the read-only API -> bot writer:
     // the bot rolls back cleanly AND the read-only API still exposes the verified

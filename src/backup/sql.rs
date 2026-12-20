@@ -717,8 +717,12 @@ pub async fn list_available_evidence_journal(
 /// Live core metadata keys representing the running deployment's writer term
 /// and active restore fence. Preserved in-place in `meta` throughout replay so
 /// lease renewal and competing-writer exclusion remain continuous.
-const PRESERVED_CORE_META_KEYS: &[&str] =
-    &["active_bot_lease", "active_bot_generation", "restore_fence"];
+const PRESERVED_CORE_META_KEYS: &[&str] = &[
+    "active_bot_lease",
+    "active_bot_generation",
+    "restore_fence",
+    "restore_fence_owner",
+];
 
 /// Drop all user-defined objects in `conn` (triggers -> views -> explicit indexes -> tables)
 /// and recreate all tables from `schema`. For core restores when `meta` already
@@ -803,7 +807,7 @@ pub async fn prepare_database_for_restore(
         timed_sql(
             "clear non-lease meta rows",
             conn.execute(
-                "DELETE FROM meta WHERE key NOT IN ('active_bot_lease', 'active_bot_generation', 'restore_fence')",
+                "DELETE FROM meta WHERE key NOT IN ('active_bot_lease', 'active_bot_generation', 'restore_fence', 'restore_fence_owner')",
                 (),
             ),
         )

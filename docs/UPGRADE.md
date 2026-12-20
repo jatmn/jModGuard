@@ -19,6 +19,14 @@ backups. Use [SETUP.md](SETUP.md) to install into a fresh database.
 Both bot and API must match the selected release. The bot initializes the database;
 the API waits for completed bootstrap. See [DATABASE-BASELINE.md](DATABASE-BASELINE.md).
 
+Finish any export or restore before changing either binary. Stop the API first,
+then the bot. Start the matching bot and let it finish any journal recovery
+before starting the API. Mixed versions cannot exchange export pause tokens.
+The core database keeps the legacy `restore_fence=1` write barrier and records
+the bot instance and job in `restore_fence_owner`. During restore bootstrap
+only the owner record remains. Older releases ignore that record, so finish
+recovery on the newer release before downgrading.
+
 Tenant-runtime releases also require a separate shared guild database for a remote
 core. Before rollout, configure both services with the shared-store URL/token pair
 and an explicit evidence backend from [the Bunny runbook](DEPLOY-BUNNY.md#1-create-the-core-and-guild-databases).

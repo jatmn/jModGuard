@@ -486,10 +486,10 @@ pub enum ControlOp {
         entry: BackupAuditInsert,
     },
     BackupPauseWrites {
-        for_restore: bool,
+        pause_id: String,
     },
     BackupResumeWrites {
-        reload_after_restore: bool,
+        pause_id: String,
     },
     BackupStageBegin {
         session_id: String,

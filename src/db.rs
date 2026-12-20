@@ -660,6 +660,50 @@ where
     .context("db task panicked")?
 }
 
+/// Keep the legacy '1' barrier and its owner in one atomic statement. The
+/// owner survives bootstrap's temporary removal of the barrier. A legacy
+/// barrier without an owner can only be adopted by journal recovery.
+pub(crate) async fn set_raw_restore_fence(
+    conn: &libsql::Connection,
+    owner: &str,
+    active: bool,
+) -> Result<()> {
+    let sql = if active {
+        "INSERT INTO meta (key, value)
+         SELECT key, value FROM (
+             SELECT 'restore_fence' AS key, '1' AS value
+             UNION ALL SELECT 'restore_fence_owner', ?1
+         )
+         WHERE (SELECT value FROM meta WHERE key='restore_fence_owner') = ?1
+            OR NOT EXISTS (SELECT 1 FROM meta WHERE key='restore_fence_owner'
+                           OR (key='restore_fence' AND value != '0'))
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    } else {
+        "DELETE FROM meta WHERE key IN ('restore_fence', 'restore_fence_owner')
+         AND (SELECT value FROM meta WHERE key='restore_fence_owner') = ?1"
+    };
+    let changed = conn
+        .execute(sql, libsql::params![owner])
+        .await
+        .context("update restore_fence")?;
+    if changed == 0 && !active {
+        // A retried clear whose first attempt committed finds nothing left.
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM meta WHERE key='restore_fence_owner'
+                 OR (key='restore_fence' AND value != '0')",
+                (),
+            )
+            .await
+            .context("read restore_fence")?;
+        if rows.next().await.context("read restore_fence")?.is_none() {
+            return Ok(());
+        }
+    }
+    anyhow::ensure!(changed > 0, "restore fence ownership mismatch");
+    Ok(())
+}
+
 impl Db {
     /// This pool's known capacity state. Cross-process admission remains unknown.
     pub fn capacity_runtime_status(&self) -> CapacityRuntimeStatus {
@@ -697,25 +741,29 @@ impl Db {
     /// Arm or clear the durable core `meta.restore_fence` barrier.
     /// Uses a raw connection so clearing succeeds while ordinary fenced
     /// writes are blocked.
-    pub async fn set_restore_fence(&self, active: bool) -> Result<()> {
+    pub async fn set_restore_fence(&self, owner: &str, active: bool) -> Result<()> {
         anyhow::ensure!(
             !self.read_only,
             "cannot modify restore fence on a read-only database"
         );
         let db = Arc::clone(&self._database);
-        let value = if active { "1" } else { "0" };
         let conn = db.connect().context("connect for restore fence")?;
         if !self.remote {
             let _ = conn.execute("PRAGMA busy_timeout=5000", ()).await;
         }
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('restore_fence', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            libsql::params![value],
-        )
+        set_raw_restore_fence(&conn, owner, active).await
+    }
+
+    pub(crate) async fn owns_restore_fence(&self, owner: &str) -> Result<bool> {
+        let owner = owner.to_owned();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let owned = meta_string_conn(&tx, "restore_fence")?.as_deref() == Some("1")
+                && meta_string_conn(&tx, "restore_fence_owner")?.as_deref() == Some(&owner);
+            tx.finish_read()?;
+            Ok(owned)
+        })
         .await
-        .context("update restore_fence")?;
-        Ok(())
     }
 
     /// True when core `meta.restore_fence` is currently armed (`'1'`).
@@ -734,6 +782,7 @@ impl Db {
     /// bootstrap-complete marker, and writer-lease continuity when armed).
     pub async fn bootstrap_after_restore(
         &self,
+        fence_owner: String,
         default_prefix: String,
         retention_days: u32,
     ) -> Result<()> {
@@ -781,6 +830,10 @@ impl Db {
                             "active-bot writer lease ownership changed during restore; refusing post-restore bootstrap"
                         );
                     }
+                    anyhow::ensure!(
+                        meta_string_conn(&tx, "restore_fence_owner")?.as_deref() == Some(&fence_owner),
+                        "restore fence ownership changed during bootstrap"
+                    );
                     tx.execute_batch_bounded(
                         "DELETE FROM meta WHERE key = 'restore_fence'",
                         tx.capacity_page_size()?.saturating_mul(1024),
