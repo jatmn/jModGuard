@@ -2487,6 +2487,10 @@ async fn read_only_api_lists_and_cancels_bot_actions_through_writer() {
     let body = json!({"request_id":action_key("readonly-list"),"user_id":"99"});
     let queued = f.json_is("POST", "/api/guilds/10/unban", &body, 202).await;
     let bot = f.attach_save_writer().await;
+    let writer_target: std::net::SocketAddr = f.app.cfg.bot.control_target.parse().unwrap();
+    // Point the read-only API at an unreachable control port so listing proves
+    // it stays a direct database read without contacting the writer.
+    f.use_writer_link("127.0.0.1:1".parse().unwrap());
     assert!(f.app.db.is_read_only());
     for method in ["GET", "POST"] {
         let history = f.req_is(method, "/api/guilds/10/actions", "", 200u16).await;
@@ -2504,6 +2508,8 @@ async fn read_only_api_lists_and_cancels_bot_actions_through_writer() {
             .id,
         id
     );
+    f.use_writer_link(writer_target);
+    assert!(f.app.db.is_read_only());
     let cancelled = f.del_ok(&format!("/api/guilds/10/actions/{id}"), "").await;
     assert_eq!(cancelled["ok"], true);
     assert_eq!(
