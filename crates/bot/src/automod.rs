@@ -3993,8 +3993,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn builtin_legacy_windows_clamp_to_retained_history() {
+    #[tokio::test(start_paused = true)]
+    async fn builtin_legacy_windows_clamp_to_retained_history() {
+        tokio::time::advance(Duration::from_secs(700)).await;
         let cases = [
             (0, 500, true),
             (0, 2000, false),
