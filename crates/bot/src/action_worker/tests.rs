@@ -198,6 +198,15 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn assert_status(&self, job: &BotAction, state: &str, outcome: Option<&str>, ctx: &str) {
+        let status = self.status(job).await;
+        assert_eq!(
+            (status.state.as_str(), status.outcome.as_deref()),
+            (state, outcome),
+            "{ctx}"
+        );
+    }
+
     async fn assert_persisted(
         &self,
         job: &BotAction,
@@ -972,8 +981,7 @@ async fn pre_dispatch_denials_and_check_errors_never_dispatch() {
         if zero_checks {
             assert_eq!(mock.checks(), 0, "{label}");
         }
-        f.assert_persisted(&job, "failed", Some(expected), label)
-            .await;
+        f.assert_status(&job, "failed", Some(expected), label).await;
         assert!(f.log_channels(10).await.is_empty(), "{label}");
     };
     run(
@@ -3033,7 +3041,7 @@ async fn queued_ban_records_row_case_and_audit_only_after_discord_confirms() {
             vec![(10, 99, 1, "raid account".into())],
             "{label}"
         );
-        f.assert_persisted(&job, outcome.state, Some(label), label)
+        f.assert_status(&job, outcome.state, Some(label), label)
             .await;
         let rows = f.bans(10).await;
         if outcome.state != "succeeded" {
@@ -3100,7 +3108,7 @@ async fn queued_ban_refusals_and_permission_failures_never_call_discord() {
         f.drain_tenant(&tenant, &discord).await;
 
         assert!(discord.bans.lock().is_empty(), "{code}");
-        f.assert_persisted(&job, "failed", Some(code), code).await;
+        f.assert_status(&job, "failed", Some(code), code).await;
         assert!(f.bans(10).await.is_empty(), "{code}");
         let (store, scope) = tenant.live(enrollment).await.unwrap();
         assert!(
