@@ -17,6 +17,7 @@ enum ReadRoute {
     ReplicaRoutable,
 }
 
+#[derive(Default)]
 struct HranaState {
     next_baton: usize,
     latest_baton: Option<String>,
@@ -45,6 +46,7 @@ struct HranaState {
     hang_next_statement: bool,
     hang_next_begin: bool,
     stall_reads: &'static [ReadRoute],
+    stall_clock: Option<(Arc<ManualClock>, DbRuntime, usize, usize)>,
     read_begins: usize,
     begin_released: bool,
     begin_release: Arc<Notify>,
@@ -65,56 +67,6 @@ struct HranaState {
     client_delays: Option<ClientDelays>,
     requests: usize,
     statements: Vec<String>,
-}
-
-impl HranaState {
-    fn new() -> Self {
-        Self {
-            next_baton: 0,
-            latest_baton: None,
-            expired: HashSet::new(),
-            expire_next_cursor: false,
-            expired_requests: 0,
-            fail_next_commit: false,
-            drop_next_commit_response: false,
-            fail_next_cas: false,
-            fail_next_meta_probe: false,
-            reset_next_request: false,
-            fail_next_request: None,
-            reject_next_multi_step_batch: None,
-            fail_next_batch_step: None,
-            fail_next_status: None,
-            commit_timeouts: 0,
-            rollback_requests: 0,
-            in_transaction: false,
-            begin_sql: Vec::new(),
-            next_cursor_error: None,
-            timeout_cursor_sql: None,
-            hang_next_commit: false,
-            hang_next_statement: false,
-            hang_next_begin: false,
-            stall_reads: &[],
-            read_begins: 0,
-            begin_released: false,
-            begin_release: Arc::new(Notify::new()),
-            skip_immediate_lock: false,
-            hang_rollback: false,
-            write_locked: false,
-            closes: 0,
-            commit_hung: false,
-            statement_hung: false,
-            blocked_lease_requests: 0,
-            begin_hung: false,
-            rollback_started: false,
-            progress: Arc::new(Notify::new()),
-            backing: None,
-            provider: None,
-            before_next_receipt: None,
-            client_delays: None,
-            requests: 0,
-            statements: Vec::new(),
-        }
-    }
 }
 
 struct ClientDelays {
@@ -179,6 +131,145 @@ impl ProviderModel {
     }
 }
 
+fn next_baton(state: &mut HranaState, prefix: &str, supplied: Option<&str>) -> String {
+    match supplied {
+        Some(baton) => baton.to_owned(),
+        None => {
+            state.next_baton += 1;
+            format!("{prefix}-baton-{}", state.next_baton)
+        }
+    }
+}
+
+fn ok_result() -> Json {
+    json!({"cols": [], "rows": [], "affected_row_count": 0, "last_insert_rowid": null})
+}
+
+fn describe_resp() -> Json {
+    json!({
+        "type": "describe",
+        "result": {
+            "params": [],
+            "cols": [{"name": "value", "decltype": "INTEGER"}],
+            "is_explain": false,
+            "is_readonly": true
+        }
+    })
+}
+
+fn batch_resp(results: Vec<Json>, errors: Vec<Json>) -> Json {
+    json!({"type": "batch", "result": {"step_results": results, "step_errors": errors}})
+}
+
+fn batch_err(code: &str, message: &str) -> Json {
+    batch_resp(
+        vec![Json::Null],
+        vec![json!({"message": message, "code": code})],
+    )
+}
+
+fn stream_expired_resp() -> Response<Body> {
+    body(
+        StatusCode::BAD_REQUEST,
+        json!({"message": "The stream has expired due to inactivity", "code": "STREAM_EXPIRED"})
+            .to_string(),
+    )
+}
+
+fn aborted_commit_resp() -> Response<Body> {
+    let (sender, response) = Body::channel();
+    sender.abort();
+    body(StatusCode::OK, response)
+}
+
+fn cursor_resp(baton: &str, results: &[Json], errors: &[Json]) -> Response<Body> {
+    let mut lines = vec![json!({"baton": baton}).to_string()];
+    for (index, result) in results.iter().enumerate() {
+        if !errors[index].is_null() {
+            lines.push(
+                json!({"type": "step_error", "step": index, "error": errors[index]}).to_string(),
+            );
+        } else if !result.is_null() {
+            lines.push(
+                json!({"type": "step_begin", "step": index, "cols": result["cols"]}).to_string(),
+            );
+            for row in result["rows"].as_array().unwrap() {
+                lines.push(json!({"type": "row", "row": row}).to_string());
+            }
+            lines.push(json!({"type": "step_end", "step": index, "affected_row_count": result["affected_row_count"]}).to_string());
+        }
+    }
+    body(StatusCode::OK, format!("{}\n", lines.join("\n")))
+}
+
+fn rollback_backing(state: &mut HranaState) {
+    if let Some((runtime, conn)) = &state.backing {
+        runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
+    }
+    state.in_transaction = false;
+    state.write_locked = false;
+}
+
+fn open_backing(path: &Path) -> (DbRuntime, libsql::Connection) {
+    let runtime = DbRuntime::new().unwrap();
+    let backing = runtime
+        .block_on(libsql::Builder::new_local(path).build())
+        .unwrap()
+        .connect()
+        .unwrap();
+    (runtime, backing)
+}
+
+fn execute_steps(
+    steps: &[Json],
+    state: &mut HranaState,
+    strict_cond: bool,
+) -> (Vec<Json>, Vec<Json>) {
+    let (mut results, mut errors) = (Vec::<Json>::new(), Vec::new());
+    for (index, step) in steps.iter().enumerate() {
+        let runs = match step["condition"]["type"].as_str() {
+            None => true,
+            Some("ok") => {
+                let prev = usize::try_from(step["condition"]["step"].as_u64().unwrap()).unwrap();
+                if strict_cond {
+                    assert!(index > 0 && prev == index - 1);
+                }
+                !results[prev].is_null()
+            }
+            Some(other) => panic!("unsupported batch condition: {other}"),
+        };
+        if !runs {
+            results.push(Json::Null);
+            errors.push(Json::Null);
+            continue;
+        }
+        if state.backing.is_none() {
+            results.push(ok_result());
+            errors.push(Json::Null);
+            continue;
+        }
+        let single = json!({"batch": {"steps": [step]}});
+        match try_backed_statement_result(&single, state) {
+            Ok(result) => {
+                results.push(result);
+                errors.push(Json::Null);
+            }
+            Err(error) => {
+                let code = if strict_cond
+                    && matches!(&error, libsql::Error::SqliteFailure(c, _) if c & 0xff == 5)
+                {
+                    "SQLITE_BUSY"
+                } else {
+                    "SQLITE_ERROR"
+                };
+                results.push(Json::Null);
+                errors.push(json!({"message": error.to_string(), "code": code}));
+            }
+        }
+    }
+    (results, errors)
+}
+
 async fn provider_response(
     path: &str,
     input: &Json,
@@ -188,13 +279,7 @@ async fn provider_response(
     let baton = {
         let mut state = state.lock();
         state.requests += 1;
-        match input["baton"].as_str() {
-            Some(baton) => baton.to_owned(),
-            None => {
-                state.next_baton += 1;
-                format!("provider-baton-{}", state.next_baton)
-            }
-        }
+        next_baton(&mut state, "provider", input["baton"].as_str())
     };
     let requests = if path == "/v3/pipeline" {
         input["requests"].as_array().unwrap().clone()
@@ -203,16 +288,11 @@ async fn provider_response(
     };
     let first_sql = requests.first().map(statement_sql).unwrap_or_default();
     if let Some(delays) = &mut state.lock().client_delays {
-        let first = &requests[0];
-        let sql = first["sql"]
+        let sql = requests[0]["sql"]
             .as_str()
             .unwrap_or(&first_sql)
             .to_ascii_uppercase();
-        if let Some(index) = delays
-            .requests
-            .iter()
-            .position(|(prefix, _)| sql.starts_with(prefix))
-        {
+        if let Some(index) = delays.requests.iter().position(|(p, _)| sql.starts_with(p)) {
             let (_, delay) = delays.requests.remove(index);
             delays.clock.advance(delay);
             if let ProviderClock::Modeled(elapsed) = &model.clock {
@@ -221,23 +301,24 @@ async fn provider_response(
         }
     }
     if first_sql.starts_with("INSERT INTO MUTATION_RECEIPTS") {
-        let before_receipt = state.lock().before_next_receipt.take();
-        if let Some(write) = before_receipt {
+        let write = state.lock().before_next_receipt.take();
+        if let Some(write) = write {
             tokio::task::spawn_blocking(write).await.unwrap();
         }
     }
-    let owns_transaction = model.transactions.lock().contains_key(&baton);
-    if owns_transaction
-        && path == "/v3/cursor"
-        && first_sql.trim_end_matches(';') == "SELECT 1"
-        && model.stall_select_cursor.swap(false, Ordering::SeqCst)
     {
+        if model.transactions.lock().contains_key(&baton)
+            && path == "/v3/cursor"
+            && first_sql.trim_end_matches(';') == "SELECT 1"
+            && model.stall_select_cursor.swap(false, Ordering::SeqCst)
         {
-            let mut guard = state.lock();
-            guard.statement_hung = true;
-            guard.progress.notify_waiters();
+            {
+                let mut guard = state.lock();
+                guard.statement_hung = true;
+                guard.progress.notify_waiters();
+            }
+            std::future::pending::<()>().await;
         }
-        std::future::pending::<()>().await;
     }
     model.charge_request_latency().await;
     let mut responses = Vec::new();
@@ -247,25 +328,21 @@ async fn provider_response(
         if request["type"] == "close" {
             let owned = model.transactions.lock().remove(&baton);
             if owned.is_some() {
-                let mut state = state.lock();
-                let (runtime, conn) = state.backing.as_ref().unwrap();
-                runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
-                state.in_transaction = false;
-                state.write_locked = false;
+                rollback_backing(&mut state.lock());
             }
             drop(owned);
             closed = true;
-            responses.push(json!({"type":"ok","response":{"type":"close"}}));
+            responses.push(json!({"type": "ok", "response": {"type": "close"}}));
             continue;
         }
         if request["type"] == "describe" {
-            responses.push(json!({"type":"ok","response":{"type":"describe","result":{"params":[],"cols":[{"name":"value","decltype":"INTEGER"}],"is_explain":false,"is_readonly":true}}}));
+            responses.push(json!({"type": "ok", "response": describe_resp()}));
             continue;
         }
         if sql.is_empty() {
             let owns = model.transactions.lock().contains_key(&baton);
             responses.push(
-                json!({"type":"ok","response":{"type":"get_autocommit","is_autocommit":!owns}}),
+                json!({"type": "ok", "response": {"type": "get_autocommit", "is_autocommit": !owns}}),
             );
             continue;
         }
@@ -276,28 +353,18 @@ async fn provider_response(
             .is_some_and(|(_, start)| model.now() - *start > model.limit);
         if expired {
             let owned = model.transactions.lock().remove(&baton);
-            let mut state = state.lock();
-            let (runtime, conn) = state.backing.as_ref().unwrap();
-            runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
-            state.in_transaction = false;
-            state.write_locked = false;
+            rollback_backing(&mut state.lock());
             model.timed_out.lock().insert(baton.clone());
             model.timeouts.fetch_add(1, Ordering::SeqCst);
             drop(owned);
         }
         if model.timed_out.lock().contains(&baton) {
-            let error = json!({"message":"Transaction timed out","code":"TRANSACTION_TIMEOUT"});
+            let err = json!({"message": "Transaction timed out", "code": "TRANSACTION_TIMEOUT"});
             if path == "/v3/cursor" {
-                return body(
-                    StatusCode::OK,
-                    format!(
-                        "{}\n{}\n",
-                        json!({"baton":baton}),
-                        json!({"type":"step_error","step":0,"error":error})
-                    ),
-                );
+                return cursor_resp(&baton, &[Json::Null], &[err]);
             }
-            responses.push(json!({"type":"ok","response":{"type":"batch","result":{"step_results":[null],"step_errors":[error]}}}));
+            responses
+                .push(json!({"type": "ok", "response": batch_resp(vec![Json::Null], vec![err])}));
             continue;
         }
         let owns = model.transactions.lock().contains_key(&baton);
@@ -311,7 +378,6 @@ async fn provider_response(
                 biased;
                 permit = &mut waiting => permit,
                 () = std::future::ready(()), if sql.starts_with("UPDATE META") && sql.contains("'ACTIVE_BOT_LEASE'") => {
-                    // Report a CAS only after its actual writer acquisition polled pending.
                     {
                         let mut guard = state.lock();
                         guard.blocked_lease_requests += 1;
@@ -328,40 +394,7 @@ async fn provider_response(
             state.write_locked = owns;
             let single = vec![request.clone()];
             let steps = request["batch"]["steps"].as_array().unwrap_or(&single);
-            let mut results = Vec::<Json>::new();
-            let mut errors = Vec::new();
-            for (index, step) in steps.iter().enumerate() {
-                // libSQL execute_batch chains each statement to the preceding
-                // successful step. Preserve that condition and real SQL errors.
-                if !step["condition"].is_null() {
-                    assert!(index > 0);
-                    assert_eq!(step["condition"], json!({"type":"ok","step":index - 1}));
-                    if results[index - 1].is_null() {
-                        results.push(Json::Null);
-                        errors.push(Json::Null);
-                        continue;
-                    }
-                }
-                match try_backed_statement_result(step, &mut state) {
-                    Ok(result) => {
-                        results.push(result);
-                        errors.push(Json::Null);
-                    }
-                    Err(error) => {
-                        let code = if matches!(
-                            &error,
-                            libsql::Error::SqliteFailure(code, _) if code & 0xff == 5
-                        ) {
-                            "SQLITE_BUSY"
-                        } else {
-                            "SQLITE_ERROR"
-                        };
-                        results.push(Json::Null);
-                        errors.push(json!({"message":error.to_string(),"code":code}));
-                    }
-                }
-            }
-            (results, errors)
+            execute_steps(steps, &mut state, true)
         };
         if sql.starts_with("BEGIN") && !results[0].is_null() {
             state.lock().begin_sql.push(sql.clone());
@@ -377,39 +410,18 @@ async fn provider_response(
                 let (_, start) = owned.as_ref().expect("COMMIT must own a transaction");
                 model.committed_durations.lock().push(model.now() - *start);
                 if std::mem::take(&mut state.lock().drop_next_commit_response) {
-                    let (sender, response) = Body::channel();
-                    sender.abort();
-                    return body(StatusCode::OK, response);
+                    return aborted_commit_resp();
                 }
             }
         }
         if path == "/v3/cursor" {
-            let mut lines = vec![json!({"baton":baton}).to_string()];
-            for (index, result) in results.iter().enumerate() {
-                if !errors[index].is_null() {
-                    lines.push(
-                        json!({"type":"step_error","step":index,"error":errors[index]}).to_string(),
-                    );
-                    continue;
-                }
-                if result.is_null() {
-                    continue;
-                }
-                lines.push(
-                    json!({"type":"step_begin","step":index,"cols":result["cols"]}).to_string(),
-                );
-                for row in result["rows"].as_array().unwrap() {
-                    lines.push(json!({"type":"row","row":row}).to_string());
-                }
-                lines.push(json!({"type":"step_end","step":index,"affected_row_count":result["affected_row_count"]}).to_string());
-            }
-            return body(StatusCode::OK, format!("{}\n", lines.join("\n")));
+            return cursor_resp(&baton, &results, &errors);
         }
-        responses.push(json!({"type":"ok","response":{"type":"batch","result":{"step_errors":errors,"step_results":results}}}));
+        responses.push(json!({"type": "ok", "response": batch_resp(results, errors)}));
     }
     body(
         StatusCode::OK,
-        json!({"baton":if closed {None} else {Some(baton)},"results":responses}).to_string(),
+        json!({"baton": if closed { None } else { Some(baton) }, "results": responses}).to_string(),
     )
 }
 
@@ -427,7 +439,7 @@ impl HranaFixture {
     async fn start() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(HranaState::new()));
+        let state = Arc::new(Mutex::new(HranaState::default()));
         let service_state = Arc::clone(&state);
         let make_service = make_service_fn(move |_| {
             let state = Arc::clone(&service_state);
@@ -435,11 +447,7 @@ impl HranaFixture {
                 Ok::<_, Infallible>(service_fn(move |request| {
                     let state = Arc::clone(&state);
                     async move {
-                        let reset = {
-                            let mut guard = state.lock();
-                            std::mem::take(&mut guard.reset_next_request)
-                        };
-                        if reset {
+                        if std::mem::take(&mut state.lock().reset_next_request) {
                             Err(std::io::Error::new(
                                 std::io::ErrorKind::ConnectionReset,
                                 "connection reset",
@@ -502,15 +510,9 @@ impl HranaFixture {
         provider: Option<Arc<ProviderModel>>,
     ) -> (Self, Db) {
         let fixture = Self::start().await;
-        let runtime = DbRuntime::new().unwrap();
-        let backing = runtime
-            .block_on(libsql::Builder::new_local(path).build())
-            .unwrap()
-            .connect()
-            .unwrap();
         {
             let mut state = fixture.state.lock();
-            state.backing = Some((runtime, backing));
+            state.backing = Some(open_backing(path));
             state.provider = provider;
         }
         let db = fixture.db();
@@ -569,15 +571,16 @@ impl HranaFixture {
         let lease_runtime =
             DbRuntime::with_operation_timeout(Some(crate::db_compat::INTERACTIVE_READ_BUDGET))
                 .unwrap();
-        let database = runtime
-            .block_on_database(
-                "connect",
-                libsql::Builder::new_remote(self.url(), "test".into())
-                    .connector(crate::remote_https::https_connector())
-                    .build(),
-            )
-            .unwrap();
-        let database = Arc::new(database);
+        let database = Arc::new(
+            runtime
+                .block_on_database(
+                    "connect",
+                    libsql::Builder::new_remote(self.url(), "test".into())
+                        .connector(crate::remote_https::https_connector())
+                        .build(),
+                )
+                .unwrap(),
+        );
         let connections = (0..2)
             .map(|_| Connection::from_database(Arc::clone(&database), runtime.clone()).unwrap())
             .collect();
@@ -641,22 +644,6 @@ impl HranaFixture {
         state.expired.insert(baton);
     }
 
-    fn expire_next_cursor(&self) {
-        self.state.lock().expire_next_cursor = true;
-    }
-
-    fn expired_requests(&self) -> usize {
-        self.state.lock().expired_requests
-    }
-
-    fn fail_next_commit(&self) {
-        self.state.lock().fail_next_commit = true;
-    }
-
-    fn commit_timeouts(&self) -> usize {
-        self.state.lock().commit_timeouts
-    }
-
     fn rollback_requests(&self) -> usize {
         self.state.lock().rollback_requests
     }
@@ -703,8 +690,6 @@ impl HranaFixture {
         let clock = install_clock(db);
         let _held = Arc::clone(&db.permits).try_acquire_many_owned(2).unwrap();
         tokio::pin!(operation);
-        // Poll at admission, just before expiry, and exactly at the original
-        // deadline. The pool's independent timeout stays paused throughout.
         for elapsed in [Duration::ZERO, limit - Duration::from_millis(1)] {
             clock.advance(elapsed);
             tokio::select! {
@@ -742,34 +727,10 @@ impl HranaFixture {
         self.state.lock().read_begins
     }
 
-    fn hang_next_commit(&self) {
-        self.state.lock().hang_next_commit = true;
-    }
-
-    fn hang_next_statement(&self) {
-        self.state.lock().hang_next_statement = true;
-    }
-
-    fn hang_next_begin(&self) {
-        self.state.lock().hang_next_begin = true;
-    }
-
     fn release_begin(&self) {
         let mut state = self.state.lock();
         state.begin_released = true;
         state.begin_release.notify_waiters();
-    }
-
-    fn hang_rollback(&self) {
-        self.state.lock().hang_rollback = true;
-    }
-
-    fn write_locked(&self) -> bool {
-        self.state.lock().write_locked
-    }
-
-    fn closes(&self) -> usize {
-        self.state.lock().closes
     }
 
     async fn wait_until(&self, flag: impl Fn(&HranaState) -> bool) {
@@ -807,64 +768,48 @@ fn is_transaction_edge(sql: &str) -> bool {
 /// The mutex is released before the park so a later ROLLBACK can still arrive.
 fn park_request(path: &str, input: &Json, state: &Arc<Mutex<HranaState>>) -> bool {
     let mut guard = state.lock();
-    match path {
-        "/v3/pipeline" => {
-            let Some(requests) = input["requests"].as_array() else {
-                return false;
-            };
-            for request in requests {
-                let sql = statement_sql(request);
-                if sql.is_empty() {
-                    continue;
-                }
-                if sql.starts_with("COMMIT") && guard.hang_next_commit {
-                    guard.hang_next_commit = false;
-                    guard.commit_hung = true;
-                    guard.progress.notify_waiters();
-                    return true;
-                }
-                if sql.starts_with("ROLLBACK") && guard.hang_rollback {
-                    guard.rollback_requests += 1;
-                    guard.rollback_started = true;
-                    guard.progress.notify_waiters();
-                    return true;
-                }
-                if guard.hang_next_statement && !is_transaction_edge(&sql) {
-                    guard.hang_next_statement = false;
-                    guard.statement_hung = true;
-                    guard.progress.notify_waiters();
-                    return true;
-                }
-            }
-            false
+    let sqls: Vec<String> = match path {
+        "/v3/pipeline" => input["requests"]
+            .as_array()
+            .map(|reqs| reqs.iter().map(statement_sql).collect())
+            .unwrap_or_default(),
+        "/v3/cursor" => vec![statement_sql(input)],
+        _ => return false,
+    };
+    for sql in sqls {
+        if sql.is_empty() {
+            continue;
         }
-        "/v3/cursor" => {
-            let sql = statement_sql(input);
-            if sql.is_empty() || is_transaction_edge(&sql) || !guard.hang_next_statement {
-                return false;
-            }
+        if path == "/v3/pipeline" && sql.starts_with("COMMIT") && guard.hang_next_commit {
+            guard.hang_next_commit = false;
+            guard.commit_hung = true;
+        } else if path == "/v3/pipeline" && sql.starts_with("ROLLBACK") && guard.hang_rollback {
+            guard.rollback_requests += 1;
+            guard.rollback_started = true;
+        } else if guard.hang_next_statement && !is_transaction_edge(&sql) {
             guard.hang_next_statement = false;
             guard.statement_hung = true;
-            guard.progress.notify_waiters();
-            true
+        } else {
+            continue;
         }
-        _ => false,
+        guard.progress.notify_waiters();
+        return true;
     }
+    false
 }
 
 async fn hold_immediate_begin(path: &str, input: &Json, state: &Arc<Mutex<HranaState>>) -> bool {
     let release = {
         let mut guard = state.lock();
-        if path != "/v3/pipeline" || !guard.hang_next_begin {
-            return false;
-        }
-        let immediate = input["requests"].as_array().is_some_and(|requests| {
-            requests.iter().any(|request| {
-                let sql = statement_sql(request);
-                sql.contains("BEGIN") && sql.contains("IMMEDIATE")
+        if path != "/v3/pipeline"
+            || !guard.hang_next_begin
+            || !input["requests"].as_array().is_some_and(|reqs| {
+                reqs.iter().any(|r| {
+                    let sql = statement_sql(r);
+                    sql.contains("BEGIN") && sql.contains("IMMEDIATE")
+                })
             })
-        });
-        if !immediate {
+        {
             return false;
         }
         guard.hang_next_begin = false;
@@ -885,38 +830,32 @@ async fn hold_immediate_begin(path: &str, input: &Json, state: &Arc<Mutex<HranaS
     }
 }
 
-fn meta_probe_is_rate_limited(state: &Mutex<HranaState>, input: &Json) -> bool {
-    let mut guard = state.lock();
-    if !guard.fail_next_meta_probe {
-        return false;
-    }
-    let blob = input.to_string().to_ascii_lowercase();
-    let probes_meta = blob.contains("select value from meta where key='restore_fence'");
-    if !probes_meta {
-        return false;
-    }
-    guard.fail_next_meta_probe = false;
-    true
-}
-
 async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Response<Body> {
     let path = request.uri().path().to_owned();
     let bytes = hyper::body::to_bytes(request.into_body()).await.unwrap();
     let input: Json = serde_json::from_slice(&bytes).unwrap();
-    if meta_probe_is_rate_limited(&state, &input) {
-        return body(
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"message":"rate limited","code":"HTTP_429"}).to_string(),
-        );
+    {
+        let mut guard = state.lock();
+        if guard.fail_next_meta_probe
+            && input
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("select value from meta where key='restore_fence'")
+        {
+            guard.fail_next_meta_probe = false;
+            return body(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"message": "rate limited", "code": "HTTP_429"}).to_string(),
+            );
+        }
     }
     if path == "/v3/pipeline"
         && let Some(route) = input["requests"].as_array().and_then(|requests| {
             requests.iter().find_map(|request| {
                 let sql = statement_sql(request);
                 if !sql.starts_with("BEGIN") {
-                    return None;
-                }
-                if sql.contains("DEFERRED") {
+                    None
+                } else if sql.contains("DEFERRED") {
                     Some(ReadRoute::Primary)
                 } else if sql.contains("READONLY") {
                     Some(ReadRoute::ReplicaRoutable)
@@ -926,18 +865,46 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
             })
         })
     {
-        let (stall, status) = {
+        let (stall, status, advance_clock) = {
             let mut state = state.lock();
             state.read_begins += 1;
-            (
-                state.stall_reads.contains(&route),
-                state.fail_next_status.take(),
-            )
+            let stall = state.stall_reads.contains(&route);
+            let advance = if stall {
+                state
+                    .stall_clock
+                    .as_ref()
+                    .filter(|(_, _, threshold, _)| state.read_begins >= *threshold)
+                    .map(|(clock, runtime, threshold, clear_at)| {
+                        (
+                            Arc::clone(clock),
+                            runtime.clone(),
+                            *threshold,
+                            *clear_at == state.read_begins,
+                        )
+                    })
+            } else {
+                None
+            };
+            if advance.as_ref().is_some_and(|(_, _, _, clear)| *clear) {
+                state.stall_clock = None;
+            }
+            (stall, state.fail_next_status.take(), advance)
         };
         if let Some(status) = status {
             return body(status, "fixture HTTP fault");
         }
         if stall {
+            if let Some((clock, runtime, batch, clear_after)) = advance_clock {
+                let target = runtime.open_release_count() + u64::try_from(batch).unwrap();
+                clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
+                while runtime.open_release_count() < target {
+                    tokio::task::yield_now().await;
+                }
+                clock.advance(Duration::from_secs(1));
+                if clear_after {
+                    runtime.install_manual_clock(None);
+                }
+            }
             std::future::pending::<()>().await;
         }
     }
@@ -947,8 +914,6 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
         return provider_response(&path, &input, &state, &provider).await;
     }
     if held_begin {
-        // The lock was taken when the request arrived. This response is that
-        // same BEGIN, so it must not be reported as a second writer.
         state.lock().skip_immediate_lock = true;
     } else if park_request(&path, &input, &state) {
         std::future::pending::<()>().await;
@@ -956,14 +921,11 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
     if let Some(message) = state.lock().fail_next_request.take() {
         return body(StatusCode::BAD_REQUEST, message.to_owned());
     }
-    let multi_step_batch = input["requests"].as_array().is_some_and(|requests| {
-        requests.iter().any(|request| {
-            request["batch"]["steps"]
-                .as_array()
-                .is_some_and(|steps| steps.len() > 1)
-        })
+    let multi_step = input["requests"].as_array().is_some_and(|reqs| {
+        reqs.iter()
+            .any(|r| r["batch"]["steps"].as_array().is_some_and(|s| s.len() > 1))
     });
-    if multi_step_batch && let Some(message) = state.lock().reject_next_multi_step_batch.take() {
+    if multi_step && let Some(message) = state.lock().reject_next_multi_step_batch.take() {
         return body(StatusCode::BAD_REQUEST, message.to_owned());
     }
     let supplied_baton = input["baton"].as_str();
@@ -971,47 +933,28 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
     state.requests += 1;
     if supplied_baton.is_some_and(|baton| state.expired.contains(baton)) {
         state.expired_requests += 1;
-        return body(
-            StatusCode::BAD_REQUEST,
-            json!({"message": "The stream has expired due to inactivity", "code": "STREAM_EXPIRED"})
-                .to_string(),
-        );
+        return stream_expired_resp();
     }
-    let baton = match supplied_baton {
-        Some(baton) => baton.to_owned(),
-        None => {
-            state.next_baton += 1;
-            format!("test-baton-{}", state.next_baton)
-        }
-    };
+    let baton = next_baton(&mut state, "test", supplied_baton);
     state.latest_baton = Some(baton.clone());
 
     match path.as_str() {
         "/v3/pipeline" => {
             let requests = input["requests"].as_array().expect("pipeline requests");
-            let drop_commit_response = state.drop_next_commit_response
+            let drop_commit = state.drop_next_commit_response
                 && requests
                     .iter()
-                    .any(|request| statement_sql(request).starts_with("COMMIT"));
+                    .any(|r| statement_sql(r).starts_with("COMMIT"));
             let mut closed = false;
             let results: Vec<Json> = requests
                 .iter()
                 .map(|request| {
                     let response = match request["type"].as_str().expect("request type") {
-                        "describe" => json!({
-                            "type": "describe",
-                            "result": {
-                                "params": [],
-                                "cols": [{"name": "value", "decltype": "INTEGER"}],
-                                "is_explain": false,
-                                "is_readonly": true
-                            }
-                        }),
+                        "describe" => describe_resp(),
                         "get_autocommit" => {
                             json!({"type": "get_autocommit", "is_autocommit": !state.in_transaction})
                         }
-                        "batch" => pipeline_batch_response(request, &mut state),
-                        "execute" => pipeline_batch_response(request, &mut state),
+                        "batch" | "execute" => pipeline_batch_response(request, &mut state),
                         "close" => {
                             closed = true;
                             state.closes += 1;
@@ -1024,12 +967,10 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
                     json!({"type": "ok", "response": response})
                 })
                 .collect();
-            if drop_commit_response {
+            if drop_commit {
                 state.drop_next_commit_response = false;
                 state.expired.insert(baton);
-                let (sender, response) = Body::channel();
-                sender.abort();
-                return body(StatusCode::OK, response);
+                return aborted_commit_resp();
             }
             body(
                 StatusCode::OK,
@@ -1047,48 +988,35 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
             }
             if let Some((code, message)) = state.next_cursor_error.take() {
                 if code == "TRANSACTION_TIMEOUT"
-                    && let Some((runtime, conn)) = &state.backing
-                    && !conn.is_autocommit()
+                    && state
+                        .backing
+                        .as_ref()
+                        .is_some_and(|(_, c)| !c.is_autocommit())
                 {
-                    runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
-                    state.in_transaction = false;
-                    state.write_locked = false;
+                    rollback_backing(&mut state);
                 }
-                let lines = [
-                    json!({"baton": baton}).to_string(),
-                    json!({"type": "step_error", "step": 0, "error": {"message": message, "code": code}}).to_string(),
-                ];
-                return body(StatusCode::OK, format!("{}\n", lines.join("\n")));
+                return cursor_resp(
+                    &baton,
+                    &[Json::Null],
+                    &[json!({"message": message, "code": code})],
+                );
             }
             if state.expire_next_cursor {
                 state.expire_next_cursor = false;
                 state.expired_requests += 1;
-                return body(
-                    StatusCode::BAD_REQUEST,
-                    json!({"message": "The stream has expired due to inactivity", "code": "STREAM_EXPIRED"})
-                        .to_string(),
-                );
+                return stream_expired_resp();
             }
             assert_eq!(input["batch"]["steps"].as_array().unwrap().len(), 1);
-            if state.backing.is_some() {
-                let result = backed_statement_result(&input, &mut state);
-                let mut lines = vec![
-                    json!({"baton": baton}).to_string(),
-                    json!({"type": "step_begin", "step": 0, "cols": result["cols"]}).to_string(),
-                ];
-                for row in result["rows"].as_array().unwrap() {
-                    lines.push(json!({"type": "row", "row": row}).to_string());
-                }
-                lines.push(json!({"type": "step_end", "step": 0, "affected_row_count": result["affected_row_count"]}).to_string());
-                return body(StatusCode::OK, format!("{}\n", lines.join("\n")));
-            }
-            let lines = [
-                json!({"baton": baton}).to_string(),
-                json!({"type": "step_begin", "step": 0, "cols": [{"name": "value", "decltype": "INTEGER"}]}).to_string(),
-                json!({"type": "row", "row": [{"type": "integer", "value": "1"}]}).to_string(),
-                json!({"type": "step_end", "step": 0, "affected_row_count": 0}).to_string(),
-            ];
-            body(StatusCode::OK, format!("{}\n", lines.join("\n")))
+            let result = if state.backing.is_some() {
+                try_backed_statement_result(&input, &mut state).unwrap()
+            } else {
+                json!({
+                    "cols": [{"name": "value", "decltype": "INTEGER"}],
+                    "rows": [[{"type": "integer", "value": "1"}]],
+                    "affected_row_count": 0
+                })
+            };
+            cursor_resp(&baton, &[result], &[Json::Null])
         }
         other => panic!("unexpected Hrana route: {other}"),
     }
@@ -1109,22 +1037,30 @@ fn pipeline_batch_response(request: &Json, state: &mut HranaState) -> Json {
     if let Some(steps) = request["batch"]["steps"].as_array()
         && steps.len() > 1
     {
-        return multi_step_batch_response(steps, state);
+        if let Some((code, message, ends_transaction)) = state.fail_next_batch_step.take() {
+            if ends_transaction {
+                rollback_backing(state);
+            }
+            let mut errors = vec![Json::Null; steps.len()];
+            errors[0] = json!({"message": message, "code": code});
+            return batch_resp(vec![Json::Null; steps.len()], errors);
+        }
+        let (results, errors) = execute_steps(steps, state, false);
+        return batch_resp(results, errors);
     }
     let sql = statement_sql(request);
     if sql.starts_with("UPDATE META") && state.fail_next_cas {
         state.fail_next_cas = false;
-        return json!({"type":"batch","result":{"step_results":[null],"step_errors":[{"message":"Transaction timed out","code":"TRANSACTION_TIMEOUT"}]}});
+        return batch_err("TRANSACTION_TIMEOUT", "Transaction timed out");
     }
     if sql.starts_with("ROLLBACK")
         && state
             .backing
             .as_ref()
-            .is_some_and(|(_, conn)| conn.is_autocommit())
+            .is_some_and(|(_, c)| c.is_autocommit())
     {
         state.rollback_requests += 1;
-        // As the provider does after SQLite already ended the transaction.
-        return json!({"type": "batch", "result": {"step_results": [null], "step_errors": [{"message": "cannot rollback - no transaction is active", "code": "SQLITE_ERROR"}]}});
+        return batch_err("SQLITE_ERROR", "cannot rollback - no transaction is active");
     }
     if sql.starts_with("ROLLBACK") {
         state.rollback_requests += 1;
@@ -1134,33 +1070,11 @@ fn pipeline_batch_response(request: &Json, state: &mut HranaState) -> Json {
     } else if sql.starts_with("COMMIT") && state.fail_next_commit {
         state.fail_next_commit = false;
         state.commit_timeouts += 1;
-        if let Some((runtime, conn)) = &state.backing {
-            runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
-        }
-        state.in_transaction = false;
-        state.write_locked = false;
-        return json!({
-            "type": "batch",
-            "result": {
-                "step_results": [null],
-                "step_errors": [{
-                    "message": "Transaction timed out",
-                    "code": "TRANSACTION_TIMEOUT"
-                }]
-            }
-        });
+        rollback_backing(state);
+        return batch_err("TRANSACTION_TIMEOUT", "Transaction timed out");
     } else if sql.starts_with("BEGIN") {
         if sql.contains("IMMEDIATE") && state.write_locked && !state.skip_immediate_lock {
-            return json!({
-                "type": "batch",
-                "result": {
-                    "step_results": [null],
-                    "step_errors": [{
-                        "message": "database is locked",
-                        "code": "SQLITE_BUSY"
-                    }]
-                }
-            });
+            return batch_err("SQLITE_BUSY", "database is locked");
         }
         if sql.contains("IMMEDIATE") {
             state.skip_immediate_lock = false;
@@ -1173,74 +1087,11 @@ fn pipeline_batch_response(request: &Json, state: &mut HranaState) -> Json {
         state.write_locked = false;
     }
     let result = if state.backing.is_some() {
-        backed_statement_result(request, state)
+        try_backed_statement_result(request, state).unwrap()
     } else {
-        json!({"cols": [], "rows": [], "affected_row_count": 0, "last_insert_rowid": null})
+        ok_result()
     };
-    json!({
-        "type": "batch",
-        "result": { "step_results": [result], "step_errors": [null] }
-    })
-}
-
-/// Runs every step whose `ok` condition holds, as the provider does: a failed
-/// step skips the steps after it but leaves the transaction open.
-fn multi_step_batch_response(steps: &[Json], state: &mut HranaState) -> Json {
-    if let Some((code, message, ends_transaction)) = state.fail_next_batch_step.take() {
-        if ends_transaction {
-            if let Some((runtime, conn)) = &state.backing {
-                runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
-            }
-            state.in_transaction = false;
-            state.write_locked = false;
-        }
-        let results = vec![Json::Null; steps.len()];
-        let mut errors = vec![Json::Null; steps.len()];
-        errors[0] = json!({"message": message, "code": code});
-        return json!({"type": "batch", "result": {"step_results": results, "step_errors": errors}});
-    }
-    let mut results: Vec<Json> = Vec::new();
-    let mut errors: Vec<Json> = Vec::new();
-    for step in steps {
-        let runs = match step["condition"]["type"].as_str() {
-            None => true,
-            Some("ok") => {
-                let previous =
-                    usize::try_from(step["condition"]["step"].as_u64().unwrap()).unwrap();
-                !results[previous].is_null()
-            }
-            Some(other) => panic!("unsupported batch condition: {other}"),
-        };
-        if !runs {
-            results.push(Json::Null);
-            errors.push(Json::Null);
-            continue;
-        }
-        if state.backing.is_none() {
-            results.push(
-                json!({"cols": [], "rows": [], "affected_row_count": 0, "last_insert_rowid": null}),
-            );
-            errors.push(Json::Null);
-            continue;
-        }
-        let single = json!({"batch": {"steps": [step]}});
-        match try_backed_statement_result(&single, state) {
-            Ok(result) => {
-                results.push(result);
-                errors.push(Json::Null);
-            }
-            Err(error) => {
-                results.push(Json::Null);
-                errors.push(json!({"message": error.to_string(), "code": "SQLITE_ERROR"}));
-            }
-        }
-    }
-    json!({"type": "batch", "result": {"step_results": results, "step_errors": errors}})
-}
-
-// Use actual SQL for copy tests while retaining synthetic lifecycle fault fixtures.
-fn backed_statement_result(request: &Json, state: &mut HranaState) -> Json {
-    try_backed_statement_result(request, state).unwrap()
+    batch_resp(vec![result], vec![Json::Null])
 }
 
 fn try_backed_statement_result(request: &Json, state: &mut HranaState) -> libsql::Result<Json> {
@@ -1269,17 +1120,27 @@ fn try_backed_statement_result(request: &Json, state: &mut HranaState) -> libsql
     let (runtime, conn) = state.backing.as_ref().unwrap();
     runtime.block_on(async {
         let prepared = conn.prepare(sql).await?;
-        let cols = prepared.columns().into_iter().map(|col| json!({"name": col.name(), "decltype": col.decl_type()})).collect::<Vec<_>>();
+        let cols: Vec<_> = prepared
+            .columns()
+            .into_iter()
+            .map(|col| json!({"name": col.name(), "decltype": col.decl_type()}))
+            .collect();
         let mut values = Vec::new();
         let affected = if prepared.column_count() > 0 {
             let mut rows = prepared.query(args).await?;
             while let Some(row) = rows.next().await? {
-                values.push((0..row.column_count()).map(|i| match row.get_value(i).unwrap() {
-                    libsql::Value::Integer(n) => json!({"type": "integer", "value": n.to_string()}),
-                    libsql::Value::Text(value) => json!({"type": "text", "value": value}),
-                    libsql::Value::Null => json!({"type": "null"}),
-                    other => panic!("unsupported copy fixture value: {other:?}"),
-                }).collect::<Vec<_>>());
+                values.push(
+                    (0..row.column_count())
+                        .map(|i| match row.get_value(i).unwrap() {
+                            libsql::Value::Integer(n) => {
+                                json!({"type": "integer", "value": n.to_string()})
+                            }
+                            libsql::Value::Text(v) => json!({"type": "text", "value": v}),
+                            libsql::Value::Null => json!({"type": "null"}),
+                            other => panic!("unsupported copy fixture value: {other:?}"),
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
             0
         } else {
@@ -1289,19 +1150,245 @@ fn try_backed_statement_result(request: &Json, state: &mut HranaState) -> libsql
     })
 }
 
+const OWNER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OWNER_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct CleanupPath(PathBuf);
+impl Drop for CleanupPath {
+    fn drop(&mut self) {
+        super::cleanup_db(&self.0);
+    }
+}
+
+struct TmpRemote {
+    remote: Db,
+    fixture: HranaFixture,
+    local: Db,
+    cleanup: CleanupPath,
+}
+
+impl TmpRemote {
+    async fn sqlite(label: &str) -> Self {
+        let (path, local) = super::open_tmp_db(label);
+        let (fixture, remote) = HranaFixture::sqlite_backed_database(&path).await;
+        Self {
+            remote,
+            fixture,
+            local,
+            cleanup: CleanupPath(path),
+        }
+    }
+
+    async fn sqlite_timeout(label: &str, timeout: Duration) -> Self {
+        let mut h = Self::sqlite(label).await;
+        h.remote = h.fixture.db_with_operation_timeout(timeout);
+        h
+    }
+
+    async fn modeled(label: &str, delay: Duration, limit: Duration) -> Self {
+        Self::modeled_with_elapsed(label, delay, limit, Arc::default()).await
+    }
+
+    async fn modeled_with_elapsed(
+        label: &str,
+        delay: Duration,
+        limit: Duration,
+        elapsed: Arc<Mutex<Duration>>,
+    ) -> Self {
+        let (path, local) = super::open_tmp_db(label);
+        let (fixture, remote) =
+            HranaFixture::modeled_latency_database(&path, delay, limit, elapsed).await;
+        Self {
+            remote,
+            fixture,
+            local,
+            cleanup: CleanupPath(path),
+        }
+    }
+
+    async fn manual_provider(
+        label: &str,
+        delay: Duration,
+        limit: Duration,
+        timeout: Duration,
+        share_pool_clock: bool,
+    ) -> (Self, Arc<ManualClock>, Arc<ProviderModel>) {
+        let (path, local) = super::open_tmp_db(label);
+        let fixture = HranaFixture::start().await;
+        let remote = fixture.db_with_operation_timeout(timeout);
+        let clock = install_lease_clock(&remote);
+        if share_pool_clock {
+            remote
+                .runtime
+                .install_manual_clock(Some(Arc::clone(&clock)));
+        }
+        let model =
+            ProviderModel::with_clock(delay, limit, ProviderClock::Manual(Arc::clone(&clock)));
+        {
+            let mut state = fixture.state.lock();
+            state.backing = Some(open_backing(&path));
+            state.provider = Some(Arc::clone(&model));
+        }
+        (
+            Self {
+                remote,
+                fixture,
+                local,
+                cleanup: CleanupPath(path),
+            },
+            clock,
+            model,
+        )
+    }
+
+    fn path(&self) -> &Path {
+        &self.cleanup.0
+    }
+}
+
+async fn receipt_count(db: &Db) -> i64 {
+    db.with_conn(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |row| {
+            Ok(row.get::<i64>(0)?)
+        })
+    })
+    .await
+    .unwrap()
+}
+
+fn meta_val(db: &Db, key: &str) -> Option<String> {
+    let key = key.to_owned();
+    db.with_conn_sync(move |conn| meta_string_conn(conn, &key))
+        .unwrap()
+}
+
+async fn write_meta(db: &Db, key: &str, value: &str) {
+    let (key, value) = (key.to_owned(), value.to_owned());
+    db.with_conn(move |conn| {
+        conn.set_expected_lease_owner(None);
+        conn.set_expected_launcher(None);
+        let tx = conn.transaction_immediate()?;
+        write_meta_string_conn(&tx, &key, &value)?;
+        tx.commit()
+    })
+    .await
+    .unwrap();
+}
+
+async fn renew_with_clock(
+    db: &Db,
+    clock: &ManualClock,
+    owner: &str,
+    now_ms: i64,
+    refuse: &Arc<AtomicBool>,
+) -> Result<bool> {
+    renew_active_bot(
+        db,
+        owner,
+        now_ms,
+        clock.now().into_std() + Duration::from_secs(10),
+        Arc::clone(refuse),
+    )
+    .await
+}
+
+async fn wait_for_closes(fixture: &HranaFixture) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.state.lock().closes == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("discarded stream must close on its owner");
+}
+
+async fn wait_open_release(db: &Db) -> std::result::Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while db.runtime.open_release_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
+fn assert_next_writer_commits(db: Db, fixture: &HranaFixture) {
+    let next = spawn_write(db, |conn| conn.transaction_primary_write()?.commit());
+    next.recv_timeout(Duration::from_secs(2))
+        .expect("next writer stuck behind abandoned lock")
+        .expect("next writer must commit");
+    assert!(!fixture.state.lock().write_locked);
+}
+
+fn run_snapshot_id(db: &Db) -> Result<usize> {
+    let mut id = 0usize;
+    db.with_conn_sync(|conn| {
+        id = conn.pool_identity();
+        let tx = conn.transaction_primary_snapshot()?;
+        tx.query_row("SELECT 1", (), |_| Ok(()))?;
+        tx.finish_read()
+    })?;
+    Ok(id)
+}
+
+fn assert_op_timeout(error: &anyhow::Error, needle: &str) {
+    assert!(is_database_operation_timeout(error), "{error:#}");
+    assert!(error.to_string().contains(needle), "{error:#}");
+}
+
+fn assert_err_contains(error: &anyhow::Error, needle: &str) {
+    assert!(format!("{error:#}").contains(needle), "{error:#}");
+}
+
+fn is_lease_read(sql: &str) -> bool {
+    sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
+}
+
+fn has_lease_read(statements: &[String]) -> bool {
+    statements.iter().any(|sql| is_lease_read(sql))
+}
+
+async fn open_local_or_remote(
+    label: &str,
+    use_remote: bool,
+) -> (PathBuf, CleanupPath, Db, Option<HranaFixture>, Db) {
+    let (path, local) = super::open_tmp_db(label);
+    let cleanup = CleanupPath(path.clone());
+    let (fixture, db) = if use_remote {
+        let (f, r) = HranaFixture::sqlite_backed_database(&path).await;
+        (Some(f), r)
+    } else {
+        (None, local.clone())
+    };
+    (path, cleanup, local, fixture, db)
+}
+
+async fn wait_busy_fallback_queued<F: std::future::Future<Output = Result<Option<BotAction>>>>(
+    mut claim: std::pin::Pin<&mut F>,
+    held: tokio::sync::oneshot::Receiver<tokio::sync::OwnedSemaphorePermit>,
+) -> tokio::sync::OwnedSemaphorePermit {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            result = &mut claim => panic!("claim returned before fallback queued: {result:?}"),
+            held = held => held.unwrap(),
+        }
+    })
+    .await
+    .expect("promotion did not reach the busy fallback")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
-    let (path, local) = super::open_tmp_db("remote_custom_copy");
-    let source = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
-    let destination =
-        ConfigurationScope::Guild(enroll_guild(&local, 20, 100).await.unwrap().unwrap());
+    let h = TmpRemote::sqlite("remote_custom_copy").await;
+    let source = ConfigurationScope::Guild(enroll_guild(&h.local, 10, 100).await.unwrap().unwrap());
+    let dest = ConfigurationScope::Guild(enroll_guild(&h.local, 20, 100).await.unwrap().unwrap());
     let mut expected = Vec::new();
     for n in 0..crate::custom_rules::MAX_CUSTOM_RULES_PER_GUILD {
         let id = format!("custom:{n:016x}");
         let mut rule = crate::defaults::default_rules()[0].clone();
         rule.params = json!({"kind": "word", "words": [format!("word{n}")]});
         rule.dry_run = false;
-        upsert_rule(&local, 10, &id, &rule).await.unwrap();
+        upsert_rule(&h.local, 10, &id, &rule).await.unwrap();
         rule.dry_run = true;
         expected.push((id, rule));
     }
@@ -1309,26 +1396,18 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
         .iter()
         .zip(crate::defaults::default_rules())
     {
-        upsert_rule(&local, 10, id, &rule).await.unwrap();
+        upsert_rule(&h.local, 10, id, &rule).await.unwrap();
         expected.push((id.to_string(), rule));
     }
     let mut stale = crate::defaults::default_rules()[0].clone();
     stale.description = "destination only".into();
-    upsert_rule(&local, 20, "old", &stale).await.unwrap();
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let remote = fixture.db();
-    copy_enrolled_guild_config(&remote, source, destination, vec!["rules".into()])
+    upsert_rule(&h.local, 20, "old", &stale).await.unwrap();
+
+    copy_enrolled_guild_config(&h.remote, source, dest, vec!["rules".into()])
         .await
         .unwrap();
     {
-        let state = fixture.state.lock();
+        let state = h.fixture.state.lock();
         let inserts = state
             .statements
             .iter()
@@ -1337,7 +1416,7 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
         assert_eq!(inserts, 1, "full copy must send one rules INSERT request");
         assert!(
             state.requests <= 30,
-            "copy HTTP requests must stay bounded: {}",
+            "copy HTTP requests: {}",
             state.requests
         );
         assert!(
@@ -1347,16 +1426,14 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
                 .any(|sql| sql.starts_with("BEGIN IMMEDIATE"))
         );
         assert!(state.statements.iter().any(|sql| sql.starts_with("COMMIT")));
-        eprintln!(
-            "full copy: {inserts} rules INSERT request; {} total HTTP requests",
-            state.requests
-        );
     }
-    let copied = list_rules(&local, 20).await.unwrap();
-    assert_eq!(copied.len(), expected.len());
-    assert!(get_rule(&local, 20, "old").await.unwrap().is_none());
+    assert_eq!(
+        list_rules(&h.local, 20).await.unwrap().len(),
+        expected.len()
+    );
+    assert!(get_rule(&h.local, 20, "old").await.unwrap().is_none());
     for (id, rule) in expected {
-        let actual = get_rule(&local, 20, &id).await.unwrap().unwrap();
+        let actual = get_rule(&h.local, 20, &id).await.unwrap().unwrap();
         if crate::custom_rules::is_custom_id(&id) {
             assert!(actual.dry_run, "copied {id} must be dry-run");
         }
@@ -1366,123 +1443,102 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
             "{id}"
         );
     }
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn maximal_badword_batch_commits_within_remote_transaction_lifetime() {
-    let (path, local) = super::open_tmp_db("remote_badword_batch");
-    let request = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
-    let scope = ConfigurationWriteScope::new(request.clone(), request).unwrap();
-    let words = (0..32).map(|n| format!("word{n}")).collect::<Vec<_>>();
-    let patterns = crate::normalize::badword_patterns(&words.join(", ")).unwrap();
-    assert_eq!(patterns.len(), 32);
-    let original = add_enrolled_badwords(&local, scope.clone(), "word0, word1", Some("original"))
-        .await
-        .unwrap();
-    // A later duplicate row must not replace the canonical lowest-id row.
-    add_badword(&local, 10, &patterns[0], Some("later"))
-        .await
-        .unwrap();
-    let before = get_primary_versions(&local).await.unwrap();
-
-    // Real libSQL HTTP client against SQLite, with modeled remote latency and
-    // the provider's five-second interactive transaction lifetime.
-    let (fixture, remote) = HranaFixture::modeled_latency_database(
-        &path,
+    let h = TmpRemote::modeled(
+        "remote_badword_batch",
         Duration::from_millis(80),
         Duration::from_secs(5),
-        Arc::default(),
     )
     .await;
-    let saved = add_enrolled_badwords(&remote, scope.clone(), &words.join("\n"), Some("batch"))
+    let request =
+        ConfigurationScope::Guild(enroll_guild(&h.local, 10, 100).await.unwrap().unwrap());
+    let scope = ConfigurationWriteScope::new(request.clone(), request).unwrap();
+    let words: Vec<_> = (0..32).map(|n| format!("word{n}")).collect();
+    let patterns = crate::normalize::badword_patterns(&words.join(", ")).unwrap();
+    assert_eq!(patterns.len(), 32);
+    let original = add_enrolled_badwords(&h.local, scope.clone(), "word0, word1", Some("original"))
+        .await
+        .unwrap();
+    add_badword(&h.local, 10, &patterns[0], Some("later"))
+        .await
+        .unwrap();
+    let before = get_primary_versions(&h.local).await.unwrap();
+
+    let saved = add_enrolled_badwords(&h.remote, scope.clone(), &words.join("\n"), Some("batch"))
         .await
         .expect("a maximal batch must commit inside the provider lifetime");
-    fixture.assert_committed_within_lifetime(1);
+    h.fixture.assert_committed_within_lifetime(1);
     assert_eq!(
         saved.iter().map(|w| w.pattern.as_str()).collect::<Vec<_>>(),
         patterns.iter().map(String::as_str).collect::<Vec<_>>()
     );
-    assert_eq!(saved[0].id, original[0].id);
-    assert_eq!(saved[1].id, original[1].id);
+    assert_eq!((saved[0].id, saved[1].id), (original[0].id, original[1].id));
     for (index, word) in saved.iter().enumerate() {
-        let note = if index < 2 { "original" } else { "batch" };
-        assert_eq!(word.note.as_deref(), Some(note), "{}", word.pattern);
+        assert_eq!(
+            word.note.as_deref(),
+            Some(if index < 2 { "original" } else { "batch" }),
+            "{}",
+            word.pattern
+        );
         assert_eq!(word.guild_id, 10);
     }
-    // Read independently from SQLite rather than trusting the HTTP response.
-    let stored = list_badwords(&local, 10).await.unwrap();
+    let stored = list_badwords(&h.local, 10).await.unwrap();
     assert_eq!(stored.len(), 33);
     for word in &saved {
-        let row = stored.iter().find(|row| row.id == word.id).unwrap();
+        let row = stored.iter().find(|r| r.id == word.id).unwrap();
         assert_eq!((&row.pattern, &row.note), (&word.pattern, &word.note));
     }
-    let changed = get_primary_versions(&local).await.unwrap();
+    let changed = get_primary_versions(&h.local).await.unwrap();
     assert_eq!(changed.config, before.config + 1);
 
-    let repeated = add_enrolled_badwords(&remote, scope, &words.join(", "), Some("again"))
+    let repeated = add_enrolled_badwords(&h.remote, scope, &words.join(", "), Some("again"))
         .await
         .unwrap();
-    fixture.assert_committed_within_lifetime(2);
+    h.fixture.assert_committed_within_lifetime(2);
     assert_eq!(
         repeated.iter().map(|w| w.id).collect::<Vec<_>>(),
         saved.iter().map(|w| w.id).collect::<Vec<_>>()
     );
-    assert_eq!(list_badwords(&local, 10).await.unwrap().len(), 33);
-    assert_eq!(get_primary_versions(&local).await.unwrap(), changed);
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(list_badwords(&h.local, 10).await.unwrap().len(), 33);
+    assert_eq!(get_primary_versions(&h.local).await.unwrap(), changed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bot_config_proof_miss_keeps_the_full_snapshot_request_budget() {
-    let (path, local) = super::open_tmp_db("remote_bot_config_proof");
-    add_badword(&local, 10, "original", None).await.unwrap();
-    let (fixture, remote) = HranaFixture::modeled_latency_database(
-        &path,
+    let h = TmpRemote::modeled(
+        "remote_bot_config_proof",
         Duration::from_millis(80),
         Duration::from_secs(5),
-        Arc::default(),
     )
     .await;
+    add_badword(&h.local, 10, "original", None).await.unwrap();
+    let reqs = || h.fixture.requests();
 
-    let requests = || fixture.state.lock().requests;
-    let before_cold = requests();
-    let cold = read_bot_config(&remote, 10, false, None).await.unwrap();
+    let before_cold = reqs();
+    let cold = read_bot_config(&h.remote, 10, false, None).await.unwrap();
     assert_eq!(cold.parts.unwrap().badwords, ["original"]);
-    let full_read_requests = requests() - before_cold;
+    let full_budget = reqs() - before_cold;
     let proof = cold.proof.unwrap();
 
-    let before_hit = requests();
-    let hit = read_bot_config(&remote, 10, false, Some(proof.clone()))
+    let before_hit = reqs();
+    let hit = read_bot_config(&h.remote, 10, false, Some(proof.clone()))
         .await
         .unwrap();
     assert!(hit.parts.is_none());
     assert_eq!((hit.version, hit.revision), (cold.version, cold.revision));
-    assert_eq!(requests() - before_hit, full_read_requests);
+    assert_eq!(reqs() - before_hit, full_budget);
 
-    add_badword(&local, 10, "changed", None).await.unwrap();
-    let before_miss = requests();
-    let miss = read_bot_config(&remote, 10, false, Some(proof))
+    add_badword(&h.local, 10, "changed", None).await.unwrap();
+    let before_miss = reqs();
+    let miss = read_bot_config(&h.remote, 10, false, Some(proof))
         .await
         .unwrap();
     assert_eq!(miss.version, cold.version + 1);
     assert_eq!(miss.parts.unwrap().badwords, ["original", "changed"]);
-    assert_eq!(
-        requests() - before_miss,
-        full_read_requests,
-        "an expired proof that misses must use the same Hrana budget as a full read"
-    );
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(reqs() - before_miss, full_budget);
 }
 
 async fn enqueue_test_action(db: &Db, now: i64, user_id: i64) -> BotAction {
@@ -1504,55 +1560,43 @@ async fn enqueue_test_action(db: &Db, now: i64, user_id: i64) -> BotAction {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_bot_action_claim_request_budget() {
-    let request_delay = Duration::from_millis(50);
+    let delay = Duration::from_millis(50);
     for (name, advised, due, budget) in [
         ("no hint", false, true, 19),
         ("stale hint", true, false, 4),
         ("valid hint", true, true, 19),
     ] {
-        let (path, local) = super::open_tmp_db("remote_action_claim");
-        let now = 100;
-        let action = if due {
-            enroll_guild(&local, 10, 1).await.unwrap();
-            Some(enqueue_test_action(&local, now, 20).await)
-        } else {
-            None
-        };
         let elapsed = Arc::new(Mutex::new(Duration::ZERO));
-        let (fixture, remote) = HranaFixture::modeled_latency_database(
-            &path,
-            request_delay,
+        let h = TmpRemote::modeled_with_elapsed(
+            "remote_action_claim",
+            delay,
             Duration::from_secs(5),
             Arc::clone(&elapsed),
         )
         .await;
-
-        let result = if advised {
-            claim_advised_bot_action(&remote, now).await
+        let now = 100;
+        let action = if due {
+            enroll_guild(&h.local, 10, 1).await.unwrap();
+            Some(enqueue_test_action(&h.local, now, 20).await)
         } else {
-            claim_bot_action(&remote, now).await
+            None
+        };
+        let result = if advised {
+            claim_advised_bot_action(&h.remote, now).await
+        } else {
+            claim_bot_action(&h.remote, now).await
         }
         .unwrap();
-
-        let requests = fixture.state.lock().requests;
-        let time = *elapsed.lock();
-        let statements = fixture.take_data_statements();
-        // Pruning runs every 256 receipts across the process. Report the
-        // claim path's cost separately from that optional maintenance request.
+        let requests = h.fixture.requests();
+        let statements = h.fixture.take_data_statements();
         let prunes = statements
             .iter()
             .filter(|sql| sql.starts_with("DELETE FROM mutation_receipts"))
             .count();
-        let claim_requests = requests - prunes;
-        let claim_time = time - request_delay * u32::try_from(prunes).unwrap();
-        eprintln!(
-            "{name}: {claim_requests} requests, {} ms modeled ({prunes} prune requests excluded)",
-            claim_time.as_millis()
-        );
-        assert_eq!(time, request_delay * u32::try_from(requests).unwrap());
-        assert_eq!(claim_requests, budget, "{name} request budget");
-        assert_eq!(fixture.read_begins(), usize::from(advised));
-        assert_eq!(fixture.immediate_begins(), usize::from(!advised));
+        assert_eq!(*elapsed.lock(), delay * u32::try_from(requests).unwrap());
+        assert_eq!(requests - prunes, budget, "{name} request budget");
+        assert_eq!(h.fixture.read_begins(), usize::from(advised));
+        assert_eq!(h.fixture.immediate_begins(), usize::from(!advised));
         assert_eq!(
             statements
                 .iter()
@@ -1561,12 +1605,12 @@ async fn advised_bot_action_claim_request_budget() {
             usize::from(due)
         );
         assert_eq!(
-            result.as_ref().map(|job| &job.id),
-            action.as_ref().map(|job| &job.id)
+            result.as_ref().map(|j| &j.id),
+            action.as_ref().map(|j| &j.id)
         );
         if let Some(result) = result {
             assert_eq!(
-                bot_action(&local, 10, &result.id)
+                bot_action(&h.local, 10, &result.id)
                     .await
                     .unwrap()
                     .unwrap()
@@ -1574,99 +1618,61 @@ async fn advised_bot_action_claim_request_budget() {
                 "claimed"
             );
         }
-        drop(remote);
-        drop(fixture);
-        drop(local);
-        super::cleanup_db(&path);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_bot_action_claim_revalidates_after_busy_promotion() {
     for more_work in [false, true] {
-        let (path, local) = super::open_tmp_db("remote_action_claim_busy");
+        let h = TmpRemote::modeled(
+            "remote_action_claim_busy",
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .await;
         let now = 100;
-        enroll_guild(&local, 10, 1).await.unwrap();
-        let first = enqueue_test_action(&local, now - 1, 20).await;
+        enroll_guild(&h.local, 10, 1).await.unwrap();
+        let first = enqueue_test_action(&h.local, now - 1, 20).await;
         let next = if more_work {
-            Some(enqueue_test_action(&local, now, 21).await)
+            Some(enqueue_test_action(&h.local, now, 21).await)
         } else {
             None
         };
-        let (fixture, remote) = HranaFixture::modeled_latency_database(
-            &path,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-            Arc::default(),
-        )
-        .await;
-        let writer_path = path.clone();
+        let writer_path = h.path().to_owned();
         let first_id = first.id.clone();
-        fixture.state.lock().before_next_receipt = Some(Box::new(move || {
-            // An independent SQLite writer commits after the primary due
-            // read but before the same transaction attempts its first write.
+        h.fixture.before_next_receipt(move || {
             let writer = Connection::open(&writer_path).unwrap();
-            let updated = writer
-                .execute_bounded(
-                    "UPDATE bot_actions SET state='cancelled' WHERE id=?1 AND state='pending'",
-                    params![first_id],
-                    4096,
-                )
-                .unwrap();
-            assert_eq!(updated, 1);
-        }));
-
-        let result = claim_advised_bot_action(&remote, now).await.unwrap();
-        assert_eq!(
-            fixture.read_begins(),
-            2,
-            "must refresh the primary read after the conflict"
-        );
-        assert_eq!(fixture.immediate_begins(), usize::from(more_work));
-        assert_eq!(
-            result.as_ref().map(|job| &job.id),
-            next.as_ref().map(|job| &job.id)
-        );
-        let receipts = local
-            .with_conn(|conn| {
-                conn.query_row("SELECT count(*) FROM mutation_receipts", (), |row| {
-                    Ok(row.get::<i64>(0)?)
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(receipts, i64::from(more_work));
-
-        drop(remote);
-        drop(fixture);
-        drop(local);
-        super::cleanup_db(&path);
+            assert_eq!(
+                writer
+                    .execute_bounded(
+                        "UPDATE bot_actions SET state='cancelled' WHERE id=?1 AND state='pending'",
+                        params![first_id],
+                        4096,
+                    )
+                    .unwrap(),
+                1
+            );
+        });
+        let result = claim_advised_bot_action(&h.remote, now).await.unwrap();
+        assert_eq!(h.fixture.read_begins(), 2);
+        assert_eq!(h.fixture.immediate_begins(), usize::from(more_work));
+        assert_eq!(result.as_ref().map(|j| &j.id), next.as_ref().map(|j| &j.id));
+        assert_eq!(receipt_count(&h.local).await, i64::from(more_work));
     }
 }
 
-async fn advised_claim_fallback_fixture(
-    path: &std::path::Path,
-) -> (Db, HranaFixture, Db, BotAction) {
-    let local = Db::open(path, 2).unwrap();
-    enroll_guild(&local, 10, 1).await.unwrap();
-    let action = enqueue_test_action(&local, 100, 20).await;
-    let (fixture, _) = HranaFixture::modeled_latency_database(
-        path,
-        Duration::ZERO,
-        Duration::from_secs(10),
-        Arc::default(),
-    )
-    .await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    (local, fixture, remote, action)
+async fn advised_claim_fallback_fixture(label: &str) -> (TmpRemote, BotAction) {
+    let mut h = TmpRemote::modeled(label, Duration::ZERO, Duration::from_secs(10)).await;
+    h.remote = h.fixture.db_with_operation_timeout(Duration::from_secs(5));
+    enroll_guild(&h.local, 10, 1).await.unwrap();
+    let action = enqueue_test_action(&h.local, 100, 20).await;
+    (h, action)
 }
 
-fn invalidate_advised_claim_snapshot(fixture: &HranaFixture, path: &std::path::Path, id: &str) {
-    let path = path.to_owned();
+fn invalidate_advised_claim_snapshot(h: &TmpRemote, id: &str) {
+    let path = h.path().to_owned();
     let id = id.to_owned();
-    fixture.before_next_receipt(move || {
-        // Commit between the due read and the first promotion write, keeping
-        // the same action pending for the retry.
+    h.fixture.before_next_receipt(move || {
         let writer = Connection::open(&path).unwrap();
         assert_eq!(
             writer
@@ -1689,11 +1695,10 @@ async fn assert_advised_action_pending(local: &Db, action: &BotAction) {
 
 fn hold_advised_fallback_permits(
     remote: &Db,
-    clock: &Arc<crate::db_compat::ManualClock>,
+    clock: &Arc<ManualClock>,
     spent: Duration,
 ) -> tokio::sync::oneshot::Receiver<tokio::sync::OwnedSemaphorePermit> {
-    let permits = Arc::clone(&remote.permits);
-    let clock = Arc::clone(clock);
+    let (permits, clock) = (Arc::clone(&remote.permits), Arc::clone(clock));
     let (send, receive) = tokio::sync::oneshot::channel();
     *remote.after_advised_busy.lock() = Some(Box::new(move || {
         let held = permits.try_acquire_many_owned(2).unwrap();
@@ -1705,26 +1710,16 @@ fn hold_advised_fallback_permits(
 
 async fn assert_advised_fallback_checkout_timeout(
     error: anyhow::Error,
-    local: &Db,
-    fixture: &HranaFixture,
-    remote: &Db,
+    h: &TmpRemote,
     action: &BotAction,
 ) {
-    assert!(is_database_operation_timeout(&error), "{error:#}");
-    assert!(
-        error.to_string().contains("waiting for connection"),
-        "{error:#}"
-    );
+    assert_op_timeout(&error, "waiting for connection");
     assert_eq!(crate::db_compat::remote_unavailable_operation(&error), None);
-    assert_eq!(remote.connections.outage.failure_count(), 0);
-    assert_eq!(
-        fixture.read_begins(),
-        1,
-        "only the promotion snapshot began"
-    );
-    assert_eq!(fixture.immediate_begins(), 0);
-    fixture.assert_committed_within_lifetime(0);
-    assert_advised_action_pending(local, action).await;
+    assert_eq!(h.remote.connections.outage.failure_count(), 0);
+    assert_eq!(h.fixture.read_begins(), 1);
+    assert_eq!(h.fixture.immediate_begins(), 0);
+    h.fixture.assert_committed_within_lifetime(0);
+    assert_advised_action_pending(&h.local, action).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1740,108 +1735,74 @@ async fn advised_claim_promote_permit_wait_uses_the_captured_write_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_expired_busy_fallback_skips_permit_wait() {
-    let path = super::tmp_db_path("remote_action_claim_expired_before_checkout");
-    let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
-    invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
-    let clock = install_clock(&remote);
-    let write_limit = remote.connections.runtime.operation_limit().unwrap();
-    let held = hold_advised_fallback_permits(&remote, &clock, write_limit);
-
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        claim_advised_bot_action(&remote, 100),
-    )
-    .await
-    .expect("expired fallback waited for a pool permit")
-    .expect_err("expired fallback claimed work");
-    let held = held.await.unwrap();
-    assert_eq!(remote.permits.available_permits(), 0);
-    assert_advised_fallback_checkout_timeout(error, &local, &fixture, &remote, &action).await;
-    drop(held);
-    read_primary_fixture(&remote).await.unwrap();
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_busy_fallback_permit_wait_uses_remaining_budget() {
-    let path = super::tmp_db_path("remote_action_claim_checkout_deadline");
-    let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
-    invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
-    let clock = install_clock(&remote);
-    let write_limit = remote.connections.runtime.operation_limit().unwrap();
-    let remaining = Duration::from_secs(1);
-    let held = hold_advised_fallback_permits(&remote, &clock, write_limit - remaining);
-
-    {
-        let claim = claim_advised_bot_action(&remote, 100);
-        tokio::pin!(claim);
-        // The busy hook runs while polling the claim, so it proceeds to poll
-        // checkout before the receiver below observes the held permits.
-        let held = tokio::time::timeout(Duration::from_secs(2), async {
+async fn advised_claim_busy_fallback_permit_wait_honors_remaining_budget() {
+    for remaining in [Duration::ZERO, Duration::from_secs(1)] {
+        let (h, action) =
+            advised_claim_fallback_fixture("remote_action_claim_checkout_deadline").await;
+        invalidate_advised_claim_snapshot(&h, &action.id);
+        let clock = install_clock(&h.remote);
+        let write_limit = h.remote.connections.runtime.operation_limit().unwrap();
+        let held = hold_advised_fallback_permits(&h.remote, &clock, write_limit - remaining);
+        if remaining.is_zero() {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                claim_advised_bot_action(&h.remote, 100),
+            )
+            .await
+            .expect("expired fallback waited for a pool permit")
+            .expect_err("expired fallback claimed work");
+            let held = held.await.unwrap();
+            assert_eq!(h.remote.permits.available_permits(), 0);
+            assert_advised_fallback_checkout_timeout(error, &h, &action).await;
+            drop(held);
+        } else {
+            let claim = claim_advised_bot_action(&h.remote, 100);
+            tokio::pin!(claim);
+            let held = wait_busy_fallback_queued(claim.as_mut(), held).await;
+            clock.advance(remaining - Duration::from_millis(1));
             tokio::select! {
                 biased;
-                result = &mut claim => panic!("claim returned before checkout queued: {result:?}"),
-                held = held => held.unwrap(),
+                result = &mut claim => panic!("checkout returned before deadline: {result:?}"),
+                () = std::future::ready(()) => {}
             }
-        })
-        .await
-        .expect("promotion did not reach the busy fallback");
-        clock.advance(remaining - Duration::from_millis(1));
-        tokio::select! {
-            biased;
-            result = &mut claim => panic!("checkout returned before the deadline: {result:?}"),
-            () = std::future::ready(()) => {}
+            clock.advance(Duration::from_millis(1));
+            let error = tokio::time::timeout(Duration::from_secs(2), claim)
+                .await
+                .expect("queued fallback outlived the remaining write budget")
+                .expect_err("fallback claimed work at the deadline");
+            assert_advised_fallback_checkout_timeout(error, &h, &action).await;
+            drop(held);
         }
-        clock.advance(Duration::from_millis(1));
-
-        let error = tokio::time::timeout(Duration::from_secs(2), claim)
-            .await
-            .expect("queued fallback outlived the remaining write budget")
-            .expect_err("fallback claimed work at the deadline");
-        assert_advised_fallback_checkout_timeout(error, &local, &fixture, &remote, &action).await;
-        drop(held);
+        read_primary_fixture(&h.remote).await.unwrap();
     }
-    read_primary_fixture(&remote).await.unwrap();
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
-    let path = super::tmp_db_path("remote_action_claim_expired_probe");
-    let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
-    fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
-    let failure = remote
+    let (h, action) = advised_claim_fallback_fixture("remote_action_claim_expired_probe").await;
+    h.fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let failure = h
+        .remote
         .with_ungated_conn(|conn| conn.transaction_primary_snapshot()?.finish_read())
         .await
         .unwrap_err();
-    assert!(format!("{failure:#}").contains("status=503"), "{failure:#}");
-    let read_begins = fixture.read_begins();
-    let generation = match remote.connections.outage.admit().unwrap() {
-        Admission::Work(generation) => generation,
-        Admission::Probe(_) => panic!("the gate must be closed for the promotion"),
+    assert_err_contains(&failure, "status=503");
+    let read_begins = h.fixture.read_begins();
+    let Admission::Work(generation) = h.remote.connections.outage.admit().unwrap() else {
+        panic!("the gate must be closed for the promotion");
     };
-    invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
+    invalidate_advised_claim_snapshot(&h, &action.id);
 
-    let clock = install_clock(&remote);
-    let write_limit = remote.connections.runtime.operation_limit().unwrap();
+    let clock = install_clock(&h.remote);
+    let write_limit = h.remote.connections.runtime.operation_limit().unwrap();
     let remaining = Duration::from_secs(1);
-    let held = hold_advised_fallback_permits(&remote, &clock, write_limit - remaining);
-    let pool = Arc::clone(&remote.connections);
+    let held = hold_advised_fallback_permits(&h.remote, &clock, write_limit - remaining);
+    let pool = Arc::clone(&h.remote.connections);
     {
-        let mut after_busy = remote.after_advised_busy.lock();
+        let mut after_busy = h.remote.after_advised_busy.lock();
         let hold_permits = after_busy.take().unwrap();
         *after_busy = Some(Box::new(move || {
             let gate = &pool.outage;
-            // Publish an outage observed by another caller after the promotion.
             assert!(is_primary_outage(&gate.record_failure(
                 generation,
                 crate::db_compat::INTERACTIVE_READ_BUDGET,
@@ -1853,61 +1814,38 @@ async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
     }
 
     {
-        let claim = claim_advised_bot_action(&remote, 100);
+        let claim = claim_advised_bot_action(&h.remote, 100);
         tokio::pin!(claim);
-        let held = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                biased;
-                result = &mut claim => panic!("claim returned before probe checkout queued: {result:?}"),
-                held = held => held.unwrap(),
-            }
-        })
-        .await
-        .expect("promotion did not reach the busy fallback");
-        let gate = &remote.connections.outage;
-        assert!(
-            gate.admit()
-                .is_err_and(|error| error.is::<PrimaryBackoff>())
-        );
+        let held = wait_busy_fallback_queued(claim.as_mut(), held).await;
+        let gate = &h.remote.connections.outage;
+        assert!(gate.admit().is_err_and(|e| e.is::<PrimaryBackoff>()));
         clock.advance(remaining);
         let error = tokio::time::timeout(Duration::from_secs(2), claim)
             .await
             .expect("the probe checkout outlived the write budget")
             .expect_err("the expired fallback claimed work");
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-        assert!(
-            error.to_string().contains("waiting for connection"),
-            "{error:#}"
-        );
+        assert_op_timeout(&error, "waiting for connection");
         assert_eq!(gate.failure_count(), 1);
-        assert_eq!(
-            fixture.read_begins(),
-            read_begins + 1,
-            "only the promotion sent BEGIN"
-        );
-        assert_eq!(fixture.immediate_begins(), 0);
-        assert_advised_action_pending(&local, &action).await;
+        assert_eq!(h.fixture.read_begins(), read_begins + 1);
+        assert_eq!(h.fixture.immediate_begins(), 0);
+        assert_advised_action_pending(&h.local, &action).await;
         drop(held);
     }
 
-    // The next caller must reach the primary immediately. A failure there
-    // starts a fresh cooldown because that caller actually sent a probe.
-    fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
-    let error = read_primary_fixture(&remote).await.unwrap_err();
-    assert!(format!("{error:#}").contains("status=503"), "{error:#}");
+    h.fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let error = read_primary_fixture(&h.remote).await.unwrap_err();
+    assert_err_contains(&error, "status=503");
     assert!(is_primary_outage(&error), "{error:#}");
-    assert_eq!(remote.connections.outage.failure_count(), 2);
-    let error = read_primary_fixture(&remote).await.unwrap_err();
-    assert!(error.is::<PrimaryBackoff>(), "{error:#}");
-
-    remote.connections.outage.elapse_probe_cooldown();
-    read_primary_fixture(&remote).await.unwrap();
-    assert_eq!(remote.connections.outage.failure_count(), 0);
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(h.remote.connections.outage.failure_count(), 2);
+    assert!(
+        read_primary_fixture(&h.remote)
+            .await
+            .unwrap_err()
+            .is::<PrimaryBackoff>()
+    );
+    h.remote.connections.outage.elapse_probe_cooldown();
+    read_primary_fixture(&h.remote).await.unwrap();
+    assert_eq!(h.remote.connections.outage.failure_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1917,144 +1855,113 @@ async fn advised_claim_busy_fallback_times_out_at_original_deadline() {
         Duration::from_secs(3),
         Duration::from_secs(4),
     ] {
-        check_busy_fallback_deadline(spent).await;
-    }
-}
+        let (h, action) =
+            advised_claim_fallback_fixture("remote_action_claim_fallback_deadline").await;
+        invalidate_advised_claim_snapshot(&h, &action.id);
+        let clock = install_clock(&h.remote);
+        let write_limit = h.remote.connections.runtime.operation_limit().unwrap();
+        let due_clock = Arc::clone(&clock);
+        *h.remote.after_advised_due_read.lock() = Some(Box::new(move || {
+            due_clock.advance(spent);
+        }));
+        h.fixture.state.lock().hang_next_begin = true;
 
-async fn check_busy_fallback_deadline(spent: Duration) {
-    let path = super::tmp_db_path("remote_action_claim_fallback_deadline");
-    let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
-    invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
-    let clock = install_clock(&remote);
-    let write_limit = remote.connections.runtime.operation_limit().unwrap();
-    let due_clock = Arc::clone(&clock);
-    *remote.after_advised_due_read.lock() = Some(Box::new(move || {
-        due_clock.advance(spent);
-    }));
-    fixture.hang_next_begin();
-
-    let (result, releasing) = {
-        let claim = claim_advised_bot_action(&remote, 100);
-        tokio::pin!(claim);
-        tokio::select! {
-            result = &mut claim => panic!("claim returned before the fallback BEGIN: {result:?}"),
-            hung = tokio::time::timeout(Duration::from_secs(2), fixture.wait_until(|state| state.begin_hung)) => {
-                if hung.is_err() {
-                    fixture.release_begin();
+        let (result, releasing) = {
+            let claim = claim_advised_bot_action(&h.remote, 100);
+            tokio::pin!(claim);
+            tokio::select! {
+                result = &mut claim => panic!("claim returned before fallback BEGIN: {result:?}"),
+                hung = tokio::time::timeout(Duration::from_secs(2), h.fixture.wait_until(|s| s.begin_hung)) => {
+                    if hung.is_err() {
+                        h.fixture.release_begin();
+                    }
+                    hung.expect("fallback BEGIN was not sent");
                 }
-                hung.expect("fallback BEGIN was not sent");
             }
-        }
-        clock.advance(write_limit - spent);
-        let releasing = tokio::time::timeout(Duration::from_secs(2), async {
-            while remote.runtime.open_release_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        // Always unblock the fixture, including when testing the old behavior.
-        fixture.release_begin();
-        (claim.await, releasing)
-    };
-    releasing.expect("fallback BEGIN must give up at the original write deadline");
-    let error = result.expect_err("the fallback cannot claim after the write deadline");
-    assert!(is_database_operation_timeout(&error), "{error:#}");
-    assert!(
-        error.to_string().contains("begin immediate transaction"),
-        "{error:#}"
-    );
-    assert_eq!(fixture.read_begins(), 2);
-    assert_eq!(fixture.immediate_begins(), 1);
-    fixture.assert_committed_within_lifetime(0);
-    assert_advised_action_pending(&local, &action).await;
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+            clock.advance(write_limit - spent);
+            let releasing = wait_open_release(&h.remote).await;
+            h.fixture.release_begin();
+            (claim.await, releasing)
+        };
+        releasing.expect("fallback BEGIN must give up at the original write deadline");
+        let error = result.expect_err("the fallback cannot claim after the write deadline");
+        assert_op_timeout(&error, "begin immediate transaction");
+        assert_eq!(h.fixture.read_begins(), 2);
+        assert_eq!(h.fixture.immediate_begins(), 1);
+        h.fixture.assert_committed_within_lifetime(0);
+        assert_advised_action_pending(&h.local, &action).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_expiry_before_busy_fallback_leaves_primary_pool_available() {
-    let path = super::tmp_db_path("remote_action_claim_expired_fallback");
-    let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
+async fn advised_claim_pre_begin_expiry_leaves_primary_pool_available() {
+    let fixture = HranaFixture::start().await;
+    let write_limit = Duration::from_secs(5);
+    let remote = fixture.db_with_operation_timeout(write_limit);
     let clock = install_clock(&remote);
-    let write_limit = remote.connections.runtime.operation_limit().unwrap();
-
     for _ in 0..2 {
-        invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
-        clock.advance_at_operation("begin primary snapshot", write_limit);
-        let error = claim_advised_bot_action(&remote, 100)
-            .await
-            .expect_err("the fallback must stop before opening an expired snapshot");
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-        assert!(
-            error.to_string().contains("begin primary snapshot"),
-            "{error:#}"
+        clock.advance_at_operation("begin capture transaction", write_limit);
+        assert_op_timeout(
+            &claim_advised_bot_action(&remote, 100).await.unwrap_err(),
+            "begin capture transaction",
         );
-        assert_eq!(crate::db_compat::remote_unavailable_operation(&error), None);
-        assert_advised_action_pending(&local, &action).await;
     }
-    assert_eq!(
-        fixture.read_begins(),
-        2,
-        "only the promotion snapshots began"
-    );
-    assert_eq!(fixture.immediate_begins(), 0);
-    fixture.assert_committed_within_lifetime(0);
-    read_primary_fixture(&remote)
-        .await
-        .expect("local fallback expiry must leave the primary pool available");
+    assert!(fixture.begin_sql().is_empty(), "expired claims sent BEGIN");
+    read_primary_fixture(&remote).await.unwrap();
 
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    let (h, action) = advised_claim_fallback_fixture("remote_action_claim_expired_fallback").await;
+    let clock = install_clock(&h.remote);
+    let write_limit = h.remote.connections.runtime.operation_limit().unwrap();
+    for _ in 0..2 {
+        invalidate_advised_claim_snapshot(&h, &action.id);
+        clock.advance_at_operation("begin primary snapshot", write_limit);
+        let error = claim_advised_bot_action(&h.remote, 100).await.unwrap_err();
+        assert_op_timeout(&error, "begin primary snapshot");
+        assert_eq!(crate::db_compat::remote_unavailable_operation(&error), None);
+        assert_advised_action_pending(&h.local, &action).await;
+    }
+    assert_eq!(h.fixture.read_begins(), 2);
+    assert_eq!(h.fixture.immediate_begins(), 0);
+    h.fixture.assert_committed_within_lifetime(0);
+    read_primary_fixture(&h.remote).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_profile_reads_both_admin_grants_in_one_snapshot() {
-    let (path, local) = super::open_tmp_db("remote_dashboard_profile");
-    enroll_guild(&local, 10, 1).await.unwrap();
-    grant_server_admin(&local, 42).await.unwrap();
-    system_admins::grant_system_admin(&local, 42).await.unwrap();
-    let (fixture, remote) = HranaFixture::modeled_latency_database(
-        &path,
+    let h = TmpRemote::modeled(
+        "remote_dashboard_profile",
         Duration::ZERO,
         Duration::from_secs(5),
-        Arc::default(),
     )
     .await;
-    let reads = fixture.read_begins();
-    let access = dashboard_profile_access(&remote, 42, vec![10, 20])
+    enroll_guild(&h.local, 10, 1).await.unwrap();
+    grant_server_admin(&h.local, 42).await.unwrap();
+    system_admins::grant_system_admin(&h.local, 42)
+        .await
+        .unwrap();
+    let reads = h.fixture.read_begins();
+    let access = dashboard_profile_access(&h.remote, 42, vec![10, 20])
         .await
         .unwrap();
     assert!(access.is_system_admin);
     assert!(access.can_enroll_server);
     assert_eq!(access.blocked_guilds, HashSet::from([10, 20]));
-    assert_eq!(fixture.read_begins(), reads + 1);
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(h.fixture.read_begins(), reads + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
-    let (path, local) = super::open_tmp_db("remote_slow_action_due");
-    enroll_guild(&local, 10, 1).await.unwrap();
-    let action = enqueue_test_action(&local, 100, 20).await;
-    let (fixture, _) = HranaFixture::modeled_latency_database(
-        &path,
+    let mut h = TmpRemote::modeled(
+        "remote_slow_action_due",
         Duration::ZERO,
         Duration::from_secs(5),
-        Arc::default(),
     )
     .await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(10));
-    fixture.delay_client_requests(
-        &remote,
+    h.remote = h.fixture.db_with_operation_timeout(Duration::from_secs(10));
+    enroll_guild(&h.local, 10, 1).await.unwrap();
+    let action = enqueue_test_action(&h.local, 100, 20).await;
+    h.fixture.delay_client_requests(
+        &h.remote,
         vec![
             (
                 "SELECT EXISTS(SELECT 1 FROM BOT_ACTIONS",
@@ -2066,93 +1973,60 @@ async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
             ),
         ],
     );
-
-    let claim = claim_advised_bot_action(&remote, 100)
+    let claim = claim_advised_bot_action(&h.remote, 100)
         .await
-        .expect("receipt preparation must have the ordinary claim deadline")
-        .expect("the due action must be claimed");
+        .unwrap()
+        .unwrap();
     assert_eq!(claim.id, action.id);
-    assert_eq!(fixture.read_begins(), 1);
-    assert_eq!(fixture.immediate_begins(), 0);
-    fixture.assert_committed_within_lifetime(1);
-    fixture.assert_client_delays_used();
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(h.fixture.read_begins(), 1);
+    assert_eq!(h.fixture.immediate_begins(), 0);
+    h.fixture.assert_committed_within_lifetime(1);
+    h.fixture.assert_client_delays_used();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_capture_rejects_deadline_from_different_database() {
-    let fixture = HranaFixture::start().await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    let other_remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    let (local_path, local) = super::open_tmp_db("remote_capture_foreign_deadline");
-
+async fn remote_capture_deadline_and_promotion_rules() {
+    let h = TmpRemote::sqlite_timeout("remote_capture_rules", Duration::from_secs(5)).await;
+    let other_remote = h.fixture.db_with_operation_timeout(Duration::from_secs(5));
     for foreign_deadline in [
-        local.capture_write_deadline(),
+        h.local.capture_write_deadline(),
         other_remote.capture_write_deadline(),
     ] {
-        let error = remote
+        let error = h
+            .remote
             .with_conn_before(foreign_deadline, |conn| {
                 conn.transaction_capture(false)?.finish_read()
             })
             .await
             .unwrap_err();
-
         assert_eq!(
             error.to_string(),
             "capture write deadline belongs to a different database"
         );
-        assert!(fixture.take_statements().is_empty(), "capture started SQL");
+        assert!(
+            h.fixture.take_statements().is_empty(),
+            "capture started SQL"
+        );
     }
 
-    drop(other_remote);
-    drop(local);
-    super::cleanup_db(&local_path);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
-    let (path, local) = super::open_tmp_db("remote_capture_promotion");
-    let (fixture, _) = HranaFixture::sqlite_backed_database(&path).await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    let clock = install_clock(&remote);
-    let deadline = remote.capture_write_deadline();
-
-    remote
+    let clock = install_clock(&h.remote);
+    let deadline = h.remote.capture_write_deadline();
+    let promo_clock = Arc::clone(&clock);
+    h.remote
         .with_conn_before(deadline, move |conn| {
             let mut tx = conn.transaction_capture(false)?;
             let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
-            // The final read succeeded before the interactive deadline.
-            clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500));
+            promo_clock
+                .advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500));
             tx.prepare_capture_write()?;
             tx.commit()
         })
         .await
         .expect("promotion must use the remaining write budget");
+    assert_eq!(receipt_count(&h.local).await, 1);
+    assert_eq!(h.fixture.read_begins(), 1);
+    assert_eq!(h.fixture.immediate_begins(), 0);
 
-    let receipts: i64 = local
-        .with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |row| {
-                Ok(row.get(0)?)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(receipts, 1);
-    assert_eq!(fixture.read_begins(), 1);
-    assert_eq!(fixture.immediate_begins(), 0);
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
     let fixture = HranaFixture::start().await;
     let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
     let clock = install_clock(&remote);
@@ -2163,8 +2037,6 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
             .with_conn_before(deadline, move |conn| {
                 let mut tx = conn.transaction_capture(false)?;
                 let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
-                // Preflight returned successfully, then the budget expired
-                // before the first required write.
                 clock.advance(Duration::from_secs(5));
                 if reclaim {
                     tx.prepare_capture_reclaim()
@@ -2174,153 +2046,84 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
             })
             .await
             .unwrap_err();
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-        assert!(
-            error.to_string().contains("promote capture transaction"),
-            "{error:#}"
-        );
+        assert_op_timeout(&error, "promote capture transaction");
     }
     assert_eq!(fixture.read_begins(), 2);
     assert_eq!(fixture.immediate_begins(), 0);
     assert_eq!(fixture.rollback_requests(), 2);
 }
 
-async fn advised_claim_after_due_read(promotion_time: Duration, succeeds: bool) {
-    let (path, local) = super::open_tmp_db("remote_action_claim_promotion_deadline");
-    enroll_guild(&local, 10, 1).await.unwrap();
-    let action = enqueue_test_action(&local, 100, 20).await;
-    let (fixture, _) = HranaFixture::modeled_latency_database(
-        &path,
-        Duration::ZERO,
-        Duration::from_secs(10),
-        Arc::default(),
-    )
-    .await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    let clock = install_clock(&remote);
-    let attempts = if succeeds { 1 } else { 2 };
-    for _ in 0..attempts {
-        let clock = Arc::clone(&clock);
-        *remote.after_advised_due_read.lock() = Some(Box::new(move || {
-            // Advance only once the real due read has succeeded.
-            clock.advance(promotion_time);
-        }));
-
-        let result = claim_advised_bot_action(&remote, 100).await;
-        let stored = bot_action(&local, 10, &action.id).await.unwrap().unwrap();
-        if succeeds {
-            let claimed = result.unwrap().unwrap();
-            assert_eq!(claimed.id, action.id);
-            assert_eq!(stored.state, "claimed");
-            assert!(stored.claim.is_some());
-            assert_eq!(stored.claim, claimed.claim);
-        } else {
-            let error = result.expect_err("promotion must respect the original write deadline");
-            assert!(is_database_operation_timeout(&error), "{error:#}");
-            assert!(
-                error.to_string().contains("promote capture transaction"),
-                "{error:#}"
-            );
-            assert_eq!(stored.state, "pending");
-            assert_eq!(stored.claim, None);
-        }
-    }
-    assert_eq!(fixture.read_begins(), attempts);
-    assert_eq!(fixture.immediate_begins(), 0);
-    fixture.assert_committed_within_lifetime(usize::from(succeeds));
-    let receipts = local
-        .with_conn(|conn| {
-            conn.query_row("SELECT count(*) FROM mutation_receipts", (), |row| {
-                Ok(row.get::<i64>(0)?)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(receipts, i64::from(succeeds));
-    if !succeeds {
-        read_primary_fixture(&remote)
-            .await
-            .expect("local promotion timeouts must leave the primary pool available");
-    }
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_promotes_after_the_interactive_deadline() {
-    advised_claim_after_due_read(
-        crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500),
-        true,
-    )
-    .await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_claim_promotion_changes_outcome_at_the_original_write_deadline() {
-    for millis in [4999, 5000, 5001, 5500] {
-        advised_claim_after_due_read(Duration::from_millis(millis), millis < 5000).await;
+    for promotion_time in [
+        crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500),
+        Duration::from_millis(4999),
+        Duration::from_millis(5000),
+        Duration::from_millis(5001),
+        Duration::from_millis(5500),
+    ] {
+        let succeeds = promotion_time < Duration::from_secs(5);
+        let (h, action) =
+            advised_claim_fallback_fixture("remote_action_claim_promotion_deadline").await;
+        let clock = install_clock(&h.remote);
+        let attempts = if succeeds { 1 } else { 2 };
+        for _ in 0..attempts {
+            let clock = Arc::clone(&clock);
+            *h.remote.after_advised_due_read.lock() = Some(Box::new(move || {
+                clock.advance(promotion_time);
+            }));
+            let result = claim_advised_bot_action(&h.remote, 100).await;
+            let stored = bot_action(&h.local, 10, &action.id).await.unwrap().unwrap();
+            if succeeds {
+                let claimed = result.unwrap().unwrap();
+                assert_eq!(claimed.id, action.id);
+                assert_eq!(stored.state, "claimed");
+                assert!(stored.claim.is_some());
+                assert_eq!(stored.claim, claimed.claim);
+            } else {
+                let error = result.expect_err("promotion must respect the original write deadline");
+                assert_op_timeout(&error, "promote capture transaction");
+                assert_eq!(stored.state, "pending");
+                assert_eq!(stored.claim, None);
+            }
+        }
+        assert_eq!(h.fixture.read_begins(), attempts);
+        assert_eq!(h.fixture.immediate_begins(), 0);
+        h.fixture
+            .assert_committed_within_lifetime(usize::from(succeeds));
+        assert_eq!(receipt_count(&h.local).await, i64::from(succeeds));
+        if !succeeds {
+            read_primary_fixture(&h.remote).await.unwrap();
+        }
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_expiry_before_begin_leaves_primary_pool_available() {
-    let fixture = HranaFixture::start().await;
-    let write_limit = Duration::from_secs(5);
-    let remote = fixture.db_with_operation_timeout(write_limit);
-    let clock = install_clock(&remote);
-
-    for _ in 0..2 {
-        clock.advance_at_operation("begin capture transaction", write_limit);
-        let error = claim_advised_bot_action(&remote, 100).await.unwrap_err();
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-        assert!(
-            error.to_string().contains("begin capture transaction"),
-            "{error:#}"
-        );
-    }
-    assert!(fixture.begin_sql().is_empty(), "expired claims sent BEGIN");
-    read_primary_fixture(&remote)
-        .await
-        .expect("local pre-BEGIN timeouts must leave the primary pool available");
 }
 
 fn read_one(conn: &mut Connection) -> Result<i64> {
     conn.query_row("SELECT 1", (), |row| Ok(row.get(0)?))
 }
 
-async fn sync_read(db: Db) -> Result<i64> {
-    tokio::task::spawn_blocking(move || db.with_conn_sync(read_one))
-        .await
-        .unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn idle_remote_cursor_baton_is_reset_before_async_pool_reuse() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db();
-    assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
-    fixture.expire_latest();
-    assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
-    assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
-    assert_eq!(fixture.expired_requests(), 0);
-    assert_eq!(db.connections.idle.lock().len(), 2);
-    assert_eq!(db.permits.available_permits(), 2);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn idle_remote_cursor_baton_is_reset_before_sync_pool_reuse() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db();
-    assert_eq!(sync_read(db.clone()).await.unwrap(), 1);
-    fixture.expire_latest();
-    assert_eq!(sync_read(db.clone()).await.unwrap(), 1);
-    assert_eq!(sync_read(db.clone()).await.unwrap(), 1);
-    assert_eq!(fixture.expired_requests(), 0);
-    assert_eq!(db.connections.idle.lock().len(), 2);
-    assert_eq!(db.permits.available_permits(), 2);
+async fn idle_remote_cursor_baton_is_reset_before_pool_reuse() {
+    for sync_mode in [false, true] {
+        let fixture = HranaFixture::start().await;
+        let db = fixture.db();
+        let run = |db: Db| async move {
+            if sync_mode {
+                tokio::task::spawn_blocking(move || db.with_conn_sync(read_one))
+                    .await
+                    .unwrap()
+            } else {
+                db.with_conn(read_one).await
+            }
+        };
+        assert_eq!(run(db.clone()).await.unwrap(), 1);
+        fixture.expire_latest();
+        assert_eq!(run(db.clone()).await.unwrap(), 1);
+        assert_eq!(run(db.clone()).await.unwrap(), 1);
+        assert_eq!(fixture.state.lock().expired_requests, 0);
+        assert_eq!(db.connections.idle.lock().len(), 2);
+        assert_eq!(db.permits.available_permits(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2328,11 +2131,11 @@ async fn remote_stream_error_discards_lease_without_replaying_closure() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
     let executions = Arc::new(AtomicUsize::new(0));
-    fixture.expire_next_cursor();
-    let first_count = Arc::clone(&executions);
+    fixture.state.lock().expire_next_cursor = true;
+    let first = Arc::clone(&executions);
     let error = db
         .with_conn(move |conn| {
-            first_count.fetch_add(1, Ordering::SeqCst);
+            first.fetch_add(1, Ordering::SeqCst);
             read_one(conn)
         })
         .await
@@ -2343,15 +2146,16 @@ async fn remote_stream_error_discards_lease_without_replaying_closure() {
     assert_eq!(db.connections.idle.lock().len(), 1);
     assert_eq!(db.permits.available_permits(), 2);
 
-    let second_count = Arc::clone(&executions);
-    let value = db
-        .with_conn(move |conn| {
-            second_count.fetch_add(1, Ordering::SeqCst);
+    let second = Arc::clone(&executions);
+    assert_eq!(
+        db.with_conn(move |conn| {
+            second.fetch_add(1, Ordering::SeqCst);
             read_one(conn)
         })
         .await
-        .unwrap();
-    assert_eq!(value, 1);
+        .unwrap(),
+        1
+    );
     assert_eq!(executions.load(Ordering::SeqCst), 2);
     assert_eq!(db.connections.idle.lock().len(), 1);
     assert_eq!(db.permits.available_permits(), 2);
@@ -2361,34 +2165,23 @@ async fn remote_stream_error_discards_lease_without_replaying_closure() {
 async fn remote_commit_timeout_does_not_roll_back_the_closed_stream() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
-    fixture.fail_next_commit();
+    fixture.state.lock().fail_next_commit = true;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        db.with_conn(|conn| {
-            let tx = conn.transaction_primary_write()?;
-            tx.commit()
-        }),
+        db.with_conn(|conn| conn.transaction_primary_write()?.commit()),
     )
     .await
     .expect("rollback on the closed stream must not wait out the client deadline")
     .expect_err("a timed-out commit must not report success");
     assert!(is_database_commit_indeterminate(&error), "{error:#}");
-    assert!(
-        is_remote_interactive_timeout(&error),
-        "commit timeout must stay an interactive-stream failure: {error:#}"
-    );
-    assert_eq!(fixture.commit_timeouts(), 1);
-    assert_eq!(
-        fixture.rollback_requests(),
-        0,
-        "COMMIT already closed the stream"
-    );
+    assert!(is_remote_interactive_timeout(&error), "{error:#}");
+    assert_eq!(fixture.state.lock().commit_timeouts, 1);
+    assert_eq!(fixture.rollback_requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fresh_remote_schema_reconciles_a_lost_migration_commit_response() {
     let (fixture, db) = HranaFixture::sqlite_backed_database(Path::new(":memory:")).await;
-    // Start at the migration so clear_bootstrap_complete cannot consume the drop.
     fixture.drop_next_commit_response();
     db.with_conn(migrate_conn)
         .await
@@ -2403,101 +2196,94 @@ async fn fresh_remote_schema_reconciles_a_lost_migration_commit_response() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_commit_error_is_reconciled_against_durable_rows() {
-    let (path, local) = super::open_tmp_db("remote_commit_receipt");
-    let request = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
+    let mut h = TmpRemote::sqlite("remote_commit_receipt").await;
+    let request =
+        ConfigurationScope::Guild(enroll_guild(&h.local, 10, 100).await.unwrap().unwrap());
     let scope = ConfigurationWriteScope::new(request.clone(), request).unwrap();
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let remote = fixture.db();
 
-    fixture.fail_next_commit();
-    let error = add_enrolled_badwords(&remote, scope.clone(), "sample", None)
+    h.fixture.state.lock().fail_next_commit = true;
+    let error = add_enrolled_badwords(&h.remote, scope.clone(), "sample", None)
         .await
         .expect_err("a rejected commit with no receipt must fail");
-    assert_eq!(fixture.commit_timeouts(), 1);
+    assert_eq!(h.fixture.state.lock().commit_timeouts, 1);
     assert!(is_remote_interactive_timeout(&error), "{error:#}");
     assert!(!is_database_commit_indeterminate(&error), "{error:#}");
-    assert!(list_badwords(&local, 10).await.unwrap().is_empty());
+    assert!(list_badwords(&h.local, 10).await.unwrap().is_empty());
 
-    // Use a fresh primary-outage gate for the two lost-response cases.
-    drop(remote);
-    let remote = fixture.db();
-    fixture.fail_next_commit();
-    fixture.state.lock().drop_next_commit_response = true;
-    let error = add_enrolled_badwords(&remote, scope.clone(), "sample", None)
+    h.remote = h.fixture.db();
+    {
+        let mut s = h.fixture.state.lock();
+        s.fail_next_commit = true;
+        s.drop_next_commit_response = true;
+    }
+    let error = add_enrolled_badwords(&h.remote, scope.clone(), "sample", None)
         .await
         .expect_err("a lost response after a rolled-back COMMIT must fail");
-    assert_eq!(fixture.commit_timeouts(), 2);
-    assert!(!fixture.state.lock().drop_next_commit_response);
-    assert!(
-        matches!(
-            error.downcast_ref::<libsql::Error>(),
-            Some(libsql::Error::Hrana(_))
-        ),
-        "{error:#}"
-    );
+    assert_eq!(h.fixture.state.lock().commit_timeouts, 2);
+    assert!(!h.fixture.state.lock().drop_next_commit_response);
+    assert!(matches!(
+        error.downcast_ref::<libsql::Error>(),
+        Some(libsql::Error::Hrana(_))
+    ));
     assert!(!is_remote_interactive_timeout(&error), "{error:#}");
     assert!(!is_database_commit_indeterminate(&error), "{error:#}");
-    assert!(list_badwords(&local, 10).await.unwrap().is_empty());
+    assert!(list_badwords(&h.local, 10).await.unwrap().is_empty());
 
-    fixture.state.lock().drop_next_commit_response = true;
-    let saved = add_enrolled_badwords(&remote, scope, "sample", None)
+    h.fixture.drop_next_commit_response();
+    let saved = add_enrolled_badwords(&h.remote, scope, "sample", None)
         .await
         .expect("a lost response after an applied COMMIT must reconcile as success");
-    assert!(!fixture.state.lock().drop_next_commit_response);
-    let stored = list_badwords(&local, 10).await.unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(saved.len(), 1);
+    assert!(!h.fixture.state.lock().drop_next_commit_response);
+    let stored = list_badwords(&h.local, 10).await.unwrap();
+    assert_eq!((stored.len(), saved.len()), (1, 1));
     assert_eq!(
         stored[0].pattern,
         crate::normalize::badword_patterns("sample").unwrap()[0]
     );
     assert_eq!(stored[0].id, saved[0].id);
-
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn primary_snapshot_skips_rollback_when_the_cursor_stream_is_closed() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db();
-    fixture.timeout_next_cursor();
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        db.with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let query = tx.query_row("SELECT 1", (), |row| Ok(row.get::<i64>(0)?));
-            let finished = tx.finish_read();
-            query?;
-            finished
-        }),
-    )
-    .await
-    .expect("finish_read must not roll back a closed stream for the client deadline")
-    .expect_err("a closed cursor must surface to the caller");
-    assert!(
-        is_remote_interactive_timeout(&error),
-        "cursor timeout must stay an interactive-stream failure: {error:#}"
-    );
-    assert_eq!(fixture.rollback_requests(), 0);
-    let begins = fixture.begin_sql();
-    assert!(
-        begins
-            .iter()
-            .any(|sql| sql.contains("DEFERRED") && !sql.contains("IMMEDIATE")),
-        "primary snapshot must be deferred: {begins:?}"
-    );
-    assert_eq!(db.connections.idle.lock().len(), 1);
-    assert_eq!(db.permits.available_permits(), 2);
+async fn primary_snapshot_skips_rollback_when_cursor_stream_closes() {
+    for prepared in [false, true] {
+        let fixture = HranaFixture::start().await;
+        let db = fixture.db();
+        if prepared {
+            fixture.timeout_next_matching_cursor("SELECT 1");
+        } else {
+            fixture.timeout_next_cursor();
+        }
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            db.with_conn(move |conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                let query = if prepared {
+                    let mut stmt = tx.prepare("SELECT 1")?;
+                    stmt.query_map((), |row| Ok(row.get::<i64>(0)?))?
+                        .collect::<Result<Vec<_>>>()
+                        .map(|_| 0i64)
+                } else {
+                    tx.query_row("SELECT 1", (), |row| Ok(row.get::<i64>(0)?))
+                };
+                let finished = tx.finish_read();
+                query?;
+                finished
+            }),
+        )
+        .await
+        .expect("finish_read must not roll back a closed stream")
+        .expect_err("a closed cursor must surface to the caller");
+        assert!(is_remote_interactive_timeout(&error), "{error:#}");
+        assert_eq!(fixture.rollback_requests(), 0);
+        assert!(
+            fixture
+                .begin_sql()
+                .iter()
+                .any(|sql| sql.contains("DEFERRED") && !sql.contains("IMMEDIATE"))
+        );
+        assert_eq!(db.connections.idle.lock().len(), 1);
+        assert_eq!(db.permits.available_permits(), 2);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2514,43 +2300,46 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         }
     }
 
-    let (path, local) = super::open_tmp_db("primary_outage");
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let h = TmpRemote::sqlite_timeout("primary_outage", Duration::from_secs(7)).await;
     let refuse = Arc::new(AtomicBool::new(false));
-    let now = crate::control::now_ms();
     assert!(
-        claim_active_bot(&local, instance, now, Arc::clone(&refuse))
-            .await
-            .unwrap()
-    );
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
+        claim_active_bot(
+            &h.local,
+            OWNER_A,
+            crate::control::now_ms(),
+            Arc::clone(&refuse)
+        )
+        .await
         .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let db = fixture.db_with_operation_timeout(Duration::from_secs(7));
-    let other = db.clone();
-    let launcher = UpdateControl::from_application(&db);
-    launcher.arm_launcher_fence("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    );
+    let other = h.remote.clone();
+    let launcher = UpdateControl::from_application(&h.remote);
+    launcher.arm_launcher_fence(OWNER_B);
     assert!(launcher.renew_launcher_fence().await.unwrap());
     let launcher_deadline = launcher.launcher_fence_deadline().unwrap();
-    db.arm_writer_term(instance, local.leased_generation().unwrap());
+    h.remote
+        .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = Log(Arc::clone(&bytes));
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let capture = tracing::subscriber::set_default(subscriber);
+    let capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
 
-    fixture.state.lock().stall_reads = &[ReadRoute::Primary];
+    let clock = install_clock(&h.remote);
+    {
+        let mut s = h.fixture.state.lock();
+        s.stall_reads = &[ReadRoute::Primary];
+        s.stall_clock = Some((clock, h.remote.runtime.clone(), 2, 2));
+    }
     let started = tokio::time::Instant::now().into_std();
-    let (snapshot, versions) =
-        tokio::join!(get_primary_versions(&db), get_primary_versions(&other));
+    let (snapshot, versions) = tokio::join!(
+        get_primary_versions(&h.remote),
+        get_primary_versions(&other)
+    );
     for error in [snapshot.unwrap_err(), versions.unwrap_err()] {
         assert!(is_database_operation_timeout(&error), "{error:#}");
         assert!(
@@ -2558,399 +2347,285 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
             "{error:#}"
         );
     }
-    assert_eq!(fixture.state.lock().read_begins, 2);
+    assert_eq!(h.fixture.read_begins(), 2);
 
     for _ in 0..3 {
-        let (snapshot, versions) =
-            tokio::join!(get_primary_versions(&db), get_primary_versions(&other));
-        for error in [snapshot.unwrap_err(), versions.unwrap_err()] {
+        let (a, b) = tokio::join!(
+            get_primary_versions(&h.remote),
+            get_primary_versions(&other)
+        );
+        for error in [a.unwrap_err(), b.unwrap_err()] {
             assert!(
                 error.to_string().contains("primary is backing off"),
                 "{error:#}"
             );
         }
     }
-    assert_eq!(
-        fixture.state.lock().read_begins,
-        2,
-        "deferred callers must not send database requests"
-    );
+    assert_eq!(h.fixture.read_begins(), 2);
 
     let deadline = started + Duration::from_secs(12);
-    fixture.state.lock().fail_next_cas = true;
+    h.fixture.state.lock().fail_next_cas = true;
     assert!(
         renew_active_bot(
-            &db,
-            instance,
+            &h.remote,
+            OWNER_A,
             crate::control::now_ms(),
             deadline,
             Arc::clone(&refuse)
         )
         .await
-        .is_err(),
-        "first renewal attempt must reach the injected CAS error"
+        .is_err()
     );
     assert!(
-        renew_active_bot(&db, instance, crate::control::now_ms(), deadline, refuse)
-            .await
-            .unwrap(),
-        "lease retry must reach the database during the cooldown"
+        renew_active_bot(
+            &h.remote,
+            OWNER_A,
+            crate::control::now_ms(),
+            deadline,
+            refuse
+        )
+        .await
+        .unwrap()
     );
-    local
+    h.local
         .with_conn(|conn| {
             conn.execute_rows("DELETE FROM meta WHERE key='launcher_lease'", (), 1)?;
             Ok(())
         })
         .await
         .unwrap();
-    assert!(
-        launcher.renew_launcher_fence_cas().await.unwrap(),
-        "a missing fence must still be reacquired while ordinary work backs off"
-    );
+    assert!(launcher.renew_launcher_fence_cas().await.unwrap());
     assert!(launcher.launcher_fence_deadline().unwrap() > launcher_deadline);
-    assert_eq!(fixture.state.lock().read_begins, 2);
+    assert_eq!(h.fixture.read_begins(), 2);
 
-    fixture.state.lock().stall_reads = &[];
+    h.fixture.state.lock().stall_reads = &[];
     tokio::time::advance(Duration::from_secs(5)).await;
     let (probe_owner, contender) =
-        tokio::join!(db.with_conn(|_| Ok(())), other.with_conn(|_| Ok(())));
+        tokio::join!(h.remote.with_conn(|_| Ok(())), other.with_conn(|_| Ok(())));
     assert_ne!(probe_owner.is_ok(), contender.is_ok());
+    assert_eq!(h.fixture.read_begins(), 3);
     assert_eq!(
-        fixture.state.lock().read_begins,
-        3,
-        "one caller may probe the primary after the cooldown"
-    );
-    assert_eq!(
-        get_primary_versions(&db).await.unwrap(),
-        get_primary_versions(&local).await.unwrap(),
-        "regular reads must resume using the same remote pool"
+        get_primary_versions(&h.remote).await.unwrap(),
+        get_primary_versions(&h.local).await.unwrap()
     );
 
     drop(capture);
     let log = String::from_utf8(bytes.lock().clone()).unwrap();
     assert_eq!(log.matches("WARN ").count(), 1, "{log}");
     assert_eq!(log.matches("primary recovered").count(), 1, "{log}");
-    for field in ["count=", "first_failure=", "last_failure=", "operations="] {
+    for field in [
+        "count=2",
+        "first_failure=",
+        "last_failure=",
+        "operations=",
+        "begin primary snapshot",
+    ] {
         assert!(log.contains(field), "{log}");
     }
-    assert!(log.contains("count=2"), "{log}");
-    assert!(log.contains("begin primary snapshot"), "{log}");
-    drop(launcher);
-    drop(other);
-    drop(db);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(start_paused = true)]
 async fn version_poll_confirms_primary_health_after_ambiguous_read_failure() {
-    let (path, local) = super::open_tmp_db("remote_version_routes");
-    let expected = get_primary_versions(&local).await.unwrap();
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let db = fixture.db_with_operation_timeout(Duration::from_secs(7));
+    let h = TmpRemote::sqlite_timeout("remote_version_routes", Duration::from_secs(7)).await;
+    let expected = get_primary_versions(&h.local).await.unwrap();
+    let clock = install_clock(&h.remote);
+    h.fixture.state.lock().stall_clock = Some((clock, h.remote.runtime.clone(), 1, 7));
 
-    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
-    let error = get_version_state(&db).await.unwrap_err();
+    h.fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
+    let error = get_version_state(&h.remote).await.unwrap_err();
     assert!(
         error.to_string().contains("begin consistent read"),
         "{error:#}"
     );
     assert!(!is_primary_outage(&error), "{error:#}");
-    assert_eq!(
-        fixture.state.lock().read_begins,
-        1,
-        "an on-demand check must return after its first failed read"
-    );
+    assert_eq!(h.fixture.read_begins(), 1);
 
-    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable];
-    assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().read_begins, 3);
-    assert_eq!(get_primary_versions(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().read_begins, 4);
+    h.fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable];
+    assert_eq!(poll_version_state(&h.remote).await.unwrap(), expected);
+    assert_eq!(h.fixture.read_begins(), 3);
+    assert_eq!(get_primary_versions(&h.remote).await.unwrap(), expected);
+    assert_eq!(h.fixture.read_begins(), 4);
 
-    // The same fallback applies when a READONLY statement fails after BEGIN.
-    fixture.state.lock().stall_reads = &[];
-    fixture.timeout_next_cursor();
-    assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().read_begins, 6);
+    h.fixture.state.lock().stall_reads = &[];
+    h.fixture.timeout_next_cursor();
+    assert_eq!(poll_version_state(&h.remote).await.unwrap(), expected);
+    assert_eq!(h.fixture.read_begins(), 6);
 
-    // Only the version poll sees this shared-endpoint outage. Its fallback
-    // reaches the stalled primary and opens the gate for the next poll.
-    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
-    let error = poll_version_state(&db).await.unwrap_err();
+    h.fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
+    let error = poll_version_state(&h.remote).await.unwrap_err();
     assert!(is_primary_outage(&error), "{error:#}");
     assert!(
         error.to_string().contains("begin primary snapshot"),
         "{error:#}"
     );
-    assert_eq!(fixture.state.lock().read_begins, 8);
-    let error = poll_version_state(&db).await.unwrap_err();
+    assert_eq!(h.fixture.read_begins(), 8);
+    let error = poll_version_state(&h.remote).await.unwrap_err();
     assert!(
         error.to_string().contains("primary is backing off"),
         "{error:#}"
     );
-    assert_eq!(fixture.state.lock().read_begins, 8);
+    assert_eq!(h.fixture.read_begins(), 8);
 
-    fixture.state.lock().stall_reads = &[];
+    h.fixture.state.lock().stall_reads = &[];
     tokio::time::advance(Duration::from_secs(5)).await;
-    assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().read_begins, 10);
-
-    drop(db);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(poll_version_state(&h.remote).await.unwrap(), expected);
+    assert_eq!(h.fixture.read_begins(), 10);
 }
 
-async fn set_version_meta(raw: &libsql::Connection, values: [Option<&str>; 4]) {
+#[tokio::test(flavor = "multi_thread")]
+async fn version_observation_reads_counters_and_revisions_in_one_statement() {
+    let h = TmpRemote::sqlite("remote_version_statement").await;
+    let ver = |config, slash, cr: &str, sr: &str| VersionState {
+        config,
+        slash,
+        config_revision: cr.into(),
+        slash_revision: sr.into(),
+    };
     let keys = [
         "config_version",
         "slash_registry_version",
         "config_revision",
         "slash_registry_revision",
     ];
-    for (key, value) in keys.into_iter().zip(values) {
-        raw.execute("DELETE FROM meta WHERE key=?1", libsql::params![key])
-            .await
-            .unwrap();
-        if let Some(value) = value {
-            raw.execute(
-                "INSERT INTO meta(key,value) VALUES(?1,?2)",
-                libsql::params![key, value],
-            )
-            .await
-            .unwrap();
-        }
-    }
-}
-
-fn version(config: u64, slash: u64, config_revision: &str, slash_revision: &str) -> VersionState {
-    VersionState {
-        config,
-        slash,
-        config_revision: config_revision.into(),
-        slash_revision: slash_revision.into(),
-    }
-}
-
-/// Each version entry point, with the data statements its observation sent.
-async fn observe_versions(fixture: &HranaFixture, db: &Db) -> Vec<(VersionState, Vec<String>)> {
-    let mut observed = Vec::new();
-    for route in 0..3 {
-        fixture.state.lock().statements.clear();
-        let state = match route {
-            0 => get_version_state(db).await,
-            1 => poll_version_state(db).await,
-            _ => get_primary_versions(db).await,
-        }
-        .unwrap();
-        let data = fixture
-            .state
-            .lock()
-            .statements
-            .iter()
-            .filter(|sql| !is_transaction_edge(&sql.trim().to_ascii_uppercase()))
-            .cloned()
-            .collect();
-        observed.push((state, data));
-    }
-    observed
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn version_observation_reads_counters_and_revisions_in_one_statement() {
-    let (path, local) = super::open_tmp_db("remote_version_statement");
-    let raw = libsql::Builder::new_local(&path)
-        .build()
-        .await
-        .unwrap()
-        .connect()
-        .unwrap();
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let db = fixture.db();
-
     let cases = [
         (
             "modern",
             [Some("7"), Some("3"), Some("c-rev"), Some("s-rev")],
-            version(7, 3, "c-rev", "s-rev"),
+            ver(7, 3, "c-rev", "s-rev"),
         ),
         (
             "missing revisions",
             [Some("7"), Some("3"), None, None],
-            version(7, 3, "legacy:7", "legacy:3"),
+            ver(7, 3, "legacy:7", "legacy:3"),
         ),
         (
             "missing everything",
             [None, None, None, None],
-            version(0, 0, "legacy:0", "legacy:0"),
+            ver(0, 0, "legacy:0", "legacy:0"),
         ),
         (
             "mixed slash revision",
             [Some("12"), Some("junk"), None, Some("s-only")],
-            version(12, 0, "legacy:12", "s-only"),
+            ver(12, 0, "legacy:12", "s-only"),
         ),
         (
             "mixed config revision",
             [Some("12"), Some("5"), Some("c-only"), None],
-            version(12, 5, "c-only", "legacy:5"),
+            ver(12, 5, "c-only", "legacy:5"),
         ),
-        // A restored or replaced database can keep the counter while
-        // publishing a new revision; that must remain a visible change.
         (
-            "new config revision, same counter",
+            "new config revision",
             [Some("12"), Some("5"), Some("c-next"), None],
-            version(12, 5, "c-next", "legacy:5"),
+            ver(12, 5, "c-next", "legacy:5"),
         ),
         (
-            "new slash revision, same counter",
+            "new slash revision",
             [Some("12"), Some("5"), Some("c-next"), Some("s-next")],
-            version(12, 5, "c-next", "s-next"),
+            ver(12, 5, "c-next", "s-next"),
         ),
     ];
     let mut previous: Option<VersionState> = None;
     for (label, values, expected) in cases {
-        set_version_meta(&raw, values).await;
-        for (route, (state, data)) in observe_versions(&fixture, &db)
+        h.local
+            .with_conn(move |conn| {
+                for (key, value) in keys.into_iter().zip(values) {
+                    conn.execute_rows("DELETE FROM meta WHERE key=?1", params![key], 1)?;
+                    if let Some(value) = value {
+                        conn.execute_rows(
+                            "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                            params![key, value],
+                            1,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
             .await
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(state, expected, "{label} route {route}");
-            assert_eq!(
-                data.len(),
-                1,
-                "{label} route {route}: one data statement per observation: {data:?}"
-            );
-        }
-        if let Some(previous) = previous.replace(expected.clone()) {
-            assert_ne!(previous, expected, "{label} must be observed as a change");
-        }
-    }
-
-    drop(db);
-    drop(fixture);
-    drop(raw);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-struct ObservedGuildStats {
-    counts: (i64, i64, i64),
-    statements: Vec<String>,
-}
-
-/// The bot `guild_stats` and dashboard `enrolled_guild_stats` reads for each
-/// guild, with the ordered SQL trace of each read.
-async fn observe_guild_stats(
-    fixture: &HranaFixture,
-    db: &Db,
-    scopes: &[GuildEnrollment],
-) -> Vec<ObservedGuildStats> {
-    let mut observed = Vec::new();
-    for scope in scopes {
-        for enrolled in [false, true] {
-            fixture.state.lock().statements.clear();
-            let stats = if enrolled {
-                enrolled_guild_stats(db, scope.clone()).await
-            } else {
-                guild_stats(db, scope.guild_id).await
+            .unwrap();
+        for route in 0..3 {
+            h.fixture.take_statements();
+            let state = match route {
+                0 => get_version_state(&h.remote).await,
+                1 => poll_version_state(&h.remote).await,
+                _ => get_primary_versions(&h.remote).await,
             }
             .unwrap();
-            let statements = std::mem::take(&mut fixture.state.lock().statements);
-            observed.push(ObservedGuildStats {
-                counts: (stats.events, stats.warns, stats.bans),
-                statements,
-            });
+            let data = h.fixture.take_data_statements();
+            assert_eq!(state, expected, "{label} route {route}");
+            assert_eq!(data.len(), 1, "{label} route {route}: {data:?}");
+        }
+        if let Some(prev) = previous.replace(expected.clone()) {
+            assert_ne!(prev, expected, "{label} must be observed as a change");
         }
     }
-    observed
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guild_stats_read_all_counts_in_one_statement() {
-    let (path, local) = super::open_tmp_db("remote_guild_stats");
+    let h = TmpRemote::sqlite("remote_guild_stats").await;
     let mut scopes = Vec::new();
     for guild in [10, 20, 30] {
-        scopes.push(enroll_guild(&local, guild, 100).await.unwrap().unwrap());
+        scopes.push(enroll_guild(&h.local, guild, 100).await.unwrap().unwrap());
     }
-    let (fixture, db) = HranaFixture::sqlite_backed_database(&path).await;
-
-    let check = |label: &str, observed: Vec<ObservedGuildStats>, expected: [(i64, i64, i64); 3]| {
-        for (index, read) in observed.into_iter().enumerate() {
-            let (guild, enrolled) = (index / 2, index % 2 == 1);
-            let route = if enrolled { "dashboard" } else { "bot" };
-            assert_eq!(
-                read.counts, expected[guild],
-                "{label} guild {guild} {route}"
-            );
-            let stats_sql = match read.statements.as_slice() {
-                [stats] if !enrolled => stats,
-                [begin, enrollment, stats, rollback] if enrolled => {
-                    assert_eq!(begin.trim().trim_end_matches(';'), "BEGIN DEFERRED");
-                    assert!(enrollment.contains("guild_enrollments"), "{enrollment}");
-                    assert_eq!(rollback.trim().trim_end_matches(';'), "ROLLBACK");
-                    stats
+    let check_all = |label: &'static str, expected: [(i64, i64, i64); 3]| {
+        let (fixture, remote, scopes) = (&h.fixture, &h.remote, &scopes);
+        async move {
+            for (guild, scope) in scopes.iter().enumerate() {
+                for enrolled in [false, true] {
+                    fixture.take_statements();
+                    let stats = if enrolled {
+                        enrolled_guild_stats(remote, scope.clone()).await
+                    } else {
+                        guild_stats(remote, scope.guild_id).await
+                    }
+                    .unwrap();
+                    let statements = fixture.take_statements();
+                    let route = if enrolled { "dashboard" } else { "bot" };
+                    assert_eq!(
+                        (stats.events, stats.warns, stats.bans),
+                        expected[guild],
+                        "{label} guild {guild} {route}"
+                    );
+                    let stats_sql = match statements.as_slice() {
+                        [stats] if !enrolled => stats,
+                        [begin, enrollment, stats, rollback] if enrolled => {
+                            assert_eq!(begin.trim().trim_end_matches(';'), "BEGIN DEFERRED");
+                            assert!(enrollment.contains("guild_enrollments"), "{enrollment}");
+                            assert_eq!(rollback.trim().trim_end_matches(';'), "ROLLBACK");
+                            stats
+                        }
+                        other => panic!("{label} guild {guild} {route}: {other:?}"),
+                    };
+                    let upper = stats_sql.to_ascii_uppercase();
+                    for table in ["EVENTS", "WARNS", "BANS"] {
+                        assert!(upper.contains(&format!("FROM {table}")), "{upper}");
+                    }
                 }
-                statements => {
-                    panic!("{label} guild {guild} {route}: unexpected SQL trace {statements:?}");
-                }
-            };
-            let stats_sql = stats_sql.to_ascii_uppercase();
-            for table in ["EVENTS", "WARNS", "BANS"] {
-                assert!(stats_sql.contains(&format!("FROM {table}")), "{stats_sql}");
             }
         }
     };
 
-    check(
-        "empty",
-        observe_guild_stats(&fixture, &db, &scopes).await,
-        [(0, 0, 0); 3],
-    );
-
-    let counted = [
+    check_all("empty", [(0, 0, 0); 3]).await;
+    for (event, data) in [
         ("mod_action", json!({"action": "warn"})),
         ("member_ban", json!({})),
         ("automod", json!({"action": "ban"})),
         ("plan_executed", json!({"moderation": true})),
-    ];
-    let excluded = [
         ("automod", json!({"action": "ban", "dry_run": true})),
         ("automod", json!({"action": "log"})),
         ("message_edit", json!({})),
         ("plan_executed", json!({"moderation": false})),
-    ];
-    for (event, data) in counted.iter().chain(&excluded) {
-        insert_event(&local, 10, event, Some(5), None, data)
-            .await
-            .unwrap();
-    }
-    for (event, data) in [
-        ("timeout_add", json!({})),
-        ("member_kick", json!({})),
-        ("system", json!({})),
     ] {
-        insert_event(&local, 20, event, None, None, &data)
+        insert_event(&h.local, 10, event, Some(5), None, &data)
             .await
             .unwrap();
     }
-    local
+    for event in ["timeout_add", "member_kick", "system"] {
+        insert_event(&h.local, 20, event, None, None, &json!({}))
+            .await
+            .unwrap();
+    }
+    h.local
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "INSERT INTO events (guild_id,event_type,data,created_at)
@@ -2960,29 +2635,21 @@ async fn guild_stats_read_all_counts_in_one_statement() {
         })
         .await
         .unwrap();
-    add_warn(&local, 10, 5, 9, "first").await.unwrap();
-    add_warn(&local, 10, 6, 9, "second").await.unwrap();
-    add_warn(&local, 20, 5, 9, "other guild").await.unwrap();
-    record_ban(&local, 10, 5, Some(9), "active").await.unwrap();
-    record_ban(&local, 10, 6, None, "lifted").await.unwrap();
-    mark_unbanned(&local, 10, 6).await.unwrap();
+    add_warn(&h.local, 10, 5, 9, "first").await.unwrap();
+    add_warn(&h.local, 10, 6, 9, "second").await.unwrap();
+    add_warn(&h.local, 20, 5, 9, "other guild").await.unwrap();
+    record_ban(&h.local, 10, 5, Some(9), "active")
+        .await
+        .unwrap();
+    record_ban(&h.local, 10, 6, None, "lifted").await.unwrap();
+    mark_unbanned(&h.local, 10, 6).await.unwrap();
 
-    // Guild 30 stays empty beside populated guilds.
     let expected = [(4, 2, 2), (2, 1, 0), (0, 0, 0)];
-    check(
-        "mixed",
-        observe_guild_stats(&fixture, &db, &scopes).await,
-        expected,
-    );
-    for (scope, expected) in scopes.iter().zip(expected) {
-        let stats = guild_stats(&local, scope.guild_id).await.unwrap();
-        assert_eq!((stats.events, stats.warns, stats.bans), expected);
+    check_all("mixed", expected).await;
+    for (scope, exp) in scopes.iter().zip(expected) {
+        let stats = guild_stats(&h.local, scope.guild_id).await.unwrap();
+        assert_eq!((stats.events, stats.warns, stats.bans), exp);
     }
-
-    drop(db);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 async fn read_primary_fixture(db: &Db) -> Result<()> {
@@ -2995,11 +2662,11 @@ async fn read_primary_fixture(db: &Db) -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn primary_gate_counts_gateway_errors_and_closed_http_connections() {
-    for status in [
-        Some(StatusCode::BAD_GATEWAY),
-        Some(StatusCode::SERVICE_UNAVAILABLE),
-        None,
+async fn primary_gate_classifies_outage_and_isolated_errors() {
+    for (status, expected) in [
+        (Some(StatusCode::BAD_GATEWAY), "status=502"),
+        (Some(StatusCode::SERVICE_UNAVAILABLE), "status=503"),
+        (None, "connection closed before message completed"),
     ] {
         let fixture = HranaFixture::start().await;
         let db = fixture.db();
@@ -3010,38 +2677,27 @@ async fn primary_gate_counts_gateway_errors_and_closed_http_connections() {
                 state.reset_next_request = status.is_none();
             }
             let error = get_primary_versions(&db).await.unwrap_err();
-            let expected = match status {
-                Some(StatusCode::BAD_GATEWAY) => "status=502",
-                Some(_) => "status=503",
-                None => "connection closed before message completed",
-            };
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(is_primary_outage(&error), reported, "{error:#}");
         }
-        let error = get_primary_versions(&db).await.unwrap_err();
         assert!(
-            error.to_string().contains("primary is backing off"),
-            "{error:#}"
+            get_primary_versions(&db)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("primary is backing off")
         );
     }
-}
 
-#[tokio::test(start_paused = true)]
-async fn isolated_primary_errors_remain_visible_until_the_gate_reports_an_outage() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
-
     for _ in 0..3 {
         fixture.timeout_next_cursor();
         let error = get_primary_versions(&db).await.unwrap_err();
         assert!(is_remote_interactive_timeout(&error), "{error:#}");
-        assert!(
-            !is_primary_outage(&error),
-            "caller must still report this error: {error:#}"
-        );
+        assert!(!is_primary_outage(&error), "{error:#}");
         tokio::time::advance(Duration::from_secs(15)).await;
     }
-
     for _ in 0..2 {
         fixture.state.lock().fail_next_status = Some(StatusCode::FORBIDDEN);
         let error = get_primary_versions(&db).await.unwrap_err();
@@ -3057,8 +2713,8 @@ async fn isolated_primary_errors_remain_visible_until_the_gate_reports_an_outage
     read_primary_fixture(&db).await.unwrap();
 }
 
-fn install_clock(db: &Db) -> Arc<crate::db_compat::ManualClock> {
-    let clock = crate::db_compat::ManualClock::new();
+fn install_clock(db: &Db) -> Arc<ManualClock> {
+    let clock = ManualClock::new();
     db.runtime.install_manual_clock(Some(Arc::clone(&clock)));
     clock
 }
@@ -3088,43 +2744,22 @@ async fn api_deadline_mid_write_releases_the_lock_for_the_next_writer() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
     let clock = install_clock(&db);
-    fixture.hang_next_commit();
+    fixture.state.lock().hang_next_commit = true;
     let first = spawn_write(db.clone(), |conn| {
-        let tx = conn.transaction_primary_write()?;
-        tx.commit()
+        conn.transaction_primary_write()?.commit()
     });
-    fixture.wait_until(|state| state.commit_hung).await;
+    fixture.wait_until(|s| s.commit_hung).await;
     clock.advance(Duration::from_secs(3) + Duration::from_millis(1));
     let error = first
         .recv_timeout(Duration::from_secs(2))
         .expect("timed-out commit did not return")
         .expect_err("a timed-out commit must not report success");
-    assert!(
-        is_database_operation_timeout(&error),
-        "client deadline must stay visible: {error:#}"
-    );
-    assert!(
-        is_database_commit_indeterminate(&error),
-        "lost commit stays indeterminate: {error:#}"
-    );
-    assert!(
-        !is_remote_interactive_timeout(&error),
-        "our deadline is not a dead stream: {error:#}"
-    );
+    assert!(is_database_operation_timeout(&error), "{error:#}");
+    assert!(is_database_commit_indeterminate(&error), "{error:#}");
+    assert!(!is_remote_interactive_timeout(&error), "{error:#}");
     assert_eq!(fixture.rollback_requests(), 1);
-    assert!(
-        !fixture.write_locked(),
-        "ROLLBACK must drop the writer lock before the provider steals it"
-    );
-
-    let next = spawn_write(db, |conn| {
-        let tx = conn.transaction_primary_write()?;
-        tx.commit()
-    });
-    next.recv_timeout(Duration::from_secs(2))
-        .expect("next writer stuck behind the abandoned lock")
-        .expect("next writer must commit without waiting out a provider steal");
-    assert!(!fixture.write_locked());
+    assert!(!fixture.state.lock().write_locked);
+    assert_next_writer_commits(db, &fixture);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3132,34 +2767,28 @@ async fn hung_rollback_cannot_outlive_the_short_release_deadline() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
     let clock = install_clock(&db);
-    fixture.hang_next_statement();
-    fixture.hang_rollback();
+    {
+        let mut s = fixture.state.lock();
+        s.hang_next_statement = true;
+        s.hang_rollback = true;
+    }
     let call = spawn_write(db, |conn| {
         let tx = conn.transaction_primary_write()?;
         tx.execute("SELECT 1", ())?;
         tx.commit()
     });
-    fixture.wait_until(|state| state.statement_hung).await;
+    fixture.wait_until(|s| s.statement_hung).await;
     clock.advance(Duration::from_secs(3) + Duration::from_millis(1));
-    fixture.wait_until(|state| state.rollback_started).await;
-    assert!(
-        call.try_recv().is_err(),
-        "the API call must still be inside the short release"
-    );
+    fixture.wait_until(|s| s.rollback_started).await;
+    assert!(call.try_recv().is_err());
     clock.advance(Duration::from_millis(250));
-    assert!(
-        call.try_recv().is_err(),
-        "release must not finish before its own deadline"
-    );
+    assert!(call.try_recv().is_err());
     clock.advance(Duration::from_millis(100));
     let error = call
         .recv_timeout(Duration::from_secs(2))
         .expect("hung ROLLBACK held the API call open")
         .expect_err("the statement deadline must still fail the call");
-    assert!(
-        is_database_operation_timeout(&error),
-        "unexpected: {error:#}"
-    );
+    assert!(is_database_operation_timeout(&error), "{error:#}");
     assert!(fixture.rollback_requests() >= 1);
 }
 
@@ -3167,47 +2796,41 @@ async fn hung_rollback_cannot_outlive_the_short_release_deadline() {
 async fn abandoned_write_releases_the_connection_for_the_next_writer() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
-    // One permit stays held here, so the next write can proceed only after the
-    // abandoned call returns its connection.
     let held = Arc::clone(&db.permits).acquire_owned().await.unwrap();
-    fixture.hang_next_commit();
+    fixture.state.lock().hang_next_commit = true;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = db.clone();
     let first = tokio::spawn(async move {
-        let call = writer.with_conn(|conn| {
-            let tx = conn.transaction_primary_write()?;
-            tx.commit()
-        });
+        let call = writer.with_conn(|conn| conn.transaction_primary_write()?.commit());
         tokio::pin!(call);
         tokio::select! {
             biased;
             _ = cancel_rx => {}
-            _ = &mut call => panic!("hung commit returned before the caller stopped waiting"),
+            _ = &mut call => panic!("hung commit returned before cancel"),
         }
     });
-    fixture.wait_until(|state| state.commit_hung).await;
+    fixture.wait_until(|s| s.commit_hung).await;
     cancel_tx.send(()).unwrap();
     first.await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
-        fixture.wait_until(|state| state.rollback_requests >= 1 && !state.write_locked),
+        fixture.wait_until(|s| s.rollback_requests >= 1 && !s.write_locked),
     )
     .await
     .expect("abandoned write kept the writer lock");
 
     let next = db.clone();
-    let next = tokio::spawn(async move {
-        next.with_conn(|conn| {
-            let tx = conn.transaction_primary_write()?;
-            tx.commit()
-        })
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), next)
-        .await
-        .expect("next writer did not get a connection")
-        .unwrap()
-        .expect("next writer must commit");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::spawn(async move {
+            next.with_conn(|conn| conn.transaction_primary_write()?.commit())
+                .await
+        }),
+    )
+    .await
+    .expect("next writer did not get a connection")
+    .unwrap()
+    .expect("next writer must commit");
     drop(held);
 }
 
@@ -3216,60 +2839,27 @@ async fn timed_out_begin_releases_the_lock_for_the_next_writer() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
     let clock = install_clock(&db);
-    // One spare permit would let the next write bypass a connection that is
-    // still checked out. Hold it so the next write needs this call to return.
     let held = Arc::clone(&db.permits).acquire_owned().await.unwrap();
-    fixture.hang_next_begin();
+    fixture.state.lock().hang_next_begin = true;
     let first = spawn_write(db.clone(), |conn| {
         let _tx = conn.transaction_immediate()?;
         Ok(())
     });
-    fixture.wait_until(|state| state.begin_hung).await;
+    fixture.wait_until(|s| s.begin_hung).await;
     clock.advance(Duration::from_secs(3) + Duration::from_millis(1));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if db.runtime.open_release_count() >= 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("begin deadline never entered the short release");
+    wait_open_release(&db)
+        .await
+        .expect("begin deadline never entered the short release");
     fixture.release_begin();
     let error = first
         .recv_timeout(Duration::from_secs(2))
         .expect("timed-out begin did not return")
         .expect_err("a timed-out begin must not report success");
-    assert!(
-        is_database_operation_timeout(&error),
-        "client deadline must stay visible: {error:#}"
-    );
-    assert!(
-        error.to_string().contains("begin immediate transaction"),
-        "unexpected operation: {error:#}"
-    );
-    assert!(
-        !is_remote_interactive_timeout(&error),
-        "our deadline is not a dead stream: {error:#}"
-    );
-    assert!(
-        fixture.rollback_requests() >= 1,
-        "the open must roll back on the database runtime"
-    );
-    assert!(
-        !fixture.write_locked(),
-        "ROLLBACK must drop the writer lock before the next writer"
-    );
-
-    let next = spawn_write(db, |conn| {
-        let tx = conn.transaction_primary_write()?;
-        tx.commit()
-    });
-    next.recv_timeout(Duration::from_secs(2))
-        .expect("next writer stuck behind the timed-out begin")
-        .expect("next writer must commit");
-    assert!(!fixture.write_locked());
+    assert_op_timeout(&error, "begin immediate transaction");
+    assert!(!is_remote_interactive_timeout(&error), "{error:#}");
+    assert!(fixture.rollback_requests() >= 1);
+    assert!(!fixture.state.lock().write_locked);
+    assert_next_writer_commits(db, &fixture);
     drop(held);
 }
 
@@ -3277,66 +2867,57 @@ async fn timed_out_begin_releases_the_lock_for_the_next_writer() {
 async fn startup_connection_close_lets_the_next_writer_take_the_lock() {
     let fixture = HranaFixture::start().await;
     let runtime = DbRuntime::with_operation_timeout(Some(Duration::from_secs(3))).unwrap();
-    let database = runtime
-        .block_on_database(
-            "connect",
-            libsql::Builder::new_remote(format!("http://{}", fixture.address), "test".into())
-                .connector(crate::remote_https::https_connector())
-                .build(),
-        )
-        .unwrap();
-    let database = Arc::new(database);
-    let connection = Connection::from_database(Arc::clone(&database), runtime.clone()).unwrap();
-    {
-        let tx = connection.transaction_primary_write().unwrap();
-        tx.commit().unwrap();
-    }
-    runtime.close_connection(connection);
-    assert!(
-        fixture.closes() >= 1,
-        "startup close must be sent on the database runtime"
+    let database = Arc::new(
+        runtime
+            .block_on_database(
+                "connect",
+                libsql::Builder::new_remote(fixture.url(), "test".into())
+                    .connector(crate::remote_https::https_connector())
+                    .build(),
+            )
+            .unwrap(),
     );
-    let next = Connection::from_database(database, runtime).unwrap();
-    let tx = next.transaction_primary_write().unwrap();
-    tx.commit().unwrap();
-    assert!(!fixture.write_locked());
+    let connection = Connection::from_database(Arc::clone(&database), runtime.clone()).unwrap();
+    connection
+        .transaction_primary_write()
+        .unwrap()
+        .commit()
+        .unwrap();
+    runtime.close_connection(connection);
+    assert!(fixture.state.lock().closes >= 1);
+    Connection::from_database(database, runtime)
+        .unwrap()
+        .transaction_primary_write()
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert!(!fixture.state.lock().write_locked);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_survives_provider_bulk_writer() {
-    let (path, local) = super::open_tmp_db("lease_provider_contention");
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, clock, model) = TmpRemote::manual_provider(
+        "lease_provider_contention",
+        Duration::from_millis(60),
+        Duration::from_millis(550),
+        Duration::from_secs(3),
+        false,
+    )
+    .await;
+    let refuse = Arc::new(AtomicBool::new(false));
     let initial = 1_000_000;
     assert!(
-        claim_active_bot(&local, instance, initial, Arc::clone(&refuse))
+        claim_active_bot(&h.local, OWNER_A, initial, Arc::clone(&refuse))
             .await
             .unwrap()
     );
-    let fixture = HranaFixture::start().await;
-    let remote = fixture.db();
-    let clock = install_lease_clock(&remote);
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    let model = ProviderModel::with_clock(
-        Duration::from_millis(60),
-        Duration::from_millis(550),
-        ProviderClock::Manual(clock.clone()),
-    );
-    {
-        let mut state = fixture.state.lock();
-        state.backing = Some((runtime, backing));
-        state.provider = Some(model.clone());
-    }
-    remote.arm_writer_term(instance, local.leased_generation().unwrap());
-    let bulk = remote.clone();
+    h.remote
+        .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
+
+    let bulk = h.remote.clone();
     let (signal, mut began) = tokio::sync::mpsc::unbounded_channel();
     let (release, held) = std::sync::mpsc::channel();
-    let writer_clock = clock.clone();
+    let writer_clock = Arc::clone(&clock);
     let writer = tokio::task::spawn_blocking(move || {
         bulk.with_conn_sync(move |conn| {
             for index in 0..6 {
@@ -3357,20 +2938,17 @@ async fn lease_renewal_survives_provider_bulk_writer() {
             .await
             .expect("bulk writer must hold a transaction");
         let release_when_blocked = async {
-            fixture
-                .wait_until(|state| state.blocked_lease_requests == attempt)
+            h.fixture
+                .wait_until(|s| s.blocked_lease_requests == attempt)
                 .await;
             release.send(()).unwrap();
         };
-        let renewal = renew_active_bot(
-            &remote,
-            instance,
-            initial + i64::try_from(clock.elapsed().as_millis()).unwrap(),
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse),
-        );
+        let ts = initial + i64::try_from(clock.elapsed().as_millis()).unwrap();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(renewal, release_when_blocked)
+            tokio::join!(
+                renew_with_clock(&h.remote, &clock, OWNER_A, ts, &refuse),
+                release_when_blocked
+            )
         })
         .await
         .expect("CAS must contend and finish inside its authority window");
@@ -3384,43 +2962,29 @@ async fn lease_renewal_survives_provider_bulk_writer() {
         .unwrap()
         .expect("bulk writer must finish six transactions");
     assert_eq!(model.timeouts.load(Ordering::SeqCst), 0);
-    let state = fixture.state.lock();
-    let renewal_statements = state
-        .statements
-        .iter()
-        .filter(|sql| sql.contains("'active_bot_lease'") && sql.starts_with("UPDATE"))
-        .count();
-    assert_eq!(renewal_statements, 4, "one statement per renewal attempt");
-    assert_eq!(
-        state.begin_sql.len(),
-        6,
-        "only bulk writer may open interactive transactions"
-    );
-    eprintln!("lease kept over 4 renewals; 4 CAS statements; 0 renewal BEGIN; provider timeouts=0");
-    drop(state);
-    let renewed = local
-        .with_conn_sync(|conn| meta_string_conn(conn, "active_bot_lease"))
-        .unwrap()
-        .unwrap();
+    {
+        let state = h.fixture.state.lock();
+        let renewals = state
+            .statements
+            .iter()
+            .filter(|sql| sql.contains("'active_bot_lease'") && sql.starts_with("UPDATE"))
+            .count();
+        assert_eq!(renewals, 4, "one statement per renewal attempt");
+        assert_eq!(state.begin_sql.len(), 6);
+    }
+    let renewed = meta_val(&h.local, "active_bot_lease").unwrap();
     let expiry = renewed.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap();
-    assert!(
-        expiry > initial + ACTIVE_BOT_LEASE_TTL_MS,
-        "authority must be extended durably"
-    );
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert!(expiry > initial + ACTIVE_BOT_LEASE_TTL_MS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_bypasses_exhausted_core_pool() {
     let (path, db) = super::open_tmp_db("lease_pool_exhaustion");
+    let _cleanup = CleanupPath(path);
     let clock = install_lease_clock(&db);
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refuse = Arc::new(AtomicBool::new(false));
     assert!(
-        claim_active_bot(&db, instance, 1_000_000, Arc::clone(&refuse))
+        claim_active_bot(&db, OWNER_A, 1_000_000, Arc::clone(&refuse))
             .await
             .unwrap()
     );
@@ -3428,9 +2992,7 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let mut holders = Vec::new();
     for _ in 0..2 {
-        let db = db.clone();
-        let blocked = Arc::clone(&blocked);
-        let entered = Arc::clone(&entered);
+        let (db, blocked, entered) = (db.clone(), Arc::clone(&blocked), Arc::clone(&entered));
         holders.push(tokio::spawn(async move {
             db.with_conn(move |_| {
                 entered.add_permits(1);
@@ -3449,13 +3011,7 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
     assert_eq!(db.permits.available_permits(), 0);
     let renewed = tokio::time::timeout(
         Duration::from_millis(500),
-        renew_active_bot(
-            &db,
-            instance,
-            1_000_000,
-            clock.now().into_std() + Duration::from_secs(10),
-            refuse,
-        ),
+        renew_with_clock(&db, &clock, OWNER_A, 1_000_000, &refuse),
     )
     .await;
     *blocked.0.lock() = true;
@@ -3463,671 +3019,419 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
     for holder in holders {
         holder.await.unwrap();
     }
-    assert!(
-        matches!(renewed, Ok(Ok(true))),
-        "lease renewal waited for exhausted core pool: {renewed:?}"
-    );
-    drop(db);
-    super::cleanup_db(&path);
+    assert!(matches!(renewed, Ok(Ok(true))), "{renewed:?}");
 }
 
-// Claims create authority and may allocate metadata/receipts. Exercise refusal
-// through the public owner with real SQLite, also behind the libSQL HTTP client.
-async fn lease_claim_admission_cases(use_remote: bool, pause_growth: bool) {
-    for takeover in [false, true] {
-        let (path, local) = super::open_tmp_db("lease_claim_admission");
-        let fixture = if use_remote {
-            let fixture = HranaFixture::start().await;
-            let runtime = DbRuntime::new().unwrap();
-            let backing = runtime
-                .block_on(libsql::Builder::new_local(&path).build())
-                .unwrap()
-                .connect()
-                .unwrap();
-            fixture.state.lock().backing = Some((runtime, backing));
-            Some(fixture)
-        } else {
-            None
-        };
-        let db = fixture
-            .as_ref()
-            .map_or_else(|| local.clone(), HranaFixture::db);
-        let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let claimant = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let now = crate::control::now_ms();
-        if takeover {
-            assert!(
-                claim_active_bot(&db, owner, now, Arc::clone(&refuse))
-                    .await
-                    .unwrap()
-            );
-        }
-        let stored = || {
-            local
-                .with_conn_sync(|conn| {
-                    Ok((
-                        meta_string_conn(conn, "active_bot_lease")?,
-                        meta_string_conn(conn, "active_bot_generation")?,
-                        conn.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |row| {
-                            Ok(row.get::<i64>(0)?)
-                        })?,
-                    ))
-                })
-                .unwrap()
-        };
-        let before = stored();
-        let generation = db.leased_generation();
-        let expected_error = if pause_growth {
-            // Exceed the real bound, even including both remote receipt allowances.
-            // Rollback must leave only the shared runtime pause behind.
-            let error = db
-                .with_conn(|conn| {
-                    let mut tx = conn.transaction_primary_write()?;
-                    tx.ensure_mutation_receipt()?;
-                    tx.execute_bounded(
-                        "INSERT INTO meta(key,value) VALUES('underestimated',zeroblob(12582912))",
-                        (),
-                        0,
-                    )?;
-                    tx.commit()
-                })
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("growth exceeded the reserved bound"),
-                "{error:#}"
-            );
-            assert!(db.capacity_runtime_status().growth_paused);
-            "database growth paused"
-        } else {
-            "capacity budget exhausted"
-        };
-        let constrain_capacity = || {
-            if !pause_growth {
-                // Remote errors discard a pooled connection; constrain its replacement too.
-                db.with_conn_sync(|_| Ok(())).unwrap();
-                let allocation = local
-                    .with_conn_sync(|conn| crate::capacity::allocated_bytes(conn))
-                    .unwrap();
-                // Some free bytes remain, but not enough for the first remote
-                // receipt (or the local metadata write's conservative allowance).
-                for conn in db.connections.idle.lock().iter_mut() {
-                    conn.set_test_capacity_limits(allocation + 1, allocation + 16 * 1024 * 1024);
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_claims_obey_growth_pause_and_capacity_admission() {
+    for pause_growth in [true, false] {
+        for use_remote in [false, true] {
+            for takeover in [false, true] {
+                let (_path, _cleanup, local, fixture, db) =
+                    open_local_or_remote("lease_claim_admission", use_remote).await;
+                let clock = install_lease_clock(&db);
+                let refuse = Arc::new(AtomicBool::new(false));
+                let now = crate::control::now_ms();
+                if takeover {
+                    assert!(
+                        claim_active_bot(&db, OWNER_A, now, Arc::clone(&refuse))
+                            .await
+                            .unwrap()
+                    );
                 }
-                // Armed renewal uses its own connection and must face the same headroom.
-                db.lease_connection
-                    .lock()
-                    .as_mut()
-                    .expect("lease connection initialized")
-                    .set_test_capacity_limits(allocation + 1, allocation + 16 * 1024 * 1024);
-            }
-        };
-        assert_eq!(stored(), before);
-        constrain_capacity();
-        assert!(
-            !claim_active_bot(
-                &db,
-                claimant,
-                now,
-                Arc::new(std::sync::atomic::AtomicBool::new(true))
-            )
-            .await
-            .unwrap()
-        );
-        if takeover {
-            // A live foreign owner remains a read-only refusal, even under pressure.
-            assert!(
-                !claim_active_bot(&db, claimant, now, Arc::clone(&refuse))
+                let stored = || {
+                    local
+                        .with_conn_sync(|conn| {
+                            Ok((
+                                meta_string_conn(conn, "active_bot_lease")?,
+                                meta_string_conn(conn, "active_bot_generation")?,
+                                conn.query_row(
+                                    "SELECT COUNT(*) FROM mutation_receipts",
+                                    (),
+                                    |row| Ok(row.get::<i64>(0)?),
+                                )?,
+                            ))
+                        })
+                        .unwrap()
+                };
+                let before = stored();
+                let generation = db.leased_generation();
+                let expected = if pause_growth {
+                    let error = db
+                        .with_conn(|conn| {
+                            let mut tx = conn.transaction_primary_write()?;
+                            tx.ensure_mutation_receipt()?;
+                            tx.execute_bounded(
+                                "INSERT INTO meta(key,value) VALUES('underestimated',zeroblob(12582912))",
+                                (),
+                                0,
+                            )?;
+                            tx.commit()
+                        })
+                        .await
+                        .unwrap_err();
+                    assert_err_contains(&error, "growth exceeded the reserved bound");
+                    assert!(db.capacity_runtime_status().growth_paused);
+                    "database growth paused"
+                } else {
+                    "capacity budget exhausted"
+                };
+                let constrain = || {
+                    if !pause_growth {
+                        db.with_conn_sync(|_| Ok(())).unwrap();
+                        let alloc = local
+                            .with_conn_sync(|conn| crate::capacity::allocated_bytes(conn))
+                            .unwrap();
+                        for conn in db.connections.idle.lock().iter_mut() {
+                            conn.set_test_capacity_limits(alloc + 1, alloc + 16 * 1024 * 1024);
+                        }
+                        db.lease_connection
+                            .lock()
+                            .as_mut()
+                            .expect("lease connection initialized")
+                            .set_test_capacity_limits(alloc + 1, alloc + 16 * 1024 * 1024);
+                    }
+                };
+                assert_eq!(stored(), before);
+                constrain();
+                assert!(
+                    !claim_active_bot(&db, OWNER_B, now, Arc::new(AtomicBool::new(true)))
+                        .await
+                        .unwrap()
+                );
+                if takeover {
+                    assert!(
+                        !claim_active_bot(&db, OWNER_B, now, Arc::clone(&refuse))
+                            .await
+                            .unwrap()
+                    );
+                }
+                let claim_time = if takeover {
+                    now + ACTIVE_BOT_LEASE_TTL_MS
+                } else {
+                    now
+                };
+                assert_err_contains(
+                    &claim_active_bot(&db, OWNER_B, claim_time, Arc::clone(&refuse))
+                        .await
+                        .unwrap_err(),
+                    expected,
+                );
+                assert_eq!(
+                    (stored(), db.leased_generation()),
+                    (before.clone(), generation)
+                );
+
+                constrain();
+                assert_err_contains(
+                    &renew_with_clock(&db, &clock, OWNER_B, claim_time, &refuse)
+                        .await
+                        .unwrap_err(),
+                    expected,
+                );
+                assert_eq!(
+                    (stored(), db.leased_generation()),
+                    (before.clone(), generation)
+                );
+
+                constrain();
+                assert_err_contains(
+                    &db.with_conn(|conn| {
+                        conn.execute_rows(
+                            "INSERT INTO meta(key,value) VALUES('ordinary','denied')",
+                            (),
+                            1,
+                        )?;
+                        Ok(())
+                    })
                     .await
-                    .unwrap()
-            );
+                    .unwrap_err(),
+                    expected,
+                );
+                assert_eq!(stored(), before);
+                if takeover {
+                    assert!(
+                        renew_with_clock(&db, &clock, OWNER_A, now + 1, &refuse)
+                            .await
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        stored(),
+                        (
+                            Some(format!("{OWNER_A} {}", now + 1 + ACTIVE_BOT_LEASE_TTL_MS)),
+                            before.1.clone(),
+                            before.2
+                        )
+                    );
+                    assert_eq!(db.leased_generation(), generation);
+                    assert!(
+                        !renew_with_clock(
+                            &db,
+                            &clock,
+                            OWNER_A,
+                            now + 1 + ACTIVE_BOT_LEASE_TTL_MS,
+                            &refuse
+                        )
+                        .await
+                        .unwrap()
+                    );
+                }
+                drop(db);
+                drop(fixture);
+                drop(local);
+            }
         }
-        let claim_time = if takeover {
-            now + ACTIVE_BOT_LEASE_TTL_MS
-        } else {
-            now
-        };
-        let error = claim_active_bot(&db, claimant, claim_time, Arc::clone(&refuse))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(expected_error), "{error:#}");
-        assert_eq!(
-            stored(),
-            before,
-            "refusal changed durable authority or receipts"
-        );
-        assert_eq!(
-            db.leased_generation(),
-            generation,
-            "refusal armed a new writer term"
-        );
+    }
+}
 
-        // A claimant without this armed owner/generation cannot use renewal to bypass admission.
-        constrain_capacity();
-        let error = renew_active_bot(
-            &db,
-            claimant,
-            claim_time,
-            std::time::Instant::now() + Duration::from_secs(10),
-            Arc::clone(&refuse),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains(expected_error), "{error:#}");
-        assert_eq!(stored(), before);
-        assert_eq!(db.leased_generation(), generation);
-
-        constrain_capacity();
-        let error = db
-            .with_conn(|conn| {
-                conn.execute_rows(
-                    "INSERT INTO meta(key,value) VALUES('ordinary','denied')",
-                    (),
-                    1,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(expected_error), "{error:#}");
-        assert_eq!(stored(), before);
-        if takeover {
-            // Renewal of this still-armed generation takes the separate CAS path.
-            assert!(
-                renew_active_bot(
-                    &db,
-                    owner,
-                    now + 1,
-                    std::time::Instant::now() + Duration::from_secs(10),
-                    Arc::clone(&refuse)
-                )
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_extend_only_and_cas_fences_local_and_remote() {
+    for use_remote in [false, true] {
+        let (path, _cleanup, local, fixture, db) =
+            open_local_or_remote("lease_extend_only", use_remote).await;
+        let clock = install_lease_clock(&db);
+        let refuse = Arc::new(AtomicBool::new(false));
+        let now = crate::control::now_ms();
+        assert!(
+            claim_active_bot(&db, OWNER_A, now, Arc::clone(&refuse))
                 .await
                 .unwrap()
+        );
+        let generation = db.leased_generation().unwrap();
+        let stored = || {
+            (
+                meta_val(&local, "active_bot_lease").unwrap(),
+                meta_val(&local, "active_bot_generation").unwrap(),
+            )
+        };
+        for (label, offset, expected_offset, matches) in [
+            ("equal", 0, 0, true),
+            ("earlier", -1, 0, true),
+            ("backward clock", -30_000, 0, true),
+            ("forward clock within lease", 1_000, 1_000, true),
+            (
+                "expired at exact boundary",
+                ACTIVE_BOT_LEASE_TTL_MS + 1_000,
+                1_000,
+                false,
+            ),
+            (
+                "forward clock beyond lease",
+                ACTIVE_BOT_LEASE_TTL_MS + 10_000,
+                1_000,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                renew_with_clock(&db, &clock, OWNER_A, now + offset, &refuse)
+                    .await
+                    .unwrap(),
+                matches,
+                "{label}"
             );
             assert_eq!(
                 stored(),
                 (
-                    Some(format!("{owner} {}", now + 1 + ACTIVE_BOT_LEASE_TTL_MS)),
-                    before.1.clone(),
-                    before.2
-                )
-            );
-            assert_eq!(db.leased_generation(), generation);
-            assert!(
-                !renew_active_bot(
-                    &db,
-                    owner,
-                    now + 1 + ACTIVE_BOT_LEASE_TTL_MS,
-                    std::time::Instant::now() + Duration::from_secs(10),
-                    Arc::clone(&refuse)
-                )
-                .await
-                .unwrap(),
-                "CAS must not revive expired authority"
+                    format!(
+                        "{OWNER_A} {}",
+                        now + ACTIVE_BOT_LEASE_TTL_MS + expected_offset
+                    ),
+                    generation.to_string()
+                ),
+                "{label}"
             );
         }
+
+        // Shutdown refuse flag rejects armed CAS renewal without changing durable row.
+        refuse.store(true, Ordering::Release);
+        assert!(
+            !renew_with_clock(&db, &clock, OWNER_A, now + 2_000, &refuse)
+                .await
+                .unwrap()
+        );
+        refuse.store(false, Ordering::Release);
+
+        db.arm_writer_term(OWNER_A, 0);
+        assert_eq!(db.leased_generation(), Some(0));
+        assert!(
+            renew_with_clock(&db, &clock, OWNER_A, now, &refuse)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            stored(),
+            (
+                format!("{OWNER_A} {}", now + ACTIVE_BOT_LEASE_TTL_MS + 1_000),
+                generation.to_string()
+            )
+        );
+
+        for (label, holder, term) in [
+            ("stale holder", OWNER_B, generation),
+            ("stale generation", OWNER_A, generation + 1),
+        ] {
+            db.arm_writer_term(holder, term);
+            let before = stored();
+            assert!(
+                !renew_with_clock(&db, &clock, holder, now + 4_000, &refuse)
+                    .await
+                    .unwrap(),
+                "{label}"
+            );
+            assert_eq!(stored(), before, "{label}");
+        }
+        db.arm_writer_term(OWNER_A, generation);
+        let later = fixture
+            .as_ref()
+            .map_or_else(|| Db::open(&path, 2).unwrap(), HranaFixture::db);
+        let later_clock = install_lease_clock(&later);
+        later.arm_writer_term(OWNER_A, generation);
+
+        for (label, pending_offset, later_offset, holder, matches, expected_offset) in [
+            (
+                "overlapping renewals",
+                2_000,
+                3_000,
+                OWNER_A,
+                true,
+                ACTIVE_BOT_LEASE_TTL_MS + 3_000,
+            ),
+            (
+                "late write after takeover",
+                ACTIVE_BOT_LEASE_TTL_MS + 5_000,
+                ACTIVE_BOT_LEASE_TTL_MS + 4_000,
+                OWNER_B,
+                false,
+                2 * ACTIVE_BOT_LEASE_TTL_MS + 4_000,
+            ),
+            (
+                "late write after same-holder takeover",
+                2 * ACTIVE_BOT_LEASE_TTL_MS + 6_000,
+                2 * ACTIVE_BOT_LEASE_TTL_MS + 5_000,
+                OWNER_A,
+                false,
+                3 * ACTIVE_BOT_LEASE_TTL_MS + 5_000,
+            ),
+        ] {
+            let blocked = db.clone();
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _slot = blocked.lease_connection.lock();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.await.unwrap();
+            let mut pending = Box::pin(renew_with_clock(
+                &db,
+                &clock,
+                OWNER_A,
+                now + pending_offset,
+                &refuse,
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let later_result = if matches {
+                renew_with_clock(&later, &later_clock, holder, now + later_offset, &refuse).await
+            } else {
+                claim_active_bot(&later, holder, now + later_offset, Arc::clone(&refuse)).await
+            };
+            if !matches && holder == OWNER_A {
+                db.arm_writer_term(OWNER_A, later.leased_generation().unwrap());
+            }
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(later_result.unwrap(), "{label}");
+            assert_eq!(pending.await.unwrap(), matches, "{label}");
+            assert_eq!(
+                stored(),
+                (
+                    format!("{holder} {}", now + expected_offset),
+                    later.leased_generation().unwrap().to_string()
+                ),
+                "{label}"
+            );
+        }
+
+        // Active restore_fence rejects CAS renewal by the armed owner.
+        write_meta(&local, "restore_fence", "1").await;
+        assert!(
+            !renew_with_clock(
+                &db,
+                &clock,
+                OWNER_A,
+                now + 2 * ACTIVE_BOT_LEASE_TTL_MS + 5_001,
+                &refuse
+            )
+            .await
+            .unwrap()
+        );
+        drop(later);
         drop(db);
         drop(fixture);
         drop(local);
-        super::cleanup_db(&path);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn local_lease_claims_obey_growth_pause() {
-    lease_claim_admission_cases(false, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_lease_claims_obey_growth_pause() {
-    lease_claim_admission_cases(true, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn local_lease_claims_obey_capacity_admission() {
-    lease_claim_admission_cases(false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_lease_claims_obey_receipt_capacity_admission() {
-    lease_claim_admission_cases(true, false).await;
-}
-
-// Exercise the public renewal owner through both libSQL backends. The remote
-// variant uses the real HTTP client with the existing SQLite-backed Hrana fixture.
-async fn lease_extend_only_cases(use_remote: bool) {
-    let (path, local) = super::open_tmp_db("lease_extend_only");
-    let fixture = if use_remote {
-        let fixture = HranaFixture::start().await;
-        let runtime = DbRuntime::new().unwrap();
-        let backing = runtime
-            .block_on(libsql::Builder::new_local(&path).build())
-            .unwrap()
-            .connect()
-            .unwrap();
-        fixture.state.lock().backing = Some((runtime, backing));
-        Some(fixture)
-    } else {
-        None
-    };
-    let db = fixture
-        .as_ref()
-        .map_or_else(|| local.clone(), HranaFixture::db);
-    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let foreign = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let now = crate::control::now_ms();
-    assert!(
-        claim_active_bot(&db, owner, now, Arc::clone(&refuse))
-            .await
-            .unwrap()
-    );
-    let generation = db.leased_generation().unwrap();
-    let stored = || {
-        local
-            .with_conn_sync(|conn| {
-                Ok((
-                    meta_string_conn(conn, "active_bot_lease")?.unwrap(),
-                    meta_string_conn(conn, "active_bot_generation")?.unwrap(),
-                ))
-            })
-            .unwrap()
-    };
-    for (label, offset, expected_offset, matches) in [
-        ("equal", 0, 0, true),
-        ("earlier", -1, 0, true),
-        ("backward clock", -30_000, 0, true),
-        ("forward clock within lease", 1_000, 1_000, true),
-        (
-            "expired at exact boundary",
-            ACTIVE_BOT_LEASE_TTL_MS + 1_000,
-            1_000,
-            false,
-        ),
-        (
-            "forward clock beyond lease",
-            ACTIVE_BOT_LEASE_TTL_MS + 10_000,
-            1_000,
-            false,
-        ),
-    ] {
-        assert_eq!(
-            renew_active_bot(
-                &db,
-                owner,
-                now + offset,
-                std::time::Instant::now() + Duration::from_secs(10),
-                Arc::clone(&refuse)
-            )
-            .await
-            .unwrap(),
-            matches,
-            "{label}"
-        );
-        assert_eq!(
-            stored(),
-            (
-                format!(
-                    "{owner} {}",
-                    now + ACTIVE_BOT_LEASE_TTL_MS + expected_offset
-                ),
-                generation.to_string()
-            ),
-            "{label}"
-        );
-    }
-
-    // An unarmed caller takes the interactive claim fallback even when this
-    // holder already owns the row. That path must preserve the later expiry too.
-    db.arm_writer_term(owner, 0);
-    assert_eq!(db.leased_generation(), Some(0));
-    assert!(
-        renew_active_bot(
-            &db,
-            owner,
-            now,
-            std::time::Instant::now() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        stored(),
-        (
-            format!("{owner} {}", now + ACTIVE_BOT_LEASE_TTL_MS + 1_000),
-            generation.to_string()
-        )
-    );
-
-    // Each ownership predicate must independently reject an otherwise valid
-    // extension, including a same-holder term mismatch (ABA).
-    for (label, holder, term) in [
-        ("stale holder", foreign, generation),
-        ("stale generation", owner, generation + 1),
-    ] {
-        db.arm_writer_term(holder, term);
-        let before = stored();
-        assert!(
-            !renew_active_bot(
-                &db,
-                holder,
-                now + 4_000,
-                std::time::Instant::now() + Duration::from_secs(10),
-                Arc::clone(&refuse)
-            )
-            .await
-            .unwrap(),
-            "{label}"
-        );
-        assert_eq!(stored(), before, "{label}");
-    }
-    db.arm_writer_term(owner, generation);
-    let later = fixture
-        .as_ref()
-        .map_or_else(|| Db::open(&path, 2).unwrap(), HranaFixture::db);
-    later.arm_writer_term(owner, generation);
-
-    // Queue a renewal behind this handle's dedicated connection. Polling once
-    // captures the term and submits its blocking job. Another handle writes
-    // first, then the queued request must respect that new durable state.
-    for (label, pending_offset, later_offset, holder, matches, expected_offset) in [
-        (
-            "overlapping renewals",
-            2_000,
-            3_000,
-            owner,
-            true,
-            ACTIVE_BOT_LEASE_TTL_MS + 3_000,
-        ),
-        (
-            "late write after takeover",
-            ACTIVE_BOT_LEASE_TTL_MS + 5_000,
-            ACTIVE_BOT_LEASE_TTL_MS + 4_000,
-            foreign,
-            false,
-            2 * ACTIVE_BOT_LEASE_TTL_MS + 4_000,
-        ),
-        (
-            "late write after same-holder takeover",
-            2 * ACTIVE_BOT_LEASE_TTL_MS + 6_000,
-            2 * ACTIVE_BOT_LEASE_TTL_MS + 5_000,
-            owner,
-            false,
-            3 * ACTIVE_BOT_LEASE_TTL_MS + 5_000,
-        ),
-    ] {
-        let blocked = db.clone();
-        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let blocker = tokio::task::spawn_blocking(move || {
-            let _slot = blocked.lease_connection.lock();
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-        held_rx.await.unwrap();
-        let mut pending = Box::pin(renew_active_bot(
-            &db,
-            owner,
-            now + pending_offset,
-            std::time::Instant::now() + Duration::from_secs(10),
-            Arc::clone(&refuse),
-        ));
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        let later_result = if matches {
-            renew_active_bot(
-                &later,
-                holder,
-                now + later_offset,
-                std::time::Instant::now() + Duration::from_secs(10),
-                Arc::clone(&refuse),
-            )
-            .await
-        } else {
-            claim_active_bot(&later, holder, now + later_offset, Arc::clone(&refuse)).await
-        };
-        if !matches && holder == owner {
-            // Re-arming even this same handle must not rebind the queued request.
-            db.arm_writer_term(owner, later.leased_generation().unwrap());
-        }
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap();
-        assert!(later_result.unwrap(), "{label}");
-        assert_eq!(pending.await.unwrap(), matches, "{label}");
-        assert_eq!(
-            stored(),
-            (
-                format!("{holder} {}", now + expected_offset),
-                later.leased_generation().unwrap().to_string()
-            ),
-            "{label}"
-        );
-    }
-    drop(later);
-    drop(db);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lease_extend_only_local() {
-    lease_extend_only_cases(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lease_extend_only_remote() {
-    lease_extend_only_cases(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lease_cas_fences_owner_expiry_restore_and_shutdown() {
-    let (path, db) = super::open_tmp_db("lease_cas_fences");
-    let clock = install_lease_clock(&db);
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let foreign = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let now = 1_000_000;
-    assert!(
-        claim_active_bot(&db, instance, now, Arc::clone(&refuse))
-            .await
-            .unwrap()
-    );
-    let generation = db.leased_generation();
-    assert!(
-        renew_active_bot(
-            &db,
-            instance,
-            now + 1,
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(db.leased_generation(), generation);
-    refuse.store(true, Ordering::Release);
-    assert!(
-        !renew_active_bot(
-            &db,
-            instance,
-            now + 2,
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
-    );
-    refuse.store(false, Ordering::Release);
-    assert!(
-        !renew_active_bot(
-            &db,
-            foreign,
-            now + 3,
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !renew_active_bot(
-            &db,
-            instance,
-            now + ACTIVE_BOT_LEASE_TTL_MS + 10_000,
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
-    );
-    db.with_conn(|conn| {
-        conn.set_expected_lease_owner(None);
-        let tx = conn.transaction_immediate()?;
-        write_meta_string_conn(&tx, "restore_fence", "1")?;
-        tx.commit()
-    })
-    .await
-    .unwrap();
-    assert!(
-        !renew_active_bot(
-            &db,
-            instance,
-            now + 4,
-            clock.now().into_std() + Duration::from_secs(10),
-            refuse
-        )
-        .await
-        .unwrap()
-    );
-    drop(db);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn launcher_cas_recovers_missing_row_then_resumes_cas() {
-    let (path, local) = super::open_tmp_db("launcher_cas_missing");
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let remote = fixture.db();
-    let control = UpdateControl::from_application(&remote);
-    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    control.arm_launcher_fence(owner);
+async fn launcher_cas_semantics_and_missing_row_recovery() {
+    let h = TmpRemote::sqlite("launcher_cas_missing").await;
+    let control = UpdateControl::from_application(&h.remote);
+    control.arm_launcher_fence(OWNER_A);
+    assert!(!control.renew_launcher_fence_cas().await.unwrap());
     assert!(control.renew_launcher_fence().await.unwrap());
+    assert!(control.renew_launcher_fence_cas().await.unwrap());
+    control.arm_launcher_fence(OWNER_B);
+    assert!(!control.renew_launcher_fence_cas().await.unwrap());
+    control.arm_launcher_fence(OWNER_A);
+    assert!(control.renew_launcher_fence().await.unwrap());
+
+    // Missing row recovery over remote, then single-statement CAS on next tick.
     let before = control.launcher_fence_deadline().unwrap();
-    local
+    h.local
         .with_conn(|conn| {
             conn.execute_rows("DELETE FROM meta WHERE key='launcher_lease'", (), 1)?;
             Ok(())
         })
         .await
         .unwrap();
-
-    assert!(
-        control.renew_launcher_fence_cas().await.unwrap(),
-        "a renewal tick must reacquire a deleted launcher fence"
-    );
+    assert!(control.renew_launcher_fence_cas().await.unwrap());
     let recovered = control.launcher_fence_deadline().unwrap();
     assert!(recovered > before);
-    let value = local
-        .with_conn(|conn| meta_string_conn(conn, "launcher_lease"))
-        .await
-        .unwrap()
-        .unwrap();
+    let value = meta_val(&h.local, "launcher_lease").unwrap();
     let (stored_owner, expiry) = value.split_once(' ').unwrap();
-    assert_eq!(stored_owner, owner);
+    assert_eq!(stored_owner, OWNER_A);
     assert!(expiry.parse::<i64>().unwrap() > crate::control::now_ms());
 
-    fixture.state.lock().statements.clear();
+    h.fixture.take_statements();
     assert!(control.renew_launcher_fence_cas().await.unwrap());
     assert!(control.launcher_fence_deadline().unwrap() > recovered);
-    {
-        let state = fixture.state.lock();
-        assert_eq!(state.statements.len(), 1, "the next tick must use only CAS");
-        // libSQL normalizes SQL before sending it over Hrana.
-        assert!(state.statements[0].starts_with("UPDATE meta SET value"));
-        assert!(state.statements[0].contains("'launcher_lease'"));
-    }
-    drop(control);
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
+    let statements = h.fixture.take_statements();
+    assert_eq!(statements.len(), 1, "the next tick must use only CAS");
+    assert!(statements[0].starts_with("UPDATE meta SET value"));
+    assert!(statements[0].contains("'launcher_lease'"));
 
-#[tokio::test(flavor = "multi_thread")]
-async fn launcher_cas_preserves_existing_fence_semantics() {
-    let (path, db) = super::open_tmp_db("launcher_cas");
-    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let foreign = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let control = UpdateControl::from_application(&db);
-    control.arm_launcher_fence(owner);
-    assert!(
-        !control.renew_launcher_fence_cas().await.unwrap(),
-        "missing row must use acquisition path"
-    );
-    assert!(control.renew_launcher_fence().await.unwrap());
-    assert!(control.renew_launcher_fence_cas().await.unwrap());
-    control.arm_launcher_fence(foreign);
-    assert!(!control.renew_launcher_fence_cas().await.unwrap());
-    control.arm_launcher_fence(owner);
-    assert!(control.renew_launcher_fence().await.unwrap());
-    let foreign_value = format!("{foreign} {}", crate::control::now_ms() + 60_000);
-    let value = foreign_value.clone();
-    db.with_conn(move |conn| {
-        conn.set_expected_launcher(None);
-        let tx = conn.transaction_immediate()?;
-        write_meta_string_conn(&tx, "launcher_lease", &value)?;
-        tx.commit()
-    })
-    .await
-    .unwrap();
+    // Live foreign fence blocks; expired foreign fence may be taken.
+    let foreign_value = format!("{OWNER_B} {}", crate::control::now_ms() + 60_000);
+    write_meta(&h.local, "launcher_lease", &foreign_value).await;
     let before = control.launcher_fence_deadline();
     assert!(!control.renew_launcher_fence_cas().await.unwrap());
     assert_eq!(control.launcher_fence_deadline(), before);
-    assert_eq!(
-        db.with_conn(|conn| meta_string_conn(conn, "launcher_lease"))
-            .await
-            .unwrap(),
-        Some(foreign_value)
-    );
-    db.with_conn(move |conn| {
-        conn.set_expected_launcher(None);
-        let tx = conn.transaction_immediate()?;
-        write_meta_string_conn(&tx, "launcher_lease", &format!("{foreign} 0"))?;
-        tx.commit()
-    })
-    .await
-    .unwrap();
-    assert!(
-        control.renew_launcher_fence_cas().await.unwrap(),
-        "expired foreign fence may be taken"
-    );
-    db.with_conn(|conn| {
-        conn.set_expected_launcher(None);
-        let tx = conn.transaction_immediate()?;
-        write_meta_string_conn(&tx, "restore_fence", "1")?;
-        tx.commit()
-    })
-    .await
-    .unwrap();
+    assert_eq!(meta_val(&h.local, "launcher_lease"), Some(foreign_value));
+
+    write_meta(&h.local, "launcher_lease", &format!("{OWNER_B} 0")).await;
+    assert!(control.renew_launcher_fence_cas().await.unwrap());
+
+    // restore_fence blocks both renewal and missing-row recreation.
+    write_meta(&h.local, "restore_fence", "1").await;
     assert!(!control.renew_launcher_fence_cas().await.unwrap());
-    // A restore can remove the row while blocking its recreation.
-    let restored = libsql::Builder::new_local(&path).build().await.unwrap();
-    restored
+    libsql::Builder::new_local(h.path())
+        .build()
+        .await
+        .unwrap()
         .connect()
         .unwrap()
         .execute("DELETE FROM meta WHERE key='launcher_lease'", ())
@@ -4136,89 +3440,44 @@ async fn launcher_cas_preserves_existing_fence_semantics() {
     let before = control.launcher_fence_deadline();
     assert!(!control.renew_launcher_fence_cas().await.unwrap());
     assert_eq!(control.launcher_fence_deadline(), before);
-    assert!(
-        db.with_conn(|conn| meta_string_conn(conn, "launcher_lease"))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    drop(control);
-    drop(db);
-    super::cleanup_db(&path);
+    assert!(meta_val(&h.local, "launcher_lease").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
-    let (path, local) = super::open_tmp_db("lease_cas_stream");
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = TmpRemote::sqlite("lease_cas_stream").await;
+    let refuse = Arc::new(AtomicBool::new(false));
     assert!(
-        claim_active_bot(&local, instance, 1_000_000, Arc::clone(&refuse))
+        claim_active_bot(&h.local, OWNER_A, 1_000_000, Arc::clone(&refuse))
             .await
             .unwrap()
     );
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let remote = fixture.db();
-    let clock = install_lease_clock(&remote);
-    remote.arm_writer_term(instance, local.leased_generation().unwrap());
-    fixture.state.lock().fail_next_cas = true;
-    let error = renew_active_bot(
-        &remote,
-        instance,
-        1_000_000,
-        clock.now().into_std() + Duration::from_secs(10),
-        Arc::clone(&refuse),
-    )
-    .await
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("TRANSACTION_TIMEOUT"));
-    assert!(remote.lease_connection.lock().is_none());
+    let clock = install_lease_clock(&h.remote);
+    h.remote
+        .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
+    h.fixture.state.lock().fail_next_cas = true;
+    assert_err_contains(
+        &renew_with_clock(&h.remote, &clock, OWNER_A, 1_000_000, &refuse)
+            .await
+            .unwrap_err(),
+        "TRANSACTION_TIMEOUT",
+    );
+    assert!(h.remote.lease_connection.lock().is_none());
     assert!(
-        renew_active_bot(
-            &remote,
-            instance,
-            1_000_000,
-            clock.now().into_std() + Duration::from_secs(10),
-            Arc::clone(&refuse)
-        )
-        .await
-        .unwrap()
+        renew_with_clock(&h.remote, &clock, OWNER_A, 1_000_000, &refuse)
+            .await
+            .unwrap()
     );
-    assert!(remote.lease_connection.lock().is_some());
-    fixture.expire_latest();
+    assert!(h.remote.lease_connection.lock().is_some());
+    h.fixture.expire_latest();
     assert!(
-        renew_active_bot(
-            &remote,
-            instance,
-            1_000_000,
-            clock.now().into_std() + Duration::from_secs(10),
-            refuse
-        )
-        .await
-        .unwrap()
+        renew_with_clock(&h.remote, &clock, OWNER_A, 1_000_000, &refuse)
+            .await
+            .unwrap()
     );
-    assert_eq!(
-        fixture.expired_requests(),
-        0,
-        "CAS must reset each remote stream before use"
-    );
-    assert_eq!(
-        fixture.state.lock().requests,
-        3,
-        "each CAS attempt is exactly one HTTP request"
-    );
-    assert!(fixture.begin_sql().is_empty());
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
+    assert_eq!(h.fixture.state.lock().expired_requests, 0);
+    assert_eq!(h.fixture.requests(), 3);
+    assert!(h.fixture.begin_sql().is_empty());
 }
 
 // Scale 1:1: TTL 20s, margin 5s, first renewal at 5s leaves 10s.
@@ -4333,413 +3592,204 @@ async fn lease_window_four_point_eight_second_writer_extends_authority() {
     lease_window_provider_case(true).await;
 }
 
-async fn assert_stalled_snapshot_releases_lease(
-    read: impl FnOnce(&mut Connection, &ProviderModel) -> Result<()> + Send + 'static,
-) {
-    let (path, local) = super::open_tmp_db("lease_stalled_snapshot");
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let refuse = Arc::new(AtomicBool::new(false));
-    let initial = 1_000_000;
-    assert!(
-        claim_active_bot(&local, instance, initial, refuse.clone())
-            .await
-            .unwrap()
-    );
-    let lease_row = || {
-        local
-            .with_conn_sync(|conn| meta_string_conn(conn, "active_bot_lease"))
-            .unwrap()
-            .unwrap()
-    };
-    let before = lease_row();
-    let fixture = HranaFixture::start().await;
-    // A snapshot that uses the pool's 30s timeout can outlive the 20s lease.
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(30));
-    remote.arm_writer_term(instance, local.leased_generation().unwrap());
-    let clock = install_lease_clock(&remote);
-    remote.runtime.install_manual_clock(Some(clock.clone()));
-    let model = ProviderModel::with_clock(
-        Duration::ZERO,
-        Duration::from_secs(5),
-        ProviderClock::Manual(clock.clone()),
-    );
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    {
-        let mut state = fixture.state.lock();
-        state.backing = Some((runtime, backing));
-        state.provider = Some(model.clone());
-    }
-
-    let reader_model = model.clone();
-    let drive_deadlines = async {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            fixture.wait_until(|s| s.statement_hung),
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_snapshot_releases_lease_inside_ttl() {
+    for prepared in [false, true] {
+        let (h, clock, model) = TmpRemote::manual_provider(
+            "lease_stalled_snapshot",
+            Duration::ZERO,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            true,
         )
-        .await
-        .expect("the snapshot cursor must reach the provider");
-        let lease_wait = Duration::from_secs(1);
-        let renewal = renew_active_bot(
-            &remote,
-            instance,
-            initial + 1,
-            clock.now().into_std() + lease_wait,
-            refuse.clone(),
-        );
-        let expire_cas = async {
-            fixture.wait_until(|s| s.blocked_lease_requests == 1).await;
-            clock.advance(lease_wait);
-        };
-        let (blocked, ()) = tokio::join!(renewal, expire_cas);
-        let blocked = blocked.expect_err("a CAS blocked by the snapshot must not report success");
+        .await;
+        let refuse = Arc::new(AtomicBool::new(false));
+        let initial = 1_000_000;
         assert!(
-            blocked
-                .to_string()
-                .contains("active-bot lease renewal timed out"),
-            "{blocked:#}"
+            claim_active_bot(&h.local, OWNER_A, initial, Arc::clone(&refuse))
+                .await
+                .unwrap()
         );
-        assert!(
-            !is_database_operation_timeout(&blocked),
-            "the activation loop exits on a database operation timeout: {blocked:#}"
-        );
-        assert!(remote.lease_connection.lock().is_none());
-        assert_eq!(
-            lease_row(),
-            before,
-            "the timed-out CAS must not extend the row"
-        );
-        // The same clock drives the snapshot, the provider lifetime and the lease
-        // connection. Expiring the 1s CAS has already consumed part of the read budget.
-        clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET - lease_wait);
-    };
-    let release = async {
-        let mut snapshot = std::pin::pin!(remote.with_conn(move |conn| read(conn, &reader_model)));
-        tokio::select! {
-            () = drive_deadlines => (),
-            result = &mut snapshot => panic!("snapshot returned before its read deadline: {result:?}"),
-        }
-        let error = tokio::time::timeout(Duration::from_secs(2), snapshot)
-            .await
-            .expect("stalled cursor must return when its read budget expires")
-            .expect_err("the stalled query must fail on the read budget");
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-        assert!(
-            !error.to_string().contains("30s"),
-            "query used the pool deadline: {error:#}"
-        );
-        assert!(
-            model.transactions.lock().is_empty(),
-            "ROLLBACK must release the provider writer"
-        );
-        assert!(
-            fixture
-                .state
-                .lock()
-                .statements
-                .iter()
-                .any(|sql| sql.trim_end_matches(';').eq_ignore_ascii_case("ROLLBACK"))
-        );
-        assert_eq!(
-            model.timeouts.load(Ordering::SeqCst),
-            0,
-            "the provider must not expire first"
-        );
-    };
-    let ttl = Duration::from_millis(u64::try_from(ACTIVE_BOT_LEASE_TTL_MS).unwrap());
-    tokio::time::timeout(ttl, async {
-        tokio::time::timeout(Duration::from_secs(5), release)
-            .await
-            .expect("snapshot held the writer beyond its provider lifetime");
-        let now = initial + i64::try_from(clock.elapsed().as_millis()).unwrap();
-        assert!(
-            renew_active_bot(
-                &remote,
-                instance,
-                now,
-                clock.now().into_std() + Duration::from_secs(10),
-                refuse.clone()
+        let before = meta_val(&h.local, "active_bot_lease").unwrap();
+        h.remote
+            .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
+
+        let reader_model = Arc::clone(&model);
+        let drive_deadlines = async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                h.fixture.wait_until(|s| s.statement_hung),
             )
             .await
-            .unwrap()
-        );
-        assert_eq!(
-            lease_row(),
-            format!("{instance} {}", now + ACTIVE_BOT_LEASE_TTL_MS)
-        );
-        assert!(now > initial && now < initial + ACTIVE_BOT_LEASE_TTL_MS);
-        assert!(remote.lease_connection.lock().is_some());
-    })
-    .await
-    .expect("renewal must finish inside the original TTL");
-    remote
-        .with_conn_sync(|conn| {
+            .expect("the snapshot cursor must reach the provider");
+            let lease_wait = Duration::from_secs(1);
+            let renewal = renew_active_bot(
+                &h.remote,
+                OWNER_A,
+                initial + 1,
+                clock.now().into_std() + lease_wait,
+                Arc::clone(&refuse),
+            );
+            let expire_cas = async {
+                h.fixture
+                    .wait_until(|s| s.blocked_lease_requests == 1)
+                    .await;
+                clock.advance(lease_wait);
+            };
+            let (blocked, ()) = tokio::join!(renewal, expire_cas);
+            let blocked = blocked.expect_err("a CAS blocked by the snapshot must fail");
+            assert!(
+                blocked
+                    .to_string()
+                    .contains("active-bot lease renewal timed out"),
+                "{blocked:#}"
+            );
+            assert!(!is_database_operation_timeout(&blocked), "{blocked:#}");
+            assert!(h.remote.lease_connection.lock().is_none());
+            assert_eq!(meta_val(&h.local, "active_bot_lease").unwrap(), before);
+            clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET - lease_wait);
+        };
+        let release = async {
+            let mut snapshot = std::pin::pin!(h.remote.with_conn(move |conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                if prepared {
+                    let mut stmt = tx.prepare("SELECT 1")?;
+                    reader_model
+                        .stall_select_cursor
+                        .store(true, Ordering::SeqCst);
+                    stmt.query_map((), |row| Ok(row.get::<i64>(0)?))?
+                        .collect::<Result<Vec<_>>>()?;
+                    tx.finish_read()
+                } else {
+                    reader_model
+                        .stall_select_cursor
+                        .store(true, Ordering::SeqCst);
+                    tx.query_row("SELECT 1", (), |_| Ok(()))?;
+                    Ok(())
+                }
+            }));
+            tokio::select! {
+                () = drive_deadlines => (),
+                result = &mut snapshot => panic!("snapshot returned early: {result:?}"),
+            }
+            let error = tokio::time::timeout(Duration::from_secs(2), snapshot)
+                .await
+                .expect("stalled cursor must return when its read budget expires")
+                .expect_err("the stalled query must fail on the read budget");
+            assert!(is_database_operation_timeout(&error), "{error:#}");
+            assert!(!error.to_string().contains("30s"), "{error:#}");
+            assert!(model.transactions.lock().is_empty());
+            assert!(
+                h.fixture
+                    .state
+                    .lock()
+                    .statements
+                    .iter()
+                    .any(|sql| sql.trim_end_matches(';').eq_ignore_ascii_case("ROLLBACK"))
+            );
+            assert_eq!(model.timeouts.load(Ordering::SeqCst), 0);
+        };
+        let ttl = Duration::from_millis(u64::try_from(ACTIVE_BOT_LEASE_TTL_MS).unwrap());
+        tokio::time::timeout(ttl, async {
+            tokio::time::timeout(Duration::from_secs(2), release)
+                .await
+                .expect("snapshot held the writer beyond its provider lifetime");
+            let now = initial + i64::try_from(clock.elapsed().as_millis()).unwrap();
+            assert!(
+                renew_with_clock(&h.remote, &clock, OWNER_A, now, &refuse)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                meta_val(&h.local, "active_bot_lease").unwrap(),
+                format!("{OWNER_A} {}", now + ACTIVE_BOT_LEASE_TTL_MS)
+            );
+            assert!(now > initial && now < initial + ACTIVE_BOT_LEASE_TTL_MS);
+            assert!(h.remote.lease_connection.lock().is_some());
+        })
+        .await
+        .expect("renewal must finish inside the original TTL");
+        run_snapshot_id(&h.remote).expect("pool must accept a new snapshot");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_rollback_budget_and_connection_reuse() {
+    // 1. Fast rollback reuses the same pooled connection.
+    {
+        let fixture = HranaFixture::start().await;
+        let db = fixture.db();
+        let first = run_snapshot_id(&db).unwrap();
+        let second = run_snapshot_id(&db).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(db.connections.idle.lock().len(), 2);
+    }
+
+    // 2. Stalled rollback inside budget stops at INTERACTIVE_READ_BUDGET and discards connection.
+    // 3. Stalled rollback after expired budget uses the 300ms short release and discards connection.
+    for expired_before_finish in [false, true] {
+        let fixture = HranaFixture::start().await;
+        let db = fixture.db_with_operation_timeout(Duration::from_secs(30));
+        let clock = install_clock(&db);
+        let first_conn = Arc::new(Mutex::new(0usize));
+        let record = Arc::clone(&first_conn);
+        let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        if expired_before_finish {
+            fixture.state.lock().hang_rollback = true;
+        }
+        let snap_clock = Arc::clone(&clock);
+        let call = spawn_write(db.clone(), move |conn| {
+            *record.lock() = conn.pool_identity();
             let tx = conn.transaction_primary_snapshot()?;
             tx.query_row("SELECT 1", (), |_| Ok(()))?;
+            if expired_before_finish {
+                snap_clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
+            } else {
+                selected_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }
             tx.finish_read()
-        })
-        .expect("pool must accept a new snapshot after the query times out");
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn stalled_snapshot_does_not_drop_the_lease_inside_the_ttl() {
-    assert_stalled_snapshot_releases_lease(|conn, model| {
-        let tx = conn.transaction_primary_snapshot()?;
-        model.stall_select_cursor.store(true, Ordering::SeqCst);
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        Ok(())
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn prepared_snapshot_query_stops_inside_the_read_budget() {
-    assert_stalled_snapshot_releases_lease(|conn, model| {
-        let tx = conn.transaction_primary_snapshot()?;
-        let mut stmt = tx.prepare("SELECT 1")?;
-        model.stall_select_cursor.store(true, Ordering::SeqCst);
-        stmt.query_map((), |row| Ok(row.get::<i64>(0)?))?
-            .collect::<Result<Vec<_>>>()?;
-        tx.finish_read()
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn snapshot_rollback_stops_inside_the_read_budget() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db_with_operation_timeout(Duration::from_secs(30));
-    let clock = install_clock(&db);
-    let (selected_tx, selected_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let first_connection = Arc::new(Mutex::new(0usize));
-    let record_connection = Arc::clone(&first_connection);
-    let call = spawn_write(db.clone(), move |conn| {
-        *record_connection.lock() = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        selected_tx.send(()).unwrap();
-        go_rx.recv().unwrap();
-        tx.finish_read()
-    });
-    selected_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("the snapshot read must succeed before ROLLBACK is stalled");
-    fixture.hang_rollback();
-    go_tx.send(()).unwrap();
-    fixture.wait_until(|state| state.rollback_started).await;
-    assert!(
-        call.try_recv().is_err(),
-        "ROLLBACK must still be waiting on the read budget"
-    );
-    clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(50));
-    call.recv_timeout(Duration::from_secs(2))
-        .expect("stalled ROLLBACK held finish_read open")
-        .expect("a stalled final ROLLBACK must not fail the collected snapshot");
-    assert!(fixture.rollback_requests() >= 1);
-    assert_eq!(
-        db.connections.idle.lock().len(),
-        1,
-        "the timed-out rollback must not return its connection to the pool"
-    );
-    fixture.state.lock().hang_rollback = false;
-    let stale = *first_connection.lock();
-    let mut fresh = 0usize;
-    db.with_conn_sync(|conn| {
-        fresh = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        tx.finish_read()
-    })
-    .expect("a later snapshot must run after the stalled ROLLBACK returns");
-    assert_ne!(fresh, 0);
-    assert_ne!(
-        fresh, stale,
-        "the next snapshot must not reuse the connection whose ROLLBACK timed out"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn snapshot_rollback_after_expired_budget_uses_the_short_release() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db_with_operation_timeout(Duration::from_secs(30));
-    let clock = install_clock(&db);
-    fixture.hang_rollback();
-    let first_connection = Arc::new(Mutex::new(0usize));
-    let record_connection = Arc::clone(&first_connection);
-    let snapshot_clock = Arc::clone(&clock);
-    let call = spawn_write(db.clone(), move |conn| {
-        *record_connection.lock() = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        snapshot_clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
-        tx.finish_read()
-    });
-    tokio::time::timeout(
-        Duration::from_secs(6),
-        fixture.wait_until(|state| state.rollback_started),
-    )
-    .await
-    .expect("expired snapshot never sent ROLLBACK");
-    // Advance the rollback deadline only after the fixture has parked the request.
-    let expected_release = Duration::from_millis(300);
-    let last_tick = Duration::from_millis(1);
-    clock.advance(expected_release - last_tick);
-    assert!(
-        matches!(
-            call.recv_timeout(Duration::from_millis(150)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ),
-        "ROLLBACK returned before the short release deadline"
-    );
-    clock.advance(last_tick);
-    call.recv_timeout(Duration::from_secs(2))
-        .expect("expired-budget ROLLBACK waited on the pool deadline")
-        .expect("a stalled ROLLBACK must not fail the collected snapshot");
-    assert_eq!(
-        db.connections.idle.lock().len(),
-        1,
-        "the short-release timeout must not return its connection to the pool"
-    );
-    fixture.state.lock().hang_rollback = false;
-    let stale = *first_connection.lock();
-    let mut fresh = 0usize;
-    db.with_conn_sync(|conn| {
-        fresh = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        tx.finish_read()
-    })
-    .expect("a later snapshot must run on a fresh connection");
-    assert_ne!(fresh, stale);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn snapshot_finish_reuses_the_connection_when_rollback_succeeds() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db();
-    let first_connection = Arc::new(Mutex::new(0usize));
-    let record_connection = Arc::clone(&first_connection);
-    db.with_conn_sync(move |conn| {
-        *record_connection.lock() = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        tx.finish_read()
-    })
-    .expect("a fast snapshot rollback must succeed");
-    let stale = *first_connection.lock();
-    let mut fresh = 0usize;
-    db.with_conn_sync(|conn| {
-        fresh = conn.pool_identity();
-        let tx = conn.transaction_primary_snapshot()?;
-        tx.query_row("SELECT 1", (), |_| Ok(()))?;
-        tx.finish_read()
-    })
-    .expect("the next snapshot must run");
-    assert_eq!(
-        fresh, stale,
-        "a completed rollback must return the connection to the pool"
-    );
-    assert_eq!(db.connections.idle.lock().len(), 2);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn prepared_snapshot_closed_stream_skips_rollback() {
-    let fixture = HranaFixture::start().await;
-    let db = fixture.db();
-    fixture.timeout_next_matching_cursor("SELECT 1");
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        db.with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let mut stmt = tx
-                .prepare("SELECT 1")
-                .expect("prepare must succeed before the cursor closes");
-            let query = stmt
-                .query_map((), |row| Ok(row.get::<i64>(0)?))?
-                .collect::<Result<Vec<_>>>();
-            let finished = tx.finish_read();
-            query?;
-            finished
-        }),
-    )
-    .await
-    .expect("closed prepared cursor did not return")
-    .expect_err("a provider-closed prepared query must surface");
-    assert!(
-        is_remote_interactive_timeout(&error),
-        "prepared cursor timeout must stay an interactive-stream failure: {error:#}"
-    );
-    assert_eq!(fixture.rollback_requests(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_constructor_isolates_the_lease_runtime() {
-    let fixture = HranaFixture::start().await;
-    let opts = DbOpenOptions {
-        path: PathBuf::from("lease-runtime"),
-        url: format!("http://{}", fixture.address),
-        token: "test".into(),
-        pool_size: 2,
-        migrate: true,
-        read_only: false,
-        default_prefix: String::new(),
-        retention_days: 0,
-    };
-    let remote = Db::open_with_bootstrap(&opts, |_| Ok(()), |_| Ok(())).unwrap();
-    {
-        let lease_runtime = remote.lease_runtime.as_ref().expect("lease runtime");
-        let lease = remote.lease_connection.lock();
-        let lease_conn = lease.as_ref().expect("lease connection");
-        assert!(
-            lease_conn.runtime_same_owner(lease_runtime),
-            "renewal must run on the dedicated lease runtime"
-        );
-        assert!(
-            !lease_conn.runtime_same_owner(&remote.runtime),
-            "renewal must not share the pool runtime"
-        );
-        assert_eq!(
-            lease_runtime.operation_limit(),
-            Some(crate::db_compat::INTERACTIVE_READ_BUDGET)
-        );
-        let idle = remote.connections.idle.lock();
-        assert!(
-            idle.iter()
-                .all(|conn| conn.runtime_same_owner(&remote.runtime))
-        );
-        assert!(
-            idle.iter()
-                .all(|conn| !conn.runtime_same_owner(lease_runtime))
-        );
+        });
+        if !expired_before_finish {
+            selected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            fixture.state.lock().hang_rollback = true;
+            go_tx.send(()).unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.wait_until(|s| s.rollback_started),
+        )
+        .await
+        .expect("snapshot never sent ROLLBACK");
+        if expired_before_finish {
+            let last_tick = Duration::from_millis(1);
+            clock.advance(Duration::from_millis(300) - last_tick);
+            assert!(matches!(
+                call.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            clock.advance(last_tick);
+        } else {
+            assert!(call.try_recv().is_err());
+            clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(50));
+        }
+        call.recv_timeout(Duration::from_secs(2))
+            .expect("stalled ROLLBACK held finish_read open")
+            .expect("a stalled ROLLBACK must not fail the collected snapshot");
+        assert!(fixture.rollback_requests() >= 1);
+        assert_eq!(db.connections.idle.lock().len(), 1);
+        fixture.state.lock().hang_rollback = false;
+        let stale = *first_conn.lock();
+        let fresh = run_snapshot_id(&db).unwrap();
+        assert_ne!(fresh, 0);
+        assert_ne!(fresh, stale);
     }
-
-    let (path, local) = super::open_tmp_db("lease_runtime_local");
-    {
-        let lease_runtime = local.lease_runtime.as_ref().expect("local lease runtime");
-        let lease = local.lease_connection.lock();
-        let lease_conn = lease.as_ref().expect("local lease connection");
-        assert!(lease_conn.runtime_same_owner(&local.runtime));
-        assert!(lease_conn.runtime_same_owner(lease_runtime));
-        assert_eq!(lease_runtime.operation_limit(), None);
-    }
-    drop(local);
-    drop(remote);
-    drop(fixture);
-    super::cleanup_db(&path);
 }
 
 fn open_remote_counted(fixture: &HranaFixture, read_only: bool) -> (Db, u64, u64) {
     let probe = Arc::new(StartupProbe::default());
-    let _probe = enter_startup_probe(Some(probe.clone()));
+    let _probe = enter_startup_probe(Some(Arc::clone(&probe)));
     let opts = DbOpenOptions {
         path: PathBuf::from("lease-resources"),
         url: fixture.url(),
@@ -4755,96 +3805,88 @@ fn open_remote_counted(fixture: &HranaFixture, read_only: bool) -> (Db, u64, u64
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_read_only_open_builds_no_lease_runtime_or_connection() {
+async fn remote_constructor_lease_runtime_isolation_and_read_only() {
     let fixture = HranaFixture::start().await;
-    let (read_only, runtimes, opens) = open_remote_counted(&fixture, true);
-    assert_eq!(
-        runtimes, 1,
-        "read-only remote open starts only the pool runtime"
-    );
-    assert_eq!(
-        opens, 3,
-        "bootstrap plus two pooled connections, no lease stream"
-    );
+    let (read_only, ro_runtimes, ro_opens) = open_remote_counted(&fixture, true);
+    assert_eq!((ro_runtimes, ro_opens), (1, 3));
     assert!(read_only.lease_runtime.is_none());
     assert!(read_only.lease_connection.lock().is_none());
 
-    let (writable, runtimes, opens) = open_remote_counted(&fixture, false);
-    assert_eq!(runtimes, 2, "writable remote open keeps the lease runtime");
-    assert_eq!(
-        opens, 4,
-        "bootstrap, two pooled connections and the lease stream"
-    );
-    assert!(writable.lease_runtime.is_some());
-    assert!(writable.lease_connection.lock().is_some());
+    let (remote, rw_runtimes, rw_opens) = open_remote_counted(&fixture, false);
+    assert_eq!((rw_runtimes, rw_opens), (2, 4));
+    {
+        let lease_rt = remote.lease_runtime.as_ref().expect("lease runtime");
+        let lease = remote.lease_connection.lock();
+        let lease_conn = lease.as_ref().expect("lease connection");
+        assert!(lease_conn.runtime_same_owner(lease_rt));
+        assert!(!lease_conn.runtime_same_owner(&remote.runtime));
+        assert_eq!(
+            lease_rt.operation_limit(),
+            Some(crate::db_compat::INTERACTIVE_READ_BUDGET)
+        );
+        let idle = remote.connections.idle.lock();
+        assert!(idle.iter().all(|c| c.runtime_same_owner(&remote.runtime)));
+        assert!(idle.iter().all(|c| !c.runtime_same_owner(lease_rt)));
+    }
 
-    let requests = fixture.state.lock().requests;
+    let requests = fixture.requests();
     let error = read_only.with_lease_conn(|_| Ok(())).await.unwrap_err();
     assert_eq!(error.to_string(), "read-only database cannot renew a lease");
-    assert_eq!(fixture.state.lock().requests, requests);
+    assert_eq!(fixture.requests(), requests);
     assert!(read_only.lease_connection.lock().is_none());
-    drop(read_only);
-    drop(writable);
-    drop(fixture);
+
+    let (path, local) = super::open_tmp_db("lease_runtime_local");
+    let _cleanup = CleanupPath(path);
+    {
+        let lease_rt = local.lease_runtime.as_ref().expect("local lease runtime");
+        let lease = local.lease_connection.lock();
+        let lease_conn = lease.as_ref().expect("local lease connection");
+        assert!(lease_conn.runtime_same_owner(&local.runtime));
+        assert!(lease_conn.runtime_same_owner(lease_rt));
+        assert_eq!(lease_rt.operation_limit(), None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn launcher_window_three_second_response_renews() {
-    // Scale 1:1; a 3s response must fit the unchanged 20s fence TTL.
-    let (path, local) = super::open_tmp_db("launcher_window_provider");
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    let remote = fixture.db();
-    let control = UpdateControl::from_application(&remote);
-    control.arm_launcher_fence("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let h = TmpRemote::sqlite("launcher_window_provider").await;
+    let control = UpdateControl::from_application(&h.remote);
+    control.arm_launcher_fence(OWNER_A);
     assert!(control.renew_launcher_fence().await.unwrap());
     let before = control.launcher_fence_deadline().unwrap();
-    fixture.state.lock().provider = Some(ProviderModel::new(
+    h.fixture.state.lock().provider = Some(ProviderModel::new(
         Duration::from_secs(3),
         Duration::from_secs(5),
     ));
     assert!(control.renew_launcher_fence_cas().await.unwrap());
     assert!(control.launcher_fence_deadline().unwrap() > before);
-    eprintln!("launcher 3s response confirmed; fence deadline extended");
-    drop(control);
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lease_window_expired_never_sends_cas() {
+async fn lease_window_expiry_and_late_completion() {
     let fixture = HranaFixture::start().await;
     let remote = fixture.db();
     let clock = install_lease_clock(&remote);
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    remote.arm_writer_term(instance, 1);
+    remote.arm_writer_term(OWNER_A, 1);
     let refuse = Arc::new(AtomicBool::new(false));
     let window = Duration::from_secs(10);
     let deadline = clock.now().into_std() + window;
     clock.advance(window);
-    let result = renew_active_bot(&remote, instance, 1_000_000, deadline, refuse.clone()).await;
     assert_eq!(
-        result.unwrap_err().to_string(),
+        renew_active_bot(&remote, OWNER_A, 1_000_000, deadline, Arc::clone(&refuse))
+            .await
+            .unwrap_err()
+            .to_string(),
         "active-bot lease authority window expired"
     );
-    assert_eq!(fixture.state.lock().requests, 0);
+    assert_eq!(fixture.requests(), 0);
 
-    // Admit a second renewal while its connection is busy. The blocking worker
-    // must check the time left before sending to the provider.
     let queued = renew_active_bot(
         &remote,
-        instance,
+        OWNER_A,
         1_000_001,
         clock.now().into_std() + window,
-        refuse,
+        Arc::clone(&refuse),
     );
     tokio::pin!(queued);
     {
@@ -4853,31 +3895,27 @@ async fn lease_window_expired_never_sends_cas() {
         assert!(queued.as_mut().poll(&mut cx).is_pending());
         clock.advance(window);
     }
-    let error = queued.await.unwrap_err();
-    assert_eq!(error.to_string(), "lease CAS authority window expired");
-    assert_eq!(fixture.state.lock().requests, 0);
-}
+    assert_eq!(
+        queued.await.unwrap_err().to_string(),
+        "lease CAS authority window expired"
+    );
+    assert_eq!(fixture.requests(), 0);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
-    let (path, local) = super::open_tmp_db("lease_applied_at_deadline");
-    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let h = TmpRemote::sqlite("lease_applied_at_deadline").await;
     let initial = 1_000_000;
-    let refuse = Arc::new(AtomicBool::new(false));
     assert!(
-        claim_active_bot(&local, owner, initial, refuse.clone())
+        claim_active_bot(&h.local, OWNER_A, initial, Arc::clone(&refuse))
             .await
             .unwrap()
     );
-    let (fixture, remote) = HranaFixture::sqlite_backed_database(&path).await;
-    remote.arm_writer_term(owner, local.leased_generation().unwrap());
-    let clock = install_lease_clock(&remote);
+    h.remote
+        .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
+    let clock = install_lease_clock(&h.remote);
     let window = Duration::from_secs(1);
     let deadline = clock.now().into_std() + window;
     clock.advance_at_operation("lease CAS", window);
 
-    let renewed_at = initial + 1;
-    let error = renew_active_bot(&remote, owner, renewed_at, deadline, refuse)
+    let error = renew_active_bot(&h.remote, OWNER_A, initial + 1, deadline, refuse)
         .await
         .unwrap_err();
     assert_eq!(
@@ -4885,81 +3923,51 @@ async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
         "active-bot lease renewal completed too late"
     );
     assert_eq!(clock.now().into_std(), deadline);
-    assert_eq!(fixture.state.lock().requests, 1);
-    let stored = local
-        .with_conn_sync(|conn| meta_string_conn(conn, "active_bot_lease"))
-        .unwrap()
-        .unwrap();
+    assert_eq!(h.fixture.requests(), 1);
     assert_eq!(
-        stored,
-        format!("{owner} {}", renewed_at + ACTIVE_BOT_LEASE_TTL_MS)
+        meta_val(&h.local, "active_bot_lease").unwrap(),
+        format!("{OWNER_A} {}", initial + 1 + ACTIVE_BOT_LEASE_TTL_MS)
     );
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_window_fast_connection_reset_recovers_before_deadline() {
-    let (path, local) = super::open_tmp_db("lease_reset_provider");
-    let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, clock, _) = TmpRemote::manual_provider(
+        "lease_reset_provider",
+        Duration::from_millis(60),
+        Duration::from_secs(5),
+        Duration::from_secs(3),
+        false,
+    )
+    .await;
+    let refuse = Arc::new(AtomicBool::new(false));
     assert!(
-        claim_active_bot(&local, instance, 1_000_000, Arc::clone(&refuse))
+        claim_active_bot(&h.local, OWNER_A, 1_000_000, Arc::clone(&refuse))
             .await
             .unwrap()
     );
-    let fixture = HranaFixture::start().await;
-    let remote = fixture.db();
-    let clock = install_lease_clock(&remote);
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    {
-        let mut state = fixture.state.lock();
-        state.backing = Some((runtime, backing));
-        state.provider = Some(ProviderModel::with_clock(
-            Duration::from_millis(60),
-            Duration::from_secs(5),
-            ProviderClock::Manual(clock.clone()),
-        ));
-        state.reset_next_request = true;
-    }
-    remote.arm_writer_term(instance, local.leased_generation().unwrap());
+    h.fixture.state.lock().reset_next_request = true;
+    h.remote
+        .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
     let started = clock.now().into_std();
     let window = Duration::from_secs(10);
     let deadline = started + window;
     tokio::time::timeout(window / 2, async {
-        let error = renew_active_bot(&remote, instance, 1_000_000, deadline, Arc::clone(&refuse))
+        let error = renew_active_bot(&h.remote, OWNER_A, 1_000_000, deadline, Arc::clone(&refuse))
             .await
             .unwrap_err();
-        assert!(
-            !is_database_operation_timeout(&error),
-            "reset must be a non-timeout error: {error:#}"
-        );
-        assert!(remote.lease_connection.lock().is_none());
+        assert!(!is_database_operation_timeout(&error), "{error:#}");
+        assert!(h.remote.lease_connection.lock().is_none());
         clock.advance(Duration::from_millis(100));
         assert!(
-            renew_active_bot(&remote, instance, 1_000_100, deadline, refuse)
+            renew_active_bot(&h.remote, OWNER_A, 1_000_100, deadline, refuse)
                 .await
                 .unwrap()
         );
-        assert!(
-            clock.now().into_std() - started < window / 2,
-            "retry finishes with ample authority; generous 5s slack"
-        );
+        assert!(clock.now().into_std() - started < window / 2);
     })
     .await
     .expect("reset and reconnect must finish within half the authority window");
-    eprintln!("fast connection reset retried; CAS confirmed well before 10s deadline");
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4988,20 +3996,13 @@ async fn remote_runtime_outlives_temporary_callers_and_closes_idle_streams() {
     .join()
     .unwrap();
     assert_eq!(db.with_conn_sync(read_one).unwrap(), 1);
-    // No ambient runtime remains on this thread when the idle connection drops.
     std::thread::spawn(move || drop(db)).join().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.state.lock().closes == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("idle stream cleanup must reach the server on its surviving owner");
+    wait_for_closes(&fixture).await;
     drop(owner);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_runtime_stream_errors_discard_transactions_and_allow_reconnect() {
+async fn remote_runtime_stream_errors_discard_connections_and_allow_reconnect() {
     for message in [
         "Received an invalid baton",
         "tried to send request while no runtime was available",
@@ -5029,30 +4030,12 @@ async fn remote_runtime_stream_errors_discard_transactions_and_allow_reconnect()
                 .await
                 .expect_err("stream failure must reach the caller without replay");
             assert!(format!("{error:#}").contains(message));
-            assert_eq!(
-                fixture.rollback_requests(),
-                0,
-                "lost streams cannot roll back"
-            );
+            assert_eq!(fixture.rollback_requests(), 0);
             assert_eq!(db.connections.idle.lock().len(), 0);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while fixture.state.lock().closes == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("discarded transaction stream must close on its owner");
+            wait_for_closes(&fixture).await;
             assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
         }
-    }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_runtime_failed_read_cleanup_is_nonfatal_and_discards_connection() {
-    for message in [
-        "Received an invalid baton",
-        "tried to send request while no runtime was available",
-    ] {
         let fixture = HranaFixture::start().await;
         let db = fixture.db();
         db.connections.idle.lock().truncate(1);
@@ -5075,12 +4058,13 @@ async fn remote_runtime_failed_read_cleanup_is_nonfatal_and_discards_connection(
 
 const PIPELINE_OWNER: &str = "pipelined-owner";
 
-/// Remote write whose commit carries a lease owner and writer epoch. Returns
-/// the commit outcome and how many Hrana requests the commit itself sent.
-fn pipelined_commit(
+fn pipelined_commit_with(
     remote: &Db,
     state: &Arc<Mutex<HranaState>>,
     generation: i64,
+    before_commit: impl FnOnce(&mut crate::db_compat::Transaction, &Arc<Mutex<HranaState>>)
+    + Send
+    + 'static,
 ) -> (Result<()>, usize) {
     let state = Arc::clone(state);
     remote
@@ -5094,6 +4078,7 @@ fn pipelined_commit(
                 (),
                 4096,
             )?;
+            before_commit(&mut tx, &state);
             let before = state.lock().requests;
             let outcome = tx.commit();
             Ok((outcome, state.lock().requests - before))
@@ -5101,14 +4086,9 @@ fn pipelined_commit(
         .unwrap()
 }
 
-async fn pipelined_commit_fixture(
-    label: &str,
-    lease: &str,
-    stored_generation: i64,
-) -> (PathBuf, Db, HranaFixture) {
-    let (path, local) = super::open_tmp_db(label);
-    let lease = lease.to_owned();
-    local
+async fn pipelined_commit_fixture(label: &str, lease: &str, stored_generation: i64) -> TmpRemote {
+    let h = TmpRemote::sqlite(label).await;
+    h.local
         .with_conn(move |conn| {
             conn.set_expected_lease_owner(None);
             conn.execute_batch_bounded(
@@ -5116,45 +4096,25 @@ async fn pipelined_commit_fixture(
                     "CREATE TABLE guild_writer_epoch(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), generation INTEGER NOT NULL CHECK(generation > 0)); INSERT INTO guild_writer_epoch VALUES(1, {stored_generation});"
                 ),
                 1 << 20,
-            )?;
-            let tx = conn.transaction_immediate()?;
-            write_meta_string_conn(&tx, "active_bot_lease", &lease)?;
-            tx.commit()
+            )
         })
         .await
         .unwrap();
-    let fixture = HranaFixture::start().await;
-    let runtime = DbRuntime::new().unwrap();
-    let backing = runtime
-        .block_on(libsql::Builder::new_local(&path).build())
-        .unwrap()
-        .connect()
-        .unwrap();
-    fixture.state.lock().backing = Some((runtime, backing));
-    (path, local, fixture)
+    write_meta(&h.local, "active_bot_lease", lease).await;
+    h
 }
 
-fn pipelined_write_landed(local: &Db) -> bool {
-    local
-        .with_conn_sync(|conn| meta_string_conn(conn, "pipelined"))
-        .unwrap()
-        .is_some()
-}
-
-/// The receipt refresh and the lease, epoch, and capacity checks share one
-/// request before `COMMIT`. A guard that fails, including on a lease spelling
-/// only the Rust parser accepts, reruns the checks one by one and so keeps
-/// their exact outcome.
 #[tokio::test(flavor = "multi_thread")]
 async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
     let now = crate::control::now_ms();
-    for (name, lease, stored_generation, commits, batched) in [
+    for (name, lease, stored_generation, commits, batched, in_flight_advance) in [
         (
             "held lease",
             format!("{PIPELINE_OWNER} {}", now + 60_000),
             7,
             true,
             true,
+            None,
         ),
         (
             "expired lease",
@@ -5162,6 +4122,7 @@ async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
             7,
             false,
             false,
+            None,
         ),
         (
             "foreign lease",
@@ -5169,20 +4130,23 @@ async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
             7,
             false,
             false,
+            None,
         ),
         (
-            "lease inside the guard slack",
+            "lease inside slack",
             format!("{PIPELINE_OWNER} {}", now + 1_000),
             7,
             true,
             false,
+            None,
         ),
         (
-            "spelling only the Rust parser accepts",
+            "rust-only spelling",
             format!("{PIPELINE_OWNER}  {} trailing", now + 60_000),
             7,
             true,
             false,
+            None,
         ),
         (
             "raised writer epoch",
@@ -5190,18 +4154,30 @@ async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
             8,
             false,
             false,
+            None,
+        ),
+        (
+            "slow check expires lease",
+            format!("{PIPELINE_OWNER} {}", now + 2_500),
+            7,
+            false,
+            false,
+            Some(Duration::from_secs(3)),
         ),
     ] {
-        let (path, local, fixture) =
+        let mut h =
             pipelined_commit_fixture("pipelined_commit_checks", &lease, stored_generation).await;
-        let remote = fixture.db();
-        // Every lease above is relative to `now`; freeze the lease clock there.
-        remote
-            .runtime
-            .install_manual_clock(Some(ManualClock::with_epoch(Some(now))));
-        let (outcome, requests) = pipelined_commit(&remote, &fixture.state, 7);
+        if in_flight_advance.is_some() {
+            h.remote = h.fixture.db_with_operation_timeout(Duration::from_secs(30));
+        }
+        let clock = ManualClock::with_epoch(Some(now));
+        if let Some(delay) = in_flight_advance {
+            clock.advance_at_operation("transaction commit checks", delay);
+        }
+        h.remote.runtime.install_manual_clock(Some(clock));
+        let (outcome, requests) = pipelined_commit_with(&h.remote, &h.fixture.state, 7, |_, _| {});
         if commits {
-            outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            outcome.unwrap_or_else(|e| panic!("{name}: {e:#}"));
         } else {
             let error = outcome.expect_err(name);
             assert!(
@@ -5211,222 +4187,117 @@ async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
                 "{name}: {error:#}"
             );
         }
-        assert_eq!(pipelined_write_landed(&local), commits, "{name}");
-        let statements = fixture.take_data_statements();
-        let lease_reads = statements
-            .iter()
-            .filter(|sql| {
-                sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
-            })
-            .count();
+        assert_eq!(meta_val(&h.local, "pipelined").is_some(), commits, "{name}");
+        let statements = h.fixture.take_data_statements();
+        let lease_reads = statements.iter().filter(|sql| is_lease_read(sql)).count();
         if batched {
-            // One batch, then COMMIT.
             assert_eq!(requests, 2, "{name}: {statements:#?}");
             assert_eq!(lease_reads, 0, "{name}");
             assert!(
                 statements
                     .iter()
-                    .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at")),
-                "{name}: the batch refreshes the receipt"
+                    .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at"))
             );
-        } else {
+        } else if in_flight_advance.is_none() {
             assert_eq!(lease_reads, 1, "{name}: the checks rerun one by one");
         }
-        drop(remote);
-        drop(fixture);
-        drop(local);
-        super::cleanup_db(&path);
     }
 }
 
-/// The batched lease guard compares the expiry with a clock reading a little
-/// ahead. A response that arrives after that reading checks the lease again.
 #[tokio::test(flavor = "multi_thread")]
-async fn slow_pipelined_commit_checks_recheck_the_lease() {
-    let now = crate::control::now_ms();
-    let lease = format!("{PIPELINE_OWNER} {}", now + 2_500);
-    let (path, local, fixture) = pipelined_commit_fixture("pipelined_commit_slow", &lease, 7).await;
-    let remote = fixture.db_with_operation_timeout(Duration::from_secs(30));
-    let clock = ManualClock::with_epoch(Some(now));
-    remote
-        .runtime
-        .install_manual_clock(Some(Arc::clone(&clock)));
-    clock.advance_at_operation("transaction commit checks", Duration::from_secs(3));
-
-    let (outcome, _) = pipelined_commit(&remote, &fixture.state, 7);
-    let error = outcome.expect_err("the lease expired while the checks were in flight");
-    assert!(
-        error
-            .downcast_ref::<crate::db_compat::ActiveBotLeaseRejected>()
-            .is_some(),
-        "{error:#}"
-    );
-    assert!(!pipelined_write_landed(&local));
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-/// A batch the provider rejects as a request ran none of its statements. The
-/// commit fails with that error, as the first unbatched statement would have,
-/// instead of rerunning the checks and committing.
-#[tokio::test(flavor = "multi_thread")]
-async fn rejected_commit_check_request_fails_the_commit() {
+async fn non_guard_commit_check_errors_do_not_rerun() {
     let now = crate::control::now_ms();
     let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
-    let (path, local, fixture) =
-        pipelined_commit_fixture("pipelined_commit_rejected", &lease, 7).await;
-    let remote = fixture.db();
-    let state = Arc::clone(&fixture.state);
-    let error = remote
-        .with_conn_sync(move |conn| {
-            conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
-            conn.set_expected_writer_generation(Some(7));
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.execute_bounded(
-                "INSERT INTO meta(key,value) VALUES('pipelined','written')",
-                (),
-                4096,
-            )?;
-            state.lock().reject_next_multi_step_batch = Some("fixture rejected the batch");
-            tx.commit()
-        })
-        .expect_err("a rejected request must fail the commit");
-    assert!(
-        fixture.state.lock().reject_next_multi_step_batch.is_none(),
-        "the commit-check batch must be the rejected request"
-    );
-    assert!(
-        format!("{error:#}").contains("fixture rejected the batch"),
-        "{error:#}"
-    );
-    assert!(!pipelined_write_landed(&local));
-    let statements = fixture.take_statements();
-    assert!(
-        !statements.iter().any(
-            |sql| sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
-        ),
-        "no one-by-one rerun: {statements:#?}"
-    );
-    assert!(
-        !statements
-            .iter()
-            .any(|sql| sql.trim().to_ascii_uppercase().starts_with("COMMIT")),
-        "COMMIT is never sent: {statements:#?}"
-    );
-    drop(remote);
-    drop(fixture);
-    drop(local);
-    super::cleanup_db(&path);
-}
-
-/// Only a failed guard reruns the checks. A provider timeout, an error that
-/// ended the transaction, or one that merely quotes the guard's path returns
-/// the batch error without rerunning.
-#[tokio::test(flavor = "multi_thread")]
-async fn commit_check_step_errors_other_than_a_guard_do_not_rerun() {
-    let now = crate::control::now_ms();
-    let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
-    for (code, message, ends_transaction) in [
-        ("TRANSACTION_TIMEOUT", "Transaction timed out", false),
-        ("SQLITE_FULL", "database or disk is full", true),
-        // Quotes the guard's path but is not the guard's own error.
+    for (label, step_error, expected) in [
+        ("rejected request", None, "fixture rejected the batch"),
         (
-            "SQLITE_ERROR",
+            "TRANSACTION_TIMEOUT",
+            Some(("TRANSACTION_TIMEOUT", "Transaction timed out", false)),
+            "Transaction timed out",
+        ),
+        (
+            "SQLITE_FULL",
+            Some(("SQLITE_FULL", "database or disk is full", true)),
+            "database or disk is full",
+        ),
+        (
+            "quoted path syntax error",
+            Some((
+                "SQLITE_ERROR",
+                "near \"'jmodguard_commit_check'\": syntax error",
+                true,
+            )),
             "near \"'jmodguard_commit_check'\": syntax error",
-            true,
         ),
     ] {
-        let (path, local, fixture) =
-            pipelined_commit_fixture("pipelined_commit_step_error", &lease, 7).await;
-        let remote = fixture.db();
-        fixture.state.lock().fail_next_batch_step = Some((code, message, ends_transaction));
-        let (outcome, _) = pipelined_commit(&remote, &fixture.state, 7);
-        let error = outcome.expect_err(code);
-        assert!(format!("{error:#}").contains(message), "{code}: {error:#}");
-        assert!(!pipelined_write_landed(&local), "{code}");
-        let statements = fixture.take_data_statements();
+        let h = pipelined_commit_fixture("pipelined_commit_non_guard", &lease, 7).await;
+        let (outcome, _) =
+            pipelined_commit_with(&h.remote, &h.fixture.state, 7, move |_, state| {
+                let mut s = state.lock();
+                if let Some(err) = step_error {
+                    s.fail_next_batch_step = Some(err);
+                } else {
+                    s.reject_next_multi_step_batch = Some("fixture rejected the batch");
+                }
+            });
+        let error = outcome.expect_err(label);
         assert!(
-            !statements
-                .iter()
-                .any(|sql| sql.starts_with("SELECT value FROM meta")
-                    && sql.contains("active_bot_lease")),
-            "{code}: no one-by-one rerun: {statements:#?}"
+            format!("{error:#}").contains(expected),
+            "{label}: {error:#}"
         );
-        drop(remote);
-        drop(fixture);
-        drop(local);
-        super::cleanup_db(&path);
+        assert!(meta_val(&h.local, "pipelined").is_none(), "{label}");
+        assert!(
+            h.fixture
+                .state
+                .lock()
+                .reject_next_multi_step_batch
+                .is_none()
+        );
+        let statements = h.fixture.take_statements();
+        assert!(!has_lease_read(&statements), "{label}: {statements:#?}");
+        if step_error.is_none() {
+            assert!(
+                !statements
+                    .iter()
+                    .any(|sql| sql.trim().to_ascii_uppercase().starts_with("COMMIT")),
+                "COMMIT is never sent: {statements:#?}"
+            );
+        }
     }
 }
 
-/// With a commit lease probe, the receipt refresh and lease check run before
-/// the probe, as on the unbatched path. Only the epoch and capacity checks
-/// share the batch inside it.
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_lease_probe_keeps_the_refresh_and_lease_check_before_it() {
     let now = crate::control::now_ms();
     let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
     for (stored_generation, commits) in [(7, true), (8, false)] {
-        let (path, local, fixture) =
-            pipelined_commit_fixture("pipelined_commit_probe", &lease, stored_generation).await;
-        let remote = fixture.db();
-        let state = Arc::clone(&fixture.state);
+        let h = pipelined_commit_fixture("pipelined_commit_probe", &lease, stored_generation).await;
         let seen_before_probe = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&seen_before_probe);
-        let outcome = remote
-            .with_conn_sync(move |conn| {
-                conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
-                conn.set_expected_writer_generation(Some(7));
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_bounded(
-                    "INSERT INTO meta(key,value) VALUES('pipelined','written')",
-                    (),
-                    4096,
-                )?;
-                let probe_state = Arc::clone(&state);
+        let (outcome, requests) =
+            pipelined_commit_with(&h.remote, &h.fixture.state, 7, move |tx, state| {
+                let probe_state = Arc::clone(state);
                 tx.set_commit_lease_probe(Some(Arc::new(move |commit| {
                     *seen.lock() = probe_state.lock().statements.clone();
                     commit()
                 })));
-                let before = state.lock().requests;
-                let outcome = tx.commit();
-                Ok((outcome, state.lock().requests - before))
-            })
-            .unwrap();
-        let (outcome, requests) = outcome;
+            });
         assert_eq!(outcome.is_ok(), commits, "{outcome:?}");
-        assert_eq!(pipelined_write_landed(&local), commits);
+        assert_eq!(meta_val(&h.local, "pipelined").is_some(), commits);
         let before_probe = seen_before_probe.lock().clone();
         assert!(
             before_probe
                 .iter()
-                .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at")),
-            "{before_probe:#?}"
+                .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at"))
         );
-        assert!(
-            before_probe
-                .iter()
-                .any(|sql| sql.starts_with("SELECT value FROM meta")
-                    && sql.contains("active_bot_lease")),
-            "{before_probe:#?}"
-        );
+        assert!(has_lease_read(&before_probe));
         assert!(
             !before_probe
                 .iter()
-                .any(|sql| sql.contains("guild_writer_epoch")),
-            "{before_probe:#?}"
+                .any(|sql| sql.contains("guild_writer_epoch"))
         );
         if commits {
-            // Refresh, lease read (describe + cursor), the batch, then COMMIT.
             assert_eq!(requests, 5);
         }
-        drop(remote);
-        drop(fixture);
-        drop(local);
-        super::cleanup_db(&path);
     }
 }
