@@ -5320,13 +5320,21 @@ impl IndependentBotFixture {
 }
 
 async fn wait_for_bot_ready(bot: &mut Supervisor) {
-    if bot.running.is_none() {
-        bot.tick().await.unwrap();
-    }
-    while bot.readiness_receipt == ReadinessReceipt::Pending {
-        wait_for_ready_file(bot).await;
-        bot.tick().await.unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if bot.running.is_none() {
+            bot.tick().await.unwrap();
+        }
+        while bot.readiness_receipt == ReadinessReceipt::Pending {
+            let ready = &bot.running.as_ref().expect("child").ready_file;
+            wait_for_marker(ready).await;
+            bot.tick().await.unwrap();
+            if bot.readiness_receipt == ReadinessReceipt::Pending {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("fixture bot did not become ready");
 }
 
 async fn independent_exit_starts(root: &Path) -> Vec<String> {
@@ -8022,7 +8030,7 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
             }
             let (releases, blockers) = block_sqlite_pool(&db).await;
             resume.send(()).unwrap();
-            let early = tokio::time::timeout(Duration::from_millis(25), &mut restore)
+            let early = tokio::time::timeout(Duration::from_millis(100), &mut restore)
                 .await
                 .ok();
             let pending = early.is_none();
