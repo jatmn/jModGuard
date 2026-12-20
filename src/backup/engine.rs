@@ -343,6 +343,60 @@ pub struct VerifiedArchive {
     pub manifest: ArchiveManifest,
 }
 
+// SQL rows and object frames need not have the same order. Keep only the
+// digest of each expected header while streaming the archive.
+fn evidence_header_digest(meta: &EvidenceObjectHeader) -> Result<[u8; 32]> {
+    let digest = ring::digest::digest(&SHA256, &serde_json::to_vec(meta)?);
+    Ok(digest.as_ref().try_into()?)
+}
+
+fn collect_evidence_headers(batch: &DbRowBatch, expected: &mut HashSet<[u8; 32]>) -> Result<()> {
+    use super::format::SqlTypedValue::{Int, Text};
+
+    let DbTarget::GuildStore { store_id } = &batch.target else {
+        bail!("evidence journal outside a guild store");
+    };
+    StoreId::parse(store_id)?;
+    for row in &batch.rows {
+        let value = |name: &str| {
+            batch
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))
+                .and_then(|i| row.get(i))
+        };
+        let integer = |name| match value(name) {
+            Some(Int(n)) => Ok(*n),
+            _ => bail!("invalid evidence journal column {name}"),
+        };
+        let text = |name| match value(name) {
+            Some(Text(s)) => Ok(s.clone()),
+            _ => bail!("invalid evidence journal column {name}"),
+        };
+        if integer("state")? != 1 || integer("cancelled")? != 0 {
+            continue;
+        }
+        let guild_id = integer("guild_id")?;
+        let enrollment_id = text("enrollment_id")?;
+        let case_id = text("case_id")?;
+        let evidence_id = text("evidence_id")?;
+        let object_key =
+            guild_data::evidence_object_key(guild_id, &enrollment_id, &case_id, &evidence_id);
+        expected.insert(evidence_header_digest(&EvidenceObjectHeader {
+            store_id: store_id.clone(),
+            guild_id,
+            enrollment_id,
+            case_id,
+            evidence_id,
+            storage_id: text("storage_id")?,
+            object_key,
+            bytes: u64::try_from(integer("reserved_bytes")?)?,
+            sha256: text("sha256")?,
+        })?);
+    }
+    Ok(())
+}
+
 /// Stream-read and cryptographically verify every frame, per-part SHA-256,
 /// whole-archive `content_sha256`, and DDL AST without modifying any live state.
 pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Result<VerifiedArchive> {
@@ -376,6 +430,7 @@ pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Resul
     let mut active_db: Option<(DbTarget, HashSet<String>, DigestContext, u64)> = None;
     let mut finished_dbs: HashMap<DbTarget, DbPartSummary> = HashMap::new();
     let mut ev_hash = DigestContext::new(&SHA256);
+    let mut expected_evidence = HashSet::new();
     let mut active_ev: Option<(EvidenceObjectHeader, DigestContext, u64)> = None;
     let mut ev_count = 0u64;
     let mut ev_bytes = 0u64;
@@ -434,6 +489,9 @@ pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Resul
                     "row batch references undeclared table {:?}",
                     batch.table
                 );
+                if header.evidence_included && batch.table == "guild_case_evidence" {
+                    collect_evidence_headers(&batch, &mut expected_evidence)?;
+                }
                 *row_count = row_count.saturating_add(batch.rows.len() as u64);
                 h.update(&[TAG_DB_ROW_BATCH]);
                 h.update(&payload);
@@ -485,11 +543,12 @@ pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Resul
                 let meta: EvidenceObjectHeader =
                     serde_json::from_slice(&payload).context("corrupt evidence metadata")?;
                 ensure!(
-                    meta.object_key.starts_with("evidence/")
-                        && !meta.object_key.contains("..")
-                        && !meta.object_key.contains('\\')
-                        && !meta.object_key.chars().any(char::is_control),
+                    guild_data::valid_evidence_object_key(&meta.object_key),
                     "invalid archived evidence object key"
+                );
+                ensure!(
+                    expected_evidence.remove(&evidence_header_digest(&meta)?),
+                    "archived evidence object does not match guild_case_evidence"
                 );
                 ensure!(
                     meta.bytes > 0 && meta.bytes <= max_ev_file_bytes,

@@ -1,7 +1,8 @@
 use super::*;
 use crate::backup::crypto::{
     ArchiveFrameReader, ArchiveFrameWriter, TAG_DB_PART_END, TAG_DB_ROW_BATCH, TAG_DB_SCHEMA,
-    TAG_DB_SEQUENCES, TAG_HEADER, TAG_MANIFEST_FOOTER,
+    TAG_DB_SEQUENCES, TAG_EVIDENCE_CHUNK, TAG_EVIDENCE_END, TAG_EVIDENCE_META, TAG_HEADER,
+    TAG_MANIFEST_FOOTER,
 };
 use crate::backup::format::{
     ArchiveHeader, ArchiveManifest, ArchiveStoreMeta, DbInventoryEntry, DbPartSummary, DbRowBatch,
@@ -2867,11 +2868,9 @@ async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
     assert_eq!(event_data(&core).await, "archived,after");
 }
 
-/// An archived evidence key with a control character is refused at
-/// verification, so it never reaches a log line or a storage path.
 #[tokio::test]
-async fn archived_evidence_key_with_control_characters_is_refused() {
-    let dir = TempFixtureDir::new("evidence-key-control");
+async fn archived_evidence_key_must_be_canonical_and_match_the_journal() {
+    let dir = TempFixtureDir::new("evidence-key");
     let (core, tenant) = open_fixture_deployment(&dir, true);
     let enrollment = crate::db::enroll_guild(&core, 5150, 1_733_220_000_000)
         .await
@@ -2909,33 +2908,62 @@ async fn archived_evidence_key_with_control_characters_is_refused() {
         .unwrap();
     verify_archive_file(&base, None).unwrap();
     let crafted = dir.join("crafted.jmgbak");
-    {
+    for segment in [
+        "%2e%2e",
+        "5150?",
+        "5150#",
+        "",
+        ".",
+        "5150\nforged log line",
+        "5151",
+    ] {
         let mut reader =
             ArchiveFrameReader::open(BufReader::new(File::open(&base).unwrap()), None).unwrap();
         let mut writer =
             ArchiveFrameWriter::new(BufWriter::new(File::create(&crafted).unwrap()), None).unwrap();
-        let mut rewritten = 0;
-        while let Some((tag, payload)) = reader.next_frame().unwrap() {
-            if tag == crate::backup::crypto::TAG_EVIDENCE_META {
-                let mut meta: crate::backup::format::EvidenceObjectHeader =
-                    serde_json::from_slice(&payload).unwrap();
-                meta.object_key.push_str("\nforged log line");
-                rewritten += 1;
-                let _ = writer.write_json_frame(tag, &meta, true).unwrap();
-            } else {
-                writer.write_frame(tag, &payload, true).unwrap();
+        let mut evidence = ring::digest::Context::new(&ring::digest::SHA256);
+        while let Some((tag, mut payload)) = reader.next_frame().unwrap() {
+            // Keep both keys and the archive checksums consistent. Only the
+            // generated key format or the archived journal can rule this out.
+            match tag {
+                TAG_EVIDENCE_META | TAG_EVIDENCE_END => {
+                    let mut frame: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    let key = frame["object_key"].as_str().unwrap();
+                    frame["object_key"] = key.replacen("/5150/", &format!("/{segment}/"), 1).into();
+                    if tag == TAG_EVIDENCE_META && segment == "5151" {
+                        frame["guild_id"] = 5151.into();
+                    }
+                    payload = serde_json::to_vec(&frame).unwrap();
+                    evidence.update(&[tag]);
+                    evidence.update(&payload);
+                }
+                TAG_EVIDENCE_CHUNK => evidence.update(&payload),
+                TAG_MANIFEST_FOOTER => {
+                    let mut manifest: ArchiveManifest = serde_json::from_slice(&payload).unwrap();
+                    manifest.content_sha256 = writer.current_content_sha256();
+                    manifest.evidence.part_sha256 =
+                        super::crypto::digest_to_hex(evidence.clone().finish());
+                    writer.write_json_frame(tag, &manifest, false).unwrap();
+                    break;
+                }
+                _ => {}
             }
+            writer.write_frame(tag, &payload, true).unwrap();
         }
         writer.finish().unwrap();
-        assert_eq!(rewritten, 1);
+        let Err(error) = verify_archive_file(&crafted, None) else {
+            panic!("unexpectedly accepted guild segment {segment:?}");
+        };
+        let expected = if segment == "5151" {
+            "does not match guild_case_evidence"
+        } else {
+            "invalid archived evidence object key"
+        };
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{segment:?}: {error:#}"
+        );
     }
-    let Err(error) = verify_archive_file(&crafted, None) else {
-        panic!("a control character in an evidence key must be refused");
-    };
-    assert!(
-        format!("{error:#}").contains("invalid archived evidence object key"),
-        "{error:#}"
-    );
 }
 
 /// A journal that cannot be parsed is refused with the fence already armed,
