@@ -3752,6 +3752,11 @@ mod tests {
             CompleteOutcome::Suppressed(transport_gate())
         );
 
+        // Fresh detector (process restart) clears incomplete state while `blocked` still holds its reservation.
+        let fresh = fixture_detector(Limits::default());
+        assert!(fresh.state.lock().guilds.is_empty());
+        assert!(complete_report(&fresh, job(&fresh, now), &p, false, now).is_some());
+
         let inflight = job_with_hashes(&blocked, |_| Some(vec![[1; 32], [2; 32]]));
         let Report::Verified(recovered) = complete_report(&blocked, inflight, &p, false, now)
             .expect("in-flight hashes prove the match")
@@ -3809,11 +3814,6 @@ mod tests {
         assert_incomplete_automod(&cmp_vars, "comparison step budget");
         assert!(cmp_vars["action"].contains("no action"));
         assert!(!automod_notice(&cmp_vars).contains("http"));
-
-        // Fresh detector (process restart) clears incomplete state.
-        let fresh = fixture_detector(Limits::default());
-        assert!(fresh.state.lock().guilds.is_empty());
-        assert!(complete_report(&fresh, job(&fresh, now), &p, false, now).is_some());
     }
 
     #[test]
@@ -3943,7 +3943,7 @@ mod tests {
         ));
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum DispatchChange {
         None,
         PurgeLastHour,
@@ -4579,6 +4579,7 @@ mod tests {
     async fn run_dispatch_cases(rows: &[DispatchRow]) {
         let core = crate::logging::CoreTemplate::new();
         for &row in rows {
+            eprintln!("dispatch race scenario: {row:?}");
             image_dispatch_race_case(&core, row, Duration::ZERO).await;
         }
     }
