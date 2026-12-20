@@ -17,9 +17,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body::Frame;
 use jmodguard::backup::{
-    BackupPreview, ExportArtifactSummary, ExportOptions, RestorePhase, apply_restore_to_deployment,
-    base64_decode, base64_encode, deployment_archive_size_cap, export_deployment_to_file,
-    peek_archive_encryption, preview_restore_archive, sha256_file_hex,
+    BackupPreview, ExportArtifactSummary, ExportOptions, base64_decode, base64_encode,
+    deployment_archive_size_cap, export_deployment_to_file, peek_archive_encryption,
+    preview_restore_archive, sha256_file_hex,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -1816,13 +1816,12 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
         clear_maintenance: true,
     };
     let actor_i64 = i64::try_from(actor).unwrap_or(0);
-    let started_at = chrono::Utc::now().timestamp();
 
-    let outcome = if app.db.is_read_only() {
-        run_restore_via_bot_writer(&app, &job_id, actor_i64, &staged).await
-    } else {
-        run_restore_directly(&app, &job_id, actor, started_at, &staged).await
-    };
+    // Restores always run in the bot writer, whose journal and pre-restore
+    // backup survive restarts. A writable API handle has no writer link: its
+    // local control apply refuses the staging op, so the job fails before
+    // anything is written.
+    let outcome = run_restore_via_bot_writer(&app, &job_id, actor_i64, &staged).await;
 
     let _ = std::fs::remove_file(&staged.path);
 
@@ -1901,163 +1900,6 @@ fn recovery_required_message(has_pre_restore: bool) -> &'static str {
         "Restore needs manual recovery (see the error). Maintenance mode remains active; download the pre-restore backup for manual recovery."
     } else {
         "Restore needs manual recovery (see the error). Maintenance mode remains active; this job made no pre-restore backup, so follow the error to recover."
-    }
-}
-
-async fn run_restore_directly(
-    app: &Arc<ApiState>,
-    job_id: &str,
-    actor: u64,
-    started_at: i64,
-    staged: &StagedPreview,
-) -> RestoreJobOutcome {
-    let actor_i64 = i64::try_from(actor).unwrap_or(0);
-    let pre_id = format!("pre-{:016x}", rand::random::<u64>());
-    let pre_path = app.backups.root.join(format!("{pre_id}.jmgbak"));
-
-    // Writable API handles have no writer link. Own the local fence directly.
-    let owner = format!("restore:local:{job_id}");
-    if let Err(error) = app.db.set_restore_fence(&owner, true).await {
-        return RestoreJobOutcome::RolledBack {
-            message: format!("could not arm restore fence: {error:#}"),
-            pre_restore: None,
-        };
-    }
-
-    let terminal_defaults = app.db.read_terminal_defaults().unwrap_or_default();
-    let res = apply_restore_to_deployment(
-        &app.db,
-        &app.tenant,
-        jmodguard::backup::RestoreOptions {
-            fence_owner: &owner,
-            archive_path: &staged.path,
-            pre_restore_path: &pre_path,
-            password: staged.password.as_deref(),
-            default_prefix: &terminal_defaults.prefix,
-            retention_days: terminal_defaults.retention_days,
-        },
-        |phase, msg| {
-            let phase_str = match phase {
-                RestorePhase::Validating => "validating",
-                RestorePhase::PreRestoreBackup => "pre_restore_backup",
-                RestorePhase::ApplyingDatabases => "applying_databases",
-                RestorePhase::ApplyingEvidence => "applying_evidence",
-                RestorePhase::Bootstrapping => "bootstrapping",
-                RestorePhase::RollingBack => "rolling_back",
-                RestorePhase::Complete => "complete",
-            };
-            app.backups.update_job(job_id, |job| {
-                job.phase = phase_str.to_owned();
-                job.message = msg.to_owned();
-            });
-        },
-    )
-    .await;
-
-    match res {
-        Ok(outcome) => {
-            let pre_record =
-                format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
-            app.backups
-                .register_artifact(pre_record.clone(), ArtifactStorage::LocalFile(pre_path));
-            write_audit(
-                app,
-                actor,
-                BackupAuditInsert {
-                    created_at: started_at,
-                    actor_user_id: actor_i64,
-                    action: BackupAuditAction::RestoreStarted,
-                    core_schema_version: Some(outcome.restored_core_version),
-                    guild_schema_versions: outcome.restored_guild_versions.clone(),
-                    archive_checksum: Some(outcome.archive_sha256.clone()),
-                    outcome: BackupAuditOutcome::Success,
-                    detail: Some("maintenance restore started".to_owned()),
-                },
-            )
-            .await;
-            write_audit(
-                app,
-                actor,
-                BackupAuditInsert {
-                    created_at: chrono::Utc::now().timestamp(),
-                    actor_user_id: actor_i64,
-                    action: BackupAuditAction::RestoreSucceeded,
-                    core_schema_version: Some(outcome.restored_core_version),
-                    guild_schema_versions: outcome.restored_guild_versions.clone(),
-                    archive_checksum: Some(outcome.archive_sha256),
-                    outcome: BackupAuditOutcome::Success,
-                    detail: Some(format!(
-                        "restored core, {} store(s), {} evidence object(s)",
-                        outcome.restored_guild_versions.len(),
-                        outcome.evidence_restored
-                    )),
-                },
-            )
-            .await;
-            RestoreJobOutcome::Succeeded {
-                pre_restore: Some(pre_record),
-            }
-        }
-        Err(error) => {
-            let msg = error.to_string();
-            let recovery_required = error.requires_manual_recovery();
-            let pre_record = error.pre_restore_backup().map(|summary| {
-                let rec = format_artifact_record(pre_id, "pre_restore", summary);
-                app.backups
-                    .register_artifact(rec.clone(), ArtifactStorage::LocalFile(pre_path));
-                rec
-            });
-            if recovery_required {
-                let message = match app.db.set_restore_fence(&owner, true).await {
-                    Ok(()) => msg,
-                    Err(error) => {
-                        tracing::error!(
-                            "restore needs recovery and restore_fence could not be armed: {error:#}"
-                        );
-                        format!(
-                            "{msg} The restore fence could not be armed, so other processes can still write. This restore's recovery journal is in the API's temporary backup directory, which startup recovery does not scan, so a restart does not recover it: restore the downloadable pre-restore backup."
-                        )
-                    }
-                };
-                RestoreJobOutcome::RecoveryRequired {
-                    message,
-                    pre_restore: pre_record,
-                }
-            } else {
-                // The engine already released the fence on a completed rollback.
-                if !matches!(
-                    error,
-                    jmodguard::backup::RestoreApplyError::RolledBack { .. }
-                ) && let Err(error) = app.db.set_restore_fence(&owner, false).await
-                {
-                    return RestoreJobOutcome::RecoveryRequired {
-                        message: format!(
-                            "{msg} Writes could not be resumed afterwards: {error:#}."
-                        ),
-                        pre_restore: pre_record,
-                    };
-                }
-                write_audit(
-                    app,
-                    actor,
-                    BackupAuditInsert {
-                        created_at: chrono::Utc::now().timestamp(),
-                        actor_user_id: actor_i64,
-                        action: BackupAuditAction::RestoreFailed,
-                        core_schema_version: Some(db::CORE_SCHEMA_VERSION),
-                        guild_schema_versions: BTreeMap::new(),
-                        archive_checksum: Some(staged.archive_sha256.clone()),
-                        outcome: BackupAuditOutcome::Failed,
-                        detail: Some(msg.clone()),
-                    },
-                )
-                .await;
-                RestoreJobOutcome::RolledBack {
-                    message: msg,
-                    pre_restore: pre_record,
-                }
-            }
-        }
     }
 }
 
@@ -2500,7 +2342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_http_export_download_preview_confirm_restore_and_audit_flow() {
+    async fn owner_http_export_download_preview_confirm_and_audit_flow() {
         let t = setup_test_api().await;
         let origin = "https://panel.example.test";
 
@@ -2589,7 +2431,7 @@ mod tests {
             jmodguard::backup::sha256_hex(&archive_bytes)
         );
 
-        // 3. Mutate DB after export so restore must revert it.
+        // 3. Mutate DB after export so a restore would have to revert it.
         t.app
             .db
             .with_conn(|conn| {
@@ -2648,7 +2490,9 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // 6. Exact typed confirmation applies restore + creates downloadable pre-restore backup!
+        // 6. Exact typed confirmation starts a job, but restores run only in
+        // the bot writer (`backups_writer_link.rs`): this writable API has no
+        // writer link, so the job fails without touching the database.
         let (st, _, body) = send_req(
             &t.router,
             TestRequest {
@@ -2673,52 +2517,23 @@ mod tests {
         );
         let apply_json: Value = serde_json::from_slice(&body).unwrap();
         let restore_job_id = apply_json["job"]["id"].as_str().unwrap().to_owned();
-
         let done_restore = t
             .app
             .backups
             .wait_for_job_finished(&restore_job_id)
             .await
             .unwrap();
-        assert_eq!(
-            done_restore.state, "succeeded",
-            "restore failed: {done_restore:?}"
+        assert_eq!(done_restore.state, "failed", "{done_restore:?}");
+        assert!(
+            done_restore
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("requires the bot writer process")),
+            "{done_restore:?}"
         );
-        let (st, _, b) = send_req(
-            &t.router,
-            TestRequest {
-                method: "POST",
-                uri: &format!("/api/owner/backups/jobs/{restore_job_id}"),
-                cookie: Some(&t.owner_cookie),
-                origin: Some(origin),
-                ..Default::default()
-            },
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let j: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(j["job"]["state"], "succeeded");
-        let pre_restore_id = j["job"]["pre_restore_artifact"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        // Pre-restore backup is downloadable.
-        let (st, _, pre_bytes) = send_req(
-            &t.router,
-            TestRequest {
-                method: "POST",
-                uri: &format!("/api/owner/backups/{pre_restore_id}/download"),
-                cookie: Some(&t.owner_cookie),
-                origin: Some(origin),
-                ..Default::default()
-            },
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(pre_bytes.starts_with(b"JMGBAK01"));
-
-        // Restored row is back in core!
+        assert!(done_restore.pre_restore_artifact.is_none());
+        assert!(!t.app.backups.is_maintenance_active());
+        assert!(!t.app.db.is_restore_fenced().await.unwrap());
         let count: i64 = t
             .app
             .db
@@ -2734,9 +2549,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 0, "a writable API must not apply the restore itself");
 
-        // Audit log contains restore_started, restore_succeeded, and export_downloaded!
+        // Audit log records the download.
         let (st, _, overview_bytes) = send_req(
             &t.router,
             TestRequest {
@@ -2758,8 +2573,6 @@ mod tests {
             .iter()
             .filter_map(|e| e["action"].as_str())
             .collect();
-        assert!(actions.contains(&"restore_started"), "audit: {actions:?}");
-        assert!(actions.contains(&"restore_succeeded"), "audit: {actions:?}");
         assert!(actions.contains(&"export_downloaded"), "audit: {actions:?}");
     }
 

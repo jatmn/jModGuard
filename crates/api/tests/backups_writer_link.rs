@@ -520,5 +520,26 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     assert_eq!(st, StatusCode::OK);
     assert!(fail_pre_bytes.starts_with(b"JMGBAK01"));
 
+    // The bot audited both restores; the read-only API overview shows them.
+    let (st, overview) = send(
+        &router,
+        "/api/owner/backups",
+        &owner_cookie,
+        "application/json",
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let overview: Value = serde_json::from_slice(&overview).unwrap();
+    let actions: Vec<&str> = overview["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    for action in ["restore_started", "restore_succeeded", "restore_failed"] {
+        assert!(actions.contains(&action), "audit: {actions:?}");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
