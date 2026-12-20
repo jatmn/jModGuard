@@ -15,9 +15,9 @@ pub use crypto::{
 pub use engine::{
     ExportOptions, PendingRestoreJournal, RestoreApplyError, RestoreApplyOutcome, RestoreOptions,
     RestorePhase, VerifiedArchive, apply_restore_to_deployment, confirmation_phrase_for_checksum,
-    export_deployment_to_file, persistent_recovery_dir, preview_restore_archive,
-    recover_interrupted_restore_before_open, recover_interrupted_restore_on_startup,
-    verify_archive_file,
+    export_deployment_to_file, export_pause_owner, persistent_recovery_dir,
+    preview_restore_archive, recover_interrupted_restore_before_open,
+    recover_interrupted_restore_on_startup, verify_archive_file,
 };
 pub use format::{
     ArchiveHeader, ArchiveManifest, BackupPreview, DbTarget, ExportArtifactSummary,

@@ -1280,6 +1280,139 @@ async fn claim_journal_fence(conn: &libsql::Connection, owner: &str) -> Result<(
     Ok(())
 }
 
+/// Fence owner for an export pause: the pausing bot and a digest of the
+/// API's pause token, so readers of core meta and archives never see it.
+pub fn export_pause_owner(instance: &str, pause_id: &str) -> String {
+    format!(
+        "export:{instance}:{}",
+        super::crypto::sha256_hex(pause_id.as_bytes())
+    )
+}
+
+/// The bot named by an [`export_pause_owner`]. API-local, restore, legacy
+/// and malformed owners name none.
+fn export_pause_bot(owner: &str) -> Option<&str> {
+    let (instance, digest) = owner.strip_prefix("export:")?.split_once(':')?;
+    let hex = |raw: &str, len| raw.len() == len && raw.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(instance, 32) && hex(digest, 64)).then_some(instance)
+}
+
+/// What startup did with an export pause fence.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportFence {
+    /// No bot export pause holds the fence.
+    Untouched,
+    Released,
+    /// The pausing bot holds the writer lease until this time (ms).
+    Held(i64),
+}
+
+/// Release an export pause whose bot no longer holds the writer lease. A
+/// paused bot keeps renewing its lease and ends its own pause by a deadline,
+/// so only a bot that exited leaves one. The delete rechecks owner and lease
+/// in one statement.
+pub(crate) async fn release_abandoned_export_fence(
+    conn: &libsql::Connection,
+    now_ms: i64,
+) -> Result<ExportFence> {
+    let (owner, lease) = tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, async {
+        let mut rows = conn
+            .query(
+                "SELECT (SELECT value FROM meta WHERE key = 'restore_fence_owner'),
+                        (SELECT value FROM meta WHERE key = 'active_bot_lease')",
+                (),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok((None, None));
+        };
+        Ok::<_, libsql::Error>((row.get::<Option<String>>(0)?, row.get::<Option<String>>(1)?))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("reading the export pause owner timed out"))??;
+    let Some(instance) = owner.as_deref().and_then(export_pause_bot) else {
+        return Ok(ExportFence::Untouched);
+    };
+    if let Some((holder, expires)) = lease.as_deref().and_then(|value| value.rsplit_once(' '))
+        && holder == instance
+        && let Ok(expires) = expires.parse::<i64>()
+        && expires > now_ms
+    {
+        return Ok(ExportFence::Held(expires));
+    }
+    let released = tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        conn.execute(
+            "DELETE FROM meta WHERE key IN ('restore_fence', 'restore_fence_owner')
+               AND (SELECT value FROM meta WHERE key = 'restore_fence_owner') = ?1
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'active_bot_lease'
+                     AND substr(value, 1, 33) = ?2
+                     AND CAST(substr(value, 34) AS INTEGER) > ?3)",
+            libsql::params![owner.clone(), format!("{instance} "), now_ms],
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("releasing the export pause timed out"))??;
+    Ok(if released > 0 {
+        ExportFence::Released
+    } else {
+        ExportFence::Untouched
+    })
+}
+
+/// Before the database opens, release an export pause left by a bot that
+/// exited. A bot restarted at once first waits out the old lease (at most
+/// one TTL); a pausing bot still renewing it is left to end its own pause.
+async fn release_abandoned_export_pause(conn: &libsql::Connection) -> Result<bool> {
+    let mut waited = false;
+    loop {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match release_abandoned_export_fence(conn, now_ms).await? {
+            ExportFence::Untouched => return Ok(false),
+            ExportFence::Released => {
+                tracing::warn!(
+                    "released the write pause of a backup export whose bot exited; that export did not finish"
+                );
+                return Ok(true);
+            }
+            ExportFence::Held(expires) if !waited => {
+                waited = true;
+                let wait_ms = expires
+                    .saturating_sub(now_ms)
+                    .clamp(0, crate::db::ACTIVE_BOT_LEASE_TTL_MS)
+                    + 1_000;
+                tracing::warn!(
+                    wait_ms,
+                    "a backup export paused writes; waiting for its bot's writer lease to expire"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms.unsigned_abs())).await;
+            }
+            ExportFence::Held(_) => {
+                tracing::warn!(
+                    "the bot that paused writes for a backup export still holds the writer lease"
+                );
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// Raw core handle for recovery before `Db::open`.
+async fn open_core_raw(db_cfg: &crate::config::DbConfig) -> Result<libsql::Database> {
+    if db_cfg.url.trim().is_empty() {
+        libsql::Builder::new_local(db_cfg.path.clone())
+            .build()
+            .await
+            .context("failed opening local core DB for startup restore recovery")
+    } else {
+        libsql::Builder::new_remote(db_cfg.url.clone(), db_cfg.token.clone())
+            .connector(crate::remote_https::https_connector())
+            .build()
+            .await
+            .context("failed connecting to remote core DB for startup restore recovery")
+    }
+}
+
 /// Clear `meta.restore_fence` through a raw libSQL connection, retried once.
 async fn clear_raw_restore_fence(conn: &libsql::Connection, owner: &str) -> Result<()> {
     let mut last = None;
@@ -2060,22 +2193,25 @@ pub async fn recover_interrupted_restore_before_open(
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
     if !pending_journal_exists(&journal_path)? {
         confirm_no_pending_journal(recovery_dir)?;
+        // A new local deployment has no core file yet; the open creates it.
+        if db_cfg.url.trim().is_empty() && !db_cfg.path.exists() {
+            return Ok(false);
+        }
+        let released = async {
+            release_abandoned_export_pause(&open_core_raw(db_cfg).await?.connect()?).await
+        }
+        .await;
+        // The open still refuses a fence left in place.
+        if let Err(error) = released
+            && !format!("{error:#}").contains("no such table")
+        {
+            tracing::warn!("could not check for an export pause left by an exited bot: {error:#}");
+        }
         return Ok(false);
     }
 
     let core_remote = !db_cfg.url.trim().is_empty();
-    let core_raw = if core_remote {
-        libsql::Builder::new_remote(db_cfg.url.clone(), db_cfg.token.clone())
-            .connector(crate::remote_https::https_connector())
-            .build()
-            .await
-            .context("failed connecting to remote core DB for startup restore recovery")?
-    } else {
-        libsql::Builder::new_local(db_cfg.path.clone())
-            .build()
-            .await
-            .context("failed opening local core DB for startup restore recovery")?
-    };
+    let core_raw = open_core_raw(db_cfg).await?;
     // Fence other processes before reading the journal, verifying and
     // replaying: any write they made from here on would be replaced by the
     // replay, and an unreadable journal still means one may be needed. Replay keeps the live
@@ -2104,7 +2240,15 @@ pub async fn recover_interrupted_restore_before_open(
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal = parse_journal_file(&raw)?;
     if !core_meta_missing {
-        claim_journal_fence(&core_raw.connect()?, &journal.id).await?;
+        let conn = core_raw.connect()?;
+        // An export could pause only after the finished restore's fence was
+        // cleared, so an export fence left by an exited bot is not this
+        // journal's. An unfinished journal never releases one.
+        let released =
+            journal.status == JOURNAL_FINISHED && release_abandoned_export_pause(&conn).await?;
+        if !released {
+            claim_journal_fence(&conn, &journal.id).await?;
+        }
     }
     if journal.status == JOURNAL_FINISHED {
         // The restore (or an earlier recovery) completed; only its fence clear

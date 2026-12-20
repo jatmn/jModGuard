@@ -305,6 +305,22 @@ deployment backups from **Administration → Database backups** (`/administratio
   stores, and evidence are consistent without blocking ordinary read traffic.
   The bot refuses export pauses and resumes during a restore, even if the
   API restarts. Only the export that paused writes can resume them.
+  If no API resumes an export pause within 30 minutes (for example, because
+  the API stopped), the bot resumes writes itself and logs why. That export
+  fails: an export is published only when the bot confirms that its own
+  pause lasted until the export finished. If the bot stops while paused, the
+  next start releases that export's fence once the stopped bot's writer
+  lease has expired, waiting up to one lease (60 seconds), and then claims
+  the lease. A finished restore journal still on disk is removed then too.
+  It never releases a restore's fence or a fence without a bot export owner.
+  **Stale export fence on an earlier release:** a bot that stopped during an
+  export refuses to start with `restore is in progress`, as does a fence
+  left by such a release. Stop both services, confirm the bot's recovery
+  directory has no `pending-restore.json` and that `restore_fence_owner`, if
+  present, starts with `export:`, then run
+  `DELETE FROM meta WHERE key IN ('restore_fence', 'restore_fence_owner')`
+  on the core database. Setting only `restore_fence` to `0` leaves the owner
+  row, which blocks every later export and restore.
   Restores validate checksums and schema compatibility, require a dry-run
   preview and exact typed confirmation, enter a maintenance window (pausing bot
   writes/action queue and returning `503` on non-backup API routes), confirm the
