@@ -1613,7 +1613,8 @@ async fn startup_releases_an_export_fence_once_its_bot_lease_expired() {
     let killed = "a".repeat(32);
     let export = export_pause_owner(&killed, "pause");
     let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let expired_at = chrono::Utc::now().timestamp_millis() - 1;
+    // A lease that expired long before the wall clock startup recovery reads.
+    let expired_at = 1_733_220_000_000;
     let claimed_at = expired_at - crate::db::ACTIVE_BOT_LEASE_TTL_MS;
     let core = Db::open(&core_path, 4).unwrap();
     assert!(
