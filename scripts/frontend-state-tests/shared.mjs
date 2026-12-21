@@ -311,6 +311,16 @@ export function visibility(h, value) {
   h.document.dispatchEvent(new h.window.Event('visibilitychange'));
 }
 
+export async function nav(h, tab) {
+  h.app.navigate(tab);
+  await settle();
+}
+
+export async function setControl(control, value, type = 'input') {
+  control.value = value;
+  await fire(control, type);
+}
+
 // #620: visible help is one short idea per line; longer notes wait in a collapsed Good to know.
 export function visibleHelp(root) {
   return [...root.querySelectorAll('p')]

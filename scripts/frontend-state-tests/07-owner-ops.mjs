@@ -19,6 +19,7 @@ import {
   iconUrl,
   kpi,
   kpiValue,
+  nav,
   ownerHarness,
   platformGuild,
   platformMembersPath,
@@ -30,6 +31,7 @@ import {
   resourceHistory,
   resourcePoints,
   resourceSnapshot,
+  setControl,
   switcherGuilds,
   unknownDatabase,
   usageDatabase,
@@ -42,19 +44,9 @@ const buttonIn = (root, label) => [...root.querySelectorAll('button')].find(butt
 
 const clickButton = (root, label) => fire(buttonIn(root, label), 'click');
 
-async function setControl(control, value, type = 'input') {
-  control.value = value;
-  await fire(control, type);
-}
-
-async function openTab(h, tab) {
-  h.app.navigate(tab);
-  await settle();
-}
-
 async function ownerView(tab, read) {
   const h = ownerHarness(read);
-  await openTab(h, tab);
+  await nav(h, tab);
   return h;
 }
 
@@ -448,7 +440,7 @@ test('Platform Servers list shows unstarted imports and links to authorized Memb
     reconciliation_reason: 'gateway continuity interrupted', gap_at: Date.UTC(2026, 10, 23, 12) };
   const h = ownerHarness(async url => platformReply(url, snapshot));
   h.app.state.guilds = [{ id: PLATFORM_IDS[0], name: 'Alpha', access: 'manage' }];
-  await openTab(h, 'platform-analytics');
+  await nav(h, 'platform-analytics');
   const [first, second] = platformPanel(h, 'Servers').querySelectorAll('tbody tr');
   assert.equal(first.querySelector('.an-badge').textContent, 'not imported');
   assert.equal(first.querySelector('a').textContent, 'Import');
@@ -745,7 +737,7 @@ test('Database Usage polls only while visible, coalesces refreshes, ages retaine
   assert.equal(poll().length, 1);
   const pendingTimer = poll()[0][1];
   // Bot servers revalidates its own cached list while visible; leave for a page that does not.
-  await openTab(h, 'resources');
+  await nav(h, 'resources');
   assert.equal(poll().length, 0);
   assert.equal(h.documentListeners.has('visibilitychange'), false);
   await pendingTimer.fn();
@@ -803,9 +795,9 @@ test('a pending breakdown disables repeated clicks across overview refreshes and
   await fire(h.nodes.get('#refresh-usage'), 'click');
   await fire(breakdownButton(h), 'click');
   assert.equal(reads.length, 1, 'the native disabled control excludes overlapping reads');
-  await openTab(h, 'servers');
+  await nav(h, 'servers');
   overview = sample(2000000);
-  await openTab(h, 'usage');
+  await nav(h, 'usage');
   await fire(breakdownButton(h), 'click');
   assert.equal(reads.length, 2, 'the new visit starts an independent detail read');
   await answer(reads[0], sample(1000000));
@@ -1490,13 +1482,12 @@ test('a system admin can grant and approve enrollment without an owner workspace
   assert.equal(h.document.querySelector('a[href="/administration/index.html"]'), null);
   await setControl(content.querySelector('input'), userId);
   await clickButton(content, 'Grant access');
+  const grant = ['POST', '/api/server-admins/grant', { user_id: userId }];
+  assert.deepEqual(writes, [grant], 'the grant is sent before any approval');
   const approve = buttonIn(content, 'Approve');
   await assertReadKeepsFocus(h, queue, approve, returnAfterInterval);
   await fire(approve, 'click');
-  assert.deepEqual(writes, [
-    ['POST', '/api/server-admins/grant', { user_id: userId }],
-    ['POST', `/api/server-enrollments/${guildId}/approve`, { request_id: requestId }],
-  ]);
+  assert.deepEqual(writes, [grant, ['POST', `/api/server-enrollments/${guildId}/approve`, { request_id: requestId }]]);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
   assert.equal(buttonIn(content, 'Approve'), undefined, 'a failed refresh leaves no stale approval action');
   queue.failure = null;
@@ -2111,7 +2102,7 @@ test('Bot Resources uses one freshness window without rerendering history on idl
     observe(element) { if (element.localName === 'svg') resize.set(element, this.measure); }
     disconnect() {}
   };
-  await openTab(h, 'resources');
+  await nav(h, 'resources');
   const [bot, api] = resourceCards(h);
   const plot = bot.querySelector('.br-metric svg');
   const linePoints = () => plot.querySelector('polyline.br-tone-avg').getAttribute('points');
