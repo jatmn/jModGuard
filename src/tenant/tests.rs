@@ -285,7 +285,9 @@ impl Fixture {
 
     async fn enroll(&self, guild: i64, joined: i64) -> GuildEnrollment {
         let e = self.enroll_only(guild, joined).await;
-        self.activate(&e).await.unwrap();
+        self.activate(&e)
+            .await
+            .expect("fixture guild must activate");
         e
     }
 
@@ -1263,7 +1265,7 @@ async fn enrollment_retirement_and_activation_lifecycle_matrix() {
         let f = tpl.open();
         let old = f.enroll_only(10, 100).await;
         if stage > 0 {
-            f.activate(&old).await;
+            f.activate(&old).await.expect("fixture guild must activate");
         }
         f.retire(10, 100).await;
         if stage > 0 {
@@ -1442,7 +1444,11 @@ async fn evidence_cleanup_pending_and_blocked_erasure_progress() {
         );
 
         let lower = f.enroll_only(5, 100).await;
-        reopened.activate(lower).await.unwrap();
+        reopened
+            .activate(lower)
+            .await
+            .unwrap()
+            .expect("fixture guild must activate");
         f.retire(5, 100).await;
         assert!(
             reopened.drive_erasure().await.unwrap(),
@@ -1895,11 +1901,27 @@ async fn ban_reason_case_history_and_crash_recovery() {
     assert_eq!(live.hist_len(&queued).await, 2);
     assert_eq!(live.hist_len(&old_manual).await, 1);
     assert_eq!(live.hist_len(&manual).await, 1);
-    let cond = format!(
-        "guild_id=10 AND user_id=97 AND event_type='ban_reason_edit' \
-         AND json_extract(data,'$.ban_id')={unlinked_ban} AND json_extract(data,'$.reason')='spam'"
+    let (count, edited_ban, reason) =
+        f.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), json_extract(data, '$.ban_id'), json_extract(data, '$.reason') \
+                 FROM events WHERE guild_id=10 AND user_id=97 AND event_type='ban_reason_edit'",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<i64>(0)?,
+                        row.get::<i64>(1)?,
+                        row.get::<String>(2)?,
+                    ))
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (count, edited_ban, reason.as_str()),
+        (1, unlinked_ban, "spam")
     );
-    assert_eq!(f.count("events", &cond).await, 1);
     drop((live, f));
 
     // 2) History recovery replays missed tenant appends and missed core acknowledgments without duplication.
