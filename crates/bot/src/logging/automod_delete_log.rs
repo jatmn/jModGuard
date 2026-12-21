@@ -1,9 +1,18 @@
+use super::tests::replay_snapshot;
 use super::*;
+use crate::automod_delete_marks::UnconfirmedMarkRemoval::{Removed, ReplayPlainDelete};
+use crate::automod_delete_marks::{
+    AutomodDeleteRoutes, AutomodSettlement, DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS,
+    PreparedAutomodDelete, UnconfirmedMarkRemoval, UnconfirmedRemoval,
+};
 use crate::config::BotProcessConfig;
 use crate::db::Db;
+use crate::snapshot_capture::{acquire_report_slot, peel_automod_bulk_chunk};
 use crate::state::BotState;
 use jmodguard::db::SqlExecutor;
 use serenity::model::id::{ChannelId, GuildId, MessageId};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 struct Fixture {
@@ -94,6 +103,259 @@ impl LogDelivery for Sink {
     }
 }
 
+impl Sink {
+    fn bodies(&self) -> Vec<String> {
+        self.messages
+            .lock()
+            .iter()
+            .map(|(channel, body)| format!("{channel} {body}"))
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_none(&self, label: &str) {
+        let bodies = self.bodies();
+        assert!(bodies.is_empty(), "{label}: {bodies:?}");
+    }
+
+    /// Exactly one report was sent, to `channel`, with every `present` text and no `absent` text.
+    #[track_caller]
+    fn assert_one(&self, label: &str, channel: u64, present: &[&str], absent: &[&str]) {
+        let bodies = self.bodies();
+        assert_eq!(bodies.len(), 1, "{label}: {bodies:?}");
+        assert_eq!(self.messages.lock()[0].0.get(), channel, "{label}");
+        for text in present {
+            assert!(bodies[0].contains(text), "{label}, no {text}: {bodies:?}");
+        }
+        for text in absent {
+            assert!(!bodies[0].contains(text), "{label}, {text}: {bodies:?}");
+        }
+    }
+}
+
+const GUILD: GuildId = GuildId::new(789);
+const SOURCE: ChannelId = ChannelId::new(456);
+const PENDING: &[MessageId] = &[MessageId::new(123)];
+const AUTOMOD_AND_PLAIN: &[(&str, i64)] = &[("automod_delete", 901), ("message_delete", 902)];
+const BULK_ONLY: &[(&str, i64)] = &[("message_bulk_delete", 903)];
+const IGNORE_AUTHOR: &str = r#"{"users":["42"],"channels":[]}"#;
+const IGNORE_CHANNEL: &str = r#"{"users":[],"channels":["456"]}"#;
+const AUTOMOD_TITLE: &str = "Automod message deleted";
+const BULK_BODY: &str = "bulk fallback body";
+const BULK_DETAILS: &str = "last observed: bulk fallback body";
+
+fn badword(message: u64) -> AutomodDeleteContext<'static> {
+    AutomodDeleteContext {
+        guild_id: 789,
+        channel: 456,
+        message,
+        rule_id: "badword",
+        rule_name: "Bad words",
+        reason: "",
+    }
+}
+
+fn owned(ctx: AutomodDeleteContext<'_>) -> OwnedAutomodDeleteContext {
+    OwnedAutomodDeleteContext {
+        guild_id: ctx.guild_id,
+        channel: ctx.channel,
+        message: ctx.message,
+        rule_id: ctx.rule_id.into(),
+        rule_name: ctx.rule_name.into(),
+        reason: ctx.reason.into(),
+    }
+}
+
+/// A snapshot without an observation gap. `replay_snapshot` is the same row with one.
+fn sample_retained(content: &str) -> MessageSnapshot {
+    MessageSnapshot {
+        continuous: true,
+        ..replay_snapshot(content)
+    }
+}
+
+impl Fixture {
+    async fn route(&self, routes: &[(&str, i64)]) {
+        for (event, channel) in routes {
+            db::upsert_log_channel(&self.app.db, 789, event, *channel)
+                .await
+                .unwrap();
+        }
+        self.app.invalidate_configs();
+    }
+
+    async fn filter(&self, event: &'static str, data: &'static str) {
+        self.app
+            .db
+            .with_conn(move |conn| {
+                conn.execute_bounded(
+                    "INSERT INTO log_filters(guild_id,event_type,data) VALUES(789,?1,?2)",
+                    db::params![event, data],
+                    65_536,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        self.app.invalidate_configs();
+    }
+
+    fn prepare(&self, ctx: AutomodDeleteContext<'_>) -> PreparedAutomodDelete {
+        self.app.automod_delete_marks.prepare_delete(
+            ctx.guild_id,
+            ctx.channel,
+            ctx.message,
+            ctx.rule_id,
+            ctx.rule_name,
+            ctx.reason,
+        )
+    }
+
+    fn confirm(
+        &self,
+        prepared: &PreparedAutomodDelete,
+        ctx: AutomodDeleteContext<'_>,
+    ) -> Option<AutomodSettlement> {
+        self.app.automod_delete_marks.confirm_prepared(
+            prepared,
+            AutomodDeleteRoutes::default(),
+            ctx,
+        )
+    }
+
+    /// REST succeeds before the gateway delete arrives.
+    fn confirmed(&self, ctx: AutomodDeleteContext<'_>) {
+        assert!(self.confirm(&self.prepare(ctx), ctx).is_none());
+    }
+
+    fn holds_mark(&self, message: u64) -> bool {
+        let marks = self.app.automod_delete_marks.inner.lock();
+        marks.contains(789, 456, message)
+    }
+
+    /// Fills `maps` correlation maps, live marks first and then overflow rows,
+    /// with other messages. Returns the attempt for message 0.
+    fn fill_marks(&self, maps: u64) -> PreparedAutomodDelete {
+        let filler = |message| {
+            self.prepare(AutomodDeleteContext {
+                rule_id: "filler",
+                rule_name: "Filler",
+                ..badword(message)
+            })
+        };
+        let first = filler(0);
+        for message in 1..MAX_AUTOMOD_DELETE_MARKS as u64 * maps {
+            filler(message);
+        }
+        first
+    }
+
+    fn observe(&self, message: u64, retained: Option<&MessageSnapshot>) -> Option<MessageReport> {
+        observed_delete_report(&self.app, GUILD, SOURCE, MessageId::new(message), retained)
+    }
+
+    async fn emit(&self, sink: &Sink, report: MessageReport) -> Delivery {
+        emit_to(&self.app, sink, report.guild_id, report.event, report.vars).await
+    }
+
+    async fn complete(
+        &self,
+        sink: &Sink,
+        prepared: &PreparedAutomodDelete,
+        ctx: AutomodDeleteContext<'_>,
+    ) {
+        complete_prepared_automod_delete(&self.app, sink, prepared, ctx).await;
+    }
+
+    async fn emit_settlement(
+        &self,
+        sink: &Sink,
+        settlement: &AutomodSettlement,
+        fallback_to_bulk: bool,
+    ) {
+        let ctx = AutomodDeleteContext {
+            rule_id: &settlement.rule_id,
+            rule_name: &settlement.rule_name,
+            reason: &settlement.reason,
+            ..badword(123)
+        };
+        let retained = settlement.retained.as_ref();
+        emit_reconciled_automod_delete(&self.app, sink, ctx, retained, fallback_to_bulk).await;
+    }
+
+    #[track_caller]
+    fn rest_failed(
+        &self,
+        message: u64,
+        prepared: &PreparedAutomodDelete,
+        action: UnconfirmedMarkRemoval,
+    ) -> UnconfirmedRemoval {
+        let removal =
+            self.app
+                .automod_delete_marks
+                .remove_unconfirmed(789, 456, message, prepared.attempt);
+        assert_eq!(removal.action, action, "message {message}");
+        removal
+    }
+
+    async fn replay(&self, sink: &Sink, message: u64, removal: &UnconfirmedRemoval) {
+        let id = MessageId::new(message);
+        replay_unconfirmed_plain_delete(&self.app, sink, GUILD, SOURCE, id, removal).await;
+    }
+
+    fn uncertain_settlement(&self, prepared: &PreparedAutomodDelete) -> Option<AutomodSettlement> {
+        self.app
+            .automod_delete_marks
+            .take_uncertain_gateway_settlement(789, 456, 123, prepared.attempt)
+    }
+
+    /// Runs one bulk chunk that holds only message 123.
+    fn peel_one(&self, individual_route: bool) -> BulkTranscript {
+        let mut transcript = BulkTranscript::new(1);
+        let peeled = peel_automod_bulk_chunk(
+            &self.app,
+            GUILD,
+            SOURCE,
+            PENDING,
+            &mut transcript,
+            individual_route,
+        );
+        assert!(peeled.is_empty());
+        let kept = if individual_route { &[] } else { PENDING };
+        assert_eq!(transcript.pending_automod, kept);
+        assert_eq!(transcript.total, kept.len());
+        transcript
+    }
+
+    async fn settle_bulk(&self, sink: &Sink, outcome: BulkDeliveryOutcome) {
+        settle_bulk_delivery(&self.app, sink, GUILD, SOURCE, PENDING, outcome).await;
+    }
+
+    fn hold_report_slots(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let held = (0..32)
+            .map(|_| acquire_report_slot(&self.app).unwrap())
+            .collect();
+        assert!(
+            acquire_report_slot(&self.app).is_none(),
+            "report slots must be saturated"
+        );
+        held
+    }
+
+    /// Polls `send` until it is the one report waiting for a delivery slot.
+    async fn poll_until_queued(&self, send: Pin<&mut impl Future<Output = ()>>) {
+        let waiters = &self.app.log_delivery_waiters;
+        tokio::select! {
+            _ = send => panic!("report completed before admission"),
+            _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while waiters.available_permits() == 128 {
+                    tokio::task::yield_now().await;
+                }
+            }) => assert_eq!(waiters.available_permits(), 127),
+        }
+    }
+}
+
 #[test]
 fn automod_delete_template_fits_discord_limit() {
     let template = crate::defaults::activity_log_templates()
@@ -128,701 +390,211 @@ fn automod_delete_template_fits_discord_limit() {
 }
 
 #[tokio::test]
-async fn confirmed_mark_emits_automod_delete_not_plain_delete() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    );
-    let report = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("automod report");
-    assert_eq!(report.event, "automod_delete");
-    assert_eq!(report.vars["rule"], "Bad words");
-    let sink = Sink::default();
-    assert_eq!(
-        emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await,
-        Delivery::Sent
-    );
-    let body = sink.messages.lock()[0].1.to_string();
-    assert!(body.contains("Bad words"));
-    let plain = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("plain follow-up");
-    assert_eq!(plain.event, "message_delete");
+async fn confirmed_mark_relabels_only_its_own_gateway_delete_once() {
+    let core = CoreTemplate::new();
+    for (message, rule_id, rule_name) in [(123, "badword", "Bad words"), (10, "invite", "Invites")]
+    {
+        let f = core.fixture();
+        // Without an automod_delete channel the report falls back to message_delete.
+        f.route(&[("message_delete", 456)]).await;
+        // An unrelated delete, or any delete after a restart, has no mark.
+        assert!(!f.app.automod_delete_marks.inner.lock().contains(1, 2, 3));
+        for (guild, channel, id) in [(1, 2, 3), (789, 456, 999)] {
+            let (guild, channel) = (GuildId::new(guild), ChannelId::new(channel));
+            let report = observed_delete_report(&f.app, guild, channel, MessageId::new(id), None)
+                .expect("plain delete");
+            assert_eq!(report.event, "message_delete", "{id}");
+        }
+
+        f.confirmed(AutomodDeleteContext {
+            rule_id,
+            rule_name,
+            ..badword(message)
+        });
+        let report = f.observe(message, None).expect("automod report");
+        assert_eq!(report.event, "automod_delete");
+        assert_eq!(report.vars["rule"], rule_name);
+        let sink = Sink::default();
+        assert_eq!(f.emit(&sink, report).await, Delivery::Sent);
+        sink.assert_one(rule_id, 456, &[rule_name], &[]);
+        for (plain, label) in [(message, "second echo"), (message + 1, "bulk sibling")] {
+            let report = f.observe(plain, None).expect(label);
+            assert_eq!(report.event, "message_delete", "{rule_id} {label}");
+        }
+    }
 }
 
 #[tokio::test]
-async fn automod_delete_channel_falls_back_to_message_delete() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "invite", "Invites", "");
-    f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "invite",
-            rule_name: "Invites",
-            reason: "",
-        },
-    );
-    let report = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("report");
-    let sink = Sink::default();
-    emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-    assert_eq!(sink.messages.lock()[0].0, ChannelId::new(456));
+async fn gateway_first_delete_logs_one_automod_report_after_rest_success() {
+    let core = CoreTemplate::new();
+    for (rule_id, rule_name, text) in [
+        ("badword", "Bad words", None),
+        ("repeated_text", "Repeated text", None),
+        ("badword", "Bad words", Some("kept through settlement")),
+    ] {
+        let f = core.fixture();
+        f.route(&[("automod_delete", 456)]).await;
+        let ctx = AutomodDeleteContext {
+            rule_id,
+            rule_name,
+            ..badword(123)
+        };
+        let prepared = f.prepare(ctx);
+        let retained = text.map(sample_retained);
+        assert!(f.observe(123, retained.as_ref()).is_none());
+        assert!(f.holds_mark(123));
+        let settlement = f.confirm(&prepared, ctx).expect("REST success reconciles");
+        assert_eq!(settlement.rule_id, rule_id);
+        let sink = Sink::default();
+        f.emit_settlement(&sink, &settlement, false).await;
+        let content = text.unwrap_or("unavailable (not captured)");
+        sink.assert_one(rule_name, 456, &[rule_name, content], &[]);
+        assert!(!f.holds_mark(123));
+    }
 }
 
 #[tokio::test]
-async fn unrelated_delete_stays_plain() {
-    let f = Fixture::new();
-    let report = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(999),
-        None,
-    )
-    .expect("plain delete");
-    assert_eq!(report.event, "message_delete");
-}
-
-#[tokio::test]
-async fn restart_substitute_has_no_mark() {
-    let f = Fixture::new();
-    assert!(!f.app.automod_delete_marks.inner.lock().contains(1, 2, 3));
-    let report = observed_delete_report(
-        &f.app,
-        GuildId::new(1),
-        ChannelId::new(2),
-        MessageId::new(3),
-        None,
-    )
-    .expect("plain delete");
-    assert_eq!(report.event, "message_delete");
-}
-
-#[tokio::test]
-async fn double_emit_path_consumes_mark_once() {
-    let f = Fixture::new();
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    );
-    let first = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("first");
-    assert_eq!(first.event, "automod_delete");
-    let second = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("second");
-    assert_eq!(second.event, "message_delete");
-}
-
-#[tokio::test]
-async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 456)
-        .await
-        .unwrap();
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
+async fn gateway_first_delete_replays_one_plain_report_without_rest_success() {
+    const PLAIN: &[(&str, i64)] = &[("message_delete", 456)];
+    let core = CoreTemplate::new();
+    // `text` is the snapshot content and coverage the report must show.
+    let uncaptured = ["unavailable (not captured)", "observation unavailable"];
+    for (label, routes, channel, retained, uncertain, text) in [
+        ("failed", PLAIN, 456, None, false, uncaptured),
+        (
+            "failed with a snapshot",
+            PLAIN,
+            456,
+            Some(sample_retained("plain replay body")),
+            false,
+            ["plain replay body", "later edits may be missing"],
+        ),
+        (
+            "uncertain",
+            AUTOMOD_AND_PLAIN,
+            902,
+            Some(replay_snapshot("after uncertain REST")),
+            true,
+            ["after uncertain REST", "observation gap or restart"],
+        ),
+        (
+            "external bulk",
+            AUTOMOD_AND_PLAIN,
+            902,
             None,
-        )
-        .is_none()
-    );
-    assert!(
-        f.app
-            .automod_delete_marks
-            .inner
-            .lock()
-            .contains(789, 456, 123)
-    );
-    let reconcile = f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    );
-    assert_eq!(
-        reconcile.as_ref().map(|s| s.rule_id.as_str()),
-        Some("badword")
-    );
-    let sink = Sink::default();
-    let reconcile = reconcile.unwrap();
-    emit_reconciled_automod_delete(
-        &f.app,
-        &sink,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: &reconcile.rule_id,
-            rule_name: &reconcile.rule_name,
-            reason: &reconcile.reason,
-        },
-        reconcile.retained.as_ref(),
-        false,
-    )
-    .await;
-    assert_eq!(sink.messages.lock().len(), 1);
-    assert!(
-        !f.app
-            .automod_delete_marks
-            .inner
-            .lock()
-            .contains(789, 456, 123)
-    );
-}
-
-#[tokio::test]
-async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 456)
-        .await
-        .unwrap();
-    let delete_attempt = f.app.automod_delete_marks.prepare_delete(
-        789,
-        456,
-        123,
-        "repeated_text",
-        "Repeated text",
-        "",
-    );
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            None,
-        )
-        .is_none()
-    );
-    let reconcile = f
-        .app
-        .automod_delete_marks
-        .confirm_prepared(
-            &delete_attempt,
-            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 123,
-                rule_id: "repeated_text",
-                rule_name: "Repeated text",
-                reason: "",
-            },
-        )
-        .expect("spam reconcile");
-    let sink = Sink::default();
-    emit_reconciled_automod_delete(
-        &f.app,
-        &sink,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: &reconcile.rule_id,
-            rule_name: &reconcile.rule_name,
-            reason: &reconcile.reason,
-        },
-        reconcile.retained.as_ref(),
-        false,
-    )
-    .await;
-    assert_eq!(sink.messages.lock().len(), 1);
-    assert!(
-        sink.messages.lock()[0]
-            .1
-            .to_string()
-            .contains("Repeated text")
-    );
-}
-
-async fn set_log_filter(app: &BotState, event: &str, data: Option<&str>) {
-    let event = event.to_string();
-    let data = data.map(str::to_string);
-    app.db
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "DELETE FROM log_filters WHERE guild_id=789 AND event_type=?1",
-                db::params![event.clone()],
-                65_536,
-            )?;
-            if let Some(data) = data {
-                conn.execute_bounded(
-                    "INSERT INTO log_filters(guild_id,event_type,data) VALUES(789,?1,?2)",
-                    db::params![event, data],
-                    65_536,
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-    app.invalidate_configs();
+            true,
+            uncaptured,
+        ),
+    ] {
+        let f = core.fixture();
+        f.route(routes).await;
+        let prepared = f.prepare(badword(123));
+        if label == "external bulk" {
+            let ids = [MessageId::new(123), MessageId::new(124)];
+            let mut transcript = BulkTranscript::new(2);
+            let peeled =
+                peel_automod_bulk_chunk(&f.app, GUILD, SOURCE, &ids, &mut transcript, true);
+            assert!(
+                peeled.is_empty(),
+                "an external bulk delete is not this bot's confirmed delete"
+            );
+        } else {
+            assert!(f.observe(123, retained.as_ref()).is_none(), "{label}");
+        }
+        if uncertain {
+            assert!(f.uncertain_settlement(&prepared).is_none(), "{label}");
+        }
+        let removal = f.rest_failed(123, &prepared, ReplayPlainDelete);
+        assert!(removal.released_settlement.is_none(), "{label}");
+        let sink = Sink::default();
+        f.replay(&sink, 123, &removal).await;
+        let present = ["Message deleted", text[0], text[1]];
+        sink.assert_one(label, channel, &present, &[AUTOMOD_TITLE]);
+        assert_eq!(
+            sink.messages.lock()[0].1["embeds"][0]["fields"][4]["name"],
+            "💬 Last observed text",
+            "{label}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn automod_delete_fallback_inherits_message_delete_ignore_filter() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    set_log_filter(
-        &f.app,
-        "message_delete",
-        Some(r#"{"users":["42"],"channels":[]}"#),
-    )
-    .await;
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    );
-    let mut report = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("report");
+    f.route(&[("message_delete", 456)]).await;
+    f.filter("message_delete", IGNORE_AUTHOR).await;
+    f.confirmed(badword(123));
+    let mut report = f.observe(123, None).expect("report");
+    assert_eq!(report.event, "automod_delete");
     report.vars.insert("user_id".into(), "42".into());
     let sink = Sink::default();
-    let delivery = emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-    assert_eq!(delivery, Delivery::Unconfigured);
-    assert!(sink.messages.lock().is_empty());
+    assert_eq!(f.emit(&sink, report).await, Delivery::Unconfigured);
+    sink.assert_none("ignored author");
 }
 
 #[tokio::test]
 async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    set_log_filter(
-        &f.app,
-        "message_delete",
-        Some(r#"{"users":["42"],"channels":[]}"#),
-    )
-    .await;
+    f.route(&[("message_delete", 456)]).await;
+    f.filter("message_delete", IGNORE_AUTHOR).await;
     remember_message(&f.app, 789, 456, 123, Some(42), None, None);
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            None,
-        )
-        .is_none()
-    );
-    let peek = message_delete_report_peek(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-    );
+    let prepared = f.prepare(badword(123));
+    assert!(f.observe(123, None).is_none());
+    let peek = message_delete_report_peek(&f.app, GUILD, SOURCE, MessageId::new(123));
     assert_eq!(peek.vars["user_id"], "42");
     let sink = Sink::default();
-    assert_eq!(
-        emit_to(&f.app, &sink, peek.guild_id, peek.event, peek.vars).await,
-        Delivery::Unconfigured
-    );
-    let reconcile = f
-        .app
-        .automod_delete_marks
-        .confirm_prepared(
-            &delete_attempt,
-            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 123,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "",
-            },
-        )
-        .unwrap();
-    emit_reconciled_automod_delete(
-        &f.app,
-        &sink,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: &reconcile.rule_id,
-            rule_name: &reconcile.rule_name,
-            reason: &reconcile.reason,
-        },
-        reconcile.retained.as_ref(),
-        false,
-    )
-    .await;
-    assert!(sink.messages.lock().is_empty());
-}
-
-#[test]
-fn bulk_transcript_peel_automod_suppresses_empty_bulk() {
-    let mut all_automod = BulkTranscript::new(2);
-    all_automod.peel_automod_delete();
-    all_automod.peel_automod_delete();
-    assert!(!all_automod.worth_sending());
-
-    let mut mixed = BulkTranscript::new(2);
-    mixed.peel_automod_delete();
-    mixed.push_unknown(MessageId::new(11));
-    assert_eq!(mixed.total, 1);
-    assert!(mixed.worth_sending());
-}
-
-#[tokio::test]
-async fn bulk_mix_splits_automod_from_plain_ids() {
-    let f = Fixture::new();
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 10, "badword", "Bad words", "");
-    f.app.automod_delete_marks.confirm_prepared(
-        &delete_attempt,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 10,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    );
-    let automod = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(10),
-        None,
-    )
-    .expect("automod");
-    let plain = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(11),
-        None,
-    )
-    .expect("plain");
-    assert_eq!(automod.event, "automod_delete");
-    assert_eq!(plain.event, "message_delete");
-}
-
-#[tokio::test]
-async fn rest_failure_replays_plain_delete_after_gateway_pending() {
-    use crate::automod_delete_marks::UnconfirmedMarkRemoval;
-
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            None,
-        )
-        .is_none()
-    );
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, delete_attempt);
-    assert_eq!(removal.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
-    let sink = Sink::default();
-    emit_plain_message_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        removal.retained.as_ref(),
-    )
-    .await;
-    assert_eq!(sink.messages.lock().len(), 1);
+    assert_eq!(f.emit(&sink, peek).await, Delivery::Unconfigured);
+    let settlement = f.confirm(&prepared, badword(123)).unwrap();
+    f.emit_settlement(&sink, &settlement, false).await;
+    sink.assert_none("ignored author");
 }
 
 #[test]
 fn automod_delete_report_peeks_snippet_identity() {
     let f = Fixture::new();
     remember_message(&f.app, 789, 456, 123, Some(42), Some("hello"), None);
-    let automod = automod_delete_report(
-        &f.app,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-        None,
-    );
+    let automod = automod_delete_report(&f.app, badword(123), None);
     assert_eq!(automod.vars["user_id"], "42");
-    let plain = message_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-    );
+    let plain = message_delete_report(&f.app, GUILD, SOURCE, MessageId::new(123));
     assert_eq!(plain.vars["user_id"], "42");
 }
 
 #[test]
-fn bulk_peel_only_when_automod_individually_routable() {
-    let automod = Some(MessageReport {
-        retained_expiries: Default::default(),
-        guild_id: GuildId::new(789),
-        event: "automod_delete",
-        vars: BTreeMap::new(),
-    });
-    assert!(!peel_automod_from_bulk(&automod, false));
-    assert!(peel_automod_from_bulk(&automod, true));
-    assert!(!peel_automod_from_bulk(&None, false));
-    assert!(peel_automod_from_bulk(&None, true));
-
-    let mut bulk_only = BulkTranscript::new(2);
-    if peel_automod_from_bulk(&automod, false) {
-        bulk_only.peel_automod_delete();
-    } else {
-        bulk_only.push_unknown(MessageId::new(10));
-    }
-    assert_eq!(bulk_only.total, 2);
-    assert!(bulk_only.worth_sending());
-}
-
-fn sample_retained(content: &str) -> crate::db::guild_data::MessageSnapshot {
-    use crate::db::guild_data::{MessageSnapshot, SnapshotFields};
-    MessageSnapshot {
-        guild_id: 789,
-        channel_id: 456,
-        message_id: 123,
-        fields: SnapshotFields {
-            content: Some(content.into()),
-            author_id: Some(42),
-            ..Default::default()
-        },
-        created_at_ms: 1,
-        first_observed_at_ms: 1,
-        last_observed_at_ms: 1,
-        edit_at_ms: None,
-        expires_at_ms: chrono::Utc::now().timestamp_millis() + 86_400_000,
-        generation: 1,
-        coverage_epoch: 1,
-        continuous: true,
-        content_supplied: true,
-        attachments_supplied: false,
-    }
-}
-
-#[tokio::test]
-async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
+fn bulk_transcript_drops_only_individually_routable_automod_ids() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 456)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let retained = sample_retained("kept through settlement");
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            Some(&retained),
-        )
-        .is_none()
-    );
-    let reconcile = f
-        .app
-        .automod_delete_marks
-        .confirm_prepared(
-            &delete_attempt,
-            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 123,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "",
-            },
-        )
-        .unwrap();
-    let sink = Sink::default();
-    emit_reconciled_automod_delete(
-        &f.app,
-        &sink,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: &reconcile.rule_id,
-            rule_name: &reconcile.rule_name,
-            reason: &reconcile.reason,
-        },
-        reconcile.retained.as_ref(),
-        false,
-    )
-    .await;
-    let body = sink.messages.lock()[0].1.to_string();
-    assert!(body.contains("kept through settlement"));
-}
+    f.prepare(badword(10));
+    let pending = f.observe(10, None);
+    assert!(pending.is_none());
+    let plain = f.observe(11, None);
+    let automod = Some(automod_delete_report(&f.app, badword(10), None));
+    for (label, report, peeled_with_route) in [
+        ("automod", &automod, true),
+        ("pending", &pending, true),
+        ("plain", &plain, false),
+    ] {
+        assert!(!peel_automod_from_bulk(report, false), "{label}");
+        assert_eq!(
+            peel_automod_from_bulk(report, true),
+            peeled_with_route,
+            "{label}"
+        );
+    }
 
-#[tokio::test]
-async fn rest_failure_replay_uses_stashed_retained_snapshot() {
-    use crate::automod_delete_marks::UnconfirmedMarkRemoval;
-
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let retained = sample_retained("plain replay body");
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            Some(&retained),
-        )
-        .is_none()
-    );
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, delete_attempt);
-    assert_eq!(removal.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
-    let sink = Sink::default();
-    emit_plain_message_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        removal.retained.as_ref(),
-    )
-    .await;
-    let body = sink.messages.lock()[0].1.to_string();
-    assert!(body.contains("plain replay body"));
+    let mut kept = BulkTranscript::new(2);
+    for id in [10, 11] {
+        kept.push_unknown(MessageId::new(id));
+        assert_eq!(kept.total, 2);
+        assert!(kept.worth_sending());
+    }
+    let mut mixed = BulkTranscript::new(2);
+    mixed.peel_automod_delete();
+    mixed.push_unknown(MessageId::new(11));
+    assert_eq!(mixed.total, 1);
+    assert!(mixed.worth_sending());
+    let mut all_automod = BulkTranscript::new(2);
+    all_automod.peel_automod_delete();
+    all_automod.peel_automod_delete();
+    assert!(!all_automod.worth_sending());
 }
 
 const PRE_PR_AUTOMOD_DELETE_TEMPLATE: &str = "**:wastebasket: {rule} (`{rule_id}`) deleted `{message_id}` in {channel}**\n\n**Reason:** {reason}";
@@ -830,9 +602,6 @@ const PRE_PR_AUTOMOD_DELETE_TEMPLATE: &str = "**:wastebasket: {rule} (`{rule_id}
 #[tokio::test]
 async fn saved_pre_pr_automod_delete_template_renders_reason() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
     db::upsert_template(
         &f.app.db,
         789,
@@ -841,279 +610,33 @@ async fn saved_pre_pr_automod_delete_template_renders_reason() {
     )
     .await
     .unwrap();
-    f.app.invalidate_configs();
-    let prepared = f.app.automod_delete_marks.prepare_delete(
-        789,
-        456,
-        123,
-        "badword",
-        "Bad words",
-        "blocked term",
-    );
-    f.app.automod_delete_marks.confirm_prepared(
-        &prepared,
-        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "blocked term",
-        },
-    );
-    let report = observed_delete_report(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        None,
-    )
-    .expect("confirmed delete");
-    assert_eq!(
-        report.vars.get("reason").map(String::as_str),
-        Some("blocked term")
-    );
+    f.route(&[("automod_delete", 901)]).await;
+    f.confirmed(AutomodDeleteContext {
+        reason: "blocked term",
+        ..badword(123)
+    });
+    let report = f.observe(123, None).expect("confirmed delete");
+    assert_eq!(report.vars["reason"], "blocked term");
     let sink = Sink::default();
-    emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-    let body = sink.messages.lock()[0].1.to_string();
-    assert!(body.contains("**Reason:** blocked term"), "{body}");
-    assert!(!body.contains("{reason}"), "{body}");
-}
-
-#[tokio::test]
-async fn external_bulk_during_pending_delete_timeout_stays_a_plain_delete() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let prepared =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    let mut transcript = BulkTranscript::new(2);
-    let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123), MessageId::new(124)],
-        &mut transcript,
-        true,
-    );
-    assert!(
-        peeled.iter().all(|report| report.event != "automod_delete"),
-        "an external bulk delete is not this bot's confirmed delete"
-    );
-    let sink = Sink::default();
-    if let Some(settlement) = f
-        .app
-        .automod_delete_marks
-        .take_uncertain_gateway_settlement(789, 456, 123, prepared.attempt)
-    {
-        emit_reconciled_automod_delete(
-            &f.app,
-            &sink,
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 123,
-                rule_id: &settlement.rule_id,
-                rule_name: &settlement.rule_name,
-                reason: &settlement.reason,
-            },
-            settlement.retained.as_ref(),
-            settlement.fallback_to_bulk,
-        )
-        .await;
-    } else {
-        let removal =
-            f.app
-                .automod_delete_marks
-                .remove_unconfirmed(789, 456, 123, prepared.attempt);
-        if let Some(settlement) = removal.released_settlement.as_ref() {
-            emit_reconciled_automod_delete(
-                &f.app,
-                &sink,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: &settlement.rule_id,
-                    rule_name: &settlement.rule_name,
-                    reason: &settlement.reason,
-                },
-                settlement.retained.as_ref(),
-                settlement.fallback_to_bulk,
-            )
-            .await;
-        }
-        replay_unconfirmed_plain_delete(
-            &f.app,
-            &sink,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            &removal,
-        )
-        .await;
-    }
-    let bodies = sink_bodies(&sink);
-    assert!(
-        bodies
-            .iter()
-            .any(|body| body.contains("902") && body.contains("Message deleted")),
-        "{bodies:?}"
-    );
-    assert!(
-        bodies
-            .iter()
-            .all(|body| !body.contains("Automod message deleted")),
-        "{bodies:?}"
-    );
-}
-
-#[tokio::test]
-async fn uncertain_gateway_timeout_keeps_plain_delete_and_retained_text() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let mut retained = sample_retained("after uncertain REST");
-    retained.continuous = false;
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            Some(&retained),
-        )
-        .is_none()
-    );
-    assert!(
-        f.app
-            .automod_delete_marks
-            .take_uncertain_gateway_settlement(789, 456, 123, delete_attempt)
-            .is_none()
-    );
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, delete_attempt);
-    assert_eq!(
-        removal.action,
-        crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-    );
-    let sink = Sink::default();
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        &removal,
-    )
-    .await;
-    let sent = sink.messages.lock();
-    assert_eq!(sent[0].0, ChannelId::new(902));
-    let body = sent[0].1.to_string();
-    assert!(body.contains("Message deleted"), "{body}");
-    assert!(!body.contains("Automod message deleted"), "{body}");
-    assert!(body.contains("after uncertain REST"), "{body}");
-    assert_eq!(
-        sent[0].1["embeds"][0]["fields"][4]["name"],
-        "💬 Last observed text"
-    );
-}
-
-#[test]
-fn bulk_only_config_keeps_pending_automod_in_transcript() {
-    let mut bulk_only = BulkTranscript::new(2);
-    assert!(!peel_automod_from_bulk(&None, false));
-    bulk_only.push_unknown(MessageId::new(10));
-    assert_eq!(bulk_only.total, 2);
-    assert!(bulk_only.worth_sending());
-}
-
-#[test]
-fn unhooked_bulk_chunk_keeps_gateway_pending_in_transcript_without_individual_route() {
-    let f = Fixture::new();
-    f.app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 10, "badword", "Bad words", "");
-    let mut transcript = BulkTranscript::new(2);
-    for id in [10_u64, 11] {
-        let report = observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(id),
-            None,
-        );
-        if peel_automod_from_bulk(&report, false) {
-            transcript.peel_automod_delete();
-        } else {
-            transcript.push_unknown(MessageId::new(id));
-        }
-    }
-    assert_eq!(transcript.total, 2);
-    assert!(transcript.worth_sending());
+    f.emit(&sink, report).await;
+    let present = ["**Reason:** blocked term"];
+    sink.assert_one("saved template", 901, &present, &["{reason}"]);
 }
 
 #[tokio::test]
 async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let held: Vec<_> = (0..32)
-        .map(|_| crate::snapshot_capture::acquire_report_slot(&f.app).unwrap())
-        .collect();
+    f.route(&[("automod_delete", 901)]).await;
+    let held = f.hold_report_slots();
     let before = f.app.log_delivery_failures.load(Ordering::Relaxed);
     let sink = Arc::new(Sink::default());
-    emit_reconciled_automod_delete(
-        &f.app,
-        sink.as_ref(),
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-        None,
-        false,
-    )
-    .await;
+    emit_reconciled_automod_delete(&f.app, sink.as_ref(), badword(123), None, false).await;
     spawn_reconciled_automod_delete(
         Arc::clone(&f.app),
         Arc::clone(&sink),
-        OwnedAutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 124,
-            rule_id: "badword".into(),
-            rule_name: "Bad words".into(),
-            reason: String::new(),
-        },
+        owned(badword(124)),
         None,
         false,
     );
@@ -1125,12 +648,12 @@ async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     })
     .await
     .expect("spawned reconcile did not log under report-slot saturation");
-    let bodies = sink_bodies(sink.as_ref());
+    let bodies = sink.bodies();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(
         bodies
             .iter()
-            .all(|body| body.contains("901") && body.contains("Bad words")),
+            .all(|body| body.starts_with("901 ") && body.contains("Bad words")),
         "{bodies:?}"
     );
     assert_eq!(
@@ -1152,18 +675,9 @@ enum BulkOutcome {
 
 #[tokio::test]
 async fn pending_bulk_automod_keeps_a_destination_for_every_route_and_outcome() {
-    let routes = [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, true, false),
-        (true, false, true),
-        (false, true, true),
-        (true, true, true),
-    ];
     let core = CoreTemplate::new();
-    for (automod, message, bulk) in routes {
+    for routes in 0..8 {
+        let routes = [1, 2, 4].map(|route| routes & route != 0);
         for outcome in [
             BulkOutcome::Success,
             BulkOutcome::Failure,
@@ -1171,432 +685,140 @@ async fn pending_bulk_automod_keeps_a_destination_for_every_route_and_outcome() 
             BulkOutcome::Uncertain,
             BulkOutcome::Race,
         ] {
-            account_pending_bulk(&core, automod, message, bulk, outcome, false, false).await;
+            account_pending_bulk(&core, routes, outcome, None).await;
         }
     }
-    account_pending_bulk(&core, true, false, true, BulkOutcome::Failure, true, false).await;
-    account_pending_bulk(&core, true, false, true, BulkOutcome::Failure, false, true).await;
+    for filter in [IGNORE_AUTHOR, IGNORE_CHANNEL] {
+        let routes = [true, false, true];
+        account_pending_bulk(&core, routes, BulkOutcome::Failure, Some(filter)).await;
+    }
 }
 
 async fn account_pending_bulk(
     core: &CoreTemplate,
-    automod: bool,
-    message: bool,
-    bulk: bool,
+    [automod, message, bulk]: [bool; 3],
     outcome: BulkOutcome,
-    filter_author: bool,
-    filter_channel: bool,
+    filter: Option<&'static str>,
 ) {
+    let label =
+        format!("automod={automod} message={message} bulk={bulk} {outcome:?} filter={filter:?}");
     let f = core.fixture();
-    if automod {
-        db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-            .await
-            .unwrap();
+    for (enabled, route) in [
+        (automod, ("automod_delete", 901)),
+        (message, ("message_delete", 902)),
+        (bulk, ("message_bulk_delete", 903)),
+    ] {
+        if enabled {
+            f.route(&[route]).await;
+        }
     }
-    if message {
-        db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-            .await
-            .unwrap();
+    if let Some(filter) = filter {
+        f.filter("message_bulk_delete", filter).await;
     }
-    if bulk {
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-    }
-    if filter_author {
-        set_log_filter(
-            &f.app,
-            "message_bulk_delete",
-            Some(r#"{"users":["42"],"channels":[]}"#),
-        )
-        .await;
-    }
-    if filter_channel {
-        set_log_filter(
-            &f.app,
-            "message_bulk_delete",
-            Some(r#"{"users":[],"channels":["456"]}"#),
-        )
-        .await;
-    }
-    f.app.invalidate_configs();
     let cfg = f.app.configs.get(&f.app.db, 789).await.unwrap();
-    let automod_individual = channel_for(&cfg, "automod_delete").is_some();
-    let bulk_configured = channel_for(&cfg, "message_bulk_delete").is_some();
-    let message_configured = channel_for(&cfg, "message_delete").is_some();
-    assert_eq!(automod_individual, automod || message, "{outcome:?}");
-    assert_eq!(bulk_configured, bulk);
-    assert_eq!(message_configured, message);
+    let individual = channel_for(&cfg, "automod_delete").is_some();
+    assert_eq!(individual, automod || message, "{label}");
+    assert_eq!(channel_for(&cfg, "message_bulk_delete").is_some(), bulk);
+    assert_eq!(channel_for(&cfg, "message_delete").is_some(), message);
 
-    let attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    let mut retained = sample_retained("bulk fallback body");
-    retained.continuous = false;
+    let prepared = f.prepare(badword(123));
+    let retained = replay_snapshot(BULK_BODY);
     let mut transcript = BulkTranscript::new(2);
-    for id in [123_u64, 124] {
-        let row = (id == 123).then_some(&retained);
-        let report = observed_bulk_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(id),
-            row,
-        );
-        if peel_automod_from_bulk(&report, automod_individual) {
+    for (id, row) in [(123, Some(&retained)), (124, None)] {
+        let id = MessageId::new(id);
+        let report = observed_bulk_delete_report(&f.app, GUILD, SOURCE, id, row);
+        if peel_automod_from_bulk(&report, individual) {
             transcript.peel_automod_delete();
-        } else if id == 123 {
-            transcript.push(MessageId::new(id), row);
+        } else if row.is_some() {
+            transcript.push(id, row);
         } else {
-            transcript.push_unknown(MessageId::new(id));
+            transcript.push_unknown(id);
         }
     }
-    let kept_pending = bulk_configured && transcript.total == 2;
+    // Only a pending id without an individual route stays in the transcript.
+    assert_eq!(transcript.total, if individual { 1 } else { 2 }, "{label}");
+
     let sink = Sink::default();
-    match outcome {
-        BulkOutcome::Success => {
-            let settlement = f
-                .app
-                .automod_delete_marks
-                .confirm_prepared(
-                    &attempt,
-                    crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-                    AutomodDeleteContext {
-                        guild_id: 789,
-                        channel: 456,
-                        message: 123,
-                        rule_id: "badword",
-                        rule_name: "Bad words",
-                        reason: "",
-                    },
-                )
-                .expect("gateway observation settles on success");
-            emit_reconciled_automod_delete(
-                &f.app,
-                &sink,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: &settlement.rule_id,
-                    rule_name: &settlement.rule_name,
-                    reason: &settlement.reason,
-                },
-                settlement.retained.as_ref(),
-                false,
-            )
-            .await;
+    if outcome == BulkOutcome::Success {
+        let settlement = f
+            .confirm(&prepared, badword(123))
+            .expect("gateway observation settles on success");
+        f.emit_settlement(&sink, &settlement, false).await;
+    } else {
+        if matches!(outcome, BulkOutcome::Uncertain | BulkOutcome::Cancel) {
+            assert!(f.uncertain_settlement(&prepared).is_none(), "{label}");
         }
-        BulkOutcome::Failure | BulkOutcome::Race => {
-            let removal =
-                f.app
-                    .automod_delete_marks
-                    .remove_unconfirmed(789, 456, 123, attempt.attempt);
-            assert_eq!(
-                removal.action,
-                crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete,
-                "{automod} {message} {bulk} {outcome:?}"
-            );
-            assert!(!removal.covered_by_bulk, "{automod} {message} {bulk}");
-            assert!(!removal.bulk_inflight);
-            replay_unconfirmed_plain_delete(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(123),
-                &removal,
-            )
-            .await;
-        }
-        BulkOutcome::Uncertain | BulkOutcome::Cancel => {
-            if let Some(settlement) = f
-                .app
-                .automod_delete_marks
-                .take_uncertain_gateway_settlement(789, 456, 123, attempt.attempt)
-            {
-                emit_reconciled_automod_delete(
-                    &f.app,
-                    &sink,
-                    AutomodDeleteContext {
-                        guild_id: 789,
-                        channel: 456,
-                        message: 123,
-                        rule_id: &settlement.rule_id,
-                        rule_name: &settlement.rule_name,
-                        reason: &settlement.reason,
-                    },
-                    settlement.retained.as_ref(),
-                    false,
-                )
-                .await;
-            } else {
-                let removal =
-                    f.app
-                        .automod_delete_marks
-                        .remove_unconfirmed(789, 456, 123, attempt.attempt);
-                if removal.action
-                    == crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-                {
-                    assert!(!removal.covered_by_bulk);
-                    replay_unconfirmed_plain_delete(
-                        &f.app,
-                        &sink,
-                        GuildId::new(789),
-                        ChannelId::new(456),
-                        MessageId::new(123),
-                        &removal,
-                    )
-                    .await;
-                }
-            }
-        }
+        let removal = f.rest_failed(123, &prepared, ReplayPlainDelete);
+        assert!(!removal.covered_by_bulk, "{label}");
+        assert!(!removal.bulk_inflight, "{label}");
+        f.replay(&sink, 123, &removal).await;
     }
     if outcome == BulkOutcome::Race {
-        let before = sink.messages.lock().len();
-        f.app.snapshots.mark_deleted(
-            GuildId::new(789),
-            ChannelId::new(456),
-            &[MessageId::new(123), MessageId::new(124)],
-        );
-        let mut later = vec![MessageId::new(123), MessageId::new(124)];
-        later.retain(|id| {
-            !f.app
-                .snapshots
-                .deletion_recorded(GuildId::new(789), ChannelId::new(456), *id)
-        });
+        let ids = [MessageId::new(123), MessageId::new(124)];
+        f.app.snapshots.mark_deleted(GUILD, SOURCE, &ids);
         assert!(
-            later.is_empty(),
+            ids.iter()
+                .all(|id| f.app.snapshots.deletion_recorded(GUILD, SOURCE, *id)),
             "a later bulk must not log the same ids again"
         );
-        assert_eq!(sink.messages.lock().len(), before);
     }
 
-    let messages = sink.messages.lock();
-    let bodies: Vec<String> = messages
-        .iter()
-        .map(|(channel, body)| format!("{} {}", channel, body))
-        .collect();
-    let label = format!(
-        "{automod} {message} {bulk} {outcome:?} author={filter_author} channel={filter_channel} {bodies:?}"
-    );
-    let automod_logged = bodies.iter().any(|body| {
-        body.contains("901")
-            && body.contains("Automod message deleted")
-            && body.contains("Bad words")
-    }) || bodies.iter().any(|body| {
-        !automod && message && body.contains("902") && body.contains("Automod message deleted")
-    });
-    let plain_logged = bodies
-        .iter()
-        .any(|body| body.contains("902") && body.contains("Message deleted"));
-    let bulk_logged = bodies.iter().any(|body| body.contains("903"));
-    match outcome {
-        BulkOutcome::Success => {
-            if automod || message {
-                assert!(automod_logged, "automod report missing: {label}");
-                assert!(
-                    !kept_pending,
-                    "successful automod also stayed in bulk: {label}"
-                );
-                assert!(
-                    !bulk_logged,
-                    "successful automod duplicated into bulk: {label}"
-                );
-            } else if bulk {
-                assert!(
-                    kept_pending,
-                    "bulk transcript dropped the pending id: {label}"
-                );
-                assert!(
-                    messages.is_empty(),
-                    "no individual route should send: {label}"
-                );
-            } else {
-                assert!(messages.is_empty(), "{label}");
-            }
+    if outcome == BulkOutcome::Success {
+        let present = [AUTOMOD_TITLE, "Bad words"];
+        match (automod, message) {
+            (true, _) => sink.assert_one(&label, 901, &present, &[]),
+            (false, true) => sink.assert_one(&label, 902, &present, &[]),
+            (false, false) => sink.assert_none(&label),
         }
-        BulkOutcome::Failure | BulkOutcome::Race | BulkOutcome::Uncertain | BulkOutcome::Cancel => {
-            if filter_channel {
-                assert!(
-                    messages.is_empty(),
-                    "channel exclusion must suppress the bulk fallback: {label}"
-                );
-                assert!(!kept_pending, "{label}");
-            } else if filter_author {
-                assert!(bulk_logged, "{label}");
-                assert!(
-                    bodies
-                        .iter()
-                        .all(|body| !body.contains("bulk fallback body")),
-                    "filtered bulk exposed retained text: {label}"
-                );
-                assert!(!kept_pending, "{label}");
-            } else if message {
-                assert!(plain_logged, "plain delete missing: {label}");
-                assert!(!kept_pending, "{label}");
-                assert!(!bulk_logged, "plain delete also emitted bulk: {label}");
-            } else if automod && bulk {
-                assert!(
-                    bulk_logged,
-                    "failed automod was not replayed to bulk: {label}"
-                );
-                assert!(
-                    bodies
-                        .iter()
-                        .any(|body| body.contains("last observed: bulk fallback body")),
-                    "{label}"
-                );
-                assert!(!kept_pending, "{label}");
-                assert!(!automod_logged, "{label}");
-            } else if bulk {
-                assert!(kept_pending, "bulk-only pending id was peeled: {label}");
-                assert_eq!(messages.len(), 1, "{label}");
-                assert!(
-                    bodies.iter().any(|body| body.contains("903")
-                        && body.contains("last observed: bulk fallback body")),
-                    "undelivered bulk did not fall back: {label}"
-                );
-                assert!(!automod_logged, "{label}");
-            } else {
-                assert!(messages.is_empty(), "{label}");
-            }
-        }
+    } else if filter == Some(IGNORE_AUTHOR) {
+        let present = ["excluded by user filter"];
+        sink.assert_one(&label, 903, &present, &[AUTOMOD_TITLE, BULK_BODY]);
+    } else if message {
+        sink.assert_one(&label, 902, &["Message deleted"], &[AUTOMOD_TITLE]);
+    } else if bulk && filter.is_none() {
+        sink.assert_one(&label, 903, &[BULK_DETAILS], &[AUTOMOD_TITLE]);
+    } else {
+        sink.assert_none(&label);
     }
-    assert!(messages.len() <= 1, "duplicate report: {label}");
 }
 
-fn observe_bulk_only_pending(f: &Fixture) -> crate::automod_delete_marks::AutomodDeleteAttempt {
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    let mut retained = sample_retained("bulk fallback body");
-    retained.continuous = false;
-    assert!(
-        observed_bulk_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            Some(&retained),
-        )
-        .is_none(),
-        "observing a pending delete must not emit"
-    );
-    attempt
-}
-
-async fn replay_bulk_only_rest_failure(
-    f: &Fixture,
-    attempt: crate::automod_delete_marks::AutomodDeleteAttempt,
-    sink: &Sink,
-) -> crate::automod_delete_marks::UnconfirmedRemoval {
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, attempt);
-    assert_eq!(
-        removal.action,
-        crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-    );
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        &removal,
-    )
-    .await;
-    removal
-}
-
-fn sink_bodies(sink: &Sink) -> Vec<String> {
-    sink.messages
-        .lock()
-        .iter()
-        .map(|(channel, body)| format!("{channel} {body}"))
-        .collect()
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BulkRoute {
+    Open,
+    ReportSlotsHeld,
+    Blocked,
+    Filtered(&'static str),
 }
 
 #[tokio::test]
-async fn bulk_only_slot_saturation_replays_one_log_when_rest_fails() {
-    for rest_during_inflight in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
-        let attempt = observe_bulk_only_pending(&f);
-        let pending = [MessageId::new(123)];
-        begin_bulk_delivery(&f.app, GuildId::new(789), ChannelId::new(456), &pending);
-        let held: Vec<_> = (0..32)
-            .map(|_| crate::snapshot_capture::acquire_report_slot(&f.app).unwrap())
-            .collect();
-        assert!(
-            crate::snapshot_capture::acquire_report_slot(&f.app).is_none(),
-            "report slots must be saturated"
-        );
-        let sink = Sink::default();
-        if rest_during_inflight {
-            let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-            assert!(removal.bulk_inflight);
-            assert!(!removal.covered_by_bulk);
-            assert!(
-                sink.messages.lock().is_empty(),
-                "in-flight bulk must defer the fallback"
-            );
-            settle_bulk_delivery(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                &pending,
-                BulkDeliveryOutcome::Failed,
-            )
-            .await;
-        } else {
-            settle_bulk_delivery(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                &pending,
-                BulkDeliveryOutcome::Failed,
-            )
-            .await;
-            let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-            assert!(!removal.bulk_inflight);
-            assert!(!removal.covered_by_bulk);
-        }
-        drop(held);
-        let bodies = sink_bodies(&sink);
-        assert_eq!(bodies.len(), 1, "{bodies:?}");
-        assert!(
-            bodies[0].contains("903") && bodies[0].contains("last observed: bulk fallback body"),
-            "{bodies:?}"
-        );
-        assert!(
-            !bodies[0].contains("Automod message deleted"),
-            "fallback must not be labeled automod: {bodies:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
-    for blocked in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        if blocked {
-            f.app.invalidate_configs();
+async fn bulk_only_rest_failure_replays_only_an_undelivered_unsuppressed_bulk() {
+    use BulkDeliveryOutcome::{Delivered, Failed};
+    let fallback = Some((BULK_DETAILS, AUTOMOD_TITLE));
+    let core = CoreTemplate::new();
+    // `inflight` rows fail the REST delete before the transcript send settles.
+    // The last column is the text one replayed report must show and must hide.
+    for (route, inflight, outcome, replayed) in [
+        (BulkRoute::ReportSlotsHeld, false, Failed, fallback),
+        (BulkRoute::ReportSlotsHeld, true, Failed, fallback),
+        (BulkRoute::Filtered(IGNORE_CHANNEL), true, Failed, None),
+        (BulkRoute::Blocked, true, Failed, None),
+        (
+            BulkRoute::Filtered(IGNORE_AUTHOR),
+            true,
+            Failed,
+            Some(("excluded by user filter", BULK_BODY)),
+        ),
+        (BulkRoute::Open, false, Delivered, None),
+        (BulkRoute::Open, true, Delivered, None),
+    ] {
+        let label = format!("{route:?} inflight={inflight} {outcome:?}");
+        let f = core.fixture();
+        f.route(BULK_ONLY).await;
+        match route {
+            BulkRoute::Filtered(filter) => f.filter("message_bulk_delete", filter).await,
             // Remembered at process start; the block lasts the full target TTL.
-            f.app
+            BulkRoute::Blocked => f
+                .app
                 .remembered_discord_targets
                 .remember_permanent_for_test(
                     crate::discord::DiscordRestTarget::GuildChannel {
@@ -1604,141 +826,62 @@ async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
                         channel: 903,
                     },
                     f.app.start,
-                );
-        } else {
-            set_log_filter(
-                &f.app,
-                "message_bulk_delete",
-                Some(r#"{"users":[],"channels":["456"]}"#),
-            )
-            .await;
+                ),
+            BulkRoute::Open | BulkRoute::ReportSlotsHeld => {}
         }
         let cfg = f.app.configs.get(&f.app.db, 789).await.unwrap();
-        assert!(
-            bulk_log_suppressed(&f.app, &cfg, 789, ChannelId::new(456)),
-            "blocked={blocked}"
+        assert_eq!(
+            bulk_log_suppressed(&f.app, &cfg, 789, SOURCE),
+            matches!(
+                route,
+                BulkRoute::Blocked | BulkRoute::Filtered(IGNORE_CHANNEL)
+            ),
+            "{label}"
         );
-        let attempt = observe_bulk_only_pending(&f);
-        let pending = [MessageId::new(123)];
-        begin_bulk_delivery(&f.app, GuildId::new(789), ChannelId::new(456), &pending);
-        let sink = Sink::default();
-        let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-        assert!(removal.bulk_inflight, "blocked={blocked}");
-        assert!(sink.messages.lock().is_empty());
-        settle_bulk_delivery(
-            &f.app,
-            &sink,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &pending,
-            BulkDeliveryOutcome::Failed,
-        )
-        .await;
-        assert!(
-            sink.messages.lock().is_empty(),
-            "suppressed bulk fallback must not send: blocked={blocked} {:?}",
-            sink_bodies(&sink)
-        );
-    }
-}
 
-#[tokio::test]
-async fn bulk_only_author_filter_still_redacts_replay_when_rest_fails() {
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    set_log_filter(
-        &f.app,
-        "message_bulk_delete",
-        Some(r#"{"users":["42"],"channels":[]}"#),
-    )
-    .await;
-    let cfg = f.app.configs.get(&f.app.db, 789).await.unwrap();
-    assert!(
-        !bulk_log_suppressed(&f.app, &cfg, 789, ChannelId::new(456)),
-        "a user filter must not suppress the bulk summary"
-    );
-    let attempt = observe_bulk_only_pending(&f);
-    let pending = [MessageId::new(123)];
-    begin_bulk_delivery(&f.app, GuildId::new(789), ChannelId::new(456), &pending);
-    let sink = Sink::default();
-    let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-    assert!(removal.bulk_inflight);
-    assert!(sink.messages.lock().is_empty());
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &pending,
-        BulkDeliveryOutcome::Failed,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].contains("903"), "{bodies:?}");
-    assert!(bodies[0].contains("excluded by user filter"), "{bodies:?}");
-    assert!(
-        !bodies[0].contains("bulk fallback body"),
-        "user filter exposed retained text: {bodies:?}"
-    );
-}
-
-#[tokio::test]
-async fn delivered_bulk_suppresses_the_rest_failure_replay() {
-    for rest_during_inflight in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
-        let attempt = observe_bulk_only_pending(&f);
-        let pending = [MessageId::new(123)];
-        begin_bulk_delivery(&f.app, GuildId::new(789), ChannelId::new(456), &pending);
-        let sink = Sink::default();
-        if rest_during_inflight {
-            let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-            assert!(removal.bulk_inflight);
-            assert!(!removal.covered_by_bulk);
-            assert!(sink.messages.lock().is_empty());
-        }
-        settle_bulk_delivery(
-            &f.app,
-            &sink,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &pending,
-            BulkDeliveryOutcome::Delivered,
-        )
-        .await;
-        if !rest_during_inflight {
-            let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
-            assert!(removal.covered_by_bulk);
-            assert!(!removal.bulk_inflight);
-        }
+        let prepared = f.prepare(badword(123));
+        let retained = replay_snapshot(BULK_BODY);
         assert!(
-            sink.messages.lock().is_empty(),
-            "a delivered bulk must not be logged again"
+            observed_bulk_delete_report(&f.app, GUILD, SOURCE, PENDING[0], Some(&retained))
+                .is_none(),
+            "observing a pending delete must not emit"
         );
+        begin_bulk_delivery(&f.app, GUILD, SOURCE, PENDING);
+        let held = (route == BulkRoute::ReportSlotsHeld).then(|| f.hold_report_slots());
+        let sink = Sink::default();
+        if !inflight {
+            f.settle_bulk(&sink, outcome).await;
+            sink.assert_none(&label);
+        }
+        let removal = f.rest_failed(123, &prepared, ReplayPlainDelete);
+        assert_eq!(removal.bulk_inflight, inflight, "{label}");
+        assert_eq!(
+            removal.covered_by_bulk,
+            !inflight && outcome == Delivered,
+            "{label}"
+        );
+        f.replay(&sink, 123, &removal).await;
+        if inflight {
+            // An in-flight bulk defers the fallback.
+            sink.assert_none(&label);
+            f.settle_bulk(&sink, outcome).await;
+        }
+        drop(held);
+        match replayed {
+            Some((shown, hidden)) => sink.assert_one(&label, 903, &[shown], &[hidden]),
+            None => sink.assert_none(&label),
+        }
     }
 }
 
 #[tokio::test]
 async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
-    use crate::automod_delete_marks::{UnconfirmedMarkRemoval, set_bulk_reserve_gap_hook};
+    use crate::automod_delete_marks::set_bulk_reserve_gap_hook;
     use std::sync::mpsc;
 
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
+    f.route(BULK_ONLY).await;
+    let attempt = f.prepare(badword(123)).attempt;
     let (go, go_thread) = mpsc::channel::<()>();
     let (probe_done, wait_for_probe) = mpsc::channel::<()>();
     let app = Arc::clone(&f.app);
@@ -1761,16 +904,8 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
             .recv()
             .expect("racer thread did not probe the reservation lock");
     })));
-    let mut retained = sample_retained("bulk fallback body");
-    retained.continuous = false;
-    let placement = place_bulk_delete(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        Some(&retained),
-        true,
-    );
+    let retained = replay_snapshot(BULK_BODY);
+    let placement = place_bulk_delete(&f.app, GUILD, SOURCE, PENDING[0], Some(&retained), true);
     set_bulk_reserve_gap_hook(None);
     let (lock_was_held, removal) = racer
         .join()
@@ -1785,227 +920,110 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
         "pending observation must reserve coverage before the lock is released"
     );
     assert!(placement.report.is_none());
-    assert_eq!(removal.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
+    assert_eq!(removal.action, ReplayPlainDelete);
     assert!(
         removal.bulk_inflight,
         "REST must see the reservation; a gap between observe and reserve emits twice"
     );
     let mut transcript = BulkTranscript::new(1);
-    transcript.keep_pending_automod(MessageId::new(123));
-    transcript.push(MessageId::new(123), Some(&retained));
+    transcript.keep_pending_automod(PENDING[0]);
+    transcript.push(PENDING[0], Some(&retained));
+    // Appending retained text must keep the pending id.
+    assert_eq!(transcript.pending_automod, PENDING);
     assert!(transcript.worth_sending());
     let sink = Sink::default();
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        &removal,
-    )
-    .await;
-    assert!(
-        sink.messages.lock().is_empty(),
-        "in-flight bulk defers the fallback: {:?}",
-        sink_bodies(&sink)
-    );
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &transcript.pending_automod,
-        BulkDeliveryOutcome::Failed,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(
-        bodies[0].contains("last observed: bulk fallback body"),
-        "{bodies:?}"
-    );
+    f.replay(&sink, 123, &removal).await;
+    sink.assert_none("in-flight bulk defers the fallback");
+    f.settle_bulk(&sink, BulkDeliveryOutcome::Failed).await;
+    sink.assert_one("failed bulk", 903, &[BULK_DETAILS], &[]);
 }
 
-async fn defer_then_expire(
-    f: &Fixture,
-    channel_event: &str,
-    channel_id: i64,
-) -> (Sink, crate::automod_delete_marks::UnconfirmedRemoval) {
-    db::upsert_log_channel(&f.app.db, 789, channel_event, channel_id)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    let mut retained = sample_retained("expired-snapshot-secret");
-    retained.continuous = false;
-    retained.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
-    let placement = place_bulk_delete(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        Some(&retained),
-        true,
-    );
-    assert!(
-        placement.reserved_pending,
-        "{channel_event} pending id was not reserved"
-    );
-    let sink = Sink::default();
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, attempt);
-    assert_eq!(
-        removal.action,
-        crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-    );
-    assert!(removal.bulk_inflight, "{channel_event}");
-    assert_eq!(
-        removal
-            .retained
-            .as_ref()
-            .and_then(|row| row.fields.content.as_deref()),
-        Some("expired-snapshot-secret"),
-        "snapshot must still be valid when the replay is deferred"
-    );
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        &removal,
-    )
-    .await;
-    assert!(
-        sink.messages.lock().is_empty(),
-        "{channel_event} deferred replay sent early: {:?}",
-        sink_bodies(&sink)
-    );
+/// Defers one replay per route behind an in-flight bulk, then waits until every
+/// deferred snapshot has expired. Settlement reads the real clock.
+async fn defer_replays_until_expired(
+    core: &CoreTemplate,
+    routes: &[(&'static str, i64)],
+) -> Vec<(Fixture, Sink)> {
+    let mut deferred = Vec::new();
+    for route in routes {
+        let f = core.fixture();
+        f.route(&[*route]).await;
+        let prepared = f.prepare(badword(123));
+        let mut retained = replay_snapshot("expired-snapshot-secret");
+        retained.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
+        let placement = place_bulk_delete(&f.app, GUILD, SOURCE, PENDING[0], Some(&retained), true);
+        assert!(
+            placement.reserved_pending,
+            "{route:?} pending id was not reserved"
+        );
+        let removal = f.rest_failed(123, &prepared, ReplayPlainDelete);
+        assert!(removal.bulk_inflight, "{route:?}");
+        assert_eq!(
+            removal
+                .retained
+                .as_ref()
+                .and_then(|row| row.fields.content.as_deref()),
+            Some("expired-snapshot-secret"),
+            "snapshot must still be valid when the replay is deferred"
+        );
+        let sink = Sink::default();
+        f.replay(&sink, 123, &removal).await;
+        sink.assert_none("deferred replay sent early");
+        deferred.push((f, sink));
+    }
     tokio::time::sleep(std::time::Duration::from_millis(2_000)).await;
-    (sink, removal)
+    deferred
 }
 
 #[tokio::test]
-async fn deferred_bulk_replay_drops_text_that_expires_while_inflight() {
-    let f = Fixture::new();
-    let (sink, _) = defer_then_expire(&f, "message_bulk_delete", 903).await;
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        BulkDeliveryOutcome::Failed,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(
-        bodies[0].contains("retained snapshot unavailable"),
-        "{bodies:?}"
-    );
-    assert!(
-        !bodies[0].contains("expired-snapshot-secret"),
-        "expired snapshot text was published: {bodies:?}"
-    );
-}
-
-#[tokio::test]
-async fn deferred_plain_replay_drops_text_that_expires_while_inflight() {
-    let f = Fixture::new();
-    let (sink, _) = defer_then_expire(&f, "message_delete", 902).await;
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        BulkDeliveryOutcome::Failed,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].contains("902"), "{bodies:?}");
-    assert!(
-        bodies[0].contains("unavailable (not captured)"),
-        "{bodies:?}"
-    );
-    assert!(
-        !bodies[0].contains("expired-snapshot-secret"),
-        "expired snapshot text was published: {bodies:?}"
-    );
+async fn deferred_replay_drops_text_that_expires_while_inflight() {
+    let core = CoreTemplate::new();
+    let cases = [
+        (
+            ("message_bulk_delete", 903),
+            "retained snapshot unavailable",
+        ),
+        (("message_delete", 902), "unavailable (not captured)"),
+    ];
+    let deferred = defer_replays_until_expired(&core, &cases.map(|(route, _)| route)).await;
+    for ((f, sink), ((event, channel), text)) in deferred.iter().zip(cases) {
+        f.settle_bulk(sink, BulkDeliveryOutcome::Failed).await;
+        let expired = ["expired-snapshot-secret"];
+        sink.assert_one(event, channel as u64, &[text], &expired);
+    }
 }
 
 #[tokio::test]
 async fn ambiguous_bulk_log_survives_ttl_without_a_second_report() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-        .attempt;
-    let (_, reserved) = f
-        .app
-        .automod_delete_marks
-        .observe_and_reserve_bulk_delete(789, 456, 123, None, true);
+    f.route(BULK_ONLY).await;
+    let prepared = f.prepare(badword(123));
+    let marks = &f.app.automod_delete_marks;
+    let (_, reserved) = marks.observe_and_reserve_bulk_delete(789, 456, 123, None, true);
     assert!(reserved);
     assert!(
-        f.app
-            .automod_delete_marks
+        marks
             .finish_bulk_delivery(789, 456, &[123], BulkDeliveryOutcome::Ambiguous)
             .is_empty()
     );
     // The paused clock starts at the settled delivery; prune past its TTL.
     tokio::time::pause();
     let settled = tokio::time::Instant::now().into_std();
-    f.app
-        .automod_delete_marks
-        .prune_at(settled + std::time::Duration::from_secs(10 * 60 + 5));
-    assert!(f.app.automod_delete_marks.bulk_log_contains(789, 456, 123));
-    let removal = f
-        .app
-        .automod_delete_marks
-        .remove_unconfirmed(789, 456, 123, attempt);
-    assert_eq!(
-        removal.action,
-        crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-    );
+    marks.prune_at(settled + std::time::Duration::from_secs(10 * 60 + 5));
+    assert!(marks.bulk_log_contains(789, 456, 123));
+    let removal = f.rest_failed(123, &prepared, ReplayPlainDelete);
     assert!(removal.covered_by_bulk);
     let sink = Sink::default();
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        &removal,
-    )
-    .await;
-    assert!(
-        sink.messages.lock().is_empty(),
-        "TTL dropped the ambiguous bulk row and a second report was emitted"
-    );
-    assert!(f.app.automod_delete_marks.bulk_log_contains(789, 456, 123));
+    f.replay(&sink, 123, &removal).await;
+    sink.assert_none("TTL dropped the ambiguous bulk row and a second report was emitted");
+    assert!(marks.bulk_log_contains(789, 456, 123));
 }
 
 #[tokio::test]
 async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
+    f.route(&[("automod_delete", 901)]).await;
     // Load the real route before pausing so time cannot advance while the
     // unrelated database runtime is still loading the initial configuration.
     f.app.configs.get(&f.app.db, 789).await.unwrap();
@@ -2018,19 +1036,12 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
         spawn_reconciled_automod_delete(
             Arc::clone(&f.app),
             Arc::clone(&sink),
-            OwnedAutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message,
-                rule_id: "badword".into(),
-                rule_name: "Bad words".into(),
-                reason: String::new(),
-            },
+            owned(badword(message)),
             Some(sample_retained("queued-snapshot")),
             false,
         );
     }
-    assert!(sink.messages.lock().is_empty());
+    sink.assert_none("every delivery slot is held");
     assert_eq!(
         f.app.log_delivery_failures.load(Ordering::Relaxed),
         2,
@@ -2067,310 +1078,76 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
 
 #[tokio::test]
 async fn saturated_delete_emits_automod_delete_on_the_dedicated_channel() {
-    use crate::automod_delete_marks::{DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS};
-
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, message, "filler", "Filler", "");
+    f.route(AUTOMOD_AND_PLAIN).await;
+    f.fill_marks(1);
+    for (message, rule_id, rule_name, gateway_first) in [
+        (50_000, "badword", "Bad words", true),
+        (50_001, "repeat_text", "Repeated text", false),
+    ] {
+        let ctx = AutomodDeleteContext {
+            rule_id,
+            rule_name,
+            ..badword(message)
+        };
+        let prepared = f.prepare(ctx);
+        assert_eq!(prepared.disposition, DeleteDisposition::Unmarked);
+        if gateway_first {
+            assert!(
+                f.observe(message, None).is_none(),
+                "a saturated gateway delete must not log as message_delete"
+            );
+        }
+        let sink = Sink::default();
+        f.complete(&sink, &prepared, ctx).await;
+        assert!(f.observe(message, None).is_none(), "{rule_id}");
+        sink.assert_one(rule_id, 901, &[rule_name, &format!("`{rule_id}`")], &[]);
     }
-    let gateway_first = 50_000;
-    let prepared = f.app.automod_delete_marks.prepare_delete(
-        789,
-        456,
-        gateway_first,
-        "badword",
-        "Bad words",
-        "",
-    );
-    assert_eq!(prepared.disposition, DeleteDisposition::Unmarked);
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(gateway_first),
-            None,
-        )
-        .is_none(),
-        "a saturated gateway delete must not log as message_delete"
-    );
-    let sink = Sink::default();
-    complete_prepared_automod_delete(
-        &f.app,
-        &sink,
-        &prepared,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: gateway_first,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(
-        bodies[0].starts_with("901 "),
-        "dedicated automod channel: {bodies:?}"
-    );
-    assert!(bodies[0].contains("Bad words"), "{bodies:?}");
-    assert!(bodies[0].contains("`badword`"), "{bodies:?}");
-    assert!(
-        !bodies[0].contains("902"),
-        "plain delete channel was used: {bodies:?}"
-    );
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(gateway_first),
-            None,
-        )
-        .is_none()
-    );
-    assert_eq!(sink_bodies(&sink).len(), 1);
-
-    let rest_first = 50_001;
-    let prepared = f.app.automod_delete_marks.prepare_delete(
-        789,
-        456,
-        rest_first,
-        "repeat_text",
-        "Repeated text",
-        "",
-    );
-    assert_eq!(prepared.disposition, DeleteDisposition::Unmarked);
-    let sink = Sink::default();
-    complete_prepared_automod_delete(
-        &f.app,
-        &sink,
-        &prepared,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: rest_first,
-            rule_id: "repeat_text",
-            rule_name: "Repeated text",
-            reason: "",
-        },
-    )
-    .await;
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(rest_first),
-            None,
-        )
-        .is_none()
-    );
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].starts_with("901 "), "{bodies:?}");
-    assert!(bodies[0].contains("Repeated text"), "{bodies:?}");
-    assert!(bodies[0].contains("`repeat_text`"), "{bodies:?}");
 }
 
 #[tokio::test]
 async fn bulk_owner_does_not_emit_again_when_an_individual_route_appears() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    let mut transcript = BulkTranscript::new(1);
-    let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        &mut transcript,
-        false,
-    );
-    assert!(peeled.is_empty());
-    assert_eq!(transcript.pending_automod, vec![MessageId::new(123)]);
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
+    f.route(BULK_ONLY).await;
+    let prepared = f.prepare(badword(123));
+    let transcript = f.peel_one(false);
+    f.route(&[("automod_delete", 901)]).await;
     let sink = Sink::default();
-    begin_bulk_delivery(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &transcript.pending_automod,
-    );
-    let outcome = emit_retained_bulk_to(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        transcript,
-    )
-    .await;
+    begin_bulk_delivery(&f.app, GUILD, SOURCE, &transcript.pending_automod);
+    let outcome = emit_retained_bulk_to(&f.app, &sink, GUILD, SOURCE, transcript).await;
     assert_eq!(outcome, BulkDeliveryOutcome::Delivered);
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        BulkDeliveryOutcome::Delivered,
-    )
-    .await;
+    f.settle_bulk(&sink, outcome).await;
     assert!(
-        f.app
-            .automod_delete_marks
-            .confirm_prepared(
-                &attempt,
-                crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
-            )
-            .is_none(),
+        f.confirm(&prepared, badword(123)).is_none(),
         "a delivered bulk transcript must keep the only report"
     );
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].starts_with("903 "), "{bodies:?}");
-    assert!(!bodies[0].contains("Automod message deleted"), "{bodies:?}");
+    sink.assert_one("delivered bulk", 903, &[], &[AUTOMOD_TITLE]);
 }
 
 #[tokio::test]
 async fn inflight_bulk_releases_one_automod_report_only_if_the_send_fails() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    let mut transcript = BulkTranscript::new(1);
-    let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        &mut transcript,
-        false,
-    );
-    assert!(peeled.is_empty());
-    assert_eq!(transcript.pending_automod, vec![MessageId::new(123)]);
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    assert!(
-        f.app
-            .automod_delete_marks
-            .confirm_prepared(
-                &attempt,
-                crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
-            )
-            .is_none()
-    );
+    f.route(BULK_ONLY).await;
+    let prepared = f.prepare(badword(123));
+    f.peel_one(false);
+    f.route(&[("automod_delete", 901)]).await;
+    assert!(f.confirm(&prepared, badword(123)).is_none());
     let sink = Sink::default();
-    assert!(sink_bodies(&sink).is_empty());
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        BulkDeliveryOutcome::Failed,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].starts_with("901 "), "{bodies:?}");
-    assert!(bodies[0].contains("Bad words"), "{bodies:?}");
-    assert!(bodies[0].contains("`badword`"), "{bodies:?}");
+    f.settle_bulk(&sink, BulkDeliveryOutcome::Failed).await;
+    sink.assert_one("failed bulk", 901, &["Bad words", "`badword`"], &[]);
 }
 
 #[tokio::test]
 async fn deferred_bulk_only_success_reports_when_the_send_fails() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let prepared =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    assert_eq!(
-        prepared.disposition,
-        crate::automod_delete_marks::DeleteDisposition::Stored
-    );
-    let mut transcript = BulkTranscript::new(1);
-    let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        &mut transcript,
-        false,
-    );
-    assert!(peeled.is_empty());
-    assert_eq!(transcript.pending_automod, vec![MessageId::new(123)]);
-    begin_bulk_delivery(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &transcript.pending_automod,
-    );
+    f.route(BULK_ONLY).await;
+    let prepared = f.prepare(badword(123));
+    assert_eq!(prepared.disposition, DeleteDisposition::Stored);
+    let transcript = f.peel_one(false);
+    begin_bulk_delivery(&f.app, GUILD, SOURCE, &transcript.pending_automod);
     let sink = Sink::default();
-    complete_prepared_automod_delete(
-        &f.app,
-        &sink,
-        &prepared,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: "badword",
-            rule_name: "Bad words",
-            reason: "",
-        },
-    )
-    .await;
-    assert!(
-        sink_bodies(&sink).is_empty(),
-        "success stays deferred while the bulk send is in flight"
-    );
+    f.complete(&sink, &prepared, badword(123)).await;
+    sink.assert_none("success stays deferred while the bulk send is in flight");
     let held = f
         .app
         .log_delivery_slots
@@ -2379,577 +1156,164 @@ async fn deferred_bulk_only_success_reports_when_the_send_fails() {
     // Preload config on real time, then advance the delivery-slot timeout on paused time.
     f.app.configs.get(&f.app.db, 789).await.unwrap();
     tokio::time::pause();
-    let outcome = emit_retained_bulk_to(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        transcript,
-    )
-    .await;
+    let outcome = emit_retained_bulk_to(&f.app, &sink, GUILD, SOURCE, transcript).await;
     tokio::time::resume();
     assert_eq!(outcome, BulkDeliveryOutcome::Failed);
-    assert!(
-        sink_bodies(&sink).is_empty(),
-        "a full delivery budget must fail before sending"
-    );
+    sink.assert_none("a full delivery budget must fail before sending");
     drop(held);
-    settle_bulk_delivery(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        outcome,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(
-        bodies[0].starts_with("903 "),
-        "bulk-only guild keeps its one destination: {bodies:?}"
-    );
+    f.settle_bulk(&sink, outcome).await;
+    sink.assert_one("bulk-only guild keeps its one destination", 903, &[], &[]);
 }
 
 #[tokio::test]
 async fn overlapping_saturated_attempts_share_one_report() {
-    use crate::automod_delete_marks::{
-        DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS, UnconfirmedMarkRemoval,
-    };
-
-    for success_then_failure in [true, false] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-            .await
-            .unwrap();
-        db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
-        for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
-            f.app
-                .automod_delete_marks
-                .prepare_delete(789, 456, message, "filler", "Filler", "");
+    let ctx = badword(50_000);
+    let core = CoreTemplate::new();
+    // Each step settles one of the two attempts; `true` is REST success.
+    for (steps, succeeded) in [
+        ([(1, true), (0, false)], true),
+        ([(0, false), (1, true)], true),
+        ([(0, false), (1, false)], false),
+    ] {
+        let label = format!("{steps:?}");
+        let f = core.fixture();
+        f.route(AUTOMOD_AND_PLAIN).await;
+        f.fill_marks(1);
+        let attempts = [f.prepare(ctx), f.prepare(ctx)];
+        for prepared in &attempts {
+            assert_eq!(prepared.disposition, DeleteDisposition::Unmarked);
         }
-        let message = 50_000;
-        let first = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            message,
-            "badword",
-            "Bad words",
-            "",
-        );
-        let second = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            message,
-            "badword",
-            "Bad words",
-            "",
-        );
-        assert_eq!(first.disposition, DeleteDisposition::Unmarked);
-        assert_eq!(second.disposition, DeleteDisposition::Unmarked);
         assert!(
-            observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                None,
-            )
-            .is_none(),
+            f.observe(ctx.message, None).is_none(),
             "one gateway delete stays pending until an attempt settles"
         );
         let sink = Sink::default();
-        if success_then_failure {
-            complete_prepared_automod_delete(
-                &f.app,
-                &sink,
-                &second,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
-            )
-            .await;
-            let removal =
-                f.app
-                    .automod_delete_marks
-                    .remove_unconfirmed(789, 456, message, first.attempt);
-            assert_eq!(removal.action, UnconfirmedMarkRemoval::Removed);
-            replay_unconfirmed_plain_delete(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                &removal,
-            )
-            .await;
-        } else {
-            let removal =
-                f.app
-                    .automod_delete_marks
-                    .remove_unconfirmed(789, 456, message, first.attempt);
-            assert_eq!(removal.action, UnconfirmedMarkRemoval::Removed);
-            replay_unconfirmed_plain_delete(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                &removal,
-            )
-            .await;
-            complete_prepared_automod_delete(
-                &f.app,
-                &sink,
-                &second,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
-            )
-            .await;
+        for (index, success) in steps {
+            if success {
+                f.complete(&sink, &attempts[index], ctx).await;
+                continue;
+            }
+            // Only the last of two failures replays the plain delete.
+            let action = if index == 1 {
+                ReplayPlainDelete
+            } else {
+                Removed
+            };
+            let removal = f.rest_failed(ctx.message, &attempts[index], action);
+            f.replay(&sink, ctx.message, &removal).await;
         }
-        let bodies = sink_bodies(&sink);
-        assert_eq!(bodies.len(), 1, "order {success_then_failure}: {bodies:?}");
-        assert!(
-            bodies[0].starts_with("901 "),
-            "order {success_then_failure}: {bodies:?}"
-        );
-        assert!(bodies[0].contains("Bad words"), "{bodies:?}");
-        assert!(bodies[0].contains("`badword`"), "{bodies:?}");
-        assert!(
-            bodies.iter().all(|body| !body.starts_with("902 ")),
-            "plain replay duplicated the delete: {bodies:?}"
-        );
-        assert!(
-            observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                None,
-            )
-            .is_none()
-        );
+        if succeeded {
+            sink.assert_one(&label, 901, &["Bad words", "`badword`"], &[]);
+            assert!(f.observe(ctx.message, None).is_none(), "{label}");
+        } else {
+            sink.assert_one(&label, 902, &["Message deleted"], &[AUTOMOD_TITLE]);
+        }
     }
 }
 
 #[tokio::test]
 async fn freed_live_slot_keeps_a_successful_overflow_owner() {
-    use crate::automod_delete_marks::{
-        DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS, UnconfirmedMarkRemoval,
-    };
-
+    let ctx = badword(50_000);
+    let core = CoreTemplate::new();
     for younger_already_pending in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-            .await
-            .unwrap();
-        db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
-        let mut filler = None;
-        for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
-            let attempt = f
-                .app
-                .automod_delete_marks
-                .prepare_delete(789, 456, message, "filler", "Filler", "")
-                .attempt;
-            if message == 0 {
-                filler = Some(attempt);
-            }
-        }
-        let message = 50_000;
-        let first = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            message,
-            "badword",
-            "Bad words",
-            "",
-        );
+        let label = format!("pending={younger_already_pending}");
+        let f = core.fixture();
+        f.route(AUTOMOD_AND_PLAIN).await;
+        let filler = f.fill_marks(1);
+        let first = f.prepare(ctx);
         assert_eq!(first.disposition, DeleteDisposition::Unmarked);
-        let younger = if younger_already_pending {
-            let younger = f.app.automod_delete_marks.prepare_delete(
-                789,
-                456,
-                message,
-                "badword",
-                "Bad words",
-                "",
-            );
-            assert_eq!(younger.disposition, DeleteDisposition::Unmarked);
-            Some(younger)
-        } else {
-            None
-        };
-        let sink = Sink::default();
-        complete_prepared_automod_delete(
-            &f.app,
-            &sink,
-            &first,
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "",
-            },
-        )
-        .await;
-        let freed = f.app.automod_delete_marks.remove_unconfirmed(
-            789,
-            456,
-            0,
-            filler.expect("filler attempt"),
-        );
-        assert_eq!(freed.action, UnconfirmedMarkRemoval::Removed);
-        let later = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            message,
-            "badword",
-            "Bad words",
-            "",
-        );
-        assert_eq!(
-            later.disposition,
-            DeleteDisposition::Unmarked,
-            "pending={younger_already_pending}: a free live slot must keep the overflow owner"
-        );
-        assert!(
-            observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                None,
-            )
-            .is_none(),
-            "pending={younger_already_pending}: the gateway echo must not log again"
-        );
-        for prepared in younger.iter().chain(std::iter::once(&later)) {
-            let removal =
-                f.app
-                    .automod_delete_marks
-                    .remove_unconfirmed(789, 456, message, prepared.attempt);
-            assert_eq!(removal.action, UnconfirmedMarkRemoval::Removed);
-            replay_unconfirmed_plain_delete(
-                &f.app,
-                &sink,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                &removal,
-            )
-            .await;
+        let mut unsettled = Vec::new();
+        if younger_already_pending {
+            unsettled.push(f.prepare(ctx));
         }
-        let bodies = sink_bodies(&sink);
-        assert_eq!(
-            bodies.len(),
-            1,
-            "pending={younger_already_pending}: {bodies:?}"
-        );
+        let sink = Sink::default();
+        f.complete(&sink, &first, ctx).await;
+        f.rest_failed(0, &filler, Removed);
+        unsettled.push(f.prepare(ctx));
         assert!(
-            bodies[0].starts_with("901 "),
-            "pending={younger_already_pending}: {bodies:?}"
+            f.observe(ctx.message, None).is_none(),
+            "{label}: the gateway echo must not log again"
         );
-        assert!(bodies[0].contains("Bad words"), "{bodies:?}");
-        assert!(bodies[0].contains("`badword`"), "{bodies:?}");
-        assert!(
-            bodies.iter().all(|body| !body.starts_with("902 ")),
-            "plain replay duplicated the delete: {bodies:?}"
-        );
+        for prepared in &unsettled {
+            assert_eq!(
+                prepared.disposition,
+                DeleteDisposition::Unmarked,
+                "{label}: a free live slot must keep the overflow owner"
+            );
+            let removal = f.rest_failed(ctx.message, prepared, Removed);
+            f.replay(&sink, ctx.message, &removal).await;
+        }
+        sink.assert_one(&label, 901, &["Bad words", "`badword`"], &[]);
     }
-}
-
-#[tokio::test]
-async fn overlapping_saturated_failures_replay_one_plain_delete() {
-    use crate::automod_delete_marks::{
-        DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS, UnconfirmedMarkRemoval,
-    };
-
-    let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, message, "filler", "Filler", "");
-    }
-    let message = 50_000;
-    let first =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, message, "badword", "Bad words", "");
-    let second =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, message, "badword", "Bad words", "");
-    assert_eq!(first.disposition, DeleteDisposition::Unmarked);
-    assert_eq!(second.disposition, DeleteDisposition::Unmarked);
-    assert!(
-        observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(message),
-            None,
-        )
-        .is_none()
-    );
-    let sink = Sink::default();
-    let first_removal =
-        f.app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, message, first.attempt);
-    assert_eq!(first_removal.action, UnconfirmedMarkRemoval::Removed);
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(message),
-        &first_removal,
-    )
-    .await;
-    let second_removal =
-        f.app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, message, second.attempt);
-    assert_eq!(
-        second_removal.action,
-        UnconfirmedMarkRemoval::ReplayPlainDelete
-    );
-    replay_unconfirmed_plain_delete(
-        &f.app,
-        &sink,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(message),
-        &second_removal,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(bodies[0].starts_with("902 "), "{bodies:?}");
-    assert!(
-        bodies.iter().all(|body| !body.starts_with("901 ")),
-        "{bodies:?}"
-    );
 }
 
 #[tokio::test]
 async fn peeled_delete_uses_bulk_when_the_individual_route_disappears() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    let attempt =
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-    let mut transcript = BulkTranscript::new(1);
-    let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
-        &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        &[MessageId::new(123)],
-        &mut transcript,
-        true,
-    );
-    assert!(peeled.is_empty());
-    assert!(transcript.pending_automod.is_empty());
-    assert_eq!(transcript.total, 0);
+    f.route(&[("automod_delete", 901), ("message_bulk_delete", 903)])
+        .await;
+    let prepared = f.prepare(badword(123));
+    f.peel_one(true);
     db::delete_log_channel(&f.app.db, 789, "automod_delete")
         .await
         .unwrap();
     f.app.invalidate_configs();
     let settlement = f
-        .app
-        .automod_delete_marks
-        .confirm_prepared(
-            &attempt,
-            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 123,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "",
-            },
-        )
+        .confirm(&prepared, badword(123))
         .expect("peeled delete still settles");
     assert!(settlement.fallback_to_bulk);
     let sink = Sink::default();
-    emit_reconciled_automod_delete(
-        &f.app,
-        &sink,
-        AutomodDeleteContext {
-            guild_id: 789,
-            channel: 456,
-            message: 123,
-            rule_id: &settlement.rule_id,
-            rule_name: &settlement.rule_name,
-            reason: &settlement.reason,
-        },
-        settlement.retained.as_ref(),
-        settlement.fallback_to_bulk,
-    )
-    .await;
-    let bodies = sink_bodies(&sink);
-    assert_eq!(bodies.len(), 1, "{bodies:?}");
-    assert!(
-        bodies[0].starts_with("903 "),
-        "bulk destination remains: {bodies:?}"
-    );
-    assert!(
-        bodies.iter().all(|body| !body.starts_with("901 ")),
-        "{bodies:?}"
-    );
+    f.emit_settlement(&sink, &settlement, settlement.fallback_to_bulk)
+        .await;
+    sink.assert_one("bulk destination remains", 903, &[], &[]);
 }
 
 #[tokio::test]
 async fn single_gateway_success_uses_bulk_only_route() {
-    use crate::automod_delete_marks::MAX_AUTOMOD_DELETE_MARKS;
-
+    let ctx = AutomodDeleteContext {
+        reason: "blocked term",
+        ..badword(50_000)
+    };
+    let core = CoreTemplate::new();
     for overflow in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
+        let f = core.fixture();
+        f.route(BULK_ONLY).await;
         if overflow {
-            for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
-                f.app
-                    .automod_delete_marks
-                    .prepare_delete(789, 456, message, "filler", "Filler", "");
-            }
+            f.fill_marks(1);
         }
-        let prepared = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            50_000,
-            "badword",
-            "Bad words",
-            "blocked term",
-        );
-        assert!(
-            observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(50_000),
-                None,
-            )
-            .is_none()
-        );
+        let prepared = f.prepare(ctx);
+        assert!(f.observe(ctx.message, None).is_none());
         let sink = Sink::default();
-        complete_prepared_automod_delete(
-            &f.app,
-            &sink,
-            &prepared,
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 50_000,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "blocked term",
-            },
-        )
-        .await;
-        let messages = sink.messages.lock();
-        assert_eq!(
-            messages.len(),
-            1,
-            "single gateway success lost its bulk-only owner (overflow={overflow})"
-        );
-        assert_eq!(messages[0].0, ChannelId::new(903));
+        f.complete(&sink, &prepared, ctx).await;
+        sink.assert_one(&format!("overflow={overflow}"), 903, &[], &[]);
     }
 }
 
 #[tokio::test]
 async fn prepared_success_confirms_before_delivery_admission() {
+    let ctx = AutomodDeleteContext {
+        reason: "blocked term",
+        ..badword(123)
+    };
+    let core = CoreTemplate::new();
     for spawned in [false, true] {
-        let f = Fixture::new();
+        let f = core.fixture();
         let permits = Arc::clone(&f.app.log_delivery_slots)
             .acquire_many_owned(f.app.cfg.log.discord_concurrency as u32)
             .await
             .unwrap();
-        let prepared = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            123,
-            "badword",
-            "Bad words",
-            "blocked term",
-        );
+        let prepared = f.prepare(ctx);
         let sink = Arc::new(Sink::default());
         if spawned {
-            spawn_prepared_automod_delete(
-                Arc::clone(&f.app),
-                Arc::clone(&sink),
-                prepared,
-                OwnedAutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: "badword".into(),
-                    rule_name: "Bad words".into(),
-                    reason: "blocked term".into(),
-                },
-            )
-            .await;
+            let app = Arc::clone(&f.app);
+            spawn_prepared_automod_delete(app, Arc::clone(&sink), prepared, owned(ctx)).await;
         } else {
-            complete_prepared_automod_delete(
-                &f.app,
-                sink.as_ref(),
-                &prepared,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "blocked term",
-                },
-            )
-            .await;
+            f.complete(&sink, &prepared, ctx).await;
         }
         drop(permits);
-        let report = observed_delete_report(
-            &f.app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            None,
-        )
-        .expect("success stays confirmed even while all delivery slots are held");
+        let report = f
+            .observe(123, None)
+            .expect("success stays confirmed even while all delivery slots are held");
         assert_eq!(report.event, "automod_delete");
         assert_eq!(report.vars["rule"], "Bad words");
     }
@@ -2957,171 +1321,69 @@ async fn prepared_success_confirms_before_delivery_admission() {
 
 #[tokio::test]
 async fn full_mark_maps_leave_only_the_gateway_report() {
-    use crate::automod_delete_marks::{DeleteDisposition, MAX_AUTOMOD_DELETE_MARKS};
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-        .await
-        .unwrap();
-    f.app.invalidate_configs();
-    for message in 0..(MAX_AUTOMOD_DELETE_MARKS as u64 * 2) {
-        f.app
-            .automod_delete_marks
-            .prepare_delete(789, 456, message, "filler", "Filler", "");
-    }
-    for gateway_first in [false, true] {
-        let message = if gateway_first { 50_000 } else { 50_001 };
-        let prepared = f.app.automod_delete_marks.prepare_delete(
-            789,
-            456,
-            message,
-            "badword",
-            "Bad words",
-            "blocked term",
-        );
+    f.route(AUTOMOD_AND_PLAIN).await;
+    f.fill_marks(2);
+    for (message, gateway_first) in [(50_001, false), (50_000, true)] {
+        let ctx = AutomodDeleteContext {
+            reason: "blocked term",
+            ..badword(message)
+        };
+        let prepared = f.prepare(ctx);
         assert_eq!(prepared.disposition, DeleteDisposition::Untracked);
         let sink = Sink::default();
-        if gateway_first {
-            let report = observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                None,
-            )
-            .unwrap();
-            emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-        }
-        complete_prepared_automod_delete(
-            &f.app,
-            &sink,
-            &prepared,
-            AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "blocked term",
-            },
-        )
-        .await;
         if !gateway_first {
-            let report = observed_delete_report(
-                &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(message),
-                None,
-            )
-            .unwrap();
-            emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
+            f.complete(&sink, &prepared, ctx).await;
         }
-        let sent = sink.messages.lock();
-        assert_eq!(sent.len(), 1, "full maps must not produce two reports");
-        assert_eq!(sent[0].0, ChannelId::new(902));
+        let report = f.observe(message, None).unwrap();
+        f.emit(&sink, report).await;
+        if gateway_first {
+            f.complete(&sink, &prepared, ctx).await;
+        }
+        sink.assert_one(&format!("gateway_first={gateway_first}"), 902, &[], &[]);
     }
 }
 
 #[tokio::test]
 async fn queued_bulk_fallback_rechecks_configuration() {
+    let core = CoreTemplate::new();
     for automod in [false, true] {
         for change in ["disabled", "channel", "user", "destination"] {
-            let f = Fixture::new();
-            db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-                .await
-                .unwrap();
-            f.app.invalidate_configs();
+            let f = core.fixture();
+            f.route(BULK_ONLY).await;
             let retained = sample_retained("queued-private-text");
+            let retained = Some(&retained);
             let sink = Sink::default();
             let held = f.app.log_delivery_slots.try_acquire_many(4).unwrap();
             let send = async {
                 if automod {
-                    emit_reconciled_automod_delete(
-                        &f.app,
-                        &sink,
-                        AutomodDeleteContext {
-                            guild_id: 789,
-                            channel: 456,
-                            message: 123,
-                            rule_id: "badword",
-                            rule_name: "Bad words",
-                            reason: "",
-                        },
-                        Some(&retained),
-                        true,
-                    )
-                    .await;
+                    emit_reconciled_automod_delete(&f.app, &sink, badword(123), retained, true)
+                        .await;
                 } else {
-                    emit_replayed_plain_delete(
-                        &f.app,
-                        &sink,
-                        GuildId::new(789),
-                        ChannelId::new(456),
-                        MessageId::new(123),
-                        Some(&retained),
-                        false,
-                    )
-                    .await;
+                    let id = PENDING[0];
+                    emit_replayed_plain_delete(&f.app, &sink, GUILD, SOURCE, id, retained, false)
+                        .await;
                 }
             };
             tokio::pin!(send);
-            tokio::select! {
-                _ = &mut send => panic!("fallback completed before admission"),
-                _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    while f.app.log_delivery_waiters.available_permits() == 128 {
-                        tokio::task::yield_now().await;
-                    }
-                }) => {
-                    assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
-                }
-            }
+            f.poll_until_queued(send.as_mut()).await;
             match change {
                 "disabled" => db::delete_log_channel(&f.app.db, 789, "message_bulk_delete")
                     .await
                     .unwrap(),
-                "channel" => {
-                    set_log_filter(
-                        &f.app,
-                        "message_bulk_delete",
-                        Some(r#"{"channels":["456"],"users":[]}"#),
-                    )
-                    .await
-                }
-                "user" => {
-                    set_log_filter(
-                        &f.app,
-                        "message_bulk_delete",
-                        Some(r#"{"channels":[],"users":["42"]}"#),
-                    )
-                    .await
-                }
-                "destination" => db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 904)
-                    .await
-                    .unwrap(),
-                _ => unreachable!(),
+                "channel" => f.filter("message_bulk_delete", IGNORE_CHANNEL).await,
+                "user" => f.filter("message_bulk_delete", IGNORE_AUTHOR).await,
+                _ => f.route(&[("message_bulk_delete", 904)]).await,
             }
             f.app.invalidate_configs();
             drop(held);
             send.await;
-            let bodies = sink_bodies(&sink);
+            let label = format!("automod={automod} {change}");
+            let private = "queued-private-text";
             match change {
-                "disabled" | "channel" => {
-                    assert!(bodies.is_empty(), "{automod} {change}: {bodies:?}")
-                }
-                "user" => {
-                    assert_eq!(bodies.len(), 1, "{automod}: {bodies:?}");
-                    assert!(!bodies[0].contains("queued-private-text"), "{bodies:?}");
-                    assert!(bodies[0].contains("excluded"), "{bodies:?}");
-                }
-                "destination" => {
-                    assert_eq!(bodies.len(), 1, "{automod}: {bodies:?}");
-                    assert!(bodies[0].starts_with("904 "), "{bodies:?}");
-                    assert!(bodies[0].contains("queued-private-text"), "{bodies:?}");
-                }
-                _ => unreachable!(),
+                "disabled" | "channel" => sink.assert_none(&label),
+                "user" => sink.assert_one(&label, 903, &["excluded"], &[private]),
+                _ => sink.assert_one(&label, 904, &[private], &[]),
             }
         }
     }
@@ -3144,12 +1406,10 @@ fn queued_expiry_clock(
 #[tokio::test]
 async fn queued_individual_delete_drops_expired_snapshot() {
     use std::sync::atomic::{AtomicI64, Ordering};
+    let core = CoreTemplate::new();
     for automod in [false, true] {
-        let f = Fixture::new();
-        db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
-            .await
-            .unwrap();
-        f.app.invalidate_configs();
+        let f = core.fixture();
+        f.route(&[("message_delete", 902)]).await;
         let mut retained = sample_retained("expired-snapshot-secret");
         retained.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS;
         let expiry_clock = AtomicI64::new(QUEUED_SNAPSHOT_EXPIRY_MS - 1);
@@ -3160,14 +1420,7 @@ async fn queued_individual_delete_drops_expired_snapshot() {
                 emit_reconciled_automod_delete_with(
                     &f.app,
                     &sink,
-                    AutomodDeleteContext {
-                        guild_id: 789,
-                        channel: 456,
-                        message: 123,
-                        rule_id: "badword",
-                        rule_name: "Bad words",
-                        reason: "",
-                    },
+                    badword(123),
                     Some(&retained),
                     false,
                     Admission::Immediate,
@@ -3178,9 +1431,9 @@ async fn queued_individual_delete_drops_expired_snapshot() {
                 emit_plain_message_delete_with_clock(
                     &f.app,
                     &sink,
-                    GuildId::new(789),
-                    ChannelId::new(456),
-                    MessageId::new(123),
+                    GUILD,
+                    SOURCE,
+                    PENDING[0],
                     Some(&retained),
                     queued_expiry_clock(&expiry_clock),
                 )
@@ -3188,107 +1441,75 @@ async fn queued_individual_delete_drops_expired_snapshot() {
             }
         };
         tokio::pin!(send);
-        tokio::select! {
-            _ = &mut send => panic!("delete completed before admission"),
-            _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while f.app.log_delivery_waiters.available_permits() == 128 {
-                    tokio::task::yield_now().await;
-                }
-            }) => {
-                assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
-            }
-        }
+        f.poll_until_queued(send.as_mut()).await;
         assert!(retained.expires_at_ms > expiry_clock.load(Ordering::SeqCst));
         // The snapshot expires while the delete waits for a delivery slot.
         expiry_clock.store(retained.expires_at_ms, Ordering::SeqCst);
         drop(held);
         send.await;
-        let bodies = sink_bodies(&sink);
-        assert_eq!(bodies.len(), 1, "{automod}: {bodies:?}");
-        assert!(bodies[0].contains("123"), "{bodies:?}");
-        assert!(bodies[0].contains("unavailable"), "{bodies:?}");
-        assert!(!bodies[0].contains("expired-snapshot-secret"), "{bodies:?}");
+        let expired = ["expired-snapshot-secret"];
+        let label = format!("automod={automod}");
+        sink.assert_one(&label, 902, &["123", "unavailable"], &expired);
     }
 }
 
 #[tokio::test]
 async fn queued_prebuilt_report_drops_expired_fields() {
     use std::sync::atomic::{AtomicI64, Ordering};
-    for reserved in [false, true] {
-        for edit in [false, true] {
-            let f = Fixture::new();
-            let event = if edit {
-                "message_edit"
-            } else {
-                "automod_delete"
-            };
-            db::upsert_log_channel(&f.app.db, 789, event, 902)
-                .await
-                .unwrap();
-            f.app.invalidate_configs();
-            let mut retained = sample_retained("expired-snapshot-secret");
-            retained.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS;
-            let expiry_clock = AtomicI64::new(QUEUED_SNAPSHOT_EXPIRY_MS - 1);
-            retained.fields.attachments = Some(vec![db::guild_data::SnapshotAttachment {
-                description: None,
-                id: 1,
-                filename: "expired-attachment".into(),
-                size: 1,
-                content_type: None,
-                url: String::new(),
-            }]);
-            retained.attachments_supplied = true;
-            let mut report = automod_delete_report(
-                &f.app,
-                AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: 123,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
-                None,
-            );
-            if edit {
-                report.event = "message_edit";
-                let mut after = sample_retained("still-valid-edit");
-                after.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS + 86_400_000;
-                apply_retained_edit(&mut report, Some(&retained), Some(&after));
-            } else {
-                apply_retained_delete(&mut report, Some(&retained));
-            }
-            let sink = Sink::default();
-            let held = f.app.log_delivery_slots.try_acquire_many(4).unwrap();
-            let reservation = reserved.then(|| reserve_log_delivery(&f.app).unwrap());
-            let send = emit_message_report_with_clock(
-                &f.app,
-                &sink,
-                report,
-                reservation,
-                queued_expiry_clock(&expiry_clock),
-            );
-            tokio::pin!(send);
-            // Poll the actual dispatcher continuation, including a pre-reserved waiter.
-            use std::future::Future;
-            let first =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
-            assert!(first.is_pending());
-            assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
-            assert!(retained.expires_at_ms > expiry_clock.load(Ordering::SeqCst));
-            // The fields expire while the report waits for a delivery slot.
-            expiry_clock.store(retained.expires_at_ms, Ordering::SeqCst);
-            drop(held);
-            assert_eq!(send.await, Delivery::Sent);
-            let bodies = sink_bodies(&sink);
-            assert_eq!(bodies.len(), 1, "{bodies:?}");
-            assert!(bodies[0].contains("123"), "{bodies:?}");
-            assert!(bodies[0].contains("snapshot expired"), "{bodies:?}");
-            assert!(!bodies[0].contains("expired-snapshot-secret"), "{bodies:?}");
-            assert!(!bodies[0].contains("expired-attachment"), "{bodies:?}");
-            if edit {
-                assert!(bodies[0].contains("still-valid-edit"), "{bodies:?}");
-            }
+    let core = CoreTemplate::new();
+    for (reserved, edit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = core.fixture();
+        let event = if edit {
+            "message_edit"
+        } else {
+            "automod_delete"
+        };
+        f.route(&[(event, 902)]).await;
+        let mut retained = sample_retained("expired-snapshot-secret");
+        retained.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS;
+        let expiry_clock = AtomicI64::new(QUEUED_SNAPSHOT_EXPIRY_MS - 1);
+        retained.fields.attachments = Some(vec![db::guild_data::SnapshotAttachment {
+            description: None,
+            id: 1,
+            filename: "expired-attachment".into(),
+            size: 1,
+            content_type: None,
+            url: String::new(),
+        }]);
+        retained.attachments_supplied = true;
+        let mut report = automod_delete_report(&f.app, badword(123), None);
+        if edit {
+            report.event = "message_edit";
+            let mut after = sample_retained("still-valid-edit");
+            after.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS + 86_400_000;
+            apply_retained_edit(&mut report, Some(&retained), Some(&after));
+        } else {
+            apply_retained_delete(&mut report, Some(&retained));
         }
+        let sink = Sink::default();
+        let held = f.app.log_delivery_slots.try_acquire_many(4).unwrap();
+        let reservation = reserved.then(|| reserve_log_delivery(&f.app).unwrap());
+        let send = emit_message_report_with_clock(
+            &f.app,
+            &sink,
+            report,
+            reservation,
+            queued_expiry_clock(&expiry_clock),
+        );
+        tokio::pin!(send);
+        // Poll the actual dispatcher continuation, including a pre-reserved waiter.
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
+        assert!(retained.expires_at_ms > expiry_clock.load(Ordering::SeqCst));
+        // The fields expire while the report waits for a delivery slot.
+        expiry_clock.store(retained.expires_at_ms, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(send.await, Delivery::Sent);
+        let present = ["123", "snapshot expired", "still-valid-edit"];
+        let present = if edit { &present[..] } else { &present[..2] };
+        let expired = ["expired-snapshot-secret", "expired-attachment"];
+        let label = format!("reserved={reserved} edit={edit}");
+        sink.assert_one(&label, 902, present, &expired);
     }
 }
