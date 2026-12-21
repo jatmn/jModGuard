@@ -2015,16 +2015,14 @@ for (const [params, expected] of [
   assert.deepEqual(calls[0].data.params, { allowlist_codes: expected });
 });
 
-for (const id of ['mention_spam', 'velocity']) for (const endpoint of ['1', '600']) {
-  test(`built-in ${id} window rejects out-of-range saves and accepts ${endpoint}`, async () => {
+for (const id of ['mention_spam', 'velocity']) for (const [invalid, endpoint] of [['0', '1'], ['601', '600']]) {
+  test(`built-in ${id} window rejects ${invalid} and accepts ${endpoint}`, async () => {
     const { h, calls, field, type, save } = await ruleEditor(id, {});
     assert.deepEqual([field('Window (seconds)').min, field('Window (seconds)').max], ['1', '600']);
-    for (const value of ['0', '601']) {
-      await type('Window (seconds)', value);
-      await save();
-      assert.equal(calls.length, 0, `invalid window ${value} must not reach the API`);
-      assert.match(textOf(h.document.body), /Window must be 1–600 seconds/);
-    }
+    await type('Window (seconds)', invalid);
+    await save();
+    assert.equal(calls.length, 0, 'an invalid window must not reach the API');
+    assert.match(textOf(h.document.body), /Window must be 1–600 seconds/);
     await type('Window (seconds)', endpoint);
     await save();
     assert.deepEqual(calls.map(({ data }) => data.params.window_secs), [Number(endpoint)]);
