@@ -1380,10 +1380,11 @@ function listFrontendSources() {
 
 /**
  * Resolve `include` or `exclude` entries to repository-relative POSIX paths.
- * @param {readonly string[]} [entries]
+ * TypeScript reads an explicit `null` as an omitted list.
+ * @param {readonly string[] | null} [entries]
  */
-function normalizeTsconfigPaths(entries = []) {
-  return entries.map((entry) => toRepoPath(path.resolve(TSCONFIG_DIR, entry)));
+function normalizeTsconfigPaths(entries) {
+  return (entries ?? []).map((entry) => toRepoPath(path.resolve(TSCONFIG_DIR, entry)));
 }
 
 /**
@@ -1412,10 +1413,10 @@ function findStaleTsconfigIncludes(includes, existingRepoFiles) {
 
 /**
  * Strict-mode settings that `compilerOptions` weakens, or omits when listed in `required`.
- * @param {Record<string, unknown>} [compilerOptions]
+ * @param {Record<string, unknown>} compilerOptions
  * @param {readonly string[]} [required]
  */
-function findWeakCompilerOptions(compilerOptions = {}, required = []) {
+function findWeakCompilerOptions(compilerOptions, required = []) {
   return [...REQUIRED_STRICT_TS_OPTIONS, ...STRICT_FAMILY_TS_OPTIONS]
     .filter((key) => (key in compilerOptions || required.includes(key)) && compilerOptions[key] !== true)
     .map((key) => `${key}=${String(compilerOptions[key])}`);
@@ -1438,7 +1439,7 @@ function auditFrontendTypeScriptCoverage({ frontendJsFiles, tsconfig, existingRe
   /** @param {string} rel */
   const isCovered = (rel) => matchesTsconfigPatterns(rel, includes) && !matchesTsconfigPatterns(rel, excludes);
   return {
-    weakCompilerOptions: findWeakCompilerOptions(tsconfig.compilerOptions, REQUIRED_STRICT_TS_OPTIONS),
+    weakCompilerOptions: findWeakCompilerOptions(tsconfig.compilerOptions ?? {}, REQUIRED_STRICT_TS_OPTIONS),
     staleIncludes: findStaleTsconfigIncludes(includes, existingRepoFiles),
     missingFromTsconfig: frontendJsFiles.filter((rel) => !isCovered(rel) && !allowedUnchecked.includes(rel)),
     staleAllowedUnchecked: allowedUnchecked.filter((rel) => !frontendJsFiles.includes(rel) || isCovered(rel)),
@@ -1460,7 +1461,7 @@ function auditNodeTsConfig({ tsconfig, tsconfigNode, existingRepoFiles }) {
   const excludes = normalizeTsconfigPaths(tsconfigNode.exclude ?? tsconfig.exclude);
   return {
     extendsValid: tsconfigNode.extends === "./tsconfig.json",
-    weakCompilerOptions: findWeakCompilerOptions(tsconfigNode.compilerOptions),
+    weakCompilerOptions: findWeakCompilerOptions(tsconfigNode.compilerOptions ?? {}),
     staleIncludes: findStaleTsconfigIncludes(includes, existingRepoFiles),
     missingRequiredFiles: REQUIRED_NODE_FILES.filter((rel) => !matchesTsconfigPatterns(rel, includes)),
     excludedRequiredFiles: REQUIRED_NODE_FILES.filter((rel) => matchesTsconfigPatterns(rel, excludes)),
