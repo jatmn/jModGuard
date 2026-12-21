@@ -68,13 +68,13 @@ use super::{
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::config::LegalConfig;
 use crate::db::guild_data::{
-    AccessLevel, CaseAction, CaseData, CaseHistoryBody, CaseHistoryData, CaseId, CaseOutcome,
-    CaseReasonCorrection, CaseRedaction, CaseSort, CaseSource, CaseSourceKind, CaseSummary,
-    DeletionOrigin, DeletionRequest, DeletionState, DirectoryCoverage, DirectoryTotals,
-    ErasureCounts, ErasurePreview, MEMBER_SYNC_STATES, MemberHistoryEntry, MemberHistoryPage,
-    MemberProfile, MemberSort, MemberStatusFilter, MemberSyncPhase, MemberSyncStatus,
-    OnboardingTrapSetup, SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames, ServerRoleName,
-    VerificationMethod,
+    AccessLevel, CaseAction, CaseData, CaseEvidence, CaseHistoryBody, CaseHistoryData, CaseId,
+    CaseOutcome, CaseReasonCorrection, CaseRedaction, CaseSort, CaseSource, CaseSourceKind,
+    CaseSummary, DeletionOrigin, DeletionRequest, DeletionState, DirectoryCoverage,
+    DirectoryTotals, ErasureCounts, ErasurePreview, MEMBER_SYNC_STATES, MemberHistoryEntry,
+    MemberHistoryPage, MemberProfile, MemberSort, MemberStatusFilter, MemberSyncPhase,
+    MemberSyncStatus, OnboardingTrapSetup, SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames,
+    ServerRoleName, TextEvidence, VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BOT_ACTION_STATES,
@@ -351,29 +351,6 @@ fn enrollment_req(
         status,
         needs_install,
         needs_admin_approval: false,
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn managed_server(
-    id: &str,
-    name: &str,
-    icon: Option<&str>,
-    status: ManagedServerStatus,
-    role: ManagedGuildRole,
-    member_count: Option<i64>,
-    can_request: bool,
-    removal: Option<ServerEnrollmentRemoval>,
-) -> ManagedServerWire {
-    ManagedServerWire {
-        id: id.into(),
-        name: name.into(),
-        icon: icon.map(str::to_owned),
-        status,
-        role,
-        member_count,
-        can_request,
-        removal,
     }
 }
 
@@ -731,6 +708,16 @@ fn build_cases_fixture(expected: &Value, names: &BTreeMap<String, DirectoryNameE
         Some(BanAttemptTag::try_from("0123456789abcdef0123".to_owned()).expect("valid ban tag"));
     let redacted_case: CaseData = from_fixture(expected, "/cases/sample_redacted_case");
     assert_fields!(&sample_case.redacted, CaseRedaction: subject, actor, reason, evidence, mentions);
+    match &sample_case.evidence {
+        CaseEvidence::Text(items) => {
+            assert_eq!(items.len(), 1);
+            assert_fields!(
+                &items[0],
+                TextEvidence: channel_id, message_id, author_id, occurred_at_ms, text
+            );
+        }
+        other => panic!("expected CaseEvidence::Text in sample_case, got {other:?}"),
+    }
 
     let remove_response = fixture_checked!(
         expected, "/cases/sample_remove_response",
@@ -1924,39 +1911,39 @@ fn build_session_and_enrollments_fixtures(expected: &Value) -> (Value, Value) {
                 name: "Candidate Server".into(),
             }],
             managed_servers: vec![
-                managed_server(
-                    ID_GUILD_S,
-                    "Example Server",
-                    Some("icon_hash_1"),
-                    ManagedServerStatus::SetUp,
-                    ManagedGuildRole::Owner,
-                    Some(1420),
-                    false,
-                    Some(ServerEnrollmentRemoval {
+                ManagedServerWire {
+                    id: ID_GUILD_S.into(),
+                    name: "Example Server".into(),
+                    icon: Some("icon_hash_1".into()),
+                    status: ManagedServerStatus::SetUp,
+                    role: ManagedGuildRole::Owner,
+                    member_count: Some(1420),
+                    can_request: false,
+                    removal: Some(ServerEnrollmentRemoval {
                         enrollment_id: rep("c", 32),
                         request_id: Some(rep("d", 32)),
                     }),
-                ),
-                managed_server(
-                    ID_CHAN_S,
-                    "Approved Server",
-                    None,
-                    ManagedServerStatus::Pending,
-                    ManagedGuildRole::Administrator,
-                    None,
-                    false,
-                    None,
-                ),
-                managed_server(
-                    ID_MSG_S,
-                    "Candidate Server",
-                    None,
-                    ManagedServerStatus::NotEnrolled,
-                    ManagedGuildRole::ManageServer,
-                    Some(250),
-                    true,
-                    None,
-                ),
+                },
+                ManagedServerWire {
+                    id: ID_CHAN_S.into(),
+                    name: "Approved Server".into(),
+                    icon: None,
+                    status: ManagedServerStatus::Pending,
+                    role: ManagedGuildRole::Administrator,
+                    member_count: None,
+                    can_request: false,
+                    removal: None,
+                },
+                ManagedServerWire {
+                    id: ID_MSG_S.into(),
+                    name: "Candidate Server".into(),
+                    icon: None,
+                    status: ManagedServerStatus::NotEnrolled,
+                    role: ManagedGuildRole::ManageServer,
+                    member_count: Some(250),
+                    can_request: true,
+                    removal: None,
+                },
             ],
         },
         "sample_review_queue": ServerEnrollmentReviewQueue {
@@ -2616,10 +2603,72 @@ fn assert_request_body_contracts(expected: &Value) {
         );
     }
 
+    assert_eq!(
+        from_fixture::<GrantBody>(expected, "/enrollments/sample_request_bodies/grant").user_id,
+        ID_ADMIN_S
+    );
+    assert_eq!(
+        from_fixture::<GrantRevision>(
+            expected,
+            "/enrollments/sample_request_bodies/grant_revision"
+        )
+        .grant_id,
+        HEX_01
+    );
+    assert_eq!(
+        from_fixture::<RequestRevision>(
+            expected,
+            "/enrollments/sample_request_bodies/request_revision"
+        )
+        .request_id,
+        rep("a", 32)
+    );
+    assert_eq!(
+        from_fixture::<EnrollmentSubmission>(
+            expected,
+            "/enrollments/sample_request_bodies/submission"
+        )
+        .grant_id
+        .as_deref(),
+        Some(HEX_01)
+    );
     assert_eq!(parse_json::<EnrollmentSubmission>(json!({})).grant_id, None);
+    let remove_body: RemoveEnrollmentBody =
+        from_fixture(expected, "/enrollments/sample_request_bodies/remove");
+    assert_eq!(remove_body.enrollment_id, rep("c", 32));
+    assert_eq!(
+        remove_body.request_id.as_deref(),
+        Some(rep("d", 32).as_str())
+    );
+    let limit_body: SetLimitBody =
+        from_fixture(expected, "/enrollments/sample_request_bodies/set_limit");
+    assert_eq!(limit_body.grant_id, HEX_01);
+    assert_eq!(limit_body.server_limit, 5);
+    let revoke_guild_body: RevokeGuildBody =
+        from_fixture(expected, "/enrollments/sample_request_bodies/revoke_guild");
+    assert_eq!(revoke_guild_body.grant_id, HEX_01);
+    assert_eq!(revoke_guild_body.request_id, rep("b", 32));
+
+    assert_eq!(
+        from_fixture::<SystemAdminGrantBody>(
+            expected,
+            "/system_ops/sample_system_admin_bodies/grant"
+        )
+        .user_id,
+        ID_ADMIN_S
+    );
+    assert_eq!(
+        from_fixture::<SystemAdminRevokeBody>(
+            expected,
+            "/system_ops/sample_system_admin_bodies/revoke"
+        )
+        .grant_id,
+        HEX_01
+    );
 
     let log_set: SaveDestination =
         from_fixture(expected, "/system_ops/sample_system_log_bodies/set");
+    assert_eq!(log_set.enrollment_id, "enr_01");
     assert_eq!(
         parse_channel_id(log_set.channel_id)
             .map_err(|e| e.0)
@@ -2628,6 +2677,7 @@ fn assert_request_body_contracts(expected: &Value) {
     );
     let log_clear: SaveDestination =
         from_fixture(expected, "/system_ops/sample_system_log_bodies/clear");
+    assert_eq!(log_clear.enrollment_id, "enr_01");
     assert_eq!(
         parse_channel_id(log_clear.channel_id)
             .map_err(|e| e.0)
@@ -2646,6 +2696,10 @@ fn assert_request_body_contracts(expected: &Value) {
         json!({ "enrollment_id": "enr_01" }),
         "missing channel_id",
     );
+
+    let launch_body: LaunchBody = from_fixture(expected, "/system_ops/sample_preview_launch_body");
+    assert_eq!(launch_body.guild_id, ID_GUILD_S);
+    assert_eq!(launch_body.profile.as_deref(), Some("moderator"));
 
     assert_eq!(
         parse_json::<LeaveBody>(json!({ "request_id": "req_leave_01" })).request_id,
