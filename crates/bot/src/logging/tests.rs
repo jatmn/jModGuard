@@ -3729,7 +3729,8 @@ pub(super) enum ReplayAttachmentProxy {
     ServerError,
 }
 
-pub(super) async fn read_proxied_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+/// Returns `None` when the client closes before its whole request arrives.
+pub(crate) async fn read_proxied_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut request = Vec::new();
     let header_end = loop {
@@ -3761,7 +3762,7 @@ pub(super) async fn read_proxied_request(stream: &mut tokio::net::TcpStream) -> 
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).await.unwrap_or(0);
         if n == 0 {
-            break;
+            return None;
         }
         request.extend_from_slice(&buf[..n]);
     }

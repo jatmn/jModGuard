@@ -2684,6 +2684,7 @@ mod tests {
     use super::*;
     use crate::logging::CoreTemplate;
     use crate::logging::persistence_log_tests::CapturedLog;
+    use crate::logging::tests::read_proxied_request;
     use crate::state::SlashResyncPlan;
     use serenity::model::channel::{
         ChannelType, GuildChannel, Message, PermissionOverwrite, PermissionOverwriteType,
@@ -2727,13 +2728,17 @@ mod tests {
             let server = tokio::spawn(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    let (headers, body) = read_request(&mut stream).await;
+                    let request = read_proxied_request(&mut stream)
+                        .await
+                        .expect("the client closed an unfinished request");
+                    let request = String::from_utf8_lossy(&request);
+                    let (headers, body) = request.split_once("\r\n\r\n").unwrap();
                     let put = headers.strip_prefix("PUT ");
                     if let Some(route) = put {
                         let path = route.split_whitespace().next().unwrap();
                         let mut segments = path.split('/').skip_while(|part| *part != "guilds");
                         let guild = segments.nth(1).unwrap().parse().unwrap();
-                        let payload = serde_json::from_slice(&body).unwrap();
+                        let payload = serde_json::from_str(body).unwrap();
                         shared.puts.lock().push((guild, payload));
                     }
                     shared.calls.fetch_add(1, Ordering::SeqCst);
@@ -2783,29 +2788,6 @@ mod tests {
         async fn stop(self) {
             self.server.abort();
             assert!(self.server.await.unwrap_err().is_cancelled());
-        }
-    }
-
-    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
-        use tokio::io::AsyncReadExt as _;
-        let mut request = Vec::new();
-        loop {
-            let mut buf = [0; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            assert!(n > 0, "the client closed an unfinished request");
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let headers = String::from_utf8_lossy(&request[..end]).into_owned();
-            let length = headers
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                .map_or(0, |(_, value)| value.trim().parse().unwrap());
-            if request.len() >= end + 4 + length {
-                return (headers, request[end + 4..end + 4 + length].to_vec());
-            }
         }
     }
 
@@ -3798,22 +3780,21 @@ mod tests {
         const GUILD: u64 = 100;
         const ACTOR: u64 = 1;
         const VIEW: Permissions = Permissions::VIEW_CHANNEL;
-        for (label, default_role, overwrites, visible) in [
-            ("default role grants view", VIEW, vec![], true),
+        // The default role grants view, so only an overwrite can hide the channel.
+        for (label, overwrites, visible) in [
+            ("no overwrite", vec![], true),
             (
                 "default role overwrite",
-                Permissions::empty(),
                 vec![deny(for_role(GUILD), VIEW)],
                 false,
             ),
             (
-                "member overwrite beats the default role",
-                VIEW,
+                "member overwrite",
                 vec![deny(for_member(ACTOR), VIEW)],
                 false,
             ),
         ] {
-            let mut guild = guild(GUILD, 999, &[(GUILD, default_role)]);
+            let mut guild = guild(GUILD, 999, &[(GUILD, VIEW)]);
             let voice = channel(&guild, 7, ChannelType::Voice, overwrites);
             guild.channels.insert(voice.id, voice);
             assert_eq!(
