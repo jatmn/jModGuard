@@ -2839,677 +2839,398 @@ pub(crate) use tests::test_delete_context_with;
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+
+    use crate::automod_delete_marks::{
+        AutomodDeleteRoutes, AutomodSettlement, MAX_AUTOMOD_DELETE_MARKS, PreparedAutomodDelete,
+        UnconfirmedMarkRemoval,
+    };
+    use crate::db::guild_data::GuildDataStore;
+    use crate::logging::CoreTemplate;
+
     use super::*;
 
-    #[tokio::test]
-    async fn pressure_split_rechecks_deletions_before_each_admission() {
-        use std::future::Future;
+    const GUILD: i64 = 789;
+    const CHAN: i64 = 456;
+    const GID: GuildId = GuildId::new(789);
+    const CID: ChannelId = ChannelId::new(456);
 
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_deleted_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let now = app.snapshots.started_at_ms;
-        let observation = |id| SnapshotObservation {
-            channel_id: 456,
-            message_id: id,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms: None,
-            coverage_epoch: 1,
-            fields: SnapshotFields {
-                content: Some("captured".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        store
-            .observe_snapshot(scope.clone(), observation(100))
-            .await
-            .unwrap();
-        let raw = libsql::Builder::new_local(format!("{}.guild.db", path.display()))
-            .build()
-            .await
-            .unwrap();
-        let conn = raw.connect().unwrap();
-        conn.execute(
-            "UPDATE guild_snapshot_health SET estimated_snapshot_bytes=?1 WHERE singleton=1",
-            libsql::params![jmodguard::capacity::SNAPSHOT_BUDGET_BYTES as i64 - 2000],
-        )
-        .await
-        .unwrap();
-        // All creates pass the drain's deletion check before the batch refuses.
-        for id in 1..=4 {
-            assert!(!app.snapshots.deleted((789, 456, id)));
-        }
-        let error =
-            observe_configured_creates(&app, &store, &scope, (1..=4).map(observation).collect())
-                .await
-                .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<SnapshotError>(),
-            Some(SnapshotError::BatchCapacity)
-        ));
-        assert_eq!(
-            observe_configured_creates(&app, &store, &scope, vec![observation(1)])
-                .await
-                .unwrap(),
-            vec![Some(SnapshotOutcome::CapacityRefused)]
-        );
-        // Drive the real deletion owner while the preceding split item has yet
-        // to finish eviction. There is no queued deletion to remove a late row.
-        app.snapshots
-            .unhooked_delete(GuildId::new(789), ChannelId::new(456), &[MessageId::new(2)]);
-        assert_eq!(store.evict_snapshots(100, now).await.unwrap(), 1);
-        let store_id = scope.placement().store_id().as_str();
-        app.snapshots.take_loss(store_id);
-        for id in [2, 3] {
-            // For item 3 the deletion arrives during its own config reload.
-            let outcomes = if id == 3 {
-                app.invalidate_configs();
-                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
-                let occupied_db = app.db.clone();
-                let occupied = tokio::spawn(async move {
-                    occupied_db
-                        .with_conn(move |_| {
-                            entered_tx.send(()).unwrap();
-                            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-                entered_rx.await.unwrap();
-                let mut write = Box::pin(observe_configured_creates(
-                    &app,
-                    &store,
-                    &scope,
-                    vec![observation(id)],
-                ));
-                std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
-                    std::task::Poll::Pending => std::task::Poll::Ready(()),
-                    std::task::Poll::Ready(_) => panic!("configuration reload did not wait"),
-                })
-                .await;
-                app.snapshots.unhooked_delete(
-                    GuildId::new(789),
-                    ChannelId::new(456),
-                    &[MessageId::new(id as u64)],
-                );
-                release_tx.send(()).unwrap();
-                occupied.await.unwrap();
-                write.await.unwrap()
-            } else {
-                observe_configured_creates(&app, &store, &scope, vec![observation(id)])
-                    .await
-                    .unwrap()
-            };
-            let retained = store
-                .take_snapshot(scope.clone(), 456, id, now + 1)
-                .await
-                .unwrap();
-            assert!(
-                retained.is_none(),
-                "deleted message {id} persisted: {outcomes:?}"
-            );
-            assert_eq!(outcomes, vec![None]);
-        }
-        assert_eq!(app.snapshots.take_loss(store_id), 2);
-        // An undeleted retry still writes and retains the original payload.
-        assert_eq!(
-            observe_configured_creates(&app, &store, &scope, vec![observation(4)])
-                .await
-                .unwrap(),
-            vec![Some(SnapshotOutcome::Stored)]
-        );
-        let retained = store
-            .take_snapshot(scope, 456, 4, now + 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(retained.fields.content.as_deref(), Some("captured"));
-        drop(conn);
-        drop(raw);
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!("snap_{:032x}.db", rand::random::<u128>()))
     }
 
-    #[tokio::test]
-    async fn capture_rechecks_cleanup_pause_after_configuration_reload() {
-        use std::future::Future;
-
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_pause_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let now = app.snapshots.started_at_ms;
-        let observation = |id| SnapshotObservation {
-            channel_id: 456,
-            message_id: id,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms: None,
-            coverage_epoch: 1,
-            fields: SnapshotFields {
-                content: Some("captured".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        // Exercise both a drained batch and the single-item pressure fallback.
-        for ids in [vec![1, 2], vec![3]] {
-            let config = app.configs.get(&app.db, 789).await.unwrap();
-            assert!(capture_enabled(&config));
-            assert!(!app.snapshots.capture_paused(&scope));
-            app.invalidate_configs();
-            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let occupied_db = app.db.clone();
-            let occupied = tokio::spawn(async move {
-                occupied_db
-                    .with_conn(move |_| {
-                        entered_tx.send(()).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            });
-            entered_rx.await.unwrap();
-            let observations: Vec<_> = ids.iter().copied().map(observation).collect();
-            let mut writes = Box::pin(observe_configured_creates(
-                &app,
-                &store,
-                &scope,
-                observations.clone(),
-            ));
-            std::future::poll_fn(|cx| match writes.as_mut().poll(cx) {
-                std::task::Poll::Pending => std::task::Poll::Ready(()),
-                std::task::Poll::Ready(_) => panic!("configuration reload did not wait"),
-            })
-            .await;
-            release_tx.send(()).unwrap();
-            occupied.await.unwrap();
-            // Before resuming admission, use the real maintenance failure path.
-            // An invalid cleanup time is rejected by the store, as in the
-            // maintenance recovery test below; no pause flag is set by the test.
-            app.snapshots.maintain_at(&app, Some(-1)).await;
-            assert!(app.snapshots.capture_paused(&scope));
-            let store_id = scope.placement().store_id().as_str();
-            app.snapshots.take_loss(store_id);
-            let outcomes = writes.await.unwrap();
-            let retained = store
-                .take_snapshots(scope.clone(), 456, ids.clone(), now + 1)
-                .await
-                .unwrap();
-            assert!(
-                retained.iter().all(Option::is_none),
-                "capture persisted after cleanup paused: {outcomes:?}"
-            );
-            assert_eq!(outcomes, vec![None; ids.len()]);
-            assert_eq!(app.snapshots.take_loss(store_id), ids.len() as u64);
-
-            app.snapshots.maintain_at(&app, Some(now)).await;
-            assert!(!app.snapshots.capture_paused(&scope));
-            assert_eq!(
-                observe_configured_creates(&app, &store, &scope, observations)
-                    .await
-                    .unwrap(),
-                vec![Some(SnapshotOutcome::Stored); ids.len()]
-            );
-            let retained = store
-                .take_snapshots(scope.clone(), 456, ids.clone(), now + 1)
-                .await
-                .unwrap();
-            for (row, id) in retained.into_iter().zip(ids) {
-                let row = row.unwrap();
-                assert_eq!(row.message_id, id);
-                assert_eq!(row.fields.content.as_deref(), Some("captured"));
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        let meta = std::fs::metadata(src).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_all(&entry.path(), &dst_path);
+            } else {
+                std::fs::copy(entry.path(), &dst_path).unwrap();
             }
         }
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
+        std::fs::set_permissions(dst, meta.permissions()).unwrap();
+    }
+
+    fn remove_files(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        jmodguard::tenant::remove_sidecars(path);
+    }
+
+    fn open_state(path: &Path, mut cfg: crate::config::BotProcessConfig) -> Arc<BotState> {
+        cfg.db.path = path.to_path_buf();
+        cfg.db.pool_size = 1;
+        cfg.log.discord_concurrency = 4;
+        let app = BotState::new(cfg, crate::db::Db::open(path, 1).unwrap()).unwrap();
+        app.activation.mark_lock_held(true);
+        app
+    }
+
+    /// Pre-migrated core + enrolled guild 789 (joined_at_ns = 100) + migrated
+    /// guild store copied to a fresh writable path per scenario.
+    struct EnrolledTemplate(PathBuf);
+
+    impl EnrolledTemplate {
+        async fn new(core: Option<&CoreTemplate>) -> Self {
+            let path = temp_path();
+            if let Some(core) = core {
+                core.copy_to(&path);
+            }
+            let app = open_state(&path, Default::default());
+            let enr = crate::db::enroll_guild(&app.db, GUILD, 100)
+                .await
+                .unwrap()
+                .unwrap();
+            app.tenant.activate(enr).await.unwrap().unwrap();
+            drop(app);
+            Self(path)
+        }
+
+        fn copy_to(&self, dst: &Path) {
+            for suffix in ["", "-wal", ".guild.db", ".guild.db-wal"] {
+                let src = PathBuf::from(format!("{}{suffix}", self.0.display()));
+                if src.exists() {
+                    std::fs::copy(src, format!("{}{suffix}", dst.display())).unwrap();
+                }
+            }
+            let ev = PathBuf::from(format!("{}.evidence", self.0.display()));
+            if ev.exists() {
+                copy_dir_all(&ev, &PathBuf::from(format!("{}.evidence", dst.display())));
+            }
         }
     }
 
-    #[tokio::test]
-    async fn capture_writes_recheck_configuration_for_batches_and_split_items() {
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_config_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 2;
-        let db = crate::db::Db::open(&path, 2).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        let now = app.snapshots.started_at_ms;
-        let observation = |id| SnapshotObservation {
-            channel_id: 456,
-            message_id: id,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms: None,
-            coverage_epoch: 1,
-            fields: SnapshotFields {
-                content: Some("captured".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        // Reproduce an eligible first work item followed by a configuration
-        // change before its drain reaches the production write helper.
-        let first_config = app.configs.get(&app.db, 789).await.unwrap();
-        assert!(capture_enabled(&first_config));
-        let initial =
-            observe_configured_creates(&app, &store, &scope, vec![observation(1), observation(2)])
+    impl Drop for EnrolledTemplate {
+        fn drop(&mut self) {
+            remove_files(&self.0);
+        }
+    }
+
+    struct Fixture {
+        path: PathBuf,
+        app: Option<Arc<BotState>>,
+    }
+
+    impl Fixture {
+        fn open_path(path: PathBuf, cfg: crate::config::BotProcessConfig) -> Self {
+            let app = open_state(&path, cfg);
+            Self {
+                path,
+                app: Some(app),
+            }
+        }
+
+        fn new() -> Self {
+            Self::open_path(temp_path(), Default::default())
+        }
+
+        fn from_core(core: &CoreTemplate) -> Self {
+            let path = temp_path();
+            core.copy_to(&path);
+            Self::open_path(path, Default::default())
+        }
+
+        async fn from_enrolled_cfg(
+            tpl: &EnrolledTemplate,
+            cfg: crate::config::BotProcessConfig,
+        ) -> (Self, GuildDataScope) {
+            let path = temp_path();
+            tpl.copy_to(&path);
+            let app = Self::open_path(path, cfg);
+            let enr = crate::db::guild_enrollment(&app.db, GUILD)
+                .await
+                .unwrap()
+                .unwrap();
+            let scope = app.tenant.scope(enr).await.unwrap();
+            let joined = scope.enrollment().joined_at_ns;
+            app.snapshots
+                .scopes
+                .lock()
+                .insert(789, (joined, scope.clone()));
+            (app, scope)
+        }
+
+        async fn from_enrolled(tpl: &EnrolledTemplate) -> (Self, GuildDataScope) {
+            Self::from_enrolled_cfg(tpl, Default::default()).await
+        }
+
+        async fn with_store(
+            tpl: &EnrolledTemplate,
+            logs: &[&str],
+        ) -> (Self, GuildDataScope, GuildDataStore) {
+            let (app, scope) = Self::from_enrolled(tpl).await;
+            let store = app.store(&scope).await;
+            if !logs.is_empty() {
+                app.enable_logs(GUILD, CHAN, logs).await;
+            }
+            (app, scope, store)
+        }
+
+        async fn enroll(&self, guild: i64, joined_at_ns: i64) -> GuildDataScope {
+            let enr = crate::db::enroll_guild(&self.db, guild, joined_at_ns)
+                .await
+                .unwrap()
+                .unwrap();
+            let scope = self.tenant.activate(enr).await.unwrap().unwrap();
+            let joined = scope.enrollment().joined_at_ns;
+            self.snapshots
+                .scopes
+                .lock()
+                .insert(guild as u64, (joined, scope.clone()));
+            scope
+        }
+
+        async fn enable_logs(&self, guild: i64, channel: i64, events: &[&str]) {
+            for event in events {
+                crate::db::upsert_log_channel(&self.db, guild, event, channel)
+                    .await
+                    .unwrap();
+            }
+            self.invalidate_configs();
+        }
+
+        async fn store(&self, scope: &GuildDataScope) -> GuildDataStore {
+            self.tenant.store(scope).await.unwrap()
+        }
+
+        fn now_ms(&self) -> i64 {
+            self.snapshots.started_at_ms
+        }
+
+        fn sf(&self, offset: u64) -> MessageId {
+            snowflake_at(self.now_ms(), offset)
+        }
+
+        fn send(&self, ctx: &Context, ev: Event) {
+            self.snapshots.on_gateway_event(self, ctx.clone(), &ev);
+        }
+
+        fn send_create(&self, ctx: &Context, id: MessageId, content: &str) {
+            let ev = serde_json::from_value(message_json(id, content)).unwrap();
+            self.send(ctx, Event::MessageCreate(ev));
+        }
+
+        async fn observe_ids(
+            &self,
+            store: &GuildDataStore,
+            scope: &GuildDataScope,
+            ids: &[i64],
+        ) -> anyhow::Result<Vec<Option<SnapshotOutcome>>> {
+            let now = self.now_ms();
+            let items = ids.iter().map(|&id| obs(id, now, "captured")).collect();
+            observe_configured_creates(self, store, scope, items).await
+        }
+
+        async fn hold_db_conn(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+            let (in_tx, in_rx) = tokio::sync::oneshot::channel();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+            let db = self.db.clone();
+            let task = tokio::spawn(async move {
+                db.with_conn(move |_| {
+                    in_tx.send(()).unwrap();
+                    rel_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
                 .await
                 .unwrap();
-        assert_eq!(initial, vec![Some(SnapshotOutcome::Stored); 2]);
-        crate::db::delete_log_channel(&app.db, 789, "message_delete")
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        assert!(capture_enabled(&first_config), "the old admission is stale");
-        for ids in [vec![3, 4], vec![5]] {
-            let expected = vec![None; ids.len()];
-            let outcomes = observe_configured_creates(
-                &app,
-                &store,
-                &scope,
-                ids.into_iter().map(observation).collect(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(outcomes, expected);
-        }
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        assert_eq!(
-            observe_configured_creates(&app, &store, &scope, vec![observation(6)])
-                .await
-                .unwrap(),
-            vec![Some(SnapshotOutcome::Stored)]
-        );
-        // Both the batch and one-at-a-time pressure path must leave no payload
-        // behind when disabled, including the process memory copy. Re-enabling
-        // still permits new observations.
-        let mut cached: Vec<_> = app
-            .snapshots
-            .recent
-            .lock()
-            .entries
-            .keys()
-            .map(|(_, _, id)| *id)
-            .collect();
-        cached.sort_unstable();
-        assert_eq!(cached, vec![1, 2, 6]);
-        let retained = store
-            .take_snapshots(scope, 456, vec![1, 2, 3, 4, 5, 6], now + 1)
-            .await
-            .unwrap();
-        let mut ids: Vec<_> = retained
-            .into_iter()
-            .flatten()
-            .map(|row| row.message_id)
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![1, 2, 6]);
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            });
+            in_rx.await.unwrap();
+            (rel_tx, task)
         }
     }
 
-    #[tokio::test]
-    async fn bulk_delete_snapshot_storage_failure_peels_automod_marks() {
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_bulk_del_err_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = Arc::new(BotState::new(cfg, db).unwrap());
-        app.activation.mark_lock_held(true);
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
+    impl std::ops::Deref for Fixture {
+        type Target = Arc<BotState>;
+        fn deref(&self) -> &Self::Target {
+            self.app.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            drop(self.app.take());
+            remove_files(&self.path);
+        }
+    }
+
+    async fn poll_pending<F: Future>(fut: &mut Pin<Box<F>>, msg: &str) {
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => panic!("{msg}"),
+        })
+        .await;
+    }
+
+    async fn wait_until<T, F: Future<Output = Option<T>>>(
+        msg: &str,
+        mut check: impl FnMut() -> F,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(val) = check().await {
+                    return val;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(msg)
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        messages: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[serenity::async_trait]
+    impl logging::LogDelivery for RecordingSink {
+        async fn send(
+            &self,
+            channel: ChannelId,
+            message: serenity::builder::CreateMessage,
+        ) -> anyhow::Result<()> {
+            let body = serde_json::to_value(message)?;
+            self.messages.lock().push(format!("{channel} {body}"));
+            Ok(())
+        }
+    }
+
+    struct Proxy {
+        http: Arc<serenity::http::Http>,
+        bodies: Arc<parking_lot::Mutex<Vec<String>>>,
+        notify: Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Proxy {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let (rec, wake) = (Arc::clone(&bodies), Arc::clone(&notify));
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+                    let end = loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(p + 4);
+                        }
+                    };
+                    let Some(end) = end else { break };
+                    let hdr = String::from_utf8_lossy(&req[..end]).into_owned();
+                    let len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while req.len() < end + len {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let (status, body) = if hdr.starts_with("GET /api/v10/channels/456 ") {
+                        (
+                            "200 OK",
+                            r#"{"id":"456","guild_id":"789","type":11,"name":"archived-thread","position":0,"permission_overwrites":[],"thread_metadata":{"archived":true,"auto_archive_duration":1440,"locked":false}}"#,
+                        )
+                    } else if hdr.starts_with("GET ") {
+                        (
+                            "404 Not Found",
+                            r#"{"code":10003,"message":"Unknown Channel"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"id":"1","channel_id":"901","author":{"id":"1","username":"bot","discriminator":"0","avatar":null},"content":"ok","timestamp":"2020-01-01T00:00:00+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}"#,
+                        )
+                    };
+                    rec.lock().push(String::from_utf8_lossy(&req).into_owned());
+                    wake.notify_waiters();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            let http = serenity::http::HttpBuilder::new("fixture")
+                .proxy(format!("http://{addr}"))
+                .application_id(serenity::model::id::ApplicationId::new(1))
+                .ratelimiter_disabled(true)
+                .build();
+            Self {
+                http: Arc::new(http),
+                bodies,
+                notify,
+                server,
+            }
+        }
+
+        async fn wait_for(&self, what: &str, matches: impl Fn(&str) -> bool) -> String {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = self.notify.notified();
+                    if let Some(body) = self.bodies.lock().iter().find(|b| matches(b)).cloned() {
+                        return body;
+                    }
+                    notified.await;
+                }
+            })
             .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "automod_delete", 456)
-            .await
-            .unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_bulk_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        app.snapshots.content_access.lock().insert(789);
-        let delete_attempt =
-            app.automod_delete_marks
-                .prepare_delete(789, 456, 10, "badword", "Bad words", "");
-        app.automod_delete_marks.confirm_prepared(
-            &delete_attempt,
-            crate::automod_delete_marks::AutomodDeleteRoutes {
-                individual: false,
-                bulk: false,
-            },
-            logging::AutomodDeleteContext {
-                guild_id: 789,
-                channel: 456,
-                message: 10,
-                rule_id: "badword",
-                rule_name: "Bad words",
-                reason: "",
-            },
-        );
-        store.close_membership(scope.clone()).await.unwrap();
-        let now = app.snapshots.started_at_ms;
-        let epoch = app.snapshots.epoch.current();
-        assert!(
-            store
-                .take_snapshots_at_epoch(scope.clone(), 456, vec![10, 11], now, epoch)
-                .await
-                .is_err(),
-            "closed membership must fail snapshot reads for the delete worker Err path"
-        );
-        let mut transcript = logging::BulkTranscript::new(2);
-        let peeled = peel_automod_bulk_chunk(
-            &app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &[MessageId::new(10), MessageId::new(11)],
-            &mut transcript,
-            true,
-        );
-        assert_eq!(peeled.len(), 1);
-        assert_eq!(peeled[0].event, "automod_delete");
-        assert_eq!(transcript.unknown, 1);
-        assert!(
-            !app.automod_delete_marks.inner.lock().contains(789, 456, 10),
-            "automod mark must be consumed for the peeled id"
-        );
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            .unwrap_or_else(|_| panic!("no {what} report: {:#?}", self.bodies.lock()))
+        }
+
+        async fn ctx(&self) -> Context {
+            test_delete_context_with(Arc::clone(&self.http)).await
+        }
+    }
+
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            self.server.abort();
         }
     }
 
     async fn test_delete_context() -> Context {
         test_delete_context_with(Arc::new(serenity::http::Http::new("fixture"))).await
-    }
-
-    #[tokio::test]
-    async fn single_snapshot_purge_handoff_progresses_while_cleanup_journal_is_blocked() {
-        assert_snapshot_purge_journal_handoff(false).await;
-    }
-
-    #[tokio::test]
-    async fn bulk_snapshot_purge_handoff_journals_and_replays_after_the_writer_reopens() {
-        assert_snapshot_purge_journal_handoff(true).await;
-    }
-
-    async fn assert_snapshot_purge_journal_handoff(bulk: bool) {
-        use crate::automod_delete_marks::GatewayDeleteObservation;
-        use crate::db::{self, SqlExecutor as _};
-
-        let (app, path) = temp_app("snapshot_cleanup_journal_handoff");
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        let healthy = db::enroll_guild(&app.db, 790, 100).await.unwrap().unwrap();
-        let healthy_scope = app.tenant.activate(healthy).await.unwrap().unwrap();
-        app.snapshots.scopes.lock().insert(
-            790,
-            (
-                healthy_scope.enrollment().joined_at_ns,
-                healthy_scope.clone(),
-            ),
-        );
-        let healthy_store = app.tenant.store(&healthy_scope).await.unwrap();
-        for (guild, route) in [(789, 901), (790, 902)] {
-            db::upsert_log_channel(&app.db, guild, "message_delete", route)
-                .await
-                .unwrap();
-        }
-        app.invalidate_configs();
-        let now = app.snapshots.started_at_ms;
-        store
-            .observe_snapshot(scope.clone(), cache_observation(111, now, "purge echo"))
-            .await
-            .unwrap();
-        let cleanup = logging::begin_cleanup(
-            &app,
-            789,
-            42,
-            logging::CleanupRule {
-                id: "fixture",
-                name: "Fixture",
-                reason: "Fixture purge",
-                action: "ban",
-                join_only: false,
-                sample: None,
-                hash: None,
-            },
-        )
-        .await
-        .unwrap();
-        cleanup.begin_purge(3_600, now + 1_000);
-
-        let (http, requests, server) = recording_delete_proxy().await;
-        let context = test_delete_context_with(Arc::clone(&http)).await;
-        let writer = app.cleanup_incidents.hold_journal_writer().await;
-        let cleanup_worker = tokio::spawn(logging::run_cleanup_reports(
-            Arc::clone(&app),
-            Arc::clone(&http),
-        ));
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        assert!(app.snapshots.enqueue(
-            &app,
-            context.clone(),
-            scope.clone(),
-            Body::Delete {
-                guild: GuildId::new(789),
-                channel: ChannelId::new(456),
-                ids: vec![MessageId::new(111)],
-                bulk,
-            },
-        ));
-        assert!(app.snapshots.enqueue(
-            &app,
-            context,
-            healthy_scope.clone(),
-            Body::Create(cache_observation(222, now, "healthy guild snapshot")),
-        ));
-        receiver.close();
-        tokio::time::timeout(Duration::from_secs(5), run(Arc::clone(&app), receiver))
-            .await
-            .expect("the snapshot consumer must finish while the cleanup writer is blocked");
-        let captured = healthy_store
-            .retained_snapshot(healthy_scope, 456, 222)
-            .await
-            .unwrap()
-            .expect("the unrelated guild's snapshot must reach its store");
-        assert_eq!(
-            captured.fields.content.as_deref(),
-            Some("healthy guild snapshot")
-        );
-        assert_eq!(
-            app.automod_delete_marks
-                .observe_gateway_delete(789, 456, 111, None),
-            GatewayDeleteObservation::Suppressed,
-            "the collector must have claimed the purge echo"
-        );
-        assert!(
-            db::recovered_cleanup_deletes(&app.db, "fixture-reader".into(), 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(requests.lock().is_empty());
-
-        drop(writer);
-        let saved = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let rows = db::recovered_cleanup_deletes(&app.db, "fixture-reader".into(), 0)
-                    .await
-                    .unwrap();
-                if !rows.is_empty() {
-                    break rows;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the cleanup worker must write the delayed observation");
-        let [(_, row)] = saved.as_slice() else {
-            panic!("expected one journal row, got {saved:?}");
-        };
-        assert_eq!(
-            (row.guild_id, row.channel_id, row.message_id),
-            (789, 456, 111)
-        );
-        assert_eq!(
-            row.enrollment_id.as_deref(),
-            Some(scope.enrollment().id.as_str())
-        );
-        assert!(row.purge);
-        cleanup_worker.abort();
-        assert!(cleanup_worker.await.unwrap_err().is_cancelled());
-        drop(cleanup);
-        drop((app, healthy_store, store));
-        assert!(requests.lock().is_empty());
-
-        let restarted = BotState::new(Default::default(), db::Db::open(&path, 1).unwrap()).unwrap();
-        restarted.activation.mark_lock_held(true);
-        let recovery = tokio::spawn(logging::run_cleanup_reports(Arc::clone(&restarted), http));
-        wait_for_body(&requests, "recovered purge delete", |body| {
-            body.starts_with("POST ")
-                && body.contains("Message deleted")
-                && body.contains("/456/111")
-        })
-        .await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let outstanding = restarted
-                    .db
-                    .with_conn(|conn| {
-                        conn.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM cleanup_delete_journal)",
-                            (),
-                            |row| Ok(row.get::<bool>(0)?),
-                        )
-                    })
-                    .await
-                    .unwrap();
-                if !outstanding {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("recovery must settle the journal row");
-        assert_eq!(
-            requests
-                .lock()
-                .iter()
-                .filter(|body| body.starts_with("POST "))
-                .count(),
-            1
-        );
-        recovery.abort();
-        assert!(recovery.await.unwrap_err().is_cancelled());
-        server.abort();
-        drop(restarted);
-        remove_db_and_store(&path);
     }
 
     pub(crate) async fn test_delete_context_with(http: Arc<serenity::http::Http>) -> Context {
@@ -3527,41 +3248,31 @@ mod tests {
         serenity::gateway::ShardRunner,
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     ) {
-        use serenity::gateway::{
-            Shard, ShardManager, ShardManagerOptions, ShardMessenger, ShardRunner,
-            ShardRunnerOptions,
-        };
+        use serenity::gateway::*;
         use serenity::model::gateway::{GatewayIntents, ShardInfo};
         use serenity::model::id::ShardId;
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         // Test-only loopback WebSocket URL for a local accept() fixture, not production traffic.
-        let addr = listener.local_addr().unwrap();
         let url = Arc::new(tokio::sync::Mutex::new(format!(
             "ws://127.0.0.1:{}", // nosemgrep: javascript.lang.security.detect-insecure-websocket
-            addr.port()
+            listener.local_addr().unwrap().port()
         )));
         let accept = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(stream).await.unwrap()
         });
         let intents = GatewayIntents::empty();
-        let shard = Shard::new(
-            Arc::clone(&url),
-            "fixture",
-            ShardInfo {
-                id: ShardId(0),
-                total: 1,
-            },
-            intents,
-            None,
-        )
-        .await
-        .unwrap();
+        let info = ShardInfo {
+            id: ShardId(0),
+            total: 1,
+        };
+        let shard = Shard::new(Arc::clone(&url), "fixture", info, intents, None)
+            .await
+            .unwrap();
         let socket = accept.await.unwrap();
-        let data = Arc::default();
-        let cache = Arc::new(serenity::cache::Cache::new());
+        let (data, cache) = (Arc::default(), Arc::new(Cache::new()));
         let (manager, _) = ShardManager::new(ShardManagerOptions {
             data: Arc::clone(&data),
             event_handlers: vec![],
@@ -3596,1192 +3307,18 @@ mod tests {
         (ctx, manager, runner, socket)
     }
 
-    #[tokio::test]
-    async fn batched_store_failure_is_one_gap_for_every_admitted_row() {
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_batch_err_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let now = app.snapshots.started_at_ms;
-        let observation = |id| SnapshotObservation {
-            channel_id: 456,
-            message_id: id,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms: None,
-            coverage_epoch: 1,
-            fields: SnapshotFields {
-                content: Some("captured".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        store.close_membership(scope.clone()).await.unwrap();
-        let before = app.snapshots.epoch.current();
-        let error =
-            observe_configured_creates(&app, &store, &scope, vec![observation(1), observation(2)])
-                .await
-                .unwrap_err();
-        assert!(
-            !matches!(
-                error.downcast_ref::<SnapshotError>(),
-                Some(SnapshotError::BatchCapacity)
-            ),
-            "{error:#}"
-        );
-        assert_eq!(
-            app.snapshots.epoch.current(),
-            before + 1,
-            "one failed batch write is one coverage gap"
-        );
-        let store_id = scope.placement().store_id().as_str();
-        assert_eq!(app.snapshots.take_loss(store_id), 2);
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+    fn snowflake_at(ms: i64, offset: u64) -> MessageId {
+        MessageId::new((((ms as u64) - 1_420_070_400_000) << 22) + offset)
     }
 
-    #[tokio::test]
-    async fn batch_write_rechecks_cleanup_pause_after_admission() {
-        use std::future::Future;
-
-        let (app, path) = temp_app("snapshot_pause_after_admission");
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        assert!(capture_enabled(
-            &app.configs.get(&app.db, 789).await.unwrap()
-        ));
-        let now = app.snapshots.started_at_ms;
-
-        let mut write = Box::pin(observe_configured_creates(
-            &app,
-            &store,
-            &scope,
-            vec![cache_observation(1, now, "before pause")],
-        ));
-        std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Ready(()),
-            std::task::Poll::Ready(_) => panic!("configured capture must yield after admission"),
-        })
-        .await;
-        app.snapshots.maintain_at(&app, Some(-1)).await;
-        assert!(app.snapshots.capture_paused(&scope));
-        assert_eq!(write.await.unwrap(), vec![None]);
-        assert!(
-            store
-                .retained_snapshot(scope, 456, 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        drop(store);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn batch_write_rechecks_deletion_after_admission() {
-        use std::future::Future;
-
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_capture_batch_tombstone_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        assert!(capture_enabled(
-            &app.configs.get(&app.db, 789).await.unwrap()
-        ));
-        let now = app.snapshots.started_at_ms;
-        let observation = |id| SnapshotObservation {
-            channel_id: 456,
-            message_id: id,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms: None,
-            coverage_epoch: 1,
-            fields: SnapshotFields {
-                content: Some("captured".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        let mut write = Box::pin(observe_configured_creates(
-            &app,
-            &store,
-            &scope,
-            vec![observation(1), observation(2)],
-        ));
-        std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Ready(()),
-            std::task::Poll::Ready(_) => panic!("batch admission did not yield before the write"),
-        })
-        .await;
-        app.snapshots
-            .unhooked_delete(GuildId::new(789), ChannelId::new(456), &[MessageId::new(1)]);
-        let outcomes = write.await.unwrap();
-        assert_eq!(outcomes, vec![None, Some(SnapshotOutcome::Stored)]);
-        let retained = store
-            .take_snapshots(scope, 456, vec![1, 2], now + 1)
-            .await
-            .unwrap();
-        assert!(
-            retained[0].is_none(),
-            "deleted row was stored: {retained:?}"
-        );
-        assert_eq!(
-            retained[1].as_ref().unwrap().fields.content.as_deref(),
-            Some("captured")
-        );
-        drop(store);
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[test]
-    fn observed_empty_differs_from_missing_and_utf8_clip_is_safe() {
-        let missing = fields(None, None, Some(9), None);
-        let empty = fields(Some(""), Some(&[]), Some(9), None);
-        assert_eq!(missing.content, None);
-        assert_eq!(missing.attachments, None);
-        assert_eq!(empty.content.as_deref(), Some(""));
-        assert!(empty.attachments.as_ref().unwrap().is_empty());
-
-        let long = "🦀".repeat(MAX_TEXT_BYTES / 4 + 1);
-        let retained = fields(Some(&long), None, Some(9), None);
-        assert!(retained.content_truncated);
-        assert_eq!(retained.content_original_bytes, Some(long.len() as i64));
-        assert_eq!(retained.content.as_deref().unwrap().len(), MAX_TEXT_BYTES);
-    }
-
-    #[test]
-    fn saturated_report_slots_block_bulk_fallback_tasks() {
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_bulk_fallback_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let held: Vec<_> = (0..32)
-            .map(|_| {
-                app.snapshots
-                    .report_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .unwrap()
-            })
-            .collect();
-        let before = app
-            .log_delivery_failures
-            .load(std::sync::atomic::Ordering::Relaxed);
-        assert!(acquire_report_slot(&app).is_none());
-        let after = app
-            .log_delivery_failures
-            .load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(after, before + 1);
-        drop(held);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn saturated_report_slots_increment_delivery_failures() {
-        let path = std::env::temp_dir().join(format!(
-            "snapshot_report_slots_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let held: Vec<_> = (0..32)
-            .map(|_| {
-                app.snapshots
-                    .report_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .unwrap()
-            })
-            .collect();
-        assert!(acquire_report_slot(&app).is_none());
-        assert_eq!(
-            app.log_delivery_failures
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        drop(held);
-        assert!(acquire_report_slot(&app).is_some());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn retained_unicode_attachment_metadata_clipping_is_explicit_without_omission() {
-        let filename = "🦀".repeat(80);
-        let url = format!("https://example.invalid/{}", "🌕".repeat(300));
-        let content_type = format!("image/{}", "🦀".repeat(40));
-        let attachment: serenity::model::channel::Attachment =
-            serde_json::from_value(serde_json::json!({
-                "id": "1", "filename": filename, "url": url, "proxy_url": url,
-                "size": 100, "content_type": content_type, "description": "🦀".repeat(1025)
-            }))
-            .unwrap();
-        let observed = fields(None, Some(&[attachment]), Some(9), None);
-        assert!(observed.attachments_truncated);
-        assert_eq!(observed.attachments_omitted, Some(0));
-        let retained = observed.attachments.unwrap();
-        assert_eq!(retained.len(), 1);
-        assert_eq!(
-            retained[0].description.as_deref(),
-            Some("🦀".repeat(1024).as_str())
-        );
-        assert!(retained[0].filename.len() <= 256);
-        assert!(retained[0].url.len() <= 1024);
-        assert!(retained[0].content_type.as_ref().unwrap().len() <= 128);
-    }
-
-    #[derive(Default)]
-    struct RecordingSink {
-        messages: parking_lot::Mutex<Vec<String>>,
-    }
-
-    #[serenity::async_trait]
-    impl logging::LogDelivery for RecordingSink {
-        async fn send(
-            &self,
-            channel: ChannelId,
-            message: serenity::builder::CreateMessage,
-        ) -> anyhow::Result<()> {
-            self.messages
-                .lock()
-                .push(format!("{channel} {}", serde_json::to_value(message)?));
-            Ok(())
-        }
-    }
-
-    fn temp_app(prefix: &str) -> (Arc<BotState>, std::path::PathBuf) {
-        temp_app_with_config(prefix, crate::config::BotProcessConfig::default())
-    }
-
-    fn temp_app_with_config(
-        prefix: &str,
-        mut cfg: crate::config::BotProcessConfig,
-    ) -> (Arc<BotState>, std::path::PathBuf) {
-        let path =
-            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 1;
-        cfg.log.discord_concurrency = 4;
-        let db = crate::db::Db::open(&path, 1).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        app.activation.mark_lock_held(true);
-        (app, path)
-    }
-
-    fn remove_db(path: &std::path::Path) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    fn message_json(id: MessageId, content: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-            "author": {"id": "42", "username": "advisor", "discriminator": "0"},
-            "content": content, "timestamp": chrono::Utc::now().to_rfc3339(),
-            "edited_timestamp": null, "tts": false, "mention_everyone": false,
-            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
-            "pinned": false, "type": 0
-        })
-    }
-
-    #[tokio::test]
-    async fn gateway_member_removal_reports_unknown_join_without_fetching_roster() {
-        use serenity::client::EventHandler;
-
-        let (app, path) = temp_app("leave_no_roster");
-        app.activation.note_discord_connected();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        assert!(
-            app.tenant
-                .store(&scope)
-                .await
-                .unwrap()
-                .get_member(scope, 42)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        crate::db::upsert_log_channel(&app.db, 789, "member_leave", 901)
-            .await
-            .unwrap();
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let mut user = serenity::model::user::User::default();
-        user.id = serenity::model::id::UserId::new(42);
-        user.name = "departed-member".into();
-        let handler = crate::handlers::Handler { app };
-        handler
-            .guild_member_removal(ctx, GuildId::new(789), user, None)
-            .await;
-
-        {
-            let requests = bodies.lock();
-            let [request] = requests.as_slice() else {
-                panic!("expected only the leave log POST, got {requests:?}");
-            };
-            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                headers.lines().next(),
-                Some("POST /api/v10/channels/901/messages HTTP/1.1")
-            );
-            let payload: serde_json::Value = serde_json::from_str(body).unwrap();
-            let [report] = payload["embeds"].as_array().unwrap().as_slice() else {
-                panic!("expected one leave report, got {payload}");
-            };
-            assert!(report["title"].as_str().unwrap().ends_with("Member left"));
-            let fields = report["fields"].as_array().unwrap();
-            for label in ["Time in server", "Joined at"] {
-                let field = fields
-                    .iter()
-                    .find(|field| field["name"].as_str().unwrap().ends_with(label))
-                    .unwrap_or_else(|| panic!("missing {label} in {report}"));
-                assert_eq!(field["value"], "`Unavailable`", "{label}");
-            }
-        }
-        server.abort();
-        drop(handler);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn snapshot_creates_keep_the_last_eligible_memory_copy_when_config_reads_fail() {
-        let (app, path) = temp_app("snapshot_last_config");
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        assert!(capture_enabled(
-            &app.configs.get(&app.db, 789).await.unwrap()
-        ));
-        // A committed edit forces a reload without clearing the last-known entry.
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 457)
-            .await
-            .unwrap();
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "ALTER TABLE log_channels RENAME TO offline_log_channels",
-                    65_536,
-                )
-            })
-            .await
-            .unwrap();
-        assert!(app.configs.get(&app.db, 789).await.is_err());
-
-        let now = app.snapshots.started_at_ms;
-        assert_eq!(
-            observe_configured_creates(
-                &app,
-                &store,
-                &scope,
-                vec![cache_observation(1, now, "batched")],
-            )
-            .await
-            .unwrap(),
-            vec![None]
-        );
-
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        assert!(app.snapshots.enqueue(
-            &app,
-            test_delete_context().await,
-            scope.clone(),
-            Body::Create(cache_observation(2, now, "queued")),
-        ));
-        receiver.close();
-        run(Arc::clone(&app), receiver).await;
-        for (id, expected) in [(1, "batched"), (2, "queued")] {
-            assert!(
-                store
-                    .retained_snapshot(scope.clone(), 456, id)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            let cached = app
-                .snapshots
-                .take_recent(&scope, ChannelId::new(456), MessageId::new(id as u64))
-                .unwrap();
-            assert_eq!(cached.fields.content.as_deref(), Some(expected));
-        }
-        drop(store);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn queued_work_from_a_departed_guild_does_not_republish_its_configuration() {
-        use crate::state::ConfigCacheGateway;
-        use serenity::client::EventHandler;
-        use serenity::model::event::GuildDeleteEvent;
-
-        let (app, path) = temp_app("snapshot_departed_config");
-        app.activation.note_discord_connected();
-        let scope = cache_scope(&app, 100).await;
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 456)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let ctx = test_delete_context().await;
-        let _gateway = ConfigCacheGateway::new(&app);
-        let collector = ConfigCacheGateway::collector(Arc::downgrade(&app), ctx.shard_id);
-        let joined = cache_fixture_guild(&ctx.cache, 789, 100);
-        assert!((collector.0)(&Event::GuildCreate(joined)));
-
-        // Work queued while the bot was a member waits behind the departure,
-        // so its first configuration read starts after cleanup.
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        assert!(app.snapshots.enqueue(
-            &app,
-            ctx.clone(),
-            scope.clone(),
-            Body::Create(cache_observation(1, app.snapshots.started_at_ms, "queued")),
-        ));
-        let mut delete: GuildDeleteEvent =
-            serde_json::from_value(serde_json::json!({"id": "789", "unavailable": false})).unwrap();
-        assert!((collector.0)(&Event::GuildDelete(delete.clone())));
-        ctx.cache.update(&mut delete);
-        let handler = crate::handlers::Handler {
-            app: Arc::clone(&app),
-        };
-        handler.guild_delete(ctx.clone(), delete.guild, None).await;
-        receiver.close();
-        run(Arc::clone(&app), receiver).await;
-        assert!(
-            app.configs.last_known(789).is_none(),
-            "departed work must not repopulate the configuration cache"
-        );
-
-        // A real rejoin caches normally.
-        let rejoin = cache_fixture_guild(&ctx.cache, 789, 200);
-        assert!((collector.0)(&Event::GuildCreate(rejoin)));
-        let rejoined = app.configs.get(&app.db, 789).await.unwrap();
-        assert!(
-            app.configs
-                .last_known(789)
-                .is_some_and(|cfg| Arc::ptr_eq(&cfg, &rejoined))
-        );
-        drop(rejoined);
-        drop(handler);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn ordered_config_collector_receives_ready_and_departure_on_the_shard_runner() {
-        use crate::state::ConfigCacheGateway;
-        use serenity::futures::SinkExt;
-        use serenity::gateway::{ConnectionStage, ShardRunnerInfo};
-        use tokio_tungstenite::tungstenite::Message as Frame;
-
-        let (app, path) = temp_app("ordered_config_gateway");
-        let observer = Arc::new(ConfigCacheGateway::new(&app));
-        let (ctx, manager, mut runner, mut socket) = test_gateway_with(
-            Arc::new(serenity::http::Http::new("fixture")),
-            Some(observer.clone()),
-        )
-        .await;
-        observer.attach(&manager);
-        manager.runners.lock().await.insert(
-            ctx.shard_id,
-            ShardRunnerInfo {
-                latency: None,
-                runner_tx: ctx.shard.clone(),
-                stage: ConnectionStage::Disconnected,
-            },
-        );
-        let runner = tokio::spawn(async move { runner.run().await });
-        socket
-            .send(Frame::Text(
-                serde_json::json!({"op": 10, "d": {"heartbeat_interval": 60_000}})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-        socket
-            .send(Frame::Text(
-                serde_json::json!({
-                    "op": 0, "t": "READY", "s": 1,
-                    "d": {
-                        "v": 10,
-                        "user": {"id": "4242", "username": "our-bot", "bot": true},
-                        "guilds": [{"id": "789", "unavailable": true}],
-                        "session_id": "fixture",
-                        "resume_gateway_url": "wss://gateway.example.test",
-                        "application": {"id": "4242", "flags": 0}
-                    }
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while ctx.cache.current_user().id.get() != 4242 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("READY must reach Serenity's cache");
-        let config = app.configs.get(&app.db, 789).await.unwrap();
-        assert!(Arc::ptr_eq(&config, &app.configs.last_known(789).unwrap()));
-        let weak = Arc::downgrade(&config);
-        drop(config);
-
-        socket
-            .send(Frame::Text(
-                serde_json::json!({
-                    "op": 0, "t": "GUILD_DELETE", "s": 2,
-                    "d": {"id": "789", "unavailable": false}
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("confirmed departure must release the compiled config before any handler");
-        assert!(app.configs.last_known(789).is_none());
-
-        runner.abort();
-        assert!(runner.await.unwrap_err().is_cancelled());
-        manager.runners.lock().await.remove(&ctx.shard_id);
-        manager.shutdown_all().await;
-        drop(socket);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    async fn assert_gateway_capture_eligibility(enabled: bool) {
-        use serenity::model::event::{MessageCreateEvent, ReadyEvent};
-
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.bot.message_capture_enabled = enabled;
-        let (app, path) = temp_app_with_config("snapshot_gateway_eligibility", cfg);
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-
-        let ctx = test_delete_context().await;
-        let mut ready: ReadyEvent = serde_json::from_value(serde_json::json!({
-            "v": 10,
-            "user": {"id": "4242", "username": "our-bot", "bot": true},
-            "guilds": [],
-            "session_id": "fixture",
-            "resume_gateway_url": "wss://gateway.example.test",
-            "application": {"id": "4242", "flags": 0}
-        }))
-        .unwrap();
-        ctx.cache.update(&mut ready);
-
-        // Drain the real worker to completion after the collector has seen every event.
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        // Leave the edit eligible even if the disabled create was correctly rejected.
-        app.snapshots.content_access.lock().insert(789);
-        let created_at_ms = app.snapshots.started_at_ms;
-        let snowflake = ((created_at_ms as u64) - 1_420_070_400_000) << 22;
-        let mut expected = Vec::new();
-        for (offset, (content, author, bot, webhook, eligible)) in [
-            ("human", "42", false, None, true),
-            ("other bot", "43", true, None, false),
-            ("webhook", "44", false, Some("45"), false),
-            ("own bot", "4242", true, None, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = MessageId::new(snowflake + offset as u64);
-            let mut message = message_json(id, content);
-            message["author"]["id"] = serde_json::json!(author);
-            message["author"]["bot"] = serde_json::json!(bot);
-            message["webhook_id"] = serde_json::json!(webhook);
-            let event: MessageCreateEvent = serde_json::from_value(message).unwrap();
-            app.snapshots
-                .on_gateway_event(&app, ctx.clone(), &Event::MessageCreate(event));
-            expected.push((id.get(), (enabled && eligible).then(|| content.to_owned())));
-        }
-
-        let edited = MessageId::new(snowflake + 4);
-        let mut edit = message_json(edited, "human edit");
-        let edited_at = chrono::DateTime::from_timestamp_millis(created_at_ms).unwrap();
-        edit["edited_timestamp"] = serde_json::json!(edited_at.to_rfc3339());
-        edit["webhook_id"] = serde_json::Value::Null;
-        let event: MessageUpdateEvent = serde_json::from_value(edit).unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx, &Event::MessageUpdate(event));
-        expected.push((edited.get(), enabled.then(|| "human edit".to_owned())));
-
-        receiver.close();
-        run(Arc::clone(&app), receiver).await;
-
-        let mut durable = Vec::new();
-        let mut cached = Vec::new();
-        for &(id, _) in &expected {
-            let row = store
-                .retained_snapshot(scope.clone(), 456, id as i64)
-                .await
-                .unwrap();
-            durable.push((id, row.map(|row| row.fields.content.unwrap())));
-            let row = app
-                .snapshots
-                .recent
-                .lock()
-                .get((789, 456, id), &scope, created_at_ms);
-            cached.push((id, row.map(|row| row.fields.content.unwrap())));
-        }
-        assert_eq!(durable, expected, "guild-store snapshots");
-        assert_eq!(cached, expected, "memory snapshots");
-
-        drop(store);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn gateway_capture_retains_only_eligible_human_messages() {
-        assert_gateway_capture_eligibility(true).await;
-    }
-
-    #[tokio::test]
-    async fn gateway_capture_off_switch_blocks_creates_and_edits() {
-        assert_gateway_capture_eligibility(false).await;
-    }
-
-    async fn wait_for_body(
-        bodies: &parking_lot::Mutex<Vec<String>>,
-        what: &str,
-        matches: impl Fn(&str) -> bool,
-    ) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let sent = bodies.lock().clone();
-            if let Some(body) = sent.iter().find(|body| matches(body)) {
-                return body.clone();
-            }
-            assert!(Instant::now() < deadline, "no {what} report: {sent:#?}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn gateway_edit_reports_require_freshness_or_a_captured_change() {
-        let (app, path) = temp_app("snapshot_edit_replays");
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        app.snapshots.content_access.lock().insert(789);
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        let now = chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms).unwrap();
-        let created = now - chrono::Duration::minutes(1);
-        let snowflake = |at: chrono::DateTime<chrono::Utc>, offset: u64| {
-            MessageId::new((((at.timestamp_millis() as u64) - 1_420_070_400_000) << 22) + offset)
-        };
-        let unchanged = snowflake(created, 1);
-        let changed = snowflake(created, 2);
-        let partial = snowflake(created, 3);
-        let described = snowflake(now, 4);
-        let metadata_refresh = snowflake(created, 5);
-        for id in [unchanged, changed, partial, metadata_refresh] {
-            let mut prior =
-                cache_observation(id.get() as i64, created.timestamp_millis(), "retained text");
-            prior.fields.attachments = Some(vec![SnapshotAttachment {
-                description: None,
-                id: 10,
-                filename: "old.png".into(),
-                size: 10,
-                content_type: Some("application/octet-stream".into()),
-                url: "https://cdn.discordapp.com/old.png?ex=old".into(),
-            }]);
-            store.observe_snapshot(scope.clone(), prior).await.unwrap();
-        }
-        let stale = now - chrono::Duration::seconds(30);
-        let very_old = now - chrono::Duration::days(700);
-        let before_start =
-            chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms - 1).unwrap();
-        let no_prior = snowflake(very_old, 1);
-        let attachment = |id: &str, filename: &str| {
-            serde_json::json!([{
-                "id": id, "filename": filename, "size": 10,
-                "url": format!("https://cdn.discordapp.com/{filename}?ex=refreshed"),
-                "proxy_url": format!("https://cdn.discordapp.com/{filename}?ex=refreshed")
-            }])
-        };
-        let mut refreshed = attachment("10", "old.png");
-        refreshed[0]["content_type"] = "image/png".into();
-        let mut create = message_json(described, "retained text");
-        create["attachments"] = attachment("10", "old.png");
-        app.snapshots.on_gateway_event(
-            &app,
-            ctx.clone(),
-            &Event::MessageCreate(serde_json::from_value(create).unwrap()),
-        );
-        let mut with_description = attachment("10", "old.png");
-        with_description[0]["description"] = "new alt text".into();
-        let update = |id: MessageId,
-                      channel: u64,
-                      at: chrono::DateTime<chrono::Utc>,
-                      content: Option<&str>,
-                      attachments: Option<serde_json::Value>| {
-            serde_json::from_value(serde_json::json!({
-                "id": id.to_string(), "channel_id": channel.to_string(), "guild_id": "789",
-                "author": {"id": "42", "username": "advisor", "discriminator": "0"},
-                "content": content, "attachments": attachments, "edited_timestamp": at.to_rfc3339()
-            }))
-            .unwrap()
-        };
-        let report_slots = app.snapshots.report_slots.available_permits() as u32;
-        // The read may begin after a later observation reached storage, or
-        // after a delete invalidated the captured message.
-        let later = snowflake(created, 6);
-        let mut row = cache_observation(
-            later.get() as i64,
-            created.timestamp_millis(),
-            "later observation",
-        );
-        row.observed_at_ms = now.timestamp_millis();
-        store.observe_snapshot(scope.clone(), row).await.unwrap();
-        app.snapshots.report_unhooked_edit(
-            &app,
-            &ctx,
-            &update(later, 456, stale, Some("earlier replay"), None),
-            None,
-            now,
-        );
-        let deleted = snowflake(created, 7);
-        app.snapshots.report_unhooked_edit(
-            &app,
-            &ctx,
-            &update(deleted, 456, now, Some("invalidated"), None),
-            None,
-            now,
-        );
-        app.snapshots
-            .mark_deleted(GuildId::new(789), ChannelId::new(456), &[deleted]);
-        app.snapshots.report_unhooked_edit(
-            &app,
-            &ctx,
-            &update(no_prior, 456, before_start, Some("before startup"), None),
-            None,
-            before_start + chrono::Duration::milliseconds(2),
-        );
-        for event in [
-            update(changed, 456, stale, Some("changed text"), None),
-            update(metadata_refresh, 456, stale, None, Some(refreshed)),
-            update(no_prior, 456, very_old, Some("very old replay"), None),
-            update(
-                unchanged,
-                456,
-                now,
-                Some("retained text"),
-                Some(with_description.clone()), // Legacy row has no known description.
-            ),
-            update(described, 456, now, None, Some(with_description.clone())),
-            update(
-                described,
-                456,
-                now + chrono::Duration::milliseconds(1),
-                None,
-                Some(with_description),
-            ),
-            update(changed, 456, stale, Some("changed text"), None),
-            update(
-                changed,
-                456,
-                stale,
-                None,
-                Some(attachment("12", "complement.png")),
-            ),
-            update(partial, 456, stale, Some("retained text"), None),
-            update(partial, 456, stale, None, Some(attachment("11", "new.png"))),
-            update(
-                snowflake(very_old, 2),
-                457,
-                now,
-                Some("fresh without a capture"),
-                None,
-            ),
-        ] {
-            app.snapshots
-                .on_gateway_event(&app, ctx.clone(), &Event::MessageUpdate(event));
-        }
-        receiver.close();
-        // Process the create and the first changed text. Its complementary
-        // attachment was received in the same burst, but the worker stalls.
-        let (first, initial) = mpsc::channel(2);
-        for _ in 0..2 {
-            first.send(receiver.recv().await.unwrap()).await.unwrap();
-        }
-        drop(first);
-        run(Arc::clone(&app), initial).await;
-        wait_for_body(&bodies, "first partial", |body| {
-            body.contains("changed text")
-        })
-        .await;
-        tokio::time::pause();
-        tokio::time::advance(logging::EDIT_REPORT_KEEP + Duration::from_secs(1)).await;
-        tokio::time::resume();
-        run(Arc::clone(&app), receiver).await;
-        let _drained = Arc::clone(&app.snapshots.report_slots)
-            .acquire_many_owned(report_slots)
-            .await
-            .unwrap();
-        server.abort();
-        let requests = bodies.lock();
-        let reports: Vec<_> = requests
-            .iter()
-            .filter(|body| body.starts_with("POST ") && body.contains("Message edited"))
-            .collect();
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|body| body.contains(&format!("/456/{described}")))
-                .count(),
-            1,
-            "description-only change and replay: {requests:#?}"
-        );
-        assert!(
-            !reports.iter().any(|body| body.contains("complement.png")),
-            "delayed second partial reported twice"
-        );
-        assert_eq!(reports.len(), 4, "{requests:#?}");
-        let changed_report = reports
-            .iter()
-            .find(|body| body.contains("changed text"))
-            .unwrap();
-        assert!(changed_report.contains("retained text"), "{changed_report}");
-        assert!(changed_report.contains("Edited at"), "{changed_report}");
-        assert!(changed_report.contains("Observed at"), "{changed_report}");
-        assert!(
-            changed_report.contains("#archived-thread"),
-            "{changed_report}"
-        );
-        assert!(
-            changed_report.contains(&format!("https://discord.com/channels/789/456/{changed}"))
-        );
-        let attachment_report = reports
-            .iter()
-            .find(|body| body.contains("new.png"))
-            .unwrap();
-        assert!(
-            attachment_report.contains(&format!("https://discord.com/channels/789/456/{partial}"))
-        );
-        let (_, body) = attachment_report.split_once("\r\n\r\n").unwrap();
-        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert!(
-            payload["embeds"][0]["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|field| field["name"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("Before (last observed)")
-                    && field["value"] == "retained text"),
-            "{attachment_report}"
-        );
-        let fresh = reports
-            .iter()
-            .find(|body| body.contains("fresh without a capture"))
-            .unwrap();
-        assert!(
-            fresh.contains("https://discord.com/channels/789/457/"),
-            "{fresh}"
-        );
-        assert!(fresh.contains("#457"), "{fresh}");
-        assert!(!fresh.contains("Observed at"), "{fresh}");
-        drop(store);
-        drop(ctx);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    /// #633: the guild store cannot be opened, so nothing reaches the snapshot
-    /// table. Reports still show the text this process observed.
-    #[tokio::test]
-    async fn unavailable_snapshot_store_logs_edit_and_deletes_from_memory_cache() {
-        let (app, path) = temp_app("snapshot_memory_cache");
-        // This process has no credentials for another installation's store, so
-        // `tenant.store` fails the same way as an unreachable guild store.
-        let (other, other_path) = temp_app("snapshot_memory_cache_other");
-        let enrollment = crate::db::enroll_guild(&other.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = other.tenant.activate(enrollment).await.unwrap().unwrap();
-        assert!(app.tenant.store(&scope).await.is_err());
-        for event in ["message_edit", "message_delete", "message_bulk_delete"] {
-            crate::db::upsert_log_channel(&app.db, 789, event, 901)
-                .await
-                .unwrap();
-        }
-        app.invalidate_configs();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope));
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let snowflake = |offset: u64| {
-            let ms = app.snapshots.started_at_ms as u64 - 1_420_070_400_000;
-            MessageId::new((ms << 22) + offset)
-        };
-        let (edited, bulk_cached, bulk_unseen) = (snowflake(1), snowflake(2), snowflake(3));
-        for (id, content) in [
-            (edited, "first draft text"),
-            (bulk_cached, "bulk member text"),
-        ] {
-            let create: serenity::model::event::MessageCreateEvent =
-                serde_json::from_value(message_json(id, content)).unwrap();
-            app.snapshots
-                .on_gateway_event(&app, ctx.clone(), &Event::MessageCreate(create));
-        }
-        let edited_at =
-            chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms + 1).unwrap();
-        let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-            "id": edited.to_string(), "channel_id": "456", "guild_id": "789",
-            "author": {"id": "42", "username": "advisor", "discriminator": "0"},
-            "content": "second draft text",
-            "edited_timestamp": edited_at.to_rfc3339()
-        }))
-        .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageUpdate(update));
-        let delete: serenity::model::event::MessageDeleteEvent =
-            serde_json::from_value(serde_json::json!({
-                "id": edited.to_string(), "channel_id": "456", "guild_id": "789"
-            }))
-            .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageDelete(delete));
-        let bulk: serenity::model::event::MessageDeleteBulkEvent =
-            serde_json::from_value(serde_json::json!({
-                "guild_id": "789", "channel_id": "456",
-                "ids": [bulk_cached.to_string(), bulk_unseen.to_string()]
-            }))
-            .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageDeleteBulk(bulk));
-
-        let edit = wait_for_body(&bodies, "edit", |body| body.contains("Message edited")).await;
-        assert!(edit.contains("first draft text"), "{edit}");
-        assert!(edit.contains("second draft text"), "{edit}");
-        assert!(edit.contains("from memory cache"), "{edit}");
-        let single = wait_for_body(&bodies, "delete", |body| {
-            body.contains("Message deleted") && !body.contains("Bulk")
-        })
-        .await;
-        assert!(single.contains("second draft text"), "{single}");
-        assert!(!single.contains("not captured"), "{single}");
-        assert!(single.contains("from memory cache"), "{single}");
-        assert!(single.contains("<@42>"), "{single}");
-        let transcript =
-            wait_for_body(&bodies, "bulk", |body| body.contains("bulk member text")).await;
-        assert!(
-            transcript.contains(&format!(
-                "Message {bulk_cached} | author 42 | from memory cache"
-            )),
-            "{transcript}"
-        );
-        assert!(
-            transcript.contains(&format!(
-                "Message {bulk_unseen} | snapshot storage unavailable"
-            )),
-            "{transcript}"
-        );
-        assert!(
-            app.snapshots.recent.lock().entries.is_empty(),
-            "deleted messages stayed in the memory cache"
-        );
-        server.abort();
-        drop(ctx);
-        drop(other);
-        drop(app);
-        remove_db(&path);
-        remove_db(&other_path);
-        for path in [&path, &other_path] {
-            for suffix in [".guild.db", ".guild.db-wal", ".guild.db-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
-        }
-    }
-
-    /// The store opens, but its create write and the delete read both fail.
-    #[tokio::test]
-    async fn failed_snapshot_read_logs_delete_from_memory_cache() {
-        let (app, path) = temp_app("snapshot_memory_cache_read");
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_delete", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        store.close_membership(scope).await.unwrap();
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let ms = app.snapshots.started_at_ms as u64 - 1_420_070_400_000;
-        let id = MessageId::new((ms << 22) + 1);
-        let create: serenity::model::event::MessageCreateEvent =
-            serde_json::from_value(message_json(id, "observed before the outage")).unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageCreate(create));
-        let delete: serenity::model::event::MessageDeleteEvent =
-            serde_json::from_value(serde_json::json!({
-                "id": id.to_string(), "channel_id": "456", "guild_id": "789"
-            }))
-            .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageDelete(delete));
-        let report =
-            wait_for_body(&bodies, "delete", |body| body.contains("Message deleted")).await;
-        assert!(report.contains("observed before the outage"), "{report}");
-        assert!(report.contains("from memory cache"), "{report}");
-        assert!(!report.contains("snapshot storage unavailable"), "{report}");
-        server.abort();
-        drop(ctx);
-        drop(store);
-        drop(app);
-        remove_db(&path);
-        for suffix in [".guild.db", ".guild.db-wal", ".guild.db-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    /// Activates membership `joined_at_ns` for guild 789 and makes it the
-    /// captured scope, as `refresh_scope` does.
-    async fn cache_scope(app: &Arc<BotState>, joined_at_ns: i64) -> GuildDataScope {
-        let enrollment = crate::db::enroll_guild(&app.db, 789, joined_at_ns)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        scope
-    }
-
-    fn cache_fixture_guild(
-        cache: &Cache,
-        guild: u64,
-        joined_at_ns: i64,
-    ) -> serenity::model::event::GuildCreateEvent {
-        use serenity::model::event::GuildCreateEvent;
-        use serenity::model::guild::Guild;
-
-        let mut cached = Guild::default();
-        cached.id = GuildId::new(guild);
-        cached.joined_at = chrono::DateTime::from_timestamp_nanos(joined_at_ns).into();
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(cached).unwrap()).unwrap();
-        cache.update(&mut event);
-        event
-    }
-
-    fn remove_db_and_store(path: &std::path::Path) {
-        remove_db(path);
-        for suffix in [".guild.db", ".guild.db-wal", ".guild.db-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    fn cache_observation(id: i64, created_at_ms: i64, text: &str) -> SnapshotObservation {
+    fn obs(id: i64, ts: i64, text: &str) -> SnapshotObservation {
         SnapshotObservation {
-            channel_id: 456,
+            channel_id: CHAN,
             message_id: id,
-            created_at_ms,
-            observed_at_ms: created_at_ms,
+            created_at_ms: ts,
+            observed_at_ms: ts,
             edit_at_ms: None,
-            coverage_epoch: 0,
+            coverage_epoch: 1,
             fields: SnapshotFields {
                 content: Some(text.into()),
                 author_id: Some(42),
@@ -4790,407 +3327,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn memory_cache_respects_count_byte_and_age_caps() {
-        let (app, path) = temp_app("snapshot_memory_cache_caps");
-        let scope = cache_scope(&app, 100).await;
-        let now = 1_800_000_000_000;
-        let observation = cache_observation;
-        let mut recent = RecentMessages::default();
-        for id in 1..=(MAX_RECENT as i64 + 10) {
-            recent.observe(&scope, &observation(id, now, "short"), true, now);
-        }
-        assert_eq!(recent.entries.len(), MAX_RECENT);
-        assert!(
-            recent.get((789, 456, 10), &scope, now).is_none(),
-            "oldest kept"
-        );
-        assert!(
-            recent
-                .get((789, 456, MAX_RECENT as u64 + 10), &scope, now)
-                .is_some()
-        );
-
-        let mut recent = RecentMessages::default();
-        let large = "x".repeat(MAX_TEXT_BYTES);
-        for id in 1..=1000 {
-            recent.observe(&scope, &observation(id, now, &large), true, now);
-            assert!(recent.bytes <= MAX_RECENT_BYTES);
-        }
-        assert!(recent.entries.len() < 1000);
-        assert_eq!(
-            recent.bytes,
-            recent
-                .entries
-                .values()
-                .map(|entry| entry.size)
-                .sum::<usize>()
-        );
-        assert!(recent.get((789, 456, 1000), &scope, now).is_some());
-
-        let mut recent = RecentMessages::default();
-        let old = now - (23 * 60 + 59) * 60_000;
-        let mut late = observation(1, old, "late arrival");
-        late.observed_at_ms = now;
-        recent.observe(&scope, &late, true, now);
-        assert!(recent.get((789, 456, 1), &scope, now).is_some());
-
-        let edit_time = now + 30_000;
-        late.observed_at_ms = edit_time;
-        late.edit_at_ms = Some(edit_time);
-        late.fields.content = Some("late edit".into());
-        recent.observe(&scope, &late, true, edit_time);
-        let later = now + 60_000;
-        let before_expiry = recent.get((789, 456, 1), &scope, later - 1).unwrap();
-        assert_eq!(before_expiry.fields.content.as_deref(), Some("late edit"));
-        assert!(
-            recent.get((789, 456, 1), &scope, later).is_none(),
-            "expired row still readable before trimming"
-        );
-        recent.observe(&scope, &observation(2, later, "new"), true, later);
-        assert!(
-            recent.take((789, 456, 1), &scope, later).is_none(),
-            "expired row"
-        );
-        assert!(!recent.entries.contains_key(&(789, 456, 1)));
-        assert!(
-            recent
-                .observe(&scope, &observation(3, old - 2000, "late"), true, later)
-                .is_none()
-        );
-        assert!(!recent.entries.contains_key(&(789, 456, 3)));
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    /// Creation time, not insertion order, sets expiry: an edit can first
-    /// cache an old message behind a newer one. Periodic maintenance releases
-    /// expired entries even when no further observation arrives.
-    #[tokio::test]
-    async fn memory_cache_releases_expired_entries_out_of_order_and_when_idle() {
-        let (app, path) = temp_app("snapshot_memory_cache_expiry");
-        let scope = cache_scope(&app, 100).await;
-        let now = app.snapshots.started_at_ms;
-        let old = now - RECENT_LIFETIME_MS + 1000;
-        let mut recent = RecentMessages::default();
-        recent.observe(&scope, &cache_observation(1, now, "live head"), true, now);
-        recent.observe(
-            &scope,
-            &cache_observation(2, old, "older message"),
-            true,
-            now,
-        );
-        let later = now + 2000;
-        recent.observe(&scope, &cache_observation(3, later, "newest"), true, later);
-        assert!(
-            recent.entries.contains_key(&(789, 456, 2)),
-            "front-only trim stops at the live head"
-        );
-        recent.expire(later);
-        assert!(!recent.entries.contains_key(&(789, 456, 2)));
-        assert_eq!(recent.entries.len(), 2);
-        assert!(!recent.order.contains(&(789, 456, 2)));
-        assert_eq!(
-            recent.bytes,
-            recent
-                .entries
-                .values()
-                .map(|entry| entry.size)
-                .sum::<usize>()
-        );
-
-        app.snapshots
-            .remember_recent(&scope, &cache_observation(4, now, "idle message"), true);
-        assert_eq!(app.snapshots.recent.lock().entries.len(), 1);
-        app.snapshots
-            .maintain_at(&app, Some(now + RECENT_LIFETIME_MS))
-            .await;
-        let recent = app.snapshots.recent.lock();
-        assert!(
-            recent.entries.is_empty(),
-            "idle cache kept an expired entry"
-        );
-        assert_eq!(recent.bytes, 0);
-        drop(recent);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    /// Same first-supply rule as the guild-store edit merge.
-    #[tokio::test]
-    async fn memory_cache_keeps_first_supplied_fields_at_one_edit_timestamp() {
-        let (app, path) = temp_app("snapshot_memory_cache_first_supply");
-        let scope = cache_scope(&app, 100).await;
-        let now = 1_800_000_000_000;
-        let attachment = |id: i64| SnapshotAttachment {
-            description: None,
-            id,
-            filename: format!("file-{id}"),
-            size: 1,
-            content_type: None,
-            url: String::new(),
-        };
-        let edit = |at: Option<i64>, content: Option<&str>, attachments: Option<(i64, i64)>| {
-            SnapshotObservation {
-                channel_id: 456,
-                message_id: 1,
-                created_at_ms: now,
-                observed_at_ms: now,
-                edit_at_ms: at,
-                coverage_epoch: 0,
-                fields: SnapshotFields {
-                    content: content.map(Into::into),
-                    content_original_bytes: content.map(|text| text.len() as i64),
-                    attachments: attachments.map(|(id, _)| vec![attachment(id)]),
-                    attachments_omitted: attachments.map(|(_, omitted)| omitted),
-                    attachments_truncated: attachments.is_some_and(|(_, omitted)| omitted > 0),
-                    author_id: Some(42),
-                    ..Default::default()
-                },
-            }
-        };
-        let mut recent = RecentMessages::default();
-        let at = now + 10;
-        recent.observe(&scope, &edit(None, Some("A"), Some((1, 0))), true, now);
-        recent.observe(&scope, &edit(Some(at), Some("B"), None), false, now);
-        // A conflicting duplicate at the same timestamp keeps B.
-        recent.observe(&scope, &edit(Some(at), Some("conflict"), None), false, now);
-        // A complementary partial at that timestamp still fills attachments,
-        // and the first attachment value at that timestamp then stays.
-        recent.observe(&scope, &edit(Some(at), None, Some((2, 3))), false, now);
-        recent.observe(&scope, &edit(Some(at), None, Some((9, 0))), false, now);
-        // An older edit is ignored.
-        recent.observe(&scope, &edit(Some(at - 1), Some("stale"), None), false, now);
-        let row = recent.get((789, 456, 1), &scope, now).unwrap();
-        assert_eq!(row.fields.content.as_deref(), Some("B"));
-        assert_eq!(row.fields.content_original_bytes, Some(1));
-        let ids: Vec<_> = row
-            .fields
-            .attachments
-            .iter()
-            .flatten()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(ids, vec![2]);
-        assert_eq!(row.fields.attachments_omitted, Some(3));
-        assert!(row.fields.attachments_truncated);
-        // A later edit supplies new values.
-        recent.observe(&scope, &edit(Some(at + 1), Some("later"), None), false, now);
-        let row = recent.take((789, 456, 1), &scope, now).unwrap();
-        assert_eq!(row.fields.content.as_deref(), Some("later"));
-        assert_eq!(row.fields.content_original_bytes, Some(5));
-        let ids: Vec<_> = row
-            .fields
-            .attachments
-            .iter()
-            .flatten()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(ids, vec![2]);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn memory_cache_merges_edits_and_never_keeps_deleted_messages() {
-        let (app, path) = temp_app("snapshot_memory_cache_edits");
-        let scope = cache_scope(&app, 100).await;
-        let now = app.snapshots.started_at_ms;
-        let observation = |edit_at_ms: Option<i64>, content: Option<&str>| SnapshotObservation {
-            channel_id: 456,
-            message_id: 1,
-            created_at_ms: now,
-            observed_at_ms: now,
-            edit_at_ms,
-            coverage_epoch: 0,
-            fields: SnapshotFields {
-                content: content.map(Into::into),
-                author_id: Some(42),
-                ..Default::default()
-            },
-        };
-        assert!(
-            app.snapshots
-                .remember_recent(&scope, &observation(Some(now), Some("edit")), false)
-                .is_none()
-        );
-        assert!(app.snapshots.recent.lock().entries.is_empty());
-        app.snapshots
-            .remember_recent(&scope, &observation(None, Some("original")), true);
-        let before = app
-            .snapshots
-            .remember_recent(&scope, &observation(Some(now + 2), Some("second")), false)
-            .unwrap();
-        assert_eq!(before.fields.content.as_deref(), Some("original"));
-        assert_eq!(before.generation, logging::MEMORY_CACHE_GENERATION);
-        // An older edit and an edit without text keep the latest text.
-        assert!(
-            app.snapshots
-                .remember_recent(&scope, &observation(Some(now + 1), Some("first")), false)
-                .is_none(),
-            "a newer cached revision was returned as an older edit's prior"
-        );
-        let replay = observation(Some(now + 2), Some("second"));
-        let same_revision = app
-            .snapshots
-            .remember_recent(&scope, &replay, false)
-            .unwrap();
-        assert_eq!(same_revision.edit_at_ms, replay.edit_at_ms);
-        assert!(!replay.changes_retained_edit(&same_revision));
-        let before = app
-            .snapshots
-            .remember_recent(&scope, &observation(Some(now + 3), None), false)
-            .unwrap();
-        assert_eq!(before.fields.content.as_deref(), Some("second"));
-        app.snapshots
-            .unhooked_delete(GuildId::new(789), ChannelId::new(456), &[MessageId::new(1)]);
-        assert!(app.snapshots.recent.lock().entries.is_empty());
-        app.snapshots
-            .remember_recent(&scope, &observation(None, Some("replayed")), true);
-        assert!(
-            app.snapshots.recent.lock().entries.is_empty(),
-            "a deleted identity was cached again"
-        );
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    /// Work queued under one membership must not restore cleared rows, and a
-    /// row captured under one membership is never used by another, including
-    /// a scope replacement without a Guild Delete callback.
-    #[tokio::test]
-    async fn memory_cache_is_bound_to_the_captured_scope() {
-        let (app, path) = temp_app("snapshot_memory_cache_scope");
-        let first = cache_scope(&app, 100).await;
-        let cache = Cache::new();
-        let guild = GuildId::new(789);
-        cache_fixture_guild(&cache, guild.get(), 100);
-        let now = app.snapshots.started_at_ms;
-        let create = |id: i64, text: &str| cache_observation(id, now, text);
-        let edit = |id: i64| SnapshotObservation {
-            edit_at_ms: Some(now + 1),
-            ..cache_observation(id, now, "edited")
-        };
-        app.snapshots
-            .remember_recent(&first, &create(1, "old membership text"), true);
-        assert_eq!(app.snapshots.recent.lock().entries.len(), 1);
-        app.snapshots.clear_guild(&Cache::new(), guild);
-        assert!(app.snapshots.recent.lock().entries.is_empty());
-        // The worker reaches work that was queued before the guild was removed.
-        app.snapshots
-            .remember_recent(&first, &create(1, "old membership text"), true);
-        assert!(
-            app.snapshots.recent.lock().entries.is_empty(),
-            "stale work restored old membership content"
-        );
-
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        assert!(
-            app.snapshots
-                .scope(789)
-                .is_some_and(|scope| same_scope(&scope, &first))
-        );
-        app.snapshots
-            .remember_recent(&first, &create(2, "first membership text"), true);
-        app.snapshots
-            .remember_recent(&first, &create(5, "first membership text"), true);
-        crate::db::enroll_guild(&app.db, 789, 200)
-            .await
-            .unwrap()
-            .unwrap();
-        cache_fixture_guild(&cache, guild.get(), 200);
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        let second = app.snapshots.scope(789).unwrap();
-        assert!(!same_scope(&first, &second), "membership was not replaced");
-        // Old work cannot write or consume, and new work cannot read or
-        // consume, a row from the earlier membership.
-        assert!(
-            app.snapshots
-                .take_recent(&first, ChannelId::new(456), MessageId::new(5))
-                .is_none(),
-            "a delete queued under the replaced membership used its cached row"
-        );
-        assert!(
-            app.snapshots
-                .remember_recent(&first, &create(3, "late old work"), true)
-                .is_none()
-        );
-        assert!(
-            !app.snapshots
-                .recent
-                .lock()
-                .entries
-                .contains_key(&(789, 456, 3))
-        );
-        assert!(
-            app.snapshots
-                .remember_recent(&second, &edit(2), false)
-                .is_none()
-        );
-        assert!(
-            app.snapshots
-                .take_recent(&second, ChannelId::new(456), MessageId::new(2))
-                .is_none()
-        );
-        assert!(app.snapshots.recent.lock().entries.is_empty());
-        // The current membership still has its outage fallback.
-        app.snapshots
-            .remember_recent(&second, &create(4, "current membership text"), true);
-        let row = app
-            .snapshots
-            .take_recent(&second, ChannelId::new(456), MessageId::new(4))
-            .unwrap();
-        assert_eq!(
-            row.fields.content.as_deref(),
-            Some("current membership text")
-        );
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    /// `remember_recent` holds `recent` while taking `deleted`, and
-    /// `mark_deleted` holds `deleted` while taking `known_humans`. Guild
-    /// clearing must not hold `known_humans` while it waits for `recent`.
-    #[test]
-    fn clear_guild_does_not_hold_known_humans_while_waiting_for_recent() {
-        let (app, path) = temp_app("snapshot_memory_cache_lock_order");
-        app.snapshots.content_access.lock().insert(789);
-        app.snapshots.remember_human((789, 456, 1));
-        let recent = app.snapshots.recent.lock();
-        let (clearing_tx, clearing_rx) = std::sync::mpsc::channel();
-        *app.snapshots.clearing_recent.lock() = Some(clearing_tx);
-        let clearing = {
-            let app = Arc::clone(&app);
-            std::thread::spawn(move || app.snapshots.clear_guild(&Cache::new(), GuildId::new(789)))
-        };
-        clearing_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("guild clear did not reach the recent cache");
-        assert!(!app.snapshots.content_access.lock().contains(&789));
-        let deleted = app.snapshots.deleted.lock();
-        let known = app
-            .snapshots
-            .known_humans
-            .try_lock_for(Duration::from_secs(2));
-        let progressed = known.is_some();
-        drop(known);
-        drop(deleted);
-        drop(recent);
-        clearing.join().unwrap();
-        assert!(
-            progressed,
-            "guild clear held known_humans while waiting for the recent cache"
-        );
-        assert!(!app.snapshots.known_human((789, 456, 1)));
-        drop(app);
-        remove_db(&path);
-    }
-
-    #[test]
-    fn missing_or_refused_edit_prior_uses_the_memory_cache() {
-        let row = |generation: i64, text: &str| MessageSnapshot {
-            guild_id: 789,
-            channel_id: 456,
+    fn test_snapshot(generation: i64, text: &str) -> MessageSnapshot {
+        MessageSnapshot {
+            guild_id: GUILD,
+            channel_id: CHAN,
             message_id: 1,
             fields: SnapshotFields {
                 content: Some(text.into()),
@@ -5207,847 +3347,2153 @@ mod tests {
             continuous: false,
             content_supplied: true,
             attachments_supplied: false,
-        };
-        let cached = row(logging::MEMORY_CACHE_GENERATION, "cached prior");
-        let report_for = |outcome, before, after| {
-            let mut report = MessageReport {
-                retained_expiries: Default::default(),
-                guild_id: GuildId::new(789),
-                event: "message_edit",
-                vars: std::collections::BTreeMap::new(),
-            };
-            report.vars.insert("after".into(), "event text".into());
-            let transition = SnapshotTransition {
-                outcome,
-                before,
-                after,
-                same_revision_before: None,
-            };
-            apply_transition_report(&mut report, &transition);
-            apply_cached_edit_prior(&mut report, &transition, Some(&cached));
-            report
-        };
-        for outcome in [SnapshotOutcome::Missing, SnapshotOutcome::Stored] {
-            let report = report_for(outcome, None, None);
-            assert!(
-                report.vars["before"].contains("cached prior"),
-                "{outcome:?}"
-            );
-            assert_eq!(report.vars["after"], "event text");
-            assert_eq!(report.vars["coverage"], "from memory cache");
         }
-        let refused = report_for(SnapshotOutcome::CapacityRefused, None, None);
-        assert!(refused.vars["before"].contains("cached prior"));
-        assert_eq!(refused.vars["after"], "event text");
-        assert!(refused.vars["coverage"].starts_with("from memory cache"));
-        assert!(refused.vars["coverage"].contains("not retained (capacity)"));
-        // A durable prior stays authoritative.
-        let stored = report_for(
-            SnapshotOutcome::CapacityRefused,
-            None,
-            Some(row(3, "stored")),
+    }
+
+    fn edit_report(guild: u64, after: &str) -> MessageReport {
+        MessageReport {
+            retained_expiries: Default::default(),
+            guild_id: GuildId::new(guild),
+            event: "message_edit",
+            vars: std::collections::BTreeMap::from([("after".into(), after.into())]),
+        }
+    }
+
+    fn message_json(id: MessageId, content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id.to_string(), "channel_id": "456", "guild_id": "789",
+            "author": {"id": "42", "username": "advisor", "discriminator": "0"},
+            "content": content, "timestamp": id.created_at().to_rfc3339(),
+            "edited_timestamp": null, "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+            "pinned": false, "type": 0
+        })
+    }
+
+    fn att_json(id: &str, name: &str) -> serde_json::Value {
+        let url = format!("https://cdn.discordapp.com/{name}?ex=refreshed");
+        serde_json::json!([{"id": id, "filename": name, "size": 10, "url": url, "proxy_url": url}])
+    }
+
+    fn update_event(
+        id: MessageId,
+        channel: u64,
+        at: chrono::DateTime<chrono::Utc>,
+        with_author: bool,
+        content: Option<&str>,
+        attachments: Option<serde_json::Value>,
+    ) -> MessageUpdateEvent {
+        let mut v = serde_json::json!({
+            "id": id.to_string(), "channel_id": channel.to_string(), "guild_id": "789",
+            "content": content, "attachments": attachments, "edited_timestamp": at.to_rfc3339()
+        });
+        if with_author {
+            v["author"] =
+                serde_json::json!({"id": "42", "username": "advisor", "discriminator": "0"});
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn del_ev(id: MessageId) -> Event {
+        let v = serde_json::json!({"id": id.to_string(), "channel_id": "456", "guild_id": "789"});
+        Event::MessageDelete(serde_json::from_value(v).unwrap())
+    }
+
+    fn bulk_ev(ids: &[u64]) -> Event {
+        let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+        let v = serde_json::json!({"guild_id": "789", "channel_id": "456", "ids": ids});
+        Event::MessageDeleteBulk(serde_json::from_value(v).unwrap())
+    }
+
+    fn ready_json(guilds: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "v": 10, "user": {"id": "4242", "username": "our-bot", "bot": true},
+            "guilds": guilds, "session_id": "fixture",
+            "resume_gateway_url": "wss://gateway.example.test",
+            "application": {"id": "4242", "flags": 0}
+        })
+    }
+
+    fn cache_guild(
+        cache: &Cache,
+        guild: u64,
+        joined: i64,
+    ) -> serenity::model::event::GuildCreateEvent {
+        let mut g = serenity::model::guild::Guild::default();
+        g.id = GuildId::new(guild);
+        g.joined_at = chrono::DateTime::from_timestamp_nanos(joined).into();
+        let mut ev = serde_json::from_value(serde_json::to_value(g).unwrap()).unwrap();
+        cache.update(&mut ev);
+        ev
+    }
+
+    fn prep_mark(app: &BotState, msg: u64) -> PreparedAutomodDelete {
+        app.automod_delete_marks
+            .prepare_delete(789, 456, msg, "badword", "Bad words", "")
+    }
+
+    fn confirm_mark(
+        app: &BotState,
+        prep: &PreparedAutomodDelete,
+        msg: u64,
+    ) -> Option<AutomodSettlement> {
+        let routes = AutomodDeleteRoutes {
+            individual: false,
+            bulk: false,
+        };
+        let ctx = logging::AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: msg,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        };
+        app.automod_delete_marks.confirm_prepared(prep, routes, ctx)
+    }
+
+    fn peel_ids(
+        app: &Arc<BotState>,
+        ids: &[u64],
+        storage_failed: bool,
+    ) -> (Vec<MessageReport>, logging::BulkTranscript) {
+        let mut tx = logging::BulkTranscript::new(ids.len());
+        let ids: Vec<_> = ids.iter().copied().map(MessageId::new).collect();
+        let peeled = peel_automod_bulk_chunk(app, GID, CID, &ids, &mut tx, storage_failed);
+        (peeled, tx)
+    }
+
+    async fn setup_outage(
+        core: &CoreTemplate,
+        tpl: &EnrolledTemplate,
+        events: &[&str],
+    ) -> (Fixture, Fixture, GuildDataScope, Proxy, Context) {
+        let app = Fixture::from_core(core);
+        let (other, scope) = Fixture::from_enrolled(tpl).await;
+        assert!(app.tenant.store(&scope).await.is_err());
+        app.enable_logs(GUILD, 901, events).await;
+        let joined = scope.enrollment().joined_at_ns;
+        app.snapshots
+            .scopes
+            .lock()
+            .insert(789, (joined, scope.clone()));
+        let proxy = Proxy::start().await;
+        let ctx = proxy.ctx().await;
+        (app, other, scope, proxy, ctx)
+    }
+
+    #[tokio::test]
+    async fn configured_create_admission_rechecks_deletions_pause_and_config() {
+        let tpl = EnrolledTemplate::new(None).await;
+
+        // 1. Pressure split rechecks deletions before each admission (pre-deleted and mid-reload).
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &["message_delete"]).await;
+            let now = app.now_ms();
+            let item = obs(100, now, "captured");
+            store.observe_snapshot(scope.clone(), item).await.unwrap();
+            let gpath = format!("{}.guild.db", app.path.display());
+            let raw = libsql::Builder::new_local(gpath).build().await.unwrap();
+            let conn = raw.connect().unwrap();
+            let budget = jmodguard::capacity::SNAPSHOT_BUDGET_BYTES as i64 - 2000;
+            conn.execute(
+                "UPDATE guild_snapshot_health SET estimated_snapshot_bytes=?1 WHERE singleton=1",
+                libsql::params![budget],
+            )
+            .await
+            .unwrap();
+            for id in 1..=4 {
+                assert!(!app.snapshots.deleted((789, 456, id)));
+            }
+            let err = app
+                .observe_ids(&store, &scope, &[1, 2, 3, 4])
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<SnapshotError>(),
+                Some(SnapshotError::BatchCapacity)
+            ));
+            let res = app.observe_ids(&store, &scope, &[1]).await.unwrap();
+            assert_eq!(res, vec![Some(SnapshotOutcome::CapacityRefused)]);
+
+            app.snapshots
+                .unhooked_delete(GID, CID, &[MessageId::new(2)]);
+            assert_eq!(store.evict_snapshots(100, now).await.unwrap(), 1);
+            let sid = scope.placement().store_id().as_str();
+            app.snapshots.take_loss(sid);
+            for id in [2, 3] {
+                let outcomes = if id == 3 {
+                    app.invalidate_configs();
+                    let (rel, task) = app.hold_db_conn().await;
+                    let one = [id];
+                    let mut write = Box::pin(app.observe_ids(&store, &scope, &one));
+                    poll_pending(&mut write, "configuration reload did not wait").await;
+                    app.snapshots
+                        .unhooked_delete(GID, CID, &[MessageId::new(id as u64)]);
+                    rel.send(()).unwrap();
+                    task.await.unwrap();
+                    write.await.unwrap()
+                } else {
+                    app.observe_ids(&store, &scope, &[id]).await.unwrap()
+                };
+                let row = store
+                    .take_snapshot(scope.clone(), CHAN, id, now + 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    row.is_none(),
+                    "deleted message {id} persisted: {outcomes:?}"
+                );
+                assert_eq!(outcomes, vec![None]);
+            }
+            assert_eq!(app.snapshots.take_loss(sid), 2);
+            let res = app.observe_ids(&store, &scope, &[4]).await.unwrap();
+            assert_eq!(res, vec![Some(SnapshotOutcome::Stored)]);
+            let row = store
+                .take_snapshot(scope, CHAN, 4, now + 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.fields.content.as_deref(), Some("captured"));
+            drop((conn, raw));
+        }
+
+        // 2. Cleanup pause after config reload blocks batch & single creates, then recovers.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &["message_delete"]).await;
+            let now = app.now_ms();
+            let sid = scope.placement().store_id().as_str();
+            for ids in [&[1i64, 2][..], &[3][..]] {
+                let cfg = app.configs.get(&app.db, 789).await.unwrap();
+                assert!(capture_enabled(&cfg));
+                assert!(!app.snapshots.capture_paused(&scope));
+                app.invalidate_configs();
+                let (rel, task) = app.hold_db_conn().await;
+                let mut writes = Box::pin(app.observe_ids(&store, &scope, ids));
+                poll_pending(&mut writes, "configuration reload did not wait").await;
+                rel.send(()).unwrap();
+                task.await.unwrap();
+                app.snapshots.maintain_at(&app, Some(-1)).await;
+                assert!(app.snapshots.capture_paused(&scope));
+                app.snapshots.take_loss(sid);
+                let out = writes.await.unwrap();
+                let rows = store
+                    .take_snapshots(scope.clone(), CHAN, ids.to_vec(), now + 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    rows.iter().all(Option::is_none),
+                    "persisted while paused: {out:?}"
+                );
+                assert_eq!(out, vec![None; ids.len()]);
+                assert_eq!(app.snapshots.take_loss(sid), ids.len() as u64);
+
+                app.snapshots.maintain_at(&app, Some(now)).await;
+                assert!(!app.snapshots.capture_paused(&scope));
+                let out = app.observe_ids(&store, &scope, ids).await.unwrap();
+                assert_eq!(out, vec![Some(SnapshotOutcome::Stored); ids.len()]);
+                let rows = store
+                    .take_snapshots(scope.clone(), CHAN, ids.to_vec(), now + 1)
+                    .await
+                    .unwrap();
+                for (row, &id) in rows.into_iter().zip(ids) {
+                    let row = row.unwrap();
+                    assert_eq!(row.message_id, id);
+                    assert_eq!(row.fields.content.as_deref(), Some("captured"));
+                }
+            }
+        }
+
+        // 3. Disabling config drops batches and split items from store & memory; re-enabling resumes.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &["message_delete"]).await;
+            let now = app.now_ms();
+            let first = app.configs.get(&app.db, 789).await.unwrap();
+            assert!(capture_enabled(&first));
+            let res = app.observe_ids(&store, &scope, &[1, 2]).await.unwrap();
+            assert_eq!(res, vec![Some(SnapshotOutcome::Stored); 2]);
+            crate::db::delete_log_channel(&app.db, GUILD, "message_delete")
+                .await
+                .unwrap();
+            app.invalidate_configs();
+            assert!(capture_enabled(&first), "the old admission is stale");
+            for ids in [&[3i64, 4][..], &[5][..]] {
+                let out = app.observe_ids(&store, &scope, ids).await.unwrap();
+                assert_eq!(out, vec![None; ids.len()]);
+            }
+            app.enable_logs(GUILD, CHAN, &["message_edit"]).await;
+            let res = app.observe_ids(&store, &scope, &[6]).await.unwrap();
+            assert_eq!(res, vec![Some(SnapshotOutcome::Stored)]);
+            let mut cached: Vec<_> = app
+                .snapshots
+                .recent
+                .lock()
+                .entries
+                .keys()
+                .map(|k| k.2)
+                .collect();
+            cached.sort_unstable();
+            assert_eq!(cached, vec![1, 2, 6]);
+            let rows = store
+                .take_snapshots(scope, CHAN, vec![1, 2, 3, 4, 5, 6], now + 1)
+                .await
+                .unwrap();
+            let mut ids: Vec<_> = rows.into_iter().flatten().map(|r| r.message_id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 2, 6]);
+        }
+
+        // 4 & 5. Post-admission yield rechecks cleanup pause and deletion tombstones.
+        for pause in [true, false] {
+            let (app, scope, store) = Fixture::with_store(&tpl, &["message_delete"]).await;
+            assert!(capture_enabled(
+                &app.configs.get(&app.db, 789).await.unwrap()
+            ));
+            let now = app.now_ms();
+            let ids: &[i64] = if pause { &[1] } else { &[1, 2] };
+            let mut write = Box::pin(app.observe_ids(&store, &scope, ids));
+            poll_pending(&mut write, "batch admission did not yield before write").await;
+            if pause {
+                app.snapshots.maintain_at(&app, Some(-1)).await;
+                assert!(app.snapshots.capture_paused(&scope));
+                assert_eq!(write.await.unwrap(), vec![None]);
+                assert!(
+                    store
+                        .retained_snapshot(scope, CHAN, 1)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                app.snapshots
+                    .unhooked_delete(GID, CID, &[MessageId::new(1)]);
+                assert_eq!(
+                    write.await.unwrap(),
+                    vec![None, Some(SnapshotOutcome::Stored)]
+                );
+                let rows = store
+                    .take_snapshots(scope, CHAN, vec![1, 2], now + 1)
+                    .await
+                    .unwrap();
+                assert!(rows[0].is_none(), "deleted row was stored: {rows:?}");
+                assert_eq!(
+                    rows[1].as_ref().unwrap().fields.content.as_deref(),
+                    Some("captured")
+                );
+            }
+        }
+
+        // 6. Batched store failure is one coverage gap and counts loss for every admitted row.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &["message_delete"]).await;
+            store.close_membership(scope.clone()).await.unwrap();
+            let before = app.snapshots.epoch.current();
+            let err = app.observe_ids(&store, &scope, &[1, 2]).await.unwrap_err();
+            assert!(
+                !matches!(
+                    err.downcast_ref::<SnapshotError>(),
+                    Some(SnapshotError::BatchCapacity)
+                ),
+                "{err:#}"
+            );
+            assert_eq!(app.snapshots.epoch.current(), before + 1);
+            let sid = scope.placement().store_id().as_str();
+            assert_eq!(app.snapshots.take_loss(sid), 2);
+        }
+
+        // 7. Config DB read failures keep the last-eligible memory copy for batched & queued creates.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &[]).await;
+            crate::db::upsert_log_channel(&app.db, GUILD, "message_delete", CHAN)
+                .await
+                .unwrap();
+            assert!(capture_enabled(
+                &app.configs.get(&app.db, 789).await.unwrap()
+            ));
+            crate::db::upsert_log_channel(&app.db, GUILD, "message_delete", 457)
+                .await
+                .unwrap();
+            app.db
+                .with_conn(|c| {
+                    c.execute_batch_bounded(
+                        "ALTER TABLE log_channels RENAME TO offline_log_channels",
+                        65_536,
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(app.configs.get(&app.db, 789).await.is_err());
+
+            let now = app.now_ms();
+            let out =
+                observe_configured_creates(&app, &store, &scope, vec![obs(1, now, "batched")])
+                    .await
+                    .unwrap();
+            assert_eq!(out, vec![None]);
+            let mut rx = app.snapshots.receiver.lock().start().unwrap();
+            let ctx = test_delete_context().await;
+            assert!(app.snapshots.enqueue(
+                &app,
+                ctx,
+                scope.clone(),
+                Body::Create(obs(2, now, "queued"))
+            ));
+            rx.close();
+            run(Arc::clone(&app), rx).await;
+            for (id, expected) in [(1, "batched"), (2, "queued")] {
+                assert!(
+                    store
+                        .retained_snapshot(scope.clone(), CHAN, id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let row = app
+                    .snapshots
+                    .take_recent(&scope, CID, MessageId::new(id as u64))
+                    .unwrap();
+                assert_eq!(row.fields.content.as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_purge_handoff_journals_and_replays_single_and_bulk() {
+        use crate::automod_delete_marks::GatewayDeleteObservation;
+        use crate::db::{self, SqlExecutor as _};
+
+        let tpl = EnrolledTemplate::new(None).await;
+        for bulk in [false, true] {
+            let (mut app, scope, store) = Fixture::with_store(&tpl, &[]).await;
+            let healthy_scope = app.enroll(790, 100).await;
+            let healthy_store = app.store(&healthy_scope).await;
+            app.enable_logs(GUILD, 901, &["message_delete"]).await;
+            app.enable_logs(790, 902, &["message_delete"]).await;
+            let now = app.now_ms();
+            store
+                .observe_snapshot(scope.clone(), obs(111, now, "purge echo"))
+                .await
+                .unwrap();
+            let rule = logging::CleanupRule {
+                id: "fixture",
+                name: "Fixture",
+                reason: "Fixture purge",
+                action: "ban",
+                join_only: false,
+                sample: None,
+                hash: None,
+            };
+            let cleanup = logging::begin_cleanup(&app, 789, 42, rule).await.unwrap();
+            cleanup.begin_purge(3_600, now + 1_000);
+
+            let proxy = Proxy::start().await;
+            let ctx = proxy.ctx().await;
+            let writer = app.cleanup_incidents.hold_journal_writer().await;
+            let worker = tokio::spawn(logging::run_cleanup_reports(
+                Arc::clone(&app),
+                Arc::clone(&proxy.http),
+            ));
+            let mut rx = app.snapshots.receiver.lock().start().unwrap();
+            let del_body = Body::Delete {
+                guild: GID,
+                channel: CID,
+                ids: vec![MessageId::new(111)],
+                bulk,
+            };
+            assert!(
+                app.snapshots
+                    .enqueue(&app, ctx.clone(), scope.clone(), del_body)
+            );
+            let create_body = Body::Create(obs(222, now, "healthy guild snapshot"));
+            assert!(
+                app.snapshots
+                    .enqueue(&app, ctx, healthy_scope.clone(), create_body)
+            );
+            rx.close();
+            tokio::time::timeout(Duration::from_secs(5), run(Arc::clone(&app), rx))
+                .await
+                .expect("consumer must finish while cleanup writer is blocked");
+            let captured = healthy_store
+                .retained_snapshot(healthy_scope, CHAN, 222)
+                .await
+                .unwrap()
+                .expect("unrelated guild snapshot must reach store");
+            assert_eq!(
+                captured.fields.content.as_deref(),
+                Some("healthy guild snapshot"),
+                "bulk={bulk}"
+            );
+            assert_eq!(
+                app.automod_delete_marks
+                    .observe_gateway_delete(789, 456, 111, None),
+                GatewayDeleteObservation::Suppressed,
+                "bulk={bulk}: collector must have claimed purge echo"
+            );
+            assert!(
+                db::recovered_cleanup_deletes(&app.db, "fixture-reader".into(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(proxy.bodies.lock().is_empty());
+
+            drop(writer);
+            let saved = wait_until("cleanup worker must write delayed observation", || async {
+                let rows = db::recovered_cleanup_deletes(&app.db, "fixture-reader".into(), 0)
+                    .await
+                    .unwrap();
+                (!rows.is_empty()).then_some(rows)
+            })
+            .await;
+            let [(_, row)] = saved.as_slice() else {
+                panic!("bulk={bulk}: expected one journal row, got {saved:?}");
+            };
+            assert_eq!(
+                (row.guild_id, row.channel_id, row.message_id),
+                (GUILD, CHAN, 111)
+            );
+            assert_eq!(
+                row.enrollment_id.as_deref(),
+                Some(scope.enrollment().id.as_str())
+            );
+            assert!(row.purge);
+            worker.abort();
+            assert!(worker.await.unwrap_err().is_cancelled());
+            drop((cleanup, healthy_store, store));
+            drop(app.app.take());
+            assert!(proxy.bodies.lock().is_empty());
+
+            let restarted =
+                BotState::new(Default::default(), db::Db::open(&app.path, 1).unwrap()).unwrap();
+            restarted.activation.mark_lock_held(true);
+            let rec = tokio::spawn(logging::run_cleanup_reports(
+                Arc::clone(&restarted),
+                Arc::clone(&proxy.http),
+            ));
+            proxy
+                .wait_for("recovered purge delete", |b| {
+                    b.starts_with("POST ")
+                        && b.contains("Message deleted")
+                        && b.contains("/456/111")
+                })
+                .await;
+            wait_until("recovery must settle journal row", || async {
+                let exists = restarted
+                    .db
+                    .with_conn(|c| {
+                        c.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM cleanup_delete_journal)",
+                            (),
+                            |r| Ok(r.get::<bool>(0)?),
+                        )
+                    })
+                    .await
+                    .unwrap();
+                (!exists).then_some(())
+            })
+            .await;
+            let posts = proxy
+                .bodies
+                .lock()
+                .iter()
+                .filter(|b| b.starts_with("POST "))
+                .count();
+            assert_eq!(posts, 1, "bulk={bulk}");
+            rec.abort();
+            assert!(rec.await.unwrap_err().is_cancelled());
+            drop(restarted);
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_capture_eligibility_and_off_switch() {
+        use serenity::model::event::{MessageCreateEvent, ReadyEvent};
+
+        let tpl = EnrolledTemplate::new(None).await;
+        for enabled in [true, false] {
+            let mut cfg = crate::config::BotProcessConfig::default();
+            cfg.bot.message_capture_enabled = enabled;
+            let (app, scope) = Fixture::from_enrolled_cfg(&tpl, cfg).await;
+            let store = app.store(&scope).await;
+            app.enable_logs(GUILD, 901, &["message_delete"]).await;
+            let ctx = test_delete_context().await;
+            let mut ready: ReadyEvent =
+                serde_json::from_value(ready_json(serde_json::json!([]))).unwrap();
+            ctx.cache.update(&mut ready);
+
+            let mut rx = app.snapshots.receiver.lock().start().unwrap();
+            app.snapshots.content_access.lock().insert(789);
+            let now = app.now_ms();
+            let mut expected = Vec::new();
+            let cases = [
+                ("human", "42", false, None, true),
+                ("other bot", "43", true, None, false),
+                ("webhook", "44", false, Some("45"), false),
+                ("own bot", "4242", true, None, false),
+            ];
+            for (i, (text, author, bot, hook, ok)) in cases.into_iter().enumerate() {
+                let id = snowflake_at(now, i as u64);
+                let mut msg = message_json(id, text);
+                msg["author"]["id"] = author.into();
+                msg["author"]["bot"] = bot.into();
+                msg["webhook_id"] = serde_json::json!(hook);
+                let ev: MessageCreateEvent = serde_json::from_value(msg).unwrap();
+                app.send(&ctx, Event::MessageCreate(ev));
+                expected.push((id.get(), (enabled && ok).then(|| text.to_owned())));
+            }
+
+            let edited = snowflake_at(now, 4);
+            let mut edit = message_json(edited, "human edit");
+            let edited_at = chrono::DateTime::from_timestamp_millis(now).unwrap();
+            edit["edited_timestamp"] = edited_at.to_rfc3339().into();
+            edit["webhook_id"] = serde_json::Value::Null;
+            app.send(
+                &ctx,
+                Event::MessageUpdate(serde_json::from_value(edit).unwrap()),
+            );
+            expected.push((edited.get(), enabled.then(|| "human edit".to_owned())));
+
+            rx.close();
+            run(Arc::clone(&app), rx).await;
+            let (mut durable, mut cached) = (Vec::new(), Vec::new());
+            for &(id, _) in &expected {
+                let row = store
+                    .retained_snapshot(scope.clone(), CHAN, id as i64)
+                    .await
+                    .unwrap();
+                durable.push((id, row.map(|r| r.fields.content.unwrap())));
+                let row = app.snapshots.recent.lock().get((789, 456, id), &scope, now);
+                cached.push((id, row.map(|r| r.fields.content.unwrap())));
+            }
+            assert_eq!(durable, expected, "enabled={enabled}: guild-store");
+            assert_eq!(cached, expected, "enabled={enabled}: memory");
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_member_removal_reports_unknown_join_without_fetching_roster() {
+        use serenity::client::EventHandler;
+
+        let app = Fixture::new();
+        app.activation.note_discord_connected();
+        let scope = app.enroll(GUILD, 100).await;
+        assert!(
+            app.store(&scope)
+                .await
+                .get_member(scope, 42)
+                .await
+                .unwrap()
+                .is_none()
         );
-        assert!(stored.vars["before"].contains("stored"));
-        assert!(stored.vars["coverage"].starts_with("last retained observation"));
-        let stored = report_for(SnapshotOutcome::Stored, Some(row(3, "stored")), None);
-        assert!(stored.vars["before"].contains("stored"));
+        app.enable_logs(GUILD, 901, &["member_leave"]).await;
+        let proxy = Proxy::start().await;
+        let ctx = proxy.ctx().await;
+        let mut user = serenity::model::user::User::default();
+        user.id = serenity::model::id::UserId::new(42);
+        user.name = "departed-member".into();
+        crate::handlers::Handler {
+            app: Arc::clone(&app),
+        }
+        .guild_member_removal(ctx, GID, user, None)
+        .await;
+
+        let reqs = proxy.bodies.lock();
+        let [req] = reqs.as_slice() else {
+            panic!("expected only the leave log POST, got {reqs:?}");
+        };
+        let (hdr, body) = req.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            hdr.lines().next(),
+            Some("POST /api/v10/channels/901/messages HTTP/1.1")
+        );
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        let [report] = payload["embeds"].as_array().unwrap().as_slice() else {
+            panic!("expected one leave report, got {payload}");
+        };
+        assert!(report["title"].as_str().unwrap().ends_with("Member left"));
+        let fields = report["fields"].as_array().unwrap();
+        for label in ["Time in server", "Joined at"] {
+            let f = fields
+                .iter()
+                .find(|f| f["name"].as_str().unwrap().ends_with(label))
+                .unwrap_or_else(|| panic!("missing {label} in {report}"));
+            assert_eq!(f["value"], "`Unavailable`", "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_work_from_a_departed_guild_does_not_republish_its_configuration() {
+        use crate::state::ConfigCacheGateway;
+        use serenity::client::EventHandler;
+        use serenity::model::event::GuildDeleteEvent;
+
+        let app = Fixture::new();
+        app.activation.note_discord_connected();
+        let scope = app.enroll(GUILD, 100).await;
+        app.enable_logs(GUILD, CHAN, &["message_delete"]).await;
+        let ctx = test_delete_context().await;
+        let _gw = ConfigCacheGateway::new(&app);
+        let col = ConfigCacheGateway::collector(Arc::downgrade(&app), ctx.shard_id);
+        assert!((col.0)(&Event::GuildCreate(cache_guild(
+            &ctx.cache, 789, 100
+        ))));
+
+        let mut rx = app.snapshots.receiver.lock().start().unwrap();
+        let body = Body::Create(obs(1, app.now_ms(), "queued"));
+        assert!(app.snapshots.enqueue(&app, ctx.clone(), scope, body));
+        let mut del: GuildDeleteEvent =
+            serde_json::from_value(serde_json::json!({"id": "789", "unavailable": false})).unwrap();
+        assert!((col.0)(&Event::GuildDelete(del.clone())));
+        ctx.cache.update(&mut del);
+        crate::handlers::Handler {
+            app: Arc::clone(&app),
+        }
+        .guild_delete(ctx.clone(), del.guild, None)
+        .await;
+        rx.close();
+        run(Arc::clone(&app), rx).await;
+        assert!(
+            app.configs.last_known(789).is_none(),
+            "departed work repopulated config cache"
+        );
+
+        assert!((col.0)(&Event::GuildCreate(cache_guild(
+            &ctx.cache, 789, 200
+        ))));
+        let rejoined = app.configs.get(&app.db, 789).await.unwrap();
+        assert!(
+            app.configs
+                .last_known(789)
+                .is_some_and(|c| Arc::ptr_eq(&c, &rejoined))
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_config_collector_receives_ready_and_departure_on_the_shard_runner() {
+        use crate::state::ConfigCacheGateway;
+        use serenity::futures::SinkExt;
+        use serenity::gateway::{ConnectionStage, ShardRunnerInfo};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+
+        let app = Fixture::new();
+        let obs_gw = Arc::new(ConfigCacheGateway::new(&app));
+        let http = Arc::new(serenity::http::Http::new("fixture"));
+        let (ctx, manager, mut runner, mut sock) =
+            test_gateway_with(http, Some(obs_gw.clone())).await;
+        obs_gw.attach(&manager);
+        let info = ShardRunnerInfo {
+            latency: None,
+            runner_tx: ctx.shard.clone(),
+            stage: ConnectionStage::Disconnected,
+        };
+        manager.runners.lock().await.insert(ctx.shard_id, info);
+        let runner = tokio::spawn(async move { runner.run().await });
+        let ready_d = ready_json(serde_json::json!([{"id": "789", "unavailable": true}]));
+        for frame in [
+            serde_json::json!({"op": 10, "d": {"heartbeat_interval": 60_000}}),
+            serde_json::json!({"op": 0, "t": "READY", "s": 1, "d": ready_d}),
+        ] {
+            sock.send(Frame::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        wait_until("READY must reach Serenity's cache", || async {
+            (ctx.cache.current_user().id.get() == 4242).then_some(())
+        })
+        .await;
+        let config = app.configs.get(&app.db, 789).await.unwrap();
+        assert!(Arc::ptr_eq(&config, &app.configs.last_known(789).unwrap()));
+        let weak = Arc::downgrade(&config);
+        drop(config);
+
+        let del = serde_json::json!({"op": 0, "t": "GUILD_DELETE", "s": 2, "d": {"id": "789", "unavailable": false}});
+        sock.send(Frame::Text(del.to_string().into()))
+            .await
+            .unwrap();
+        wait_until(
+            "departure must release compiled config before handler",
+            || async { weak.upgrade().is_none().then_some(()) },
+        )
+        .await;
+        assert!(app.configs.last_known(789).is_none());
+
+        runner.abort();
+        assert!(runner.await.unwrap_err().is_cancelled());
+        manager.runners.lock().await.remove(&ctx.shard_id);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_resolves_each_cached_snapshot_scope_once() {
+        use serenity::client::EventHandler;
+
+        let repair_start = tokio::time::Instant::now().into_std();
+        tokio::time::resume();
+        let probe = Arc::new(crate::db::StartupProbe::default());
+        let _probe = crate::db::enter_startup_probe(Some(probe.clone()));
+        let app = Fixture::new();
+        let proxy = Proxy::start().await;
+        let ctx = proxy.ctx().await;
+        let enr = crate::db::enroll_guild(&app.db, GUILD, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        app.tenant.activate(enr).await.unwrap().unwrap();
+        cache_guild(&ctx.cache, 789, 100);
+
+        struct RestMembership;
+        #[serenity::async_trait]
+        impl crate::enrollment_repair::MembershipSource for RestMembership {
+            async fn guilds_after(&self, _: Option<u64>, _: u32) -> anyhow::Result<Vec<u64>> {
+                Ok(vec![790])
+            }
+            async fn joined_at_ns(&self, _: u64) -> anyhow::Result<i64> {
+                Ok(1_000_000_000)
+            }
+        }
+        let mut repair =
+            crate::enrollment_repair::EnrollmentRepair::new(Default::default(), repair_start)
+                .unwrap();
+        assert_eq!(
+            repair
+                .step_for_bot(&app, &RestMembership)
+                .await
+                .unwrap()
+                .unwrap()
+                .confirmed,
+            1
+        );
+        cache_guild(&ctx.cache, 790, 1_000_000_123);
+        let read_cost = || {
+            probe
+                .primary_labels()
+                .iter()
+                .filter(|l| l.starts_with("db/enrollments:") || l.starts_with("db/guild_stores:"))
+                .map(|l| probe.primary_statements(l))
+                .sum::<u64>()
+        };
+        let before = read_cost();
+        crate::db::guild_stores::enrolled_guild_placement(&app.db, GUILD)
+            .await
+            .unwrap()
+            .unwrap();
+        let one_read = read_cost() - before;
+        assert!(one_read > 0);
+
+        let before_ready = read_cost();
+        let ready = serde_json::from_value(ready_json(serde_json::json!([]))).unwrap();
+        let regs = app.slash_registrations.lock().await;
+        crate::handlers::Handler {
+            app: Arc::clone(&app),
+        }
+        .ready(ctx, ready)
+        .await;
+        wait_until(
+            "scopes resolve while slash registration is blocked",
+            || async {
+                [789, 790]
+                    .iter()
+                    .all(|g| app.snapshots.scope(*g).is_some())
+                    .then_some(())
+            },
+        )
+        .await;
+        drop(regs);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let n = proxy.notify.notified();
+                if proxy
+                    .bodies
+                    .lock()
+                    .iter()
+                    .filter(|r| r.starts_with("PUT "))
+                    .count()
+                    >= 2
+                {
+                    break;
+                }
+                n.await;
+            }
+        })
+        .await
+        .expect("both startup slash registrations reach loopback HTTP");
+        app.stop_startup_notice_task().await;
+        assert_eq!(read_cost() - before_ready, 2 * one_read);
+    }
+
+    #[tokio::test]
+    async fn gateway_edit_reports_require_freshness_or_a_captured_change() {
+        let app = Fixture::new();
+        let scope = app.enroll(GUILD, 100).await;
+        let store = app.store(&scope).await;
+        app.enable_logs(GUILD, 901, &["message_edit"]).await;
+        app.snapshots.content_access.lock().insert(789);
+        let proxy = Proxy::start().await;
+        let ctx = proxy.ctx().await;
+        let mut rx = app.snapshots.receiver.lock().start().unwrap();
+        let now = chrono::DateTime::from_timestamp_millis(app.now_ms()).unwrap();
+        let created = now - chrono::Duration::minutes(1);
+        let sf = |at: chrono::DateTime<chrono::Utc>, off| snowflake_at(at.timestamp_millis(), off);
+        let (unchanged, changed, partial, described, meta_ref) = (
+            sf(created, 1),
+            sf(created, 2),
+            sf(created, 3),
+            sf(now, 4),
+            sf(created, 5),
+        );
+        for id in [unchanged, changed, partial, meta_ref] {
+            let mut prior = obs(id.get() as i64, created.timestamp_millis(), "retained text");
+            prior.fields.attachments = Some(vec![SnapshotAttachment {
+                description: None,
+                id: 10,
+                filename: "old.png".into(),
+                size: 10,
+                content_type: Some("application/octet-stream".into()),
+                url: "https://cdn.discordapp.com/old.png?ex=old".into(),
+            }]);
+            store.observe_snapshot(scope.clone(), prior).await.unwrap();
+        }
+        let stale = now - chrono::Duration::seconds(30);
+        let very_old = now - chrono::Duration::days(700);
+        let before_start = chrono::DateTime::from_timestamp_millis(app.now_ms() - 1).unwrap();
+        let no_prior = sf(very_old, 1);
+        let mut refreshed = att_json("10", "old.png");
+        refreshed[0]["content_type"] = "image/png".into();
+        let mut create = message_json(described, "retained text");
+        create["attachments"] = att_json("10", "old.png");
+        app.send(
+            &ctx,
+            Event::MessageCreate(serde_json::from_value(create).unwrap()),
+        );
+        let mut with_desc = att_json("10", "old.png");
+        with_desc[0]["description"] = "new alt text".into();
+        let upd = |id, at, text, att| update_event(id, 456, at, true, text, att);
+        let slots = app.snapshots.report_slots.available_permits() as u32;
+
+        let later = sf(created, 6);
+        let mut row = obs(
+            later.get() as i64,
+            created.timestamp_millis(),
+            "later observation",
+        );
+        row.observed_at_ms = now.timestamp_millis();
+        store.observe_snapshot(scope.clone(), row).await.unwrap();
+        let s = &app.snapshots;
+        s.report_unhooked_edit(
+            &app,
+            &ctx,
+            &upd(later, stale, Some("earlier replay"), None),
+            None,
+            now,
+        );
+        let deleted = sf(created, 7);
+        s.report_unhooked_edit(
+            &app,
+            &ctx,
+            &upd(deleted, now, Some("invalidated"), None),
+            None,
+            now,
+        );
+        s.mark_deleted(GID, CID, &[deleted]);
+        s.report_unhooked_edit(
+            &app,
+            &ctx,
+            &upd(no_prior, before_start, Some("before startup"), None),
+            None,
+            before_start + chrono::Duration::milliseconds(2),
+        );
+        for ev in [
+            upd(changed, stale, Some("changed text"), None),
+            upd(meta_ref, stale, None, Some(refreshed)),
+            upd(no_prior, very_old, Some("very old replay"), None),
+            upd(
+                unchanged,
+                now,
+                Some("retained text"),
+                Some(with_desc.clone()),
+            ),
+            upd(described, now, None, Some(with_desc.clone())),
+            upd(
+                described,
+                now + chrono::Duration::milliseconds(1),
+                None,
+                Some(with_desc),
+            ),
+            upd(changed, stale, Some("changed text"), None),
+            upd(changed, stale, None, Some(att_json("12", "complement.png"))),
+            upd(partial, stale, Some("retained text"), None),
+            upd(partial, stale, None, Some(att_json("11", "new.png"))),
+            update_event(
+                sf(very_old, 2),
+                457,
+                now,
+                true,
+                Some("fresh without a capture"),
+                None,
+            ),
+        ] {
+            app.send(&ctx, Event::MessageUpdate(ev));
+        }
+        rx.close();
+        let (first, initial) = mpsc::channel(2);
+        for _ in 0..2 {
+            first.send(rx.recv().await.unwrap()).await.unwrap();
+        }
+        drop(first);
+        run(Arc::clone(&app), initial).await;
+        proxy
+            .wait_for("first partial", |b| b.contains("changed text"))
+            .await;
+        tokio::time::pause();
+        tokio::time::advance(logging::EDIT_REPORT_KEEP + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        run(Arc::clone(&app), rx).await;
+        let _ = Arc::clone(&s.report_slots)
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+
+        let reqs = proxy.bodies.lock();
+        let reports: Vec<_> = reqs
+            .iter()
+            .filter(|b| b.starts_with("POST ") && b.contains("Message edited"))
+            .collect();
+        let desc_count = reports
+            .iter()
+            .filter(|b| b.contains(&format!("/456/{described}")))
+            .count();
+        assert_eq!(
+            desc_count, 1,
+            "description-only change and replay: {reqs:#?}"
+        );
+        assert!(
+            !reports.iter().any(|b| b.contains("complement.png")),
+            "delayed partial duplicated"
+        );
+        assert_eq!(reports.len(), 4, "{reqs:#?}");
+        let ch = reports.iter().find(|b| b.contains("changed text")).unwrap();
+        let jump = format!("https://discord.com/channels/789/456/{changed}");
+        for needle in [
+            "retained text",
+            "Edited at",
+            "Observed at",
+            "#archived-thread",
+            &jump,
+        ] {
+            assert!(ch.contains(needle), "{ch}");
+        }
+        let att = reports.iter().find(|b| b.contains("new.png")).unwrap();
+        assert!(att.contains(&format!("https://discord.com/channels/789/456/{partial}")));
+        let json: serde_json::Value =
+            serde_json::from_str(att.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let has_before = json["embeds"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| {
+                f["name"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Before (last observed)")
+                    && f["value"] == "retained text"
+            });
+        assert!(has_before, "{att}");
+        let fresh = reports
+            .iter()
+            .find(|b| b.contains("fresh without a capture"))
+            .unwrap();
+        assert!(
+            fresh.contains("https://discord.com/channels/789/457/"),
+            "{fresh}"
+        );
+        assert!(fresh.contains("#457"), "{fresh}");
+        assert!(!fresh.contains("Observed at"), "{fresh}");
     }
 
     #[tokio::test]
     async fn unqueued_edits_compare_with_durable_snapshots_on_a_memory_miss() {
         use serenity::client::EventHandler;
 
-        let (app, path) = temp_app("snapshot_unqueued_edits");
+        let app = Fixture::new();
         app.activation.note_discord_connected();
         assert!(app.activation.allows_rule_trigger());
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
+        let scope = app.enroll(GUILD, 100).await;
+        let store = app.store(&scope).await;
+        app.enable_logs(GUILD, 901, &["message_edit"]).await;
         app.snapshots.content_access.lock().insert(789);
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
+        let proxy = Proxy::start().await;
+        let ctx = proxy.ctx().await;
         let handler = crate::handlers::Handler {
             app: Arc::clone(&app),
         };
-        let mut receiver = app.snapshots.receiver.lock().start().unwrap();
-        let now = chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms).unwrap();
+        let mut rx = app.snapshots.receiver.lock().start().unwrap();
+        let now = chrono::DateTime::from_timestamp_millis(app.now_ms()).unwrap();
         let created = now - chrono::Duration::minutes(2);
         let mut expected = Vec::new();
-        for (index, (unhooked, changed)) in
-            [(false, true), (true, false), (true, true), (false, false)]
-                .into_iter()
-                .enumerate()
-        {
-            let id =
-                (((created.timestamp_millis() as u64) - 1_420_070_400_000) << 22) + index as u64;
-            store
-                .observe_snapshot(
-                    scope.clone(),
-                    cache_observation(id as i64, created.timestamp_millis(), "retained original"),
-                )
-                .await
-                .unwrap();
-            let (edit, text) = if changed {
-                expected.push(id);
+        let cases = [(false, true), (true, false), (true, true), (false, false)];
+        for (idx, (unhooked, changed)) in cases.into_iter().enumerate() {
+            let id = snowflake_at(created.timestamp_millis(), idx as u64);
+            let prior = obs(
+                id.get() as i64,
+                created.timestamp_millis(),
+                "retained original",
+            );
+            store.observe_snapshot(scope.clone(), prior).await.unwrap();
+            let (at, text) = if changed {
+                expected.push(id.get());
                 (created + chrono::Duration::seconds(10), "real change")
             } else {
                 (now, "retained original")
             };
-            let event: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-                "id": id.to_string(), "guild_id": "789", "channel_id": "456",
-                "content": text, "edited_timestamp": edit.to_rfc3339()
-            }))
-            .unwrap();
-            if index == 0 {
-                // Stall the worker before admission. The closed queue routes the
-                // next receipt through a read-only lookup of the same prior.
-                app.snapshots.on_gateway_event(
-                    &app,
-                    ctx.clone(),
-                    &Event::MessageUpdate(event.clone()),
-                );
-                receiver.close();
+            let ev = update_event(id, 456, at, false, Some(text), None);
+            if idx == 0 {
+                app.send(&ctx, Event::MessageUpdate(ev.clone()));
+                rx.close();
                 tokio::time::pause();
                 tokio::time::advance(logging::EDIT_REPORT_KEEP + Duration::from_secs(1)).await;
                 tokio::time::resume();
             }
             if unhooked {
-                handler.message_update(ctx.clone(), None, None, event).await;
+                handler.message_update(ctx.clone(), None, None, ev).await;
             } else {
-                app.snapshots
-                    .on_gateway_event(&app, ctx.clone(), &Event::MessageUpdate(event));
+                app.send(&ctx, Event::MessageUpdate(ev));
             }
         }
-        // Let the unqueued read claim first, then admit the older queued receipt.
-        drop(
-            Arc::clone(&app.snapshots.report_slots)
-                .acquire_many_owned(32)
-                .await
-                .unwrap(),
-        );
-        run(Arc::clone(&app), receiver).await;
-        let _drained = Arc::clone(&app.snapshots.report_slots)
-            .acquire_many_owned(32)
-            .await
-            .unwrap();
-        let requests = bodies.lock();
-        let reports: Vec<_> = requests
+        let slots = &app.snapshots.report_slots;
+        drop(Arc::clone(slots).acquire_many_owned(32).await.unwrap());
+        run(Arc::clone(&app), rx).await;
+        let _ = Arc::clone(slots).acquire_many_owned(32).await.unwrap();
+        let reqs = proxy.bodies.lock();
+        let reports: Vec<_> = reqs
             .iter()
-            .filter(|body| body.starts_with("POST ") && body.contains("Message edited"))
+            .filter(|b| b.starts_with("POST ") && b.contains("Message edited"))
             .collect();
         assert_eq!(reports.len(), expected.len(), "{reports:#?}");
         for id in expected {
+            let found = reports.iter().any(|b| {
+                b.contains(&format!("/456/{id}"))
+                    && b.contains("retained original")
+                    && b.contains("real change")
+                    && b.contains("Observed at")
+            });
+            assert!(found, "missing changed edit for {id}: {reports:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_cache_outage_fallbacks_for_edits_and_deletes() {
+        let core = CoreTemplate::new();
+        let tpl = EnrolledTemplate::new(Some(&core)).await;
+
+        // 1. #633: unreachable guild store logs edit, single delete, and bulk delete from memory cache.
+        {
+            let events = &["message_edit", "message_delete", "message_bulk_delete"];
+            let (app, _other, _scope, proxy, ctx) = setup_outage(&core, &tpl, events).await;
+            let (edited, bulk_hit, bulk_miss) = (app.sf(1), app.sf(2), app.sf(3));
+            app.send_create(&ctx, edited, "first draft text");
+            app.send_create(&ctx, bulk_hit, "bulk member text");
+            let at = chrono::DateTime::from_timestamp_millis(app.now_ms() + 1).unwrap();
+            let upd = update_event(edited, 456, at, true, Some("second draft text"), None);
+            app.send(&ctx, Event::MessageUpdate(upd));
+            app.send(&ctx, del_ev(edited));
+            app.send(&ctx, bulk_ev(&[bulk_hit.get(), bulk_miss.get()]));
+
+            let edit = proxy
+                .wait_for("edit", |b| b.contains("Message edited"))
+                .await;
+            for needle in ["first draft text", "second draft text", "from memory cache"] {
+                assert!(edit.contains(needle), "{edit}");
+            }
+            let single = proxy
+                .wait_for("delete", |b| {
+                    b.contains("Message deleted") && !b.contains("Bulk")
+                })
+                .await;
+            for needle in ["second draft text", "from memory cache", "<@42>"] {
+                assert!(single.contains(needle), "{single}");
+            }
+            assert!(!single.contains("not captured"), "{single}");
+            let bulk = proxy
+                .wait_for("bulk", |b| b.contains("bulk member text"))
+                .await;
             assert!(
-                reports
-                    .iter()
-                    .any(|body| body.contains(&format!("/456/{id}"))
-                        && body.contains("retained original")
-                        && body.contains("real change")
-                        && body.contains("Observed at")),
-                "missing changed edit for {id}: {reports:#?}"
+                bulk.contains(&format!(
+                    "Message {bulk_hit} | author 42 | from memory cache"
+                )),
+                "{bulk}"
+            );
+            assert!(
+                bulk.contains(&format!(
+                    "Message {bulk_miss} | snapshot storage unavailable"
+                )),
+                "{bulk}"
+            );
+            assert!(
+                app.snapshots.recent.lock().entries.is_empty(),
+                "deleted stayed in memory"
             );
         }
-        drop(requests);
-        server.abort();
-        drop(store);
-        drop(handler);
-        drop(ctx);
-        drop(app);
-        remove_db_and_store(&path);
+
+        // 2. Store opens, but closed membership fails create write & delete read -> uses memory cache.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &[]).await;
+            app.enable_logs(GUILD, 901, &["message_delete"]).await;
+            store.close_membership(scope).await.unwrap();
+            let proxy = Proxy::start().await;
+            let ctx = proxy.ctx().await;
+            let id = app.sf(1);
+            app.send_create(&ctx, id, "observed before the outage");
+            app.send(&ctx, del_ev(id));
+            let rep = proxy
+                .wait_for("delete", |b| b.contains("Message deleted"))
+                .await;
+            assert!(rep.contains("observed before the outage"), "{rep}");
+            assert!(rep.contains("from memory cache"), "{rep}");
+            assert!(!rep.contains("snapshot storage unavailable"), "{rep}");
+        }
+
+        // 3. Author-omitted edit uses cached prior when durable row is missing OR capture is paused.
+        for paused in [false, true] {
+            let (app, scope) = Fixture::from_enrolled(&tpl).await;
+            app.enable_logs(GUILD, 901, &["message_edit"]).await;
+            app.snapshots.content_access.lock().insert(789);
+            let proxy = Proxy::start().await;
+            let ctx = proxy.ctx().await;
+            let now = app.now_ms();
+            let id = app.sf(1);
+            app.snapshots.remember_recent(
+                &scope,
+                &obs(id.get() as i64, now, "cached original"),
+                true,
+            );
+            if paused {
+                app.snapshots.maintain_at(&app, Some(-1)).await;
+                assert!(app.snapshots.capture_paused(&scope));
+            }
+            let at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
+            let upd = update_event(id, 456, at, false, Some("current edit"), None);
+            app.send(&ctx, Event::MessageUpdate(upd));
+            let body = proxy
+                .wait_for("edit", |b| b.contains("Message edited"))
+                .await;
+            for needle in ["cached original", "current edit", "from memory cache"] {
+                assert!(body.contains(needle), "paused={paused}: {body}");
+            }
+            assert!(!body.contains("not captured"), "paused={paused}: {body}");
+            if paused {
+                assert!(
+                    body.contains("capture paused after cleanup failure"),
+                    "{body}"
+                );
+                let store = app.store(&scope).await;
+                let rows = store
+                    .take_snapshots(scope, CHAN, vec![id.get() as i64], now + 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    rows.iter().all(Option::is_none),
+                    "paused capture stored a row"
+                );
+            }
+        }
+
+        // 4. Store outage + out-of-order edit does not report newer cached revision as Before.
+        {
+            let (app, _other, scope, proxy, ctx) =
+                setup_outage(&core, &tpl, &["message_edit"]).await;
+            let now = chrono::DateTime::from_timestamp_millis(app.now_ms()).unwrap();
+            let id = app.sf(1);
+            app.send_create(&ctx, id, "original create text");
+            let newer = now + chrono::Duration::seconds(2);
+            let upd = update_event(id, 456, newer, true, Some("newer edit text"), None);
+            app.send(&ctx, Event::MessageUpdate(upd));
+            let first = proxy
+                .wait_for("newer edit", |b| b.contains("newer edit text"))
+                .await;
+            assert!(first.contains("original create text"), "{first}");
+            let older = newer - chrono::Duration::seconds(1);
+            let upd = update_event(id, 456, older, true, Some("older edit text"), None);
+            app.send(&ctx, Event::MessageUpdate(upd));
+            let body = proxy
+                .wait_for("older edit", |b| b.contains("older edit text"))
+                .await;
+            let json: serde_json::Value =
+                serde_json::from_str(body.split("\r\n\r\n").last().unwrap()).unwrap();
+            let before = json["embeds"][0]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"].as_str().unwrap().contains("Before"))
+                .unwrap()["value"]
+                .as_str()
+                .unwrap();
+            assert!(!before.contains("newer edit text"), "{body}");
+            assert!(!body.contains("from memory cache"), "{body}");
+            let cached = app.snapshots.take_recent(&scope, CID, id).unwrap();
+            assert_eq!(cached.fields.content.as_deref(), Some("newer edit text"));
+        }
     }
 
-    /// The create write was lost; the store is healthy again and has no row.
-    /// An author-omitted edit returns `Missing` and uses the cached prior.
     #[tokio::test]
-    async fn missing_durable_row_uses_cached_before_for_author_omitted_edit() {
-        let (app, path) = temp_app("snapshot_memory_cache_missing_row");
-        let scope = cache_scope(&app, 100).await;
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        app.snapshots.content_access.lock().insert(789);
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let now = app.snapshots.started_at_ms;
-        let id = MessageId::new(((now as u64 - 1_420_070_400_000) << 22) + 1);
-        app.snapshots.remember_recent(
-            &scope,
-            &cache_observation(id.get() as i64, now, "cached original"),
-            true,
-        );
-        let edited_at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
-        let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-            "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-            "content": "current edit", "edited_timestamp": edited_at.to_rfc3339()
-        }))
-        .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageUpdate(update));
-        let body = wait_for_body(&bodies, "edit", |body| body.contains("Message edited")).await;
-        server.abort();
-        assert!(body.contains("cached original"), "{body}");
-        assert!(body.contains("current edit"), "{body}");
-        assert!(body.contains("from memory cache"), "{body}");
-        assert!(!body.contains("not captured"), "{body}");
-        drop(ctx);
-        drop(app);
-        remove_db_and_store(&path);
-    }
+    async fn memory_cache_caps_expiry_and_edit_merge_invariants() {
+        let tpl = EnrolledTemplate::new(None).await;
+        let (app, scope) = Fixture::from_enrolled(&tpl).await;
+        let key = |id| (789, 456, id);
 
-    /// A cleanup failure pauses durable capture. The edit report still uses
-    /// the cached prior and keeps the pause visible; nothing is stored.
-    #[tokio::test]
-    async fn cleanup_paused_edit_uses_cached_before() {
-        let (app, path) = temp_app("snapshot_memory_cache_paused_edit");
-        let scope = cache_scope(&app, 100).await;
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        app.snapshots.content_access.lock().insert(789);
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let now = app.snapshots.started_at_ms;
-        let id = MessageId::new(((now as u64 - 1_420_070_400_000) << 22) + 1);
-        app.snapshots.remember_recent(
-            &scope,
-            &cache_observation(id.get() as i64, now, "cached original"),
-            true,
-        );
-        // The real maintenance failure path: the store rejects this cleanup time.
-        app.snapshots.maintain_at(&app, Some(-1)).await;
-        assert!(app.snapshots.capture_paused(&scope));
-        let edited_at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
-        let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-            "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-            "content": "current edit", "edited_timestamp": edited_at.to_rfc3339()
-        }))
-        .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageUpdate(update));
-        let body = wait_for_body(&bodies, "edit", |body| body.contains("Message edited")).await;
-        server.abort();
-        assert!(body.contains("cached original"), "{body}");
-        assert!(body.contains("current edit"), "{body}");
-        assert!(body.contains("from memory cache"), "{body}");
+        // 1. Count, byte, and age caps.
+        let now = 1_800_000_000_000;
+        let mut recent = RecentMessages::default();
+        for id in 1..=(MAX_RECENT as i64 + 10) {
+            recent.observe(&scope, &obs(id, now, "short"), true, now);
+        }
+        assert_eq!(recent.entries.len(), MAX_RECENT);
+        assert!(recent.get(key(10), &scope, now).is_none(), "oldest kept");
         assert!(
-            body.contains("capture paused after cleanup failure"),
-            "{body}"
+            recent
+                .get(key(MAX_RECENT as u64 + 10), &scope, now)
+                .is_some()
         );
-        assert!(!body.contains("not captured"), "{body}");
-        let store = app.tenant.store(&scope).await.unwrap();
-        let retained = store
-            .take_snapshots(scope.clone(), 456, vec![id.get() as i64], now + 1)
-            .await
-            .unwrap();
-        assert!(
-            retained.iter().all(Option::is_none),
-            "paused capture stored a row"
-        );
-        drop(store);
-        drop(ctx);
-        drop(app);
-        remove_db_and_store(&path);
-    }
 
-    /// During a store outage, an edit that arrives after a newer edit of the
-    /// same message is reported without claiming the newer text as its prior.
-    #[tokio::test]
-    async fn out_of_order_edit_does_not_report_newer_cached_revision_as_before() {
-        let (app, path) = temp_app("snapshot_memory_cache_edit_order");
-        let (other, other_path) = temp_app("snapshot_memory_cache_edit_order_other");
-        let enrollment = crate::db::enroll_guild(&other.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = other.tenant.activate(enrollment).await.unwrap().unwrap();
-        assert!(app.tenant.store(&scope).await.is_err());
-        crate::db::upsert_log_channel(&app.db, 789, "message_edit", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
+        let mut recent = RecentMessages::default();
+        let large = "x".repeat(MAX_TEXT_BYTES);
+        for id in 1..=1000 {
+            recent.observe(&scope, &obs(id, now, &large), true, now);
+            assert!(recent.bytes <= MAX_RECENT_BYTES);
+        }
+        assert!(recent.entries.len() < 1000);
+        let sum: usize = recent.entries.values().map(|e| e.size).sum();
+        assert_eq!(recent.bytes, sum);
+        assert!(recent.get(key(1000), &scope, now).is_some());
+
+        let mut recent = RecentMessages::default();
+        let old = now - (23 * 60 + 59) * 60_000;
+        let mut late = obs(1, old, "late arrival");
+        late.observed_at_ms = now;
+        recent.observe(&scope, &late, true, now);
+        assert!(recent.get(key(1), &scope, now).is_some());
+
+        let edit_at = now + 30_000;
+        late.observed_at_ms = edit_at;
+        late.edit_at_ms = Some(edit_at);
+        late.fields.content = Some("late edit".into());
+        recent.observe(&scope, &late, true, edit_at);
+        let later = now + 60_000;
+        let before = recent.get(key(1), &scope, later - 1).unwrap();
+        assert_eq!(before.fields.content.as_deref(), Some("late edit"));
+        assert!(
+            recent.get(key(1), &scope, later).is_none(),
+            "expired row still readable"
+        );
+        recent.observe(&scope, &obs(2, later, "new"), true, later);
+        assert!(recent.take(key(1), &scope, later).is_none(), "expired row");
+        assert!(!recent.entries.contains_key(&key(1)));
+        assert!(
+            recent
+                .observe(&scope, &obs(3, old - 2000, "late"), true, later)
+                .is_none()
+        );
+        assert!(!recent.entries.contains_key(&key(3)));
+
+        // 2. Out-of-order expiry and idle maintenance release.
+        let now_app = app.now_ms();
+        let mut recent = RecentMessages::default();
+        recent.observe(&scope, &obs(1, now_app, "live head"), true, now_app);
+        recent.observe(
+            &scope,
+            &obs(2, now_app - RECENT_LIFETIME_MS + 1000, "older"),
+            true,
+            now_app,
+        );
+        let later = now_app + 2000;
+        recent.observe(&scope, &obs(3, later, "newest"), true, later);
+        assert!(
+            recent.entries.contains_key(&key(2)),
+            "front-only trim stops at live head"
+        );
+        recent.expire(later);
+        assert!(!recent.entries.contains_key(&key(2)));
+        assert_eq!(recent.entries.len(), 2);
+        assert!(!recent.order.contains(&key(2)));
+        let sum: usize = recent.entries.values().map(|e| e.size).sum();
+        assert_eq!(recent.bytes, sum);
+
         app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let now = chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms).unwrap();
-        let id = MessageId::new(((now.timestamp_millis() as u64 - 1_420_070_400_000) << 22) + 1);
-        let create = serde_json::from_value(message_json(id, "original create text")).unwrap();
+            .remember_recent(&scope, &obs(4, now_app, "idle message"), true);
+        assert_eq!(app.snapshots.recent.lock().entries.len(), 1);
         app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageCreate(create));
-        let edit = |at: chrono::DateTime<chrono::Utc>, text: &str| {
-            Event::MessageUpdate(
-                serde_json::from_value(serde_json::json!({
-                    "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-                    "author": {"id": "42", "username": "advisor", "discriminator": "0"},
-                    "content": text, "edited_timestamp": at.to_rfc3339()
-                }))
-                .unwrap(),
-            )
+            .maintain_at(&app, Some(now_app + RECENT_LIFETIME_MS))
+            .await;
+        {
+            let recent = app.snapshots.recent.lock();
+            assert!(
+                recent.entries.is_empty(),
+                "idle cache kept an expired entry"
+            );
+            assert_eq!(recent.bytes, 0);
+        }
+
+        // 3. First-supplied fields win at a single edit timestamp.
+        let edit = |at, text: Option<&str>, att: Option<(i64, i64)>| SnapshotObservation {
+            edit_at_ms: at,
+            coverage_epoch: 0,
+            fields: SnapshotFields {
+                content: text.map(Into::into),
+                content_original_bytes: text.map(|t| t.len() as i64),
+                attachments: att.map(|(id, _)| {
+                    vec![SnapshotAttachment {
+                        description: None,
+                        id,
+                        filename: format!("file-{id}"),
+                        size: 1,
+                        content_type: None,
+                        url: String::new(),
+                    }]
+                }),
+                attachments_omitted: att.map(|(_, o)| o),
+                attachments_truncated: att.is_some_and(|(_, o)| o > 0),
+                author_id: Some(42),
+                ..Default::default()
+            },
+            ..obs(1, now, "")
         };
-        let newer = now + chrono::Duration::seconds(2);
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &edit(newer, "newer edit text"));
-        let first = wait_for_body(&bodies, "newer edit", |body| {
-            body.contains("newer edit text")
-        })
-        .await;
-        assert!(first.contains("original create text"), "{first}");
-        app.snapshots.on_gateway_event(
-            &app,
-            ctx.clone(),
-            &edit(newer - chrono::Duration::seconds(1), "older edit text"),
+        let mut recent = RecentMessages::default();
+        let at = now + 10;
+        for (ev, create) in [
+            (edit(None, Some("A"), Some((1, 0))), true),
+            (edit(Some(at), Some("B"), None), false),
+            (edit(Some(at), Some("conflict"), None), false),
+            (edit(Some(at), None, Some((2, 3))), false),
+            (edit(Some(at), None, Some((9, 0))), false),
+            (edit(Some(at - 1), Some("stale"), None), false),
+        ] {
+            recent.observe(&scope, &ev, create, now);
+        }
+        let att_ids = |r: &MessageSnapshot| -> Vec<_> {
+            r.fields
+                .attachments
+                .iter()
+                .flatten()
+                .map(|a| a.id)
+                .collect()
+        };
+        let row = recent.get(key(1), &scope, now).unwrap();
+        assert_eq!(row.fields.content.as_deref(), Some("B"));
+        assert_eq!(row.fields.content_original_bytes, Some(1));
+        assert_eq!(att_ids(&row), vec![2]);
+        assert_eq!(row.fields.attachments_omitted, Some(3));
+        assert!(row.fields.attachments_truncated);
+
+        recent.observe(&scope, &edit(Some(at + 1), Some("later"), None), false, now);
+        let row = recent.take(key(1), &scope, now).unwrap();
+        assert_eq!(row.fields.content.as_deref(), Some("later"));
+        assert_eq!(row.fields.content_original_bytes, Some(5));
+        assert_eq!(att_ids(&row), vec![2]);
+
+        // 4. Edit merging, older-edit rejection, replay detection, textless edits, and delete tombstones.
+        let (app, scope) = Fixture::from_enrolled(&tpl).await;
+        let now = app.now_ms();
+        let s = &app.snapshots;
+        let mk = |at, text: Option<&str>| SnapshotObservation {
+            edit_at_ms: at,
+            fields: SnapshotFields {
+                content: text.map(Into::into),
+                author_id: Some(42),
+                ..Default::default()
+            },
+            ..obs(1, now, "")
+        };
+        assert!(
+            s.remember_recent(&scope, &mk(Some(now), Some("edit")), false)
+                .is_none()
         );
-        let body = wait_for_body(&bodies, "older edit", |body| {
-            body.contains("older edit text")
-        })
-        .await;
-        server.abort();
-        let json: serde_json::Value =
-            serde_json::from_str(body.split("\r\n\r\n").last().unwrap()).unwrap();
-        let before = json["embeds"][0]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|field| field["name"].as_str().unwrap().contains("Before"))
-            .unwrap()["value"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(!before.contains("newer edit text"), "{body}");
-        assert!(!body.contains("from memory cache"), "{body}");
-        let cached = app
-            .snapshots
-            .take_recent(&scope, ChannelId::new(456), id)
+        assert!(s.recent.lock().entries.is_empty());
+        s.remember_recent(&scope, &mk(None, Some("original")), true);
+        let before = s
+            .remember_recent(&scope, &mk(Some(now + 2), Some("second")), false)
             .unwrap();
-        assert_eq!(cached.fields.content.as_deref(), Some("newer edit text"));
-        drop(ctx);
-        drop(other);
-        drop(app);
-        remove_db_and_store(&path);
-        remove_db_and_store(&other_path);
+        assert_eq!(before.fields.content.as_deref(), Some("original"));
+        assert_eq!(before.generation, logging::MEMORY_CACHE_GENERATION);
+        assert!(
+            s.remember_recent(&scope, &mk(Some(now + 1), Some("first")), false)
+                .is_none(),
+            "newer cached revision returned as older edit prior"
+        );
+        let replay = mk(Some(now + 2), Some("second"));
+        let same_rev = s.remember_recent(&scope, &replay, false).unwrap();
+        assert_eq!(same_rev.edit_at_ms, replay.edit_at_ms);
+        assert!(!replay.changes_retained_edit(&same_rev));
+        let before = s
+            .remember_recent(&scope, &mk(Some(now + 3), None), false)
+            .unwrap();
+        assert_eq!(before.fields.content.as_deref(), Some("second"));
+        s.unhooked_delete(GID, CID, &[MessageId::new(1)]);
+        assert!(s.recent.lock().entries.is_empty());
+        s.remember_recent(&scope, &mk(None, Some("replayed")), true);
+        assert!(
+            s.recent.lock().entries.is_empty(),
+            "deleted identity cached again"
+        );
     }
 
     #[tokio::test]
-    async fn unqueued_bulk_without_a_report_slot_still_observes_pending_automod() {
-        let (app, path) = temp_app("snapshot_unqueued_bulk");
-        crate::db::upsert_log_channel(&app.db, 789, "message_bulk_delete", 903)
+    async fn memory_cache_is_bound_to_the_captured_scope() {
+        let app = Fixture::new();
+        let first = app.enroll(GUILD, 100).await;
+        let cache = Cache::new();
+        cache_guild(&cache, 789, 100);
+        let now = app.now_ms();
+        let s = &app.snapshots;
+        let edit = |id| SnapshotObservation {
+            edit_at_ms: Some(now + 1),
+            ..obs(id, now, "edited")
+        };
+        s.remember_recent(&first, &obs(1, now, "old membership text"), true);
+        assert_eq!(s.recent.lock().entries.len(), 1);
+        s.clear_guild(&Cache::new(), GID);
+        assert!(s.recent.lock().entries.is_empty());
+        s.remember_recent(&first, &obs(1, now, "old membership text"), true);
+        assert!(
+            s.recent.lock().entries.is_empty(),
+            "stale work restored old membership"
+        );
+
+        s.refresh_scope(&app, &cache, GID).await;
+        assert!(s.scope(789).is_some_and(|sc| same_scope(&sc, &first)));
+        for id in [2, 5] {
+            s.remember_recent(&first, &obs(id, now, "first membership text"), true);
+        }
+        crate::db::enroll_guild(&app.db, GUILD, 200)
             .await
+            .unwrap()
             .unwrap();
-        app.invalidate_configs();
-        let attempt = app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 123, "badword", "Bad words", "")
-            .attempt;
+        cache_guild(&cache, 789, 200);
+        s.refresh_scope(&app, &cache, GID).await;
+        let second = s.scope(789).unwrap();
+        assert!(!same_scope(&first, &second), "membership was not replaced");
+        assert!(s.take_recent(&first, CID, MessageId::new(5)).is_none());
+        assert!(
+            s.remember_recent(&first, &obs(3, now, "late old work"), true)
+                .is_none()
+        );
+        assert!(!s.recent.lock().entries.contains_key(&(789, 456, 3)));
+        assert!(s.remember_recent(&second, &edit(2), false).is_none());
+        assert!(s.take_recent(&second, CID, MessageId::new(2)).is_none());
+        assert!(s.recent.lock().entries.is_empty());
+        s.remember_recent(&second, &obs(4, now, "current membership text"), true);
+        let row = s.take_recent(&second, CID, MessageId::new(4)).unwrap();
+        assert_eq!(
+            row.fields.content.as_deref(),
+            Some("current membership text")
+        );
+    }
+
+    #[test]
+    fn clear_guild_does_not_hold_known_humans_while_waiting_for_recent() {
+        let s = Arc::new(SnapshotIngress::default());
+        s.content_access.lock().insert(789);
+        s.remember_human((789, 456, 1));
+        let recent = s.recent.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *s.clearing_recent.lock() = Some(tx);
+        let s2 = Arc::clone(&s);
+        let clearing = std::thread::spawn(move || s2.clear_guild(&Cache::new(), GID));
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("guild clear did not reach recent cache");
+        assert!(!s.content_access.lock().contains(&789));
+        let deleted = s.deleted.lock();
+        let known = s.known_humans.try_lock_for(Duration::from_secs(2));
+        let progressed = known.is_some();
+        drop((known, deleted, recent));
+        clearing.join().unwrap();
+        assert!(
+            progressed,
+            "guild clear held known_humans while waiting for recent"
+        );
+        assert!(!s.known_human((789, 456, 1)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saturated_report_slots_block_and_observe_pending_automod_without_spawning() {
+        let app = Fixture::new();
+        app.enable_logs(GUILD, 903, &["message_bulk_delete"]).await;
+        let attempt = prep_mark(&app, 1_000).attempt;
         let held: Vec<_> = (0..32)
             .map(|_| acquire_report_slot(&app).unwrap())
             .collect();
-        let ctx = test_delete_context().await;
-        let bulk: serenity::model::event::MessageDeleteBulkEvent =
-            serde_json::from_value(serde_json::json!({
-                "guild_id": "789",
-                "channel_id": "456",
-                "ids": ["123"]
-            }))
-            .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx, &Event::MessageDeleteBulk(bulk));
-        assert!(
-            app.automod_delete_marks
-                .gateway_observed_unsettled(789, 456, 123),
-            "the saturated gateway path must observe the pending delete inline"
-        );
-        assert!(!app.automod_delete_marks.bulk_log_contains(789, 456, 123));
-        let removal = app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, 123, attempt);
+        let before_fail = app.log_delivery_failures.load(Ordering::Relaxed);
+        assert!(acquire_report_slot(&app).is_none());
         assert_eq!(
-            removal.action,
-            crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
+            app.log_delivery_failures.load(Ordering::Relaxed),
+            before_fail + 1
         );
+
+        let ctx = test_delete_context().await;
+        let before_refs = Arc::strong_count(&app);
+        for offset in 0..128u64 {
+            app.send(&ctx, bulk_ev(&[1_000 + offset]));
+        }
+        assert_eq!(
+            Arc::strong_count(&app),
+            before_refs,
+            "saturated bulk deletes spawned tasks"
+        );
+        let m = &app.automod_delete_marks;
+        assert!(m.gateway_observed_unsettled(789, 456, 1_000));
+        assert!(!m.bulk_log_contains(789, 456, 1_000));
+        let rem = m.remove_unconfirmed(789, 456, 1_000, attempt);
+        assert_eq!(rem.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
         let sink = RecordingSink::default();
         logging::replay_unconfirmed_plain_delete(
             &app,
             &sink,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(123),
-            &removal,
+            GID,
+            CID,
+            MessageId::new(1_000),
+            &rem,
         )
         .await;
         let messages = sink.messages.lock();
         assert_eq!(messages.len(), 1, "{messages:?}");
-        drop(held);
-        drop(app);
-        remove_db(&path);
+        drop(messages);
+        drop((held, ctx));
+        assert!(acquire_report_slot(&app).is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn saturated_report_slots_do_not_spawn_unqueued_bulk_tasks() {
-        let (app, path) = temp_app("snapshot_saturated_spawn");
-        let attempt = app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 1_000, "badword", "Bad words", "")
-            .attempt;
-        let held: Vec<_> = (0..32)
-            .map(|_| acquire_report_slot(&app).unwrap())
-            .collect();
-        let ctx = test_delete_context().await;
-        let before = Arc::strong_count(&app);
-        for offset in 0..128u64 {
-            let id = 1_000 + offset;
-            let bulk: serenity::model::event::MessageDeleteBulkEvent =
-                serde_json::from_value(serde_json::json!({
-                    "guild_id": "789",
-                    "channel_id": "456",
-                    "ids": [id.to_string()]
-                }))
-                .unwrap();
-            app.snapshots
-                .on_gateway_event(&app, ctx.clone(), &Event::MessageDeleteBulk(bulk));
-        }
-        assert_eq!(
-            Arc::strong_count(&app),
-            before,
-            "report slots saturated, but unqueued bulk deletes still spawned tasks"
-        );
-        assert!(
-            app.automod_delete_marks
-                .gateway_observed_unsettled(789, 456, 1_000),
-            "pending automod delete was not observed inline"
-        );
-        assert!(!app.automod_delete_marks.bulk_log_contains(789, 456, 1_000));
-        let removal = app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, 1_000, attempt);
-        assert_eq!(
-            removal.action,
-            crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-        );
-        drop(held);
-        drop(ctx);
-        drop(app);
-        remove_db(&path);
-    }
-
-    async fn recording_delete_proxy() -> (
-        Arc<serenity::http::Http>,
-        Arc<parking_lot::Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&bodies);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                let mut header_end = None;
-                loop {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    if let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        break;
-                    }
-                }
-                let Some(header_end) = header_end else {
-                    break;
-                };
-                let header = String::from_utf8_lossy(&request[..header_end]);
-                let channel_lookup = header.starts_with("GET ");
-                let archived_thread = header.starts_with("GET /api/v10/channels/456 ");
-                let length = header
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if !name.eq_ignore_ascii_case("content-length") {
-                            return None;
-                        }
-                        value.trim().parse::<usize>().ok()
-                    })
-                    .unwrap_or(0);
-                while request.len() < header_end + length {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                }
-                recorded
-                    .lock()
-                    .push(String::from_utf8_lossy(&request).into_owned());
-                let (status, body) = if archived_thread {
-                    (
-                        "200 OK",
-                        r#"{"id":"456","guild_id":"789","type":11,"name":"archived-thread","position":0,"permission_overwrites":[],"thread_metadata":{"archived":true,"auto_archive_duration":1440,"locked":false}}"#,
-                    )
-                } else if channel_lookup {
-                    (
-                        "404 Not Found",
-                        r#"{"code":10003,"message":"Unknown Channel"}"#,
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        r#"{"id":"1","channel_id":"901","author":{"id":"1","username":"bot","discriminator":"0","avatar":null},"content":"ok","timestamp":"2020-01-01T00:00:00+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}"#,
-                    )
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .proxy(format!("http://{address}"))
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
-        (Arc::new(http), bodies, server)
-    }
-
-    async fn peeled_automod_under_held_report_slots(held_slots: usize) {
-        let (app, path) = temp_app("snapshot_peeled_saturated");
-        crate::db::upsert_log_channel(&app.db, 789, "automod_delete", 901)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let confirmed =
-            app.automod_delete_marks
-                .prepare_delete(789, 456, 123, "badword", "Bad words", "");
-        assert!(
-            app.automod_delete_marks
-                .confirm_prepared(
-                    &confirmed,
-                    crate::automod_delete_marks::AutomodDeleteRoutes {
-                        individual: false,
-                        bulk: false,
-                    },
-                    logging::AutomodDeleteContext {
-                        guild_id: 789,
-                        channel: 456,
-                        message: 123,
-                        rule_id: "badword",
-                        rule_name: "Bad words",
-                        reason: "",
-                    },
-                )
-                .is_none()
-        );
-        let pending = app
-            .automod_delete_marks
-            .prepare_delete(789, 456, 124, "badword", "Bad words", "")
-            .attempt;
-        let (http, bodies, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let held: Vec<_> = (0..held_slots)
-            .map(|_| acquire_report_slot(&app).unwrap())
-            .collect();
-        let before = Arc::strong_count(&app);
-        let bulk: serenity::model::event::MessageDeleteBulkEvent =
-            serde_json::from_value(serde_json::json!({
-                "guild_id": "789",
-                "channel_id": "456",
-                "ids": ["123", "124"]
-            }))
-            .unwrap();
-        app.snapshots
-            .on_gateway_event(&app, ctx.clone(), &Event::MessageDeleteBulk(bulk));
-        assert_eq!(
-            Arc::strong_count(&app),
-            before + 1,
-            "peeled automod delete took more than one admitted task"
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let sent = bodies.lock().clone();
-            if sent.iter().any(|body| {
-                body.contains("Bad words") && body.contains("123") && body.contains("901")
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "peeled automod report was dropped under {held_slots} held report slots: {sent:?}"
+    async fn peeled_automod_delivers_under_held_report_slots() {
+        let core = CoreTemplate::new();
+        for held_slots in [32, 31] {
+            let app = Fixture::from_core(&core);
+            app.enable_logs(GUILD, 901, &["automod_delete"]).await;
+            let confirmed = prep_mark(&app, 123);
+            assert!(confirm_mark(&app, &confirmed, 123).is_none());
+            let pending = prep_mark(&app, 124).attempt;
+            let proxy = Proxy::start().await;
+            let ctx = proxy.ctx().await;
+            let held: Vec<_> = (0..held_slots)
+                .map(|_| acquire_report_slot(&app).unwrap())
+                .collect();
+            let before = Arc::strong_count(&app);
+            app.send(&ctx, bulk_ev(&[123, 124]));
+            assert_eq!(
+                Arc::strong_count(&app),
+                before + 1,
+                "held_slots={held_slots}"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            proxy
+                .wait_for("peeled automod report", |b| {
+                    b.contains("Bad words") && b.contains("123") && b.contains("901")
+                })
+                .await;
+            let m = &app.automod_delete_marks;
+            assert!(
+                m.gateway_observed_unsettled(789, 456, 124),
+                "held_slots={held_slots}"
+            );
+            assert!(!m.bulk_log_contains(789, 456, 124));
+            let rem = m.remove_unconfirmed(789, 456, 124, pending);
+            assert_eq!(rem.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
+            drop((held, ctx));
         }
-        assert!(
-            app.automod_delete_marks
-                .gateway_observed_unsettled(789, 456, 124),
-            "pending automod delete inside the bulk was not kept"
-        );
-        assert!(!app.automod_delete_marks.bulk_log_contains(789, 456, 124));
-        let removal = app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, 124, pending);
-        assert_eq!(
-            removal.action,
-            crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-        );
-        drop(held);
-        server.abort();
-        drop(ctx);
-        drop(app);
-        remove_db(&path);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn saturated_slots_deliver_peeled_automod_with_pending_member() {
-        peeled_automod_under_held_report_slots(32).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn last_report_slot_hands_off_to_the_peeled_automod_report() {
-        peeled_automod_under_held_report_slots(31).await;
     }
 
     #[tokio::test]
-    async fn bulk_cap_omits_an_unreserved_id_so_rest_failure_logs_once() {
-        use crate::automod_delete_marks::MAX_AUTOMOD_DELETE_MARKS;
-        let (app, path) = temp_app("snapshot_bulk_cap");
-        crate::db::upsert_log_channel(&app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let mut first_attempt = None;
-        for message in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
-            let attempt = app
-                .automod_delete_marks
-                .prepare_delete(789, 456, message, "badword", "Bad words", "")
-                .attempt;
-            if message == 1 {
-                first_attempt = Some(attempt);
-            }
-            let (_, reserved) = app
-                .automod_delete_marks
-                .observe_and_reserve_bulk_delete(789, 456, message, None, true);
-            assert!(reserved, "setup reservation failed at {message}");
-        }
-        // Free one mark without freeing its bulk row, so the bulk cap stays full.
-        app.automod_delete_marks.remove_unconfirmed(
-            789,
-            456,
-            1,
-            first_attempt.expect("first mark"),
-        );
-        let overflow = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
-        let attempt = app
-            .automod_delete_marks
-            .prepare_delete(789, 456, overflow, "badword", "Bad words", "")
-            .attempt;
-        let mut transcript = logging::BulkTranscript::new(1);
-        let peeled = peel_automod_bulk_chunk(
-            &app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &[MessageId::new(overflow)],
-            &mut transcript,
-            false,
-        );
-        assert!(peeled.is_empty());
-        assert!(
-            transcript.pending_automod.is_empty(),
-            "an id that missed the bulk cap stayed in the transcript"
-        );
-        assert_eq!(transcript.total, 0);
-        assert!(!transcript.worth_sending());
-        assert!(
-            !app.automod_delete_marks
-                .bulk_log_contains(789, 456, overflow)
-        );
-        let removal = app
-            .automod_delete_marks
-            .remove_unconfirmed(789, 456, overflow, attempt);
-        assert_eq!(
-            removal.action,
-            crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-        );
-        let sink = RecordingSink::default();
-        logging::replay_unconfirmed_plain_delete(
-            &app,
-            &sink,
-            GuildId::new(789),
-            ChannelId::new(456),
-            MessageId::new(overflow),
-            &removal,
-        )
-        .await;
-        let messages = sink.messages.lock();
-        assert_eq!(
-            messages.len(),
-            1,
-            "cap miss must still produce one fallback, not a transcript plus a replay: {messages:?}"
-        );
-        drop(app);
-        remove_db(&path);
+    async fn bulk_delete_snapshot_storage_failure_peels_automod_marks() {
+        let app = Fixture::new();
+        let scope = app.enroll(GUILD, 100).await;
+        let store = app.store(&scope).await;
+        app.enable_logs(GUILD, CHAN, &["automod_delete", "message_bulk_delete"])
+            .await;
+        app.snapshots.content_access.lock().insert(789);
+        let prep = prep_mark(&app, 10);
+        confirm_mark(&app, &prep, 10);
+        store.close_membership(scope.clone()).await.unwrap();
+        let epoch = app.snapshots.epoch.current();
+        let res = store
+            .take_snapshots_at_epoch(scope, CHAN, vec![10, 11], app.now_ms(), epoch)
+            .await;
+        assert!(res.is_err(), "closed membership must fail snapshot reads");
+        let (peeled, tx) = peel_ids(&app, &[10, 11], true);
+        assert_eq!(peeled.len(), 1);
+        assert_eq!(peeled[0].event, "automod_delete");
+        assert_eq!(tx.unknown, 1);
+        assert!(!app.automod_delete_marks.inner.lock().contains(789, 456, 10));
     }
 
     #[tokio::test]
-    async fn settled_ambiguous_rows_release_capacity_for_the_next_bulk_delete() {
-        use crate::automod_delete_marks::MAX_AUTOMOD_DELETE_MARKS;
-        let (app, path) = temp_app("snapshot_ambiguous_cap");
-        crate::db::upsert_log_channel(&app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        for message in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
-            let attempt = app.automod_delete_marks.prepare_delete(
-                789,
-                456,
-                message,
-                "badword",
-                "Bad words",
-                "",
-            );
-            let (_, reserved) = app
-                .automod_delete_marks
-                .observe_and_reserve_bulk_delete(789, 456, message, None, true);
-            assert!(reserved, "setup reservation failed at {message}");
-            assert!(
-                app.automod_delete_marks
-                    .finish_bulk_delivery(
-                        789,
-                        456,
-                        &[message],
-                        logging::BulkDeliveryOutcome::Ambiguous,
-                    )
-                    .is_empty()
-            );
-            assert!(
-                app.automod_delete_marks
-                    .confirm_prepared(
-                        &attempt,
-                        crate::automod_delete_marks::AutomodDeleteRoutes {
-                            individual: false,
-                            bulk: false,
-                        },
-                        logging::AutomodDeleteContext {
-                            guild_id: 789,
-                            channel: 456,
-                            message,
-                            rule_id: "badword",
-                            rule_name: "Bad words",
-                            reason: "",
-                        },
-                    )
-                    .is_none(),
-                "ambiguous bulk already owns the report for {message}"
-            );
-        }
-        let blocked = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
-        let blocked_attempt =
+    async fn automod_bulk_cap_omits_unreserved_ids_and_releases_after_ambiguous_settlement() {
+        let core = CoreTemplate::new();
+        let reserve = |app: &BotState, id| {
             app.automod_delete_marks
-                .prepare_delete(789, 456, blocked, "badword", "Bad words", "");
-        let mut transcript = logging::BulkTranscript::new(1);
-        let peeled = peel_automod_bulk_chunk(
-            &app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &[MessageId::new(blocked)],
-            &mut transcript,
-            false,
-        );
-        assert!(peeled.is_empty());
-        assert!(
-            transcript.pending_automod.is_empty(),
-            "a full ambiguous cache kept an id it could not reserve"
-        );
-        assert!(!transcript.worth_sending());
-        let sink = RecordingSink::default();
-        let settlement = app
-            .automod_delete_marks
-            .confirm_prepared(
-                &blocked_attempt,
-                crate::automod_delete_marks::AutomodDeleteRoutes {
-                    individual: false,
-                    bulk: false,
-                },
-                logging::AutomodDeleteContext {
-                    guild_id: 789,
-                    channel: 456,
-                    message: blocked,
-                    rule_id: "badword",
-                    rule_name: "Bad words",
-                    reason: "",
-                },
+                .observe_and_reserve_bulk_delete(789, 456, id, None, true)
+                .1
+        };
+
+        // 1. Cap miss omits unreserved id from transcript so REST failure replays plain delete once.
+        {
+            let app = Fixture::from_core(&core);
+            app.enable_logs(GUILD, 903, &["message_bulk_delete"]).await;
+            let mut first = None;
+            for msg in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
+                let attempt = prep_mark(&app, msg).attempt;
+                if msg == 1 {
+                    first = Some(attempt);
+                }
+                assert!(reserve(&app, msg), "setup reservation failed at {msg}");
+            }
+            let m = &app.automod_delete_marks;
+            m.remove_unconfirmed(789, 456, 1, first.unwrap());
+            let overflow = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
+            let attempt = prep_mark(&app, overflow).attempt;
+            let (peeled, tx) = peel_ids(&app, &[overflow], false);
+            assert!(peeled.is_empty());
+            assert!(
+                tx.pending_automod.is_empty(),
+                "cap-missed id stayed in transcript"
+            );
+            assert_eq!(tx.total, 0);
+            assert!(!tx.worth_sending());
+            assert!(!m.bulk_log_contains(789, 456, overflow));
+            let rem = m.remove_unconfirmed(789, 456, overflow, attempt);
+            assert_eq!(rem.action, UnconfirmedMarkRemoval::ReplayPlainDelete);
+            let sink = RecordingSink::default();
+            logging::replay_unconfirmed_plain_delete(
+                &app,
+                &sink,
+                GID,
+                CID,
+                MessageId::new(overflow),
+                &rem,
             )
-            .expect("an unreserved mark settles on confirmation");
-        logging::emit_reconciled_automod_delete(
-            &app,
-            &sink,
-            logging::AutomodDeleteContext {
+            .await;
+            let messages = sink.messages.lock();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+        }
+
+        // 2. Settled ambiguous rows retain suppression capacity until pruned, then accept new reservations.
+        {
+            let app = Fixture::from_core(&core);
+            app.enable_logs(GUILD, 903, &["message_bulk_delete"]).await;
+            let m = &app.automod_delete_marks;
+            for msg in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
+                let attempt = prep_mark(&app, msg);
+                assert!(reserve(&app, msg), "setup reservation failed at {msg}");
+                let done = m.finish_bulk_delivery(
+                    789,
+                    456,
+                    &[msg],
+                    logging::BulkDeliveryOutcome::Ambiguous,
+                );
+                assert!(done.is_empty());
+                assert!(
+                    confirm_mark(&app, &attempt, msg).is_none(),
+                    "ambiguous bulk owns {msg}"
+                );
+            }
+            let blocked = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
+            let blocked_att = prep_mark(&app, blocked);
+            let (peeled, tx) = peel_ids(&app, &[blocked], false);
+            assert!(peeled.is_empty());
+            assert!(
+                tx.pending_automod.is_empty(),
+                "full ambiguous cache kept unreserved id"
+            );
+            assert!(!tx.worth_sending());
+            let sink = RecordingSink::default();
+            let s = confirm_mark(&app, &blocked_att, blocked).expect("unreserved mark settles");
+            let ctx = logging::AutomodDeleteContext {
                 guild_id: 789,
                 channel: 456,
                 message: blocked,
-                rule_id: &settlement.rule_id,
-                rule_name: &settlement.rule_name,
-                reason: &settlement.reason,
-            },
-            settlement.retained.as_ref(),
-            settlement.fallback_to_bulk,
-        )
-        .await;
-        assert!(
-            sink.messages.lock().is_empty(),
-            "bulk-only success has no individual destination: {:?}",
-            sink.messages.lock()
-        );
-        let still = blocked + 1;
-        app.automod_delete_marks
-            .prepare_delete(789, 456, still, "badword", "Bad words", "");
-        let (_, reserved) = app
-            .automod_delete_marks
-            .observe_and_reserve_bulk_delete(789, 456, still, None, true);
-        assert!(
-            !reserved,
-            "the suppression window released capacity immediately"
-        );
-        let settled = app
-            .automod_delete_marks
-            .bulk_settled_at(789, 456, 1)
+                rule_id: &s.rule_id,
+                rule_name: &s.rule_name,
+                reason: &s.reason,
+            };
+            logging::emit_reconciled_automod_delete(
+                &app,
+                &sink,
+                ctx,
+                s.retained.as_ref(),
+                s.fallback_to_bulk,
+            )
+            .await;
+            let messages = sink.messages.lock();
+            assert!(messages.is_empty(), "{messages:?}");
+            drop(messages);
+
+            let still = blocked + 1;
+            prep_mark(&app, still);
+            assert!(
+                !reserve(&app, still),
+                "suppression window released capacity immediately"
+            );
+            let settled = m.bulk_settled_at(789, 456, 1).unwrap();
+            m.prune_at(settled + Duration::from_secs(10 * 60));
+
+            let rec = still + 1;
+            prep_mark(&app, rec);
+            let (peeled, tx) = peel_ids(&app, &[rec], false);
+            assert!(peeled.is_empty());
+            assert_eq!(tx.pending_automod, vec![MessageId::new(rec)]);
+            assert!(tx.worth_sending());
+            assert!(m.bulk_log_contains(789, 456, rec));
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_drains_expiry_batches_and_reports_health_states() {
+        let tpl = EnrolledTemplate::new(None).await;
+
+        // 1. Drains >4 expiry batches (401 rows), reports active/unavailable, pauses & recovers.
+        {
+            let (app, scope, store) = Fixture::with_store(&tpl, &[]).await;
+            let now = 1_700_000_000_000;
+            for id in 1..=401 {
+                let mut item = obs(id, now - 23 * 3_600_000, "A");
+                item.observed_at_ms = now;
+                let out = store
+                    .observe_snapshot_at_for_test(scope.clone(), item, now)
+                    .await
+                    .unwrap();
+                assert_eq!(out, SnapshotOutcome::Stored);
+            }
+            let s = &app.snapshots;
+            s.content_access.lock().insert(789);
+            assert_eq!(
+                s.maintain_at(&app, Some(now + 2 * 3_600_000)).await,
+                Duration::from_secs(30)
+            );
+            assert_eq!(
+                s.maintain_at(&app, Some(now + 2 * 3_600_000 + 1)).await,
+                Duration::from_secs(120)
+            );
+            let usage = store.measure_usage(false).await.unwrap();
+            let health = usage.snapshot_health.unwrap();
+            assert_eq!(usage.snapshot_count, Some(0));
+            assert_eq!(health.expired_count, 401);
+            assert_eq!(health.state, "active");
+            assert_eq!(health.reason, None);
+
+            s.content_access.lock().remove(&789);
+            s.maintain_at(&app, Some(now + 2 * 3_600_000 + 2)).await;
+            let health = store
+                .measure_usage(false)
+                .await
+                .unwrap()
+                .snapshot_health
+                .unwrap();
+            assert_eq!(health.state, "unavailable");
+            assert_eq!(health.reason.as_deref(), Some("content_access"));
+
+            s.maintain_at(&app, Some(-1)).await;
+            assert!(s.capture_paused(&scope));
+            s.maintain_at(&app, Some(now + 2 * 3_600_000 + 1)).await;
+            assert!(!s.capture_paused(&scope));
+        }
+
+        // 2. Disabled capture reports disabled health even with content access.
+        {
+            let mut cfg = crate::config::BotProcessConfig::default();
+            cfg.bot.message_capture_enabled = false;
+            let (app, scope) = Fixture::from_enrolled_cfg(&tpl, cfg).await;
+            let store = app.store(&scope).await;
+            app.snapshots.content_access.lock().insert(789);
+            app.snapshots.maintain_at(&app, None).await;
+            let health = store
+                .measure_usage(false)
+                .await
+                .unwrap()
+                .snapshot_health
+                .unwrap();
+            assert_eq!(health.state, "disabled");
+            assert_eq!(health.reason.as_deref(), Some("disabled"));
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_refresh_and_delayed_guild_clear_invariants() {
+        use serenity::model::event::GuildDeleteEvent;
+
+        let tpl = EnrolledTemplate::new(None).await;
+        async fn observe_join(app: &BotState, joined: i64) {
+            crate::enrollment_repair::observe_gateway_membership(
+                &app.db,
+                &app.tenant,
+                789,
+                Some(joined),
+                false,
+                true,
+            )
+            .await
             .unwrap();
-        app.automod_delete_marks
-            .prune_at(settled + Duration::from_secs(10 * 60));
-        let recovered = still + 1;
-        app.automod_delete_marks
-            .prepare_delete(789, 456, recovered, "badword", "Bad words", "");
-        let mut transcript = logging::BulkTranscript::new(1);
-        let peeled = peel_automod_bulk_chunk(
-            &app,
-            GuildId::new(789),
-            ChannelId::new(456),
-            &[MessageId::new(recovered)],
-            &mut transcript,
-            false,
-        );
-        assert!(peeled.is_empty());
-        assert_eq!(transcript.pending_automod, vec![MessageId::new(recovered)]);
-        assert!(transcript.worth_sending());
-        assert!(
-            app.automod_delete_marks
-                .bulk_log_contains(789, 456, recovered)
-        );
-        drop(app);
-        remove_db(&path);
+        }
+        let joined_of = |app: &BotState| {
+            app.snapshots
+                .scope(789)
+                .map(|s| s.enrollment().joined_at_ns)
+        };
+
+        // 1. Lookup failure preserves cached scope; absent enrollment clears cached scope.
+        for (label, retire, expect) in [
+            ("tenant_lookup_error_preserves_scope", false, true),
+            ("absent_enrollment_clears_scope", true, false),
+        ] {
+            let (app, _scope) = Fixture::from_enrolled(&tpl).await;
+            app.snapshots.content_access.lock().insert(789);
+            if retire {
+                crate::db::retire_guild_enrollment(&app.db, GUILD, 100)
+                    .await
+                    .unwrap();
+            } else {
+                app.db
+                    .with_conn(|c| {
+                        c.execute_batch_bounded(
+                            "DELETE FROM guild_store_placements WHERE guild_id=789",
+                            64 * 1024 * 1024,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
+            let cache = Cache::new();
+            cache_guild(&cache, 789, 100);
+            app.snapshots.refresh_scope(&app, &cache, GID).await;
+            assert_eq!(
+                app.snapshots.scopes.lock().contains_key(&789),
+                expect,
+                "{label}"
+            );
+        }
+
+        // 2. Pending scope refresh cannot restore unavailable, departed, or rejoined guilds.
+        {
+            let (app, old) = Fixture::from_enrolled(&tpl).await;
+            let (s, cache) = (&app.snapshots, Cache::new());
+            for unavail in [true, false] {
+                cache_guild(&cache, 789, 100);
+                let pending = s.begin_scope_refresh(&cache, GID).unwrap();
+                let enr = crate::db::guild_enrollment(&app.db, GUILD)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let delayed = app.tenant.scope(enr).await.unwrap();
+                let mut del: GuildDeleteEvent = serde_json::from_value(
+                    serde_json::json!({"id": "789", "unavailable": unavail}),
+                )
+                .unwrap();
+                cache.update(&mut del);
+                s.clear_guild(&cache, GID);
+                pending.publish(&cache, Some(delayed));
+                s.refresh_scope(&app, &cache, GID).await;
+                assert!(joined_of(&app).is_none(), "unavailable={unavail}");
+            }
+
+            cache_guild(&cache, 789, 100);
+            let pending = s.begin_scope_refresh(&cache, GID).unwrap();
+            cache_guild(&cache, 789, 200);
+            pending.publish(&cache, Some(old.clone()));
+            assert!(
+                joined_of(&app).is_none(),
+                "cache transition fences old result"
+            );
+            s.scopes
+                .lock()
+                .insert(789, (old.enrollment().joined_at_ns, old));
+            s.refresh_scope(&app, &cache, GID).await;
+            assert!(
+                joined_of(&app).is_none(),
+                "membership mismatch must evict old scope"
+            );
+
+            let pending = s.begin_scope_refresh(&cache, GID).unwrap();
+            observe_join(&app, 200).await;
+            s.refresh_scope(&app, &cache, GID).await;
+            pending.publish(&cache, None);
+            assert_eq!(joined_of(&app), Some(200));
+            assert!(s.scope_refreshes.lock().is_empty());
+        }
+
+        // 3. Delayed guild clear keeps replacement scope, but drops earlier same-second REST join.
+        {
+            let (app, old) = Fixture::from_enrolled(&tpl).await;
+            let (s, cache) = (&app.snapshots, Cache::new());
+            cache_guild(&cache, 789, 200);
+            observe_join(&app, 200).await;
+            let pending = s.begin_scope_refresh(&cache, GID).unwrap();
+            let enr = crate::db::guild_enrollment(&app.db, GUILD)
+                .await
+                .unwrap()
+                .unwrap();
+            let replacement = app.tenant.scope(enr).await.unwrap();
+            s.scopes
+                .lock()
+                .insert(789, (old.enrollment().joined_at_ns, old));
+            s.clear_guild(&cache, GID);
+            assert!(joined_of(&app).is_none());
+
+            pending.publish(&cache, Some(replacement));
+            assert_eq!(joined_of(&app), Some(200));
+            s.clear_guild(&cache, GID);
+            assert_eq!(joined_of(&app), Some(200));
+
+            observe_join(&app, 1_000_000_000).await;
+            cache_guild(&cache, 789, 1_100_000_000);
+            s.refresh_scope(&app, &cache, GID).await;
+            assert_eq!(joined_of(&app), Some(1_000_000_000));
+            cache_guild(&cache, 789, 1_900_000_000);
+            s.clear_guild(&cache, GID);
+            assert!(
+                joined_of(&app).is_none(),
+                "earlier Gateway join scope must not survive cleanup"
+            );
+        }
     }
 
     #[test]
-    fn author_provenance_is_bounded_and_eviction_marks_a_gap() {
+    fn fields_capture_distinguishes_empty_from_missing_and_clips_unicode() {
+        let missing = fields(None, None, Some(9), None);
+        let empty = fields(Some(""), Some(&[]), Some(9), None);
+        assert_eq!(missing.content, None);
+        assert_eq!(missing.attachments, None);
+        assert_eq!(empty.content.as_deref(), Some(""));
+        assert!(empty.attachments.as_ref().unwrap().is_empty());
+
+        let long = "🦀".repeat(MAX_TEXT_BYTES / 4 + 1);
+        let retained = fields(Some(&long), None, Some(9), None);
+        assert!(retained.content_truncated);
+        assert_eq!(retained.content_original_bytes, Some(long.len() as i64));
+        assert_eq!(retained.content.as_deref().unwrap().len(), MAX_TEXT_BYTES);
+
+        let url = format!("https://example.invalid/{}", "🌕".repeat(300));
+        let att: serenity::model::channel::Attachment = serde_json::from_value(serde_json::json!({
+            "id": "1", "filename": "🦀".repeat(80), "url": url, "proxy_url": url,
+            "size": 100, "content_type": format!("image/{}", "🦀".repeat(40)),
+            "description": "🦀".repeat(1025)
+        }))
+        .unwrap();
+        let obs = fields(None, Some(&[att]), Some(9), None);
+        assert!(obs.attachments_truncated);
+        assert_eq!(obs.attachments_omitted, Some(0));
+        let [att] = obs.attachments.unwrap().try_into().unwrap();
+        assert_eq!(att.description.as_deref(), Some("🦀".repeat(1024).as_str()));
+        assert!(att.filename.len() <= 256);
+        assert!(att.url.len() <= 1024);
+        assert!(att.content_type.unwrap().len() <= 128);
+    }
+
+    #[test]
+    fn transition_report_handles_capacity_refusal_and_memory_cache_priors() {
+        let cached = test_snapshot(logging::MEMORY_CACHE_GENERATION, "cached prior");
+        let report_for = |outcome, before, after| {
+            let mut r = edit_report(789, "event text");
+            let tr = SnapshotTransition {
+                outcome,
+                before,
+                after,
+                same_revision_before: None,
+            };
+            apply_transition_report(&mut r, &tr);
+            apply_cached_edit_prior(&mut r, &tr, Some(&cached));
+            r
+        };
+        for outcome in [SnapshotOutcome::Missing, SnapshotOutcome::Stored] {
+            let r = report_for(outcome, None, None);
+            assert!(r.vars["before"].contains("cached prior"), "{outcome:?}");
+            assert_eq!(r.vars["after"], "event text");
+            assert_eq!(r.vars["coverage"], "from memory cache");
+        }
+        let refused = report_for(SnapshotOutcome::CapacityRefused, None, None);
+        assert!(refused.vars["before"].contains("cached prior"));
+        assert_eq!(refused.vars["after"], "event text");
+        assert!(refused.vars["coverage"].starts_with("from memory cache"));
+        assert!(refused.vars["coverage"].contains("not retained (capacity)"));
+
+        let stored = report_for(
+            SnapshotOutcome::CapacityRefused,
+            None,
+            Some(test_snapshot(3, "stored")),
+        );
+        assert!(stored.vars["before"].contains("stored"));
+        assert!(stored.vars["coverage"].starts_with("last retained observation"));
+        let stored = report_for(
+            SnapshotOutcome::Stored,
+            Some(test_snapshot(3, "stored")),
+            None,
+        );
+        assert!(stored.vars["before"].contains("stored"));
+
+        let prior = MessageSnapshot {
+            guild_id: 1,
+            channel_id: 2,
+            message_id: 3,
+            first_observed_at_ms: 2,
+            last_observed_at_ms: 3,
+            expires_at_ms: 86_400_001,
+            coverage_epoch: 10,
+            continuous: true,
+            content_supplied: false,
+            ..test_snapshot(1, "A")
+        };
+        let mut r = edit_report(1, "B");
+        r.vars.insert("attachments".into(), "2".into());
+        let refused = SnapshotTransition {
+            outcome: SnapshotOutcome::CapacityRefused,
+            before: None,
+            after: Some(prior),
+            same_revision_before: None,
+        };
+        apply_transition_report(&mut r, &refused);
+        assert_eq!(r.vars["before"], "A");
+        assert_eq!(r.vars["after"], "B");
+        assert_eq!(r.vars["attachments"], "2");
+        assert!(r.vars["coverage"].contains("not retained"));
+        assert!(r.vars["coverage"].contains("gap"));
+
+        apply_transition_report(
+            &mut r,
+            &SnapshotTransition {
+                after: None,
+                ..refused
+            },
+        );
+        assert_eq!(r.vars["before"], "unavailable (not captured)");
+        assert_eq!(r.vars["after"], "B");
+        assert!(r.vars["coverage"].contains("prior observation unavailable"));
+    }
+
+    #[test]
+    fn deletion_bloom_allocates_by_hour_and_reuses_full_ring() {
+        let mut bloom = DeletionBloom::new();
+        let cap = |b: &DeletionBloom| b.bits.iter().map(Vec::capacity).sum::<usize>();
+        let (first, second, third) = ((1, 2, 3), (1, 2, 4), (1, 2, 5));
+        assert_eq!(cap(&bloom), 0, "no bitmap payload at startup");
+        assert!(!bloom.contains(first));
+        for key in [first, second] {
+            bloom.insert_at(key, 0);
+            assert!(bloom.contains_at(key, 0));
+            assert_eq!(cap(&bloom), DeletionBloom::BUCKET_BYTES);
+        }
+        bloom.insert_at(third, 23);
+        for key in [first, second, third] {
+            assert!(bloom.contains_at(key, 23));
+        }
+        assert_eq!(cap(&bloom), 2 * DeletionBloom::BUCKET_BYTES);
+        assert!(!bloom.contains_at(first, 24));
+        assert!(bloom.contains_at(third, 24));
+        for hour in 24..=47 {
+            bloom.insert_at((1, 2, hour), hour);
+        }
+        assert_eq!(cap(&bloom), 24 * DeletionBloom::BUCKET_BYTES);
+        for hour in 24..=47 {
+            assert!(bloom.contains_at((1, 2, hour), 47));
+        }
+        assert!(!bloom.contains_at(first, 47));
+        assert!(!bloom.contains_at(third, 47));
+    }
+
+    #[test]
+    fn ingress_bounds_deletions_losses_and_pressure_invariants() {
+        // 1. Author provenance cap & gap epoch bump.
         let ingress = SnapshotIngress::default();
         let start_epoch = ingress.epoch.current();
         for id in 1..=(MAX_KNOWN as u64 + 1) {
@@ -6057,569 +5503,32 @@ mod tests {
         assert!(ingress.known_human((1, 2, MAX_KNOWN as u64 + 1)));
         assert_eq!(ingress.known_humans.lock().entries.len(), MAX_KNOWN);
         assert!(ingress.epoch.current() > start_epoch);
-    }
 
-    #[test]
-    fn deletion_bloom_allocates_by_hour_and_reuses_full_ring() {
-        let mut bloom = DeletionBloom::new();
-        let capacity = |bloom: &DeletionBloom| bloom.bits.iter().map(Vec::capacity).sum::<usize>();
-        let first = (1, 2, 3);
-        let second = (1, 2, 4);
-        let third = (1, 2, 5);
-        assert_eq!(capacity(&bloom), 0, "no bitmap payload at startup");
-        assert!(!bloom.contains(first));
-
-        for key in [first, second] {
-            bloom.insert_at(key, 0);
-            assert!(bloom.contains_at(key, 0));
-            assert_eq!(capacity(&bloom), DeletionBloom::BUCKET_BYTES);
-        }
-
-        bloom.insert_at(third, 23);
-        assert!(bloom.contains_at(first, 23));
-        assert!(bloom.contains_at(second, 23));
-        assert!(bloom.contains_at(third, 23));
-        assert_eq!(capacity(&bloom), 2 * DeletionBloom::BUCKET_BYTES);
-
-        // The first slot expires at hour 24, even before it is overwritten.
-        assert!(!bloom.contains_at(first, 24));
-        assert!(bloom.contains_at(third, 24));
-        for hour in 24..=47 {
-            bloom.insert_at((1, 2, hour), hour);
-        }
-        assert_eq!(capacity(&bloom), 24 * DeletionBloom::BUCKET_BYTES);
-        for hour in 24..=47 {
-            assert!(bloom.contains_at((1, 2, hour), 47));
-        }
-        assert!(!bloom.contains_at(first, 47));
-        assert!(!bloom.contains_at(third, 47));
-    }
-
-    #[test]
-    fn deleted_identity_remains_marked_after_exact_map_overflows() {
-        let ingress = SnapshotIngress::default();
-        let guild = GuildId::new(1);
-        let channel = ChannelId::new(2);
+        // 2. Deleted identity survives exact-map overflow via bloom; unhooked_delete blocks late creates/edits.
+        let (g, c) = (GuildId::new(1), ChannelId::new(2));
         let ids: Vec<_> = (1..=MAX_KNOWN as u64 + 1).map(MessageId::new).collect();
-        ingress.mark_deleted(guild, channel, &ids);
+        ingress.mark_deleted(g, c, &ids);
         {
-            let deleted = ingress.deleted.lock();
+            let d = ingress.deleted.lock();
             assert!(matches!(
-                deleted.knowledge((1, 2, 1)),
+                d.knowledge((1, 2, 1)),
                 DeletionKnowledge::Possible
             ));
             assert!(matches!(
-                deleted.knowledge((1, 2, MAX_KNOWN as u64 + 1)),
+                d.knowledge((1, 2, MAX_KNOWN as u64 + 1)),
                 DeletionKnowledge::Exact
             ));
         }
-        assert!(ingress.deletion_recorded(guild, channel, ids[0]));
-        assert!(ingress.deletion_recorded(guild, channel, ids[MAX_KNOWN]));
-    }
+        assert!(ingress.deletion_recorded(g, c, ids[0]));
+        assert!(ingress.deletion_recorded(g, c, ids[MAX_KNOWN]));
 
-    #[test]
-    fn entire_bulk_event_is_deduplicated_before_hundred_id_storage_chunks() {
-        let ids: Vec<_> = (1..=101)
-            .map(MessageId::new)
-            .chain([MessageId::new(1), MessageId::new(101)])
-            .collect();
-        let unique = unique_ids(&ids);
-        assert_eq!(unique.len(), 101);
-        assert_eq!(unique.chunks(100).count(), 2);
-        assert_eq!(unique[0], MessageId::new(1));
-        assert_eq!(unique[100], MessageId::new(101));
-    }
+        assert!(!ingress.deleted((789, 456, 123)));
+        ingress.unhooked_delete(GID, CID, &[MessageId::new(123)]);
+        assert!(ingress.deleted((789, 456, 123)));
 
-    #[test]
-    fn refused_deletion_identity_blocks_late_create_and_edit() {
-        let ingress = SnapshotIngress::default();
-        let guild = GuildId::new(789);
-        let channel = ChannelId::new(456);
-        let id = MessageId::new(123);
-        assert!(!ingress.deleted((guild.get(), channel.get(), id.get())));
-        ingress.unhooked_delete(guild, channel, &[id]);
-        assert!(ingress.deleted((guild.get(), channel.get(), id.get())));
-    }
-
-    #[test]
-    fn known_store_loss_never_attaches_to_an_unrelated_store() {
-        let ingress = SnapshotIngress::default();
-        ingress.gap_store("store-a");
-        ingress.gap(); // Unattributed Gateway gap.
-        assert_eq!(ingress.take_loss("store-b"), 0);
-        assert_eq!(ingress.take_loss("store-a"), 1);
-        assert_eq!(ingress.take_loss("store-a"), 0);
-    }
-
-    #[test]
-    fn maintenance_drains_more_than_four_expiry_batches_without_waiting_for_another_tick() {
-        let path =
-            std::env::temp_dir().join(format!("snapshot_drain_{:032x}.db", rand::random::<u128>()));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 2;
-        let db = crate::db::Db::open(&path, 2).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-                .await
-                .unwrap()
-                .unwrap();
-            let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-            let store = app.tenant.store(&scope).await.unwrap();
-            let now = 1_700_000_000_000;
-            for id in 1..=401 {
-                let outcome = store
-                    .observe_snapshot_at_for_test(
-                        scope.clone(),
-                        SnapshotObservation {
-                            channel_id: 456,
-                            message_id: id,
-                            created_at_ms: now - 23 * 3_600_000,
-                            observed_at_ms: now,
-                            edit_at_ms: None,
-                            coverage_epoch: 1,
-                            fields: SnapshotFields {
-                                content: Some("A".into()),
-                                author_id: Some(42),
-                                ..Default::default()
-                            },
-                        },
-                        now,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(outcome, SnapshotOutcome::Stored);
-            }
-            app.snapshots
-                .scopes
-                .lock()
-                .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-            app.snapshots.content_access.lock().insert(789);
-            assert_eq!(
-                app.snapshots
-                    .maintain_at(&app, Some(now + 2 * 3_600_000))
-                    .await,
-                std::time::Duration::from_secs(30)
-            );
-            assert_eq!(
-                app.snapshots
-                    .maintain_at(&app, Some(now + 2 * 3_600_000 + 1))
-                    .await,
-                std::time::Duration::from_secs(120)
-            );
-            let usage = store.measure_usage(false).await.unwrap();
-            assert_eq!(usage.snapshot_count, Some(0));
-            let health = usage.snapshot_health.unwrap();
-            assert_eq!(health.expired_count, 401);
-            assert_eq!(health.state, "active");
-            assert_eq!(health.reason, None);
-
-            app.snapshots.content_access.lock().remove(&789);
-            let after = now + 2 * 3_600_000 + 2;
-            app.snapshots.maintain_at(&app, Some(after)).await;
-            let health = store
-                .measure_usage(false)
-                .await
-                .unwrap()
-                .snapshot_health
-                .unwrap();
-            assert_eq!(health.state, "unavailable");
-            assert_eq!(health.reason.as_deref(), Some("content_access"));
-            // A verified cleanup error pauses growing capture for this store;
-            // a later successful check and measurement admit it again.
-            app.snapshots.maintain_at(&app, Some(-1)).await;
-            assert!(app.snapshots.capture_paused(&scope));
-            app.snapshots
-                .maintain_at(&app, Some(now + 2 * 3_600_000 + 1))
-                .await;
-            assert!(!app.snapshots.capture_paused(&scope));
-        });
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test]
-    async fn snapshot_maintenance_reports_disabled_capture_even_with_content_access() {
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.bot.message_capture_enabled = false;
-        let (app, path) = temp_app_with_config("snapshot_disabled_health", cfg);
-        let scope = cache_scope(&app, 100).await;
-        let store = app.tenant.store(&scope).await.unwrap();
-        app.snapshots.content_access.lock().insert(789);
-        app.snapshots.maintain_at(&app, None).await;
-        let health = store
-            .measure_usage(false)
-            .await
-            .unwrap()
-            .snapshot_health
-            .unwrap();
-        assert_eq!(health.state, "disabled");
-        assert_eq!(health.reason.as_deref(), Some("disabled"));
-        drop(store);
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn refresh_scope_preserves_cached_scope_when_tenant_lookup_fails() {
-        let path =
-            std::env::temp_dir().join(format!("scope_refresh_{:032x}", rand::random::<u128>()));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 2;
-        let db = crate::db::Db::open(&path, 2).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope));
-        app.snapshots.content_access.lock().insert(789);
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "DELETE FROM guild_store_placements WHERE guild_id=789",
-                    64 * 1024 * 1024,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let cache = Cache::new();
-        let guild = GuildId::new(789);
-        cache_fixture_guild(&cache, guild.get(), 100);
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        assert!(app.snapshots.scopes.lock().contains_key(&789));
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test]
-    async fn refresh_scope_clears_scope_when_enrollment_is_absent() {
-        let path =
-            std::env::temp_dir().join(format!("scope_clear_{:032x}", rand::random::<u128>()));
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = path.clone();
-        cfg.db.pool_size = 2;
-        let db = crate::db::Db::open(&path, 2).unwrap();
-        let app = BotState::new(cfg, db).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (scope.enrollment().joined_at_ns, scope));
-        crate::db::retire_guild_enrollment(&app.db, 789, 100)
-            .await
-            .unwrap();
-        let cache = Cache::new();
-        let guild = GuildId::new(789);
-        cache_fixture_guild(&cache, guild.get(), 100);
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        assert!(!app.snapshots.scopes.lock().contains_key(&789));
-        drop(app);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".guild.db",
-            ".guild.db-wal",
-            ".guild.db-shm",
-        ] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ready_resolves_each_cached_snapshot_scope_once() {
-        use serenity::client::EventHandler;
-        use serenity::model::gateway::Ready;
-
-        let repair_start = tokio::time::Instant::now().into_std();
-        tokio::time::resume();
-        let probe = Arc::new(crate::db::StartupProbe::default());
-        let _probe = crate::db::enter_startup_probe(Some(probe.clone()));
-        let (app, path) = temp_app("ready_snapshot_scopes");
-        let (http, requests, server) = recording_delete_proxy().await;
-        let ctx = test_delete_context_with(http).await;
-        let enrollment = crate::db::enroll_guild(&app.db, 789, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        app.tenant.activate(enrollment).await.unwrap().unwrap();
-        cache_fixture_guild(&ctx.cache, 789, 100);
-        struct RestMembership;
-        #[serenity::async_trait]
-        impl crate::enrollment_repair::MembershipSource for RestMembership {
-            async fn guilds_after(&self, _: Option<u64>, _: u32) -> anyhow::Result<Vec<u64>> {
-                Ok(vec![790])
-            }
-
-            async fn joined_at_ns(&self, _: u64) -> anyhow::Result<i64> {
-                Ok(1_000_000_000)
-            }
-        }
-        let report =
-            crate::enrollment_repair::EnrollmentRepair::new(Default::default(), repair_start)
-                .unwrap()
-                .step_for_bot(&app, &RestMembership)
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(report.confirmed, 1);
-        cache_fixture_guild(&ctx.cache, 790, 1_000_000_123);
-        let read_cost = || {
-            probe
-                .primary_labels()
-                .iter()
-                .filter(|label| {
-                    label.starts_with("db/enrollments:") || label.starts_with("db/guild_stores:")
-                })
-                .map(|label| probe.primary_statements(label))
-                .sum::<u64>()
-        };
-        let before_example = read_cost();
-        crate::db::guild_stores::enrolled_guild_placement(&app.db, 789)
-            .await
-            .unwrap()
-            .unwrap();
-        let one_scope_read = read_cost() - before_example;
-        assert!(one_scope_read > 0);
-        let before_ready = read_cost();
-        let ready: Ready = serde_json::from_value(serde_json::json!({
-            "v": 10,
-            "user": {"id": "4242", "username": "fixture", "bot": true},
-            "guilds": [],
-            "session_id": "fixture",
-            "resume_gateway_url": "wss://gateway.example.test",
-            "application": {"id": "4242", "flags": 0}
-        }))
-        .unwrap();
-        let registrations = app.slash_registrations.lock().await;
-        crate::handlers::Handler { app: app.clone() }
-            .ready(ctx, ready)
-            .await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while [789, 790]
-                .iter()
-                .any(|guild| app.snapshots.scope(*guild).is_none())
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("scopes become available while slash registration is blocked");
-        drop(registrations);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while requests
-                .lock()
-                .iter()
-                .filter(|request| request.starts_with("PUT "))
-                .count()
-                < 2
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both startup slash registrations reach loopback HTTP");
-        app.stop_startup_notice_task().await;
-        assert_eq!(read_cost() - before_ready, 2 * one_scope_read);
-        server.abort();
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn pending_scope_refresh_cannot_restore_unavailable_departed_or_rejoined_guilds() {
-        use serenity::model::event::GuildDeleteEvent;
-
-        let (app, path) = temp_app("pending_snapshot_scope");
-        let old_scope = cache_scope(&app, 100).await;
-        let cache = Cache::new();
-        let guild = GuildId::new(789);
-        for unavailable in [true, false] {
-            cache_fixture_guild(&cache, guild.get(), 100);
-            let pending = app.snapshots.begin_scope_refresh(&cache, guild).unwrap();
-            let captured = crate::db::guild_enrollment(&app.db, 789)
-                .await
-                .unwrap()
-                .unwrap();
-            let delayed = app.tenant.scope(captured).await.unwrap();
-            let mut delete: GuildDeleteEvent = serde_json::from_value(serde_json::json!({
-                "id": "789",
-                "unavailable": unavailable
-            }))
-            .unwrap();
-            cache.update(&mut delete);
-            app.snapshots.clear_guild(&cache, guild);
-            pending.publish(&cache, Some(delayed));
-            app.snapshots.refresh_scope(&app, &cache, guild).await;
-            assert!(app.snapshots.scope(789).is_none());
-        }
-
-        cache_fixture_guild(&cache, guild.get(), 100);
-        let pending = app.snapshots.begin_scope_refresh(&cache, guild).unwrap();
-        cache_fixture_guild(&cache, guild.get(), 200);
-        pending.publish(&cache, Some(old_scope.clone()));
-        assert!(
-            app.snapshots.scope(789).is_none(),
-            "cache transition fences an old result before GuildDelete finishes"
-        );
-        // A new Ready can see the replacement cache entry without a
-        // GuildDelete callback to clear an already published scope.
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (old_scope.enrollment().joined_at_ns, old_scope));
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        assert!(
-            app.snapshots.scope(789).is_none(),
-            "confirmed membership mismatch must evict a published old scope"
-        );
-
-        // Apply the normal post-enrollment refresh and try publishing an
-        // earlier resolution for this same available cache membership.
-        let pending = app.snapshots.begin_scope_refresh(&cache, guild).unwrap();
-        crate::enrollment_repair::observe_gateway_membership(
-            &app.db,
-            &app.tenant,
-            guild.get(),
-            Some(200),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        pending.publish(&cache, None);
-        assert_eq!(
-            app.snapshots.scope(789).unwrap().enrollment().joined_at_ns,
-            200
-        );
-        assert!(app.snapshots.scope_refreshes.lock().is_empty());
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[tokio::test]
-    async fn delayed_guild_clear_keeps_replacement_scope_and_refresh() {
-        let (app, path) = temp_app("replacement_snapshot_scope");
-        let old_scope = cache_scope(&app, 100).await;
-        let cache = Cache::new();
-        let guild = GuildId::new(789);
-        cache_fixture_guild(&cache, guild.get(), 200);
-        crate::enrollment_repair::observe_gateway_membership(
-            &app.db,
-            &app.tenant,
-            guild.get(),
-            Some(200),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let pending = app.snapshots.begin_scope_refresh(&cache, guild).unwrap();
-        let enrollment = crate::db::guild_enrollment(&app.db, 789)
-            .await
-            .unwrap()
-            .unwrap();
-        let replacement_scope = app.tenant.scope(enrollment).await.unwrap();
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (old_scope.enrollment().joined_at_ns, old_scope));
-        app.snapshots.clear_guild(&cache, guild);
-        assert!(app.snapshots.scope(789).is_none());
-
-        pending.publish(&cache, Some(replacement_scope));
-        assert_eq!(
-            app.snapshots.scope(789).unwrap().enrollment().joined_at_ns,
-            200
-        );
-        app.snapshots.clear_guild(&cache, guild);
-        assert_eq!(
-            app.snapshots.scope(789).unwrap().enrollment().joined_at_ns,
-            200
-        );
-
-        // A whole-second REST enrollment can match two Gateway joins in one
-        // second; cleanup must still drop the scope published for the old one.
-        crate::enrollment_repair::observe_gateway_membership(
-            &app.db,
-            &app.tenant,
-            guild.get(),
-            Some(1_000_000_000),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        cache_fixture_guild(&cache, guild.get(), 1_100_000_000);
-        app.snapshots.refresh_scope(&app, &cache, guild).await;
-        assert_eq!(
-            app.snapshots.scope(789).unwrap().enrollment().joined_at_ns,
-            1_000_000_000
-        );
-        cache_fixture_guild(&cache, guild.get(), 1_900_000_000);
-        app.snapshots.clear_guild(&cache, guild);
-        assert!(
-            app.snapshots.scope(789).is_none(),
-            "scope published for an earlier Gateway join must not survive cleanup"
-        );
-        drop(app);
-        remove_db_and_store(&path);
-    }
-
-    #[test]
-    fn known_losses_are_counted_for_every_physical_store() {
-        let ingress = SnapshotIngress::default();
-        for index in 0..1025 {
-            ingress.gap_store(&format!("store-{index}"));
-        }
-        assert_eq!(ingress.lost_pending.lock().len(), 1025);
-        assert_eq!(ingress.take_loss("store-1024"), 1);
-        for index in 0..1025 {
-            ingress
-                .health_initialized
-                .lock()
-                .insert(format!("store-{index}"));
-        }
-        assert!(ingress.health_initialized.lock().contains("store-1024"));
-    }
-
-    #[test]
-    fn ingress_refuses_item_and_byte_overload_without_exceeding_bounds() {
-        let ingress = SnapshotIngress::default();
+        // 3. Item & byte overload refusal without exceeding bounds.
         let permits: Vec<_> = (0..MAX_PENDING)
-            .map(|_| ingress.sender.try_reserve().expect("item slot"))
+            .map(|_| ingress.sender.try_reserve().unwrap())
             .collect();
         assert!(ingress.sender.try_reserve().is_err());
         drop(permits);
@@ -6631,68 +5540,46 @@ mod tests {
         assert_eq!(ingress.bytes.load(Ordering::Acquire), MAX_PENDING_BYTES);
         ingress.bytes.fetch_sub(MAX_PENDING_BYTES, Ordering::AcqRel);
         assert_eq!(ingress.reserve_bytes(1), ByteAdmission::Reserved);
-    }
 
-    #[test]
-    fn capacity_refusal_keeps_supplied_after_and_labels_old_row_as_prior_only() {
-        use crate::db::guild_data::{MessageSnapshot, SnapshotFields};
-        let prior = MessageSnapshot {
-            guild_id: 1,
-            channel_id: 2,
-            message_id: 3,
-            fields: SnapshotFields {
-                content: Some("A".into()),
-                author_id: Some(42),
-                ..Default::default()
-            },
-            created_at_ms: 1,
-            first_observed_at_ms: 2,
-            last_observed_at_ms: 3,
-            edit_at_ms: None,
-            expires_at_ms: 86_400_001,
-            generation: 1,
-            coverage_epoch: 10,
-            continuous: true,
-            content_supplied: false,
-            attachments_supplied: false,
-        };
-        let mut report = MessageReport {
-            retained_expiries: Default::default(),
-            guild_id: GuildId::new(1),
-            event: "message_edit",
-            vars: std::collections::BTreeMap::new(),
-        };
-        report.vars.insert("after".into(), "B".into());
-        report.vars.insert("attachments".into(), "2".into());
-        let refused = SnapshotTransition {
-            outcome: SnapshotOutcome::CapacityRefused,
-            before: None,
-            after: Some(prior),
-            same_revision_before: None,
-        };
-        apply_transition_report(&mut report, &refused);
-        assert_eq!(report.vars["before"], "A");
-        assert_eq!(report.vars["after"], "B");
-        assert_eq!(report.vars["attachments"], "2");
-        assert!(report.vars["coverage"].contains("not retained"));
-        assert!(report.vars["coverage"].contains("gap"));
+        // 4. Known store losses are isolated per physical store and unbounded across stores.
+        let loss = SnapshotIngress::default();
+        loss.gap_store("store-a");
+        loss.gap();
+        assert_eq!(loss.take_loss("store-b"), 0);
+        assert_eq!(loss.take_loss("store-a"), 1);
+        assert_eq!(loss.take_loss("store-a"), 0);
+        for i in 0..1025 {
+            loss.gap_store(&format!("store-{i}"));
+            loss.health_initialized.lock().insert(format!("store-{i}"));
+        }
+        assert_eq!(loss.lost_pending.lock().len(), 1025);
+        assert_eq!(loss.take_loss("store-1024"), 1);
+        assert!(loss.health_initialized.lock().contains("store-1024"));
 
-        let missing = SnapshotTransition {
-            after: None,
-            ..refused
-        };
-        apply_transition_report(&mut report, &missing);
-        assert_eq!(report.vars["before"], "unavailable (not captured)");
-        assert_eq!(report.vars["after"], "B");
-        assert!(report.vars["coverage"].contains("prior observation unavailable"));
-    }
+        // 5. Bulk ID deduplication before 100-id storage chunks.
+        let ids: Vec<_> = (1..=101)
+            .map(MessageId::new)
+            .chain([MessageId::new(1), MessageId::new(101)])
+            .collect();
+        let unique = unique_ids(&ids);
+        assert_eq!(unique.len(), 101);
+        assert_eq!(unique.chunks(100).count(), 2);
+        assert_eq!(unique[0], MessageId::new(1));
+        assert_eq!(unique[100], MessageId::new(101));
 
-    #[test]
-    fn overview_usage_without_snapshot_count_still_triggers_pressure_cleanup() {
-        let pressure = jmodguard::capacity::PRESSURE_BYTES;
-        assert!(pressure_cleanup_due(pressure, None));
-        assert!(pressure_cleanup_due(pressure, Some(1)));
-        assert!(!pressure_cleanup_due(pressure, Some(0)));
-        assert!(!pressure_cleanup_due(pressure - 1, None));
+        // 6. Overview usage pressure cleanup thresholds.
+        let p = jmodguard::capacity::PRESSURE_BYTES;
+        for (bytes, count, due) in [
+            (p, None, true),
+            (p, Some(1), true),
+            (p, Some(0), false),
+            (p - 1, None, false),
+        ] {
+            assert_eq!(
+                pressure_cleanup_due(bytes, count),
+                due,
+                "bytes={bytes}, count={count:?}"
+            );
+        }
     }
 }
