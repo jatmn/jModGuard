@@ -2589,9 +2589,11 @@ mod tests {
 
     fn event_audit_id(event: &db::EventRow) -> Option<String> {
         let data: serde_json::Value = serde_json::from_str(event.data.as_deref().unwrap()).unwrap();
-        data.get("audit_entry_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
+        data.get("audit_entry_id").map(|v| {
+            v.as_str()
+                .unwrap_or_else(|| panic!("audit_entry_id must be a string, got {v}"))
+                .to_owned()
+        })
     }
 
     #[test]
@@ -4418,7 +4420,8 @@ mod rate_limit_tests {
 
                 fx.set_reject_trigger(true).await;
                 fx.record(90, "/guilds/1/bans", false, Some(&log)).await;
-                assert!(fx.until_ms() > kept, "{mode}");
+                let pending = fx.until_ms();
+                assert!(pending > kept, "{mode}");
                 assert_eq!(fx.pacing(42).await, Some(kept), "{mode}");
                 let (epoch, persisted) = fx.epochs();
                 assert!(epoch > persisted, "{mode}");
@@ -4426,17 +4429,25 @@ mod rate_limit_tests {
 
                 fx.set_reject_trigger(false).await;
                 match mode {
-                    "next_wait" => fx.record(90, "/guilds/1/bans", false, None).await,
-                    "republish_bot_id" => fx.app.publish_member_sync_bot_id(42).await,
-                    "background_retry" => fx.wait_epoch_persisted(Duration::from_secs(5)).await,
+                    "next_wait" => {
+                        fx.record(90, "/guilds/1/bans", false, None).await;
+                        let final_deadline = fx.until_ms();
+                        assert!(final_deadline >= pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(final_deadline), "{mode}");
+                    }
+                    "republish_bot_id" => {
+                        fx.app.publish_member_sync_bot_id(42).await;
+                        assert_eq!(fx.until_ms(), pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(pending), "{mode}");
+                        let (e, p) = fx.epochs();
+                        assert_eq!(e, p);
+                    }
+                    "background_retry" => {
+                        fx.wait_epoch_persisted(Duration::from_secs(5)).await;
+                        assert_eq!(fx.until_ms(), pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(pending), "{mode}");
+                    }
                     _ => unreachable!(),
-                }
-                let final_deadline = fx.until_ms();
-                assert!(final_deadline > kept, "{mode}");
-                assert_eq!(fx.pacing(42).await, Some(final_deadline), "{mode}");
-                if mode == "republish_bot_id" {
-                    let (e, p) = fx.epochs();
-                    assert_eq!(e, p);
                 }
             }
         };
