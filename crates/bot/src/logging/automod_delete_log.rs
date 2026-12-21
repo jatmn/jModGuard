@@ -928,7 +928,7 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
     let mut transcript = BulkTranscript::new(1);
     transcript.keep_pending_automod(PENDING[0]);
     transcript.push(PENDING[0], Some(&retained));
-    // Settlement below uses this list, so appending text must not drop the id.
+    // Appending retained text must keep the pending id.
     assert_eq!(transcript.pending_automod, PENDING);
     assert!(transcript.worth_sending());
     let sink = Sink::default();
