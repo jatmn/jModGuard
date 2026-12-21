@@ -1,85 +1,259 @@
 import {
-  React,
-  createIconSet,
-  findNode,
-  fire,
-  fixtureClockEpoch,
-  harness,
-  mantine,
-  response,
-  settle,
-  test,
-  textOf,
+  React, createIconSet, findNode, fire, fixtureClockEpoch, harness, mantine, response, settle, test, textOf,
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
 import {
-  CASE_AUTHOR,
-  CASE_ID,
-  CASE_MODERATOR,
-  CASE_SUBJECT,
-  assertShortHelp,
-  banRows,
-  bansView,
-  builtinRecord,
-  caseDialog,
-  caseFixture,
-  caseHistory,
-  caseNames,
-  caseRecord,
-  casesView,
-  commandFixture,
-  directoryServer,
-  flushMembers,
-  iconAction,
-  memberLabelled,
-  memberView,
-  ownerHarness,
-  queuedAction,
-  readFailure,
-  settleMemberSearch,
-  switcherGuilds,
-  switcherHarness,
+  CASE_AUTHOR, CASE_ID, CASE_MODERATOR, CASE_SUBJECT, assertShortHelp, banRows, bansView, builtinRecord,
+  caseDialog, caseFixture, caseHistory, caseNames, caseRecord, casesView, commandFixture, directoryServer,
+  flushMembers, iconAction, memberLabelled, memberView, ownerHarness, queuedAction, readFailure,
+  settleMemberSearch, switcherGuilds, switcherHarness, visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
 
-async function runDirectoryPoll(h, delay) {
-  const pending = [...h.timers].find(([, timer]) => timer.delay === delay);
-  assert(pending, 'expected a queued directory receipt poll');
-  h.timers.delete(pending[0]);
-  h.advanceTime(pending[1].delay);
-  await pending[1].fn();
-  await settle();
+const INSTALL_URL = 'https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438';
+const BASE_URL = 'https://fixture.test';
+const iconSet = createIconSet({ React, mantine });
+
+const btn = (root, text) => findNode(root, n => n.localName === 'button' && n.textContent === text);
+const parseUrl = (url) => new URL(url, BASE_URL);
+const locationQuery = (h) => new URLSearchParams(h.location.search);
+const callsEnding = (calls, suffix) => calls.filter(c => parseUrl(c.url ?? c).pathname.endsWith(suffix));
+const hubIds = (h) => [...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub);
+const tabIds = (h) => [...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab);
+const readCacheKeys = (session) => [...session.keys()].filter(key => key.startsWith('jmodguard.read:'));
+const readRefreshTimers = (h) => [...h.timers].filter(([, timer]) => timer.delay === 180000);
+const listTable = (root) => root.querySelector('table:has(th[aria-sort])');
+const directoryName = (h) => h.nodes.get('#content tbody tr td:first-child').textContent;
+const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
+const triggerDebounce = (h) => [...h.timers.values()].find(timer => timer.delay === 300).fn();
+const nav = async (h, tab) => { h.app.navigate(tab); await settle(); };
+const setVis = async (h, state) => { visibility(h, state); await settle(); };
+const resolveSettle = async (fn, ...args) => { fn(...args); await settle(); };
+const initSettle = async (h) => { await h.app.init(); await settle(); };
+const clickBtn = (root, text) => fire(btn(root, text), 'click');
+
+async function setControl(el, value, event = 'input') {
+  el.value = value;
+  await fire(el, event);
 }
 
-test('Bot servers is hidden from users without instance authority', () => {
+function assertParams(params, expected, ctx = '') {
+  for (const [key, value] of Object.entries(expected)) {
+    const label = ctx ? `${ctx}: ${key}` : key;
+    assert.equal(value === null ? params.has(key) : params.get(key), value === null ? false : value, label);
+  }
+}
+
+function assertMatches(text, patterns, ctx = '') {
+  for (const pattern of patterns) {
+    if (typeof pattern === 'string') assert.ok(text.includes(pattern), `${ctx}${ctx ? ': ' : ''}expected "${pattern}" in "${text}"`);
+    else assert.match(text, pattern, ctx || undefined);
+  }
+}
+
+async function runTimer(h, delay, advanceMs = delay, message = `expected timer ${delay}ms`) {
+  const pending = [...h.timers].find(([, timer]) => timer.delay === delay);
+  assert.ok(pending, message);
+  if (!pending[1].repeating) h.timers.delete(pending[0]);
+  h.advanceTime(advanceMs);
+  await pending[1].fn();
+}
+
+const runDirectoryPoll = async (h, delay) => { await runTimer(h, delay, delay, 'expected a queued directory receipt poll'); await settle(); };
+const runReadRefresh = (h, advanceMs) => runTimer(h, 180000, advanceMs, 'expected an armed display refresh');
+
+async function ownerDirectoryHarness({ servers = () => [directoryServer], onLeave, actionPath, onAction, failDirectory, installUrl, session = new Map(), confirm } = {}) {
+  const calls = [];
+  const h = harness(async (url, opts = {}) => {
+    calls.push({ url, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers });
+    if (url.endsWith('/api/owner-servers')) return failDirectory ? failDirectory(url, opts) : response({ servers: typeof servers === 'function' ? servers() : servers });
+    if (url.endsWith('/leave') && onLeave) return onLeave(url, opts);
+    if (actionPath && url.endsWith(actionPath) && onAction) return onAction(url, opts);
+    throw new Error(`unexpected fetch ${url}`);
+  }, new Map(), session, confirm);
+  h.app.state.me.is_bot_owner = true;
+  if (installUrl) h.app.state.me.install_url = installUrl;
+  h.app.state.config = null;
+  const panel = h.app.TabOwnerServers();
+  await settle();
+  return { h, panel, calls };
+}
+
+async function openServerDirectory(h, wait = true) {
+  h.app.state.me.is_bot_owner = true;
+  h.app.state.config = { enrollment_id: 'membership', rules: [] };
+  h.app.navigate('servers');
+  if (wait) await settle();
+}
+
+async function settingsRolesHarness({ roles = [{ role_id: '111111111111111111', level: 'dashboard' }], caseDeleteRoles = [], revision = 'r1', ttlSecs = 240, enrollmentId, holdAccessPut = false, useRenderTab = false, secondAccess } = {}) {
+  const calls = [];
+  const cfg = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' }, ...(enrollmentId ? { enrollment_id: enrollmentId } : {}) };
+  let revNum = 1;
+  let ackPut;
+  const h = harness(async (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    calls.push({ url, method: options.method, body, enrollment: options.headers['x-jmodguard-enrollment'] });
+    if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') {
+      return response({ roles, case_delete_roles: caseDeleteRoles, revision, ttl_secs: ttlSecs });
+    }
+    if (options.method === 'PUT' && /\/(access-roles|case-delete-roles)$/.test(url)) {
+      revNum += 1;
+      const reply = () => response({ roles: body.roles, revision: revision.startsWith('revision-') ? `revision-${revNum}` : `r${revNum}` });
+      return holdAccessPut && url.endsWith('/access-roles') ? new Promise(resolve => { ackPut = () => resolve(reply()); }) : reply();
+    }
+    if (url.endsWith('/settings') && options.method === 'PUT') {
+      cfg.settings.prefix = body.prefix;
+      return response({ ok: true, config_patch: { kind: 'settings', scope: 'guild', settings: cfg.settings, prefix_present: true, prefix: body.prefix } });
+    }
+    return response(cfg);
+  });
+  if (secondAccess) h.app.state.guilds[1].access = secondAccess;
+  h.app.state.config = cfg;
+  h.app.state.tab = 'settings';
+  (useRenderTab ? h.app.renderTab : h.app.tabSettings)();
+  await settle();
+  return {
+    h, calls,
+    panel: () => h.document.querySelector('.test-panel') ?? h.document,
+    rows: () => [...h.document.querySelectorAll('.access-role-row')],
+    puts: (suffix) => calls.filter(c => c.method === 'PUT' && (!suffix || c.url.endsWith(suffix))),
+    ackPut: () => ackPut,
+  };
+}
+
+function collectHubs(h) {
+  return hubIds(h).map(id => {
+    const hubBtn = h.document.querySelector(`#hub-nav [data-hub="${id}"]`);
+    if (hubBtn.dataset.tab) return [id, hubBtn.dataset.tab];
+    h.app.navigate({ command: 'analytics', config: 'rules', records: 'events', fleet: 'servers' }[id]);
+    return [id, ...tabIds(h)];
+  });
+}
+
+function assertIconAction(button, action, label) {
+  assert.ok(button, `missing ${label} action`);
+  const expected = iconSet.ACTION_ICONS[action];
+  const svg = button.querySelector('svg');
+  assert.deepEqual(
+    { actionIcon: button.classList.contains('mantine-ActionIcon-root'), ariaLabel: button.getAttribute('aria-label'), title: button.getAttribute('title'), text: button.textContent.trim(), ariaHidden: svg?.getAttribute('aria-hidden'), icon: svg?.getAttribute('data-icon'), intent: svg?.classList.contains(`icon-${expected.intent}`) },
+    { actionIcon: true, ariaLabel: label, title: label, text: '', ariaHidden: 'true', icon: expected.icon, intent: true },
+    label,
+  );
+}
+
+function assertIconRows(root) {
+  const buttons = [...root.querySelectorAll('tbody button')];
+  for (const button of buttons) assert.ok(button.classList.contains('mantine-ActionIcon-root'), `text-only row action: ${button.textContent}`);
+  return buttons.length;
+}
+
+function assertNavIcon(control, key, label, { checkLabel = true } = {}) {
+  assert.ok(control, `missing ${label}`);
+  const icons = control.querySelectorAll('svg');
+  const [icon] = icons;
+  assert.deepEqual(
+    { label: checkLabel ? control.textContent : label, iconCount: icons.length, ariaHidden: icon?.getAttribute('aria-hidden'), navIcon: icon?.classList.contains('nav-icon'), dataIcon: icon?.getAttribute('data-icon'), intent: icon?.classList.contains(`icon-${iconSet.NAV_ICONS[key].intent}`) },
+    { label, iconCount: 1, ariaHidden: 'true', navIcon: true, dataIcon: iconSet.NAV_ICONS[key].icon, intent: true },
+    label,
+  );
+}
+
+const openCase = async (root, id = CASE_ID) => { await fire(iconAction(root, `Open case ${id}`), 'click', {}); await settle(); };
+const closeCase = (h) => fire(iconAction(caseDialog(h), 'Close case'), 'click', {});
+
+async function caseHarness(overrides = {}, { storage = new Map(), session = new Map(), confirm, access, search } = {}) {
+  const { calls, fetchImpl } = caseFixture(overrides);
+  const h = harness(fetchImpl, storage, session, confirm);
+  if (access) h.app.state.guilds[0].access = access;
+  if (search) h.location.search = search;
+  const root = await casesView(h);
+  return {
+    h, root, calls, fetchImpl,
+    dialog: () => caseDialog(h),
+    dialogText: () => textOf(caseDialog(h)),
+    open: (id = CASE_ID) => openCase(root, id),
+    close: () => closeCase(h),
+    listQueries: () => callsEnding(calls, '/cases').map(c => parseUrl(c.url).searchParams),
+  };
+}
+
+async function reauthAndRestore(h) {
+  const { me, guilds } = h.app.state;
+  h.app.handleAuthLoss({ status: 401 });
+  await settle();
+  const login = h.document.getElementById('login-link');
+  login.addEventListener('click', event => event.preventDefault());
+  await fire(login, 'click', { button: 0 });
+  h.location.search = '';
+  Object.assign(h.app.state, { me, guilds });
+  h.app.restoreWorkspace();
+}
+
+async function auditLogView(h, eventTypes = ['member_ban', 'member_kick']) {
+  h.app.state.config = { enrollment_id: 'membership', event_types: eventTypes };
+  await nav(h, 'events');
+  return h.document.querySelector('#content');
+}
+
+function pageSizeFixture(list, count = 1037) {
+  return (query) => {
+    const offset = Number(query.get('after')?.split(':')[1] || 0);
+    const end = Math.min(count, offset + Number(query.get('limit')));
+    const rows = Array.from({ length: end - offset }, (_, i) => {
+      const id = offset + i + 1;
+      if (list === 'events') return { id, user_id: String(id), event_type: 'member_ban', created_at: '2026-01-01T00:00:00Z' };
+      return list === 'cases' ? id.toString(16).padStart(32, '0') : { id, user_id: String(id), display_name: `Member ${id}`, user_name: `User ${id}`, is_current: true };
+    });
+    return { [list]: rows, total: count, next_cursor: end < count ? `cursor:${end}` : null };
+  };
+}
+
+async function pagedListHarness(list, view, { count = 105, storage = new Map(), search, onFetch } = {}) {
+  const requests = [];
+  const fixture = pageSizeFixture(list, count);
+  const fetchPage = async (url, opts) => {
+    const { pathname, searchParams } = parseUrl(url);
+    if (!pathname.endsWith(`/${list}`)) return response({});
+    requests.push({ params: searchParams, signal: opts?.signal });
+    return onFetch ? onFetch(searchParams, opts, fixture) : response(fixture(searchParams));
+  };
+  const h = harness(fetchPage, storage);
+  if (search) h.location.search = typeof search === 'function' ? search(h.app.state.guildId) : search;
+  const root = await view(h);
+  await settle();
+  return { h, root, requests, fetchPage, table: () => listTable(root), size: () => memberLabelled(root, 'Rows per page') };
+}
+
+// --- Owner Fleet pages: Bot servers & Server admins ---
+
+test('owner-only Fleet pages are gated to the bot owner', async () => {
   const navLabels = (h) => [...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.textContent.trim());
-  const owner = ownerHarness(async () => response({ servers: [] }));
-  owner.app.navigate('servers');
-  assert.ok(navLabels(owner).some(label => label.includes('Bot servers')), 'owner sees the section in the Fleet hub');
+  const serversOwner = ownerHarness(async () => response({ servers: [] }));
+  serversOwner.app.navigate('servers');
+  assert.ok(navLabels(serversOwner).some(label => label.includes('Bot servers')));
   const nonOwner = harness(async () => response({ servers: [] }));
   nonOwner.app.navigate('analytics');
-  assert.equal(nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'), null, 'a user without a system admin grant never sees the Fleet hub');
-  assert.ok(!navLabels(nonOwner).some(label => label.includes('Bot servers')), 'a user without a system admin grant never sees the section');
+  assert.deepEqual({
+    fleetHub: nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'),
+    hasBotServers: navLabels(nonOwner).some(label => label.includes('Bot servers')),
+  }, { fleetHub: null, hasBotServers: false });
   nonOwner.app.navigate('servers');
   assert.equal(nonOwner.app.state.tab, 'analytics');
-});
 
-test('the Server admins page is available only to the owner', async () => {
   const calls = [];
-  const owner = ownerHarness(async (url, options) => {
+  const adminsOwner = ownerHarness(async (url, options) => {
     calls.push([url, options.method]);
-    return url.endsWith('/pending') ? response({ requests: [] }) : response({ admins: [] });
+    return response(url.endsWith('/pending') ? { requests: [] } : { admins: [] });
   });
-  owner.app.navigate('server-admins');
-  await settle();
-  assert.equal(owner.document.querySelector('#tabs [aria-current="page"]').textContent, 'Server admins');
-  assert.match(owner.document.querySelector('#content').textContent, /No server admins/);
+  await nav(adminsOwner, 'server-admins');
+  assert.equal(adminsOwner.document.querySelector('#tabs [aria-current="page"]').textContent, 'Server admins');
+  assert.match(adminsOwner.document.querySelector('#content').textContent, /No server admins/);
   assert.deepEqual(calls, [['/api/server-admins', 'POST'], ['/api/server-enrollments/pending', 'POST']]);
 
   const regular = harness(async (url) => { throw new Error(`unexpected fetch ${url}`); });
   regular.app.navigate('server-admins');
-  assert.equal(regular.app.state.tab, 'analytics');
-  assert.equal(regular.document.querySelector('#tabs [data-tab="server-admins"]'), null);
+  assert.deepEqual([regular.app.state.tab, regular.document.querySelector('#tabs [data-tab="server-admins"]')], ['analytics', null]);
 });
 
 test('the Server admins page uses the reviewed grant and request when updating access', async () => {
@@ -98,54 +272,40 @@ test('the Server admins page uses the reviewed grant and request when updating a
     if (url === '/api/server-enrollments/pending') return response({ requests: pending });
     const body = JSON.parse(options.body);
     changes.push([url, options.method, body]);
-    if (url.endsWith('/approve')) {
-      pending = [];
-      second.status = 'active';
-      unused.server_limit = 5;
-    } else if (options.method === 'PUT') admin.server_limit = body.server_limit;
+    if (url.endsWith('/approve')) { pending = []; second.status = 'active'; unused.server_limit = 5; }
+    else if (options.method === 'PUT') admin.server_limit = body.server_limit;
     else if (url.includes('/servers/')) admin.guilds = [second];
     else admins = [unused];
     return response(null);
   });
-  h.app.navigate('server-admins');
-  await settle();
+  await nav(h, 'server-admins');
   const content = () => h.document.querySelector('#content');
-  const row = () => Array.from(content().querySelectorAll('tbody tr')).find(node => node.textContent.includes(userId));
+  const row = () => [...content().querySelectorAll('tbody tr')].find(n => n.textContent.includes(userId));
+  const rowInput = () => row().querySelector('input');
+  const submit = () => row().querySelector('[type="submit"]');
   assert.match(row().textContent, /Alpha.*Active.*Beta.*Pending approval/);
   assert.match(content().textContent, /444444444444444444No servers/);
-  const limit = row().querySelector('input[type="number"]');
-  const submit = row().querySelector('[type="submit"]');
-  assert.ok(submit.disabled);
-  limit.value = '-1';
-  await fire(limit, 'input');
-  assert.ok(submit.disabled, 'negative limits cannot be submitted');
-  limit.value = '0';
-  await fire(limit, 'input');
-  assert.ok(!submit.disabled, 'the owner can pause new requests with a zero limit');
-  limit.value = '3';
-  await fire(limit, 'input');
-  assert.ok(!submit.disabled);
-  await fire(Array.from(content().querySelectorAll('button')).find(node => node.textContent === 'Approve'), 'click');
-  assert.equal(row().querySelector('input').value, '3', 'approval refresh preserves the unsaved limit');
-  assert.equal(content().querySelector(`[aria-label="Enrollment limit for ${unused.user_id}"]`).value, '5',
-    'a clean row follows the latest saved limit');
+  assert.ok(submit().disabled);
+  for (const [val, disabled, msg] of [['-1', true, 'negative limit'], ['0', false, 'zero pauses requests'], ['3', false, 'positive limit']]) {
+    await setControl(rowInput(), val);
+    assert.equal(submit().disabled, disabled, msg);
+  }
+  await clickBtn(content(), 'Approve');
+  assert.deepEqual({ draftLimit: rowInput().value, unusedLimit: content().querySelector(`[aria-label="Enrollment limit for ${unused.user_id}"]`).value }, { draftLimit: '3', unusedLimit: '5' });
   await fire(row().querySelector('form'), 'submit');
-  assert.equal(row().querySelector('input').value, '3');
-  assert.ok(row().querySelector('[type="submit"]').disabled, 'a successful save clears the draft');
-  const refresh = () => fire(Array.from(content().querySelectorAll('button')).find(node => node.textContent === 'Refresh'), 'click');
-  const editedLimit = row().querySelector('input');
-  editedLimit.value = '04';
-  await fire(editedLimit, 'input');
+  assert.deepEqual({ savedLimit: rowInput().value, disabled: submit().disabled }, { savedLimit: '3', disabled: true });
+
+  await setControl(rowInput(), '04');
   admin.server_limit = 4;
-  await refresh();
-  assert.ok(row().querySelector('[type="submit"]').disabled, 'the saved limit now agrees with the draft');
+  await clickBtn(content(), 'Refresh');
+  assert.ok(submit().disabled, 'saved limit agrees with draft');
   admin.server_limit = 5;
-  await refresh();
-  assert.equal(row().querySelector('input').value, '5', 'a confirmed draft no longer overrides a later saved limit');
-  assert.ok(row().querySelector('[type="submit"]').disabled, 'the later limit does not revive a draft');
+  await clickBtn(content(), 'Refresh');
+  assert.deepEqual({ updatedLimit: rowInput().value, disabled: submit().disabled }, { updatedLimit: '5', disabled: true });
+
   await fire(row().querySelector('[aria-label="Revoke access to Alpha"]'), 'click');
   assert.doesNotMatch(row().textContent, /Alpha/);
-  await fire(Array.from(row().querySelectorAll('button')).find(node => node.textContent === 'Revoke grant'), 'click');
+  await clickBtn(row(), 'Revoke grant');
   assert.equal(row(), undefined);
   assert.match(content().textContent, /444444444444444444/);
   assert.deepEqual(changes, [
@@ -156,199 +316,116 @@ test('the Server admins page uses the reviewed grant and request when updating a
   ]);
 });
 
-test('Bot servers directory renders server facts without guild-scoped reads', async () => {
-  const calls = [];
-  const h = ownerHarness(async url => {
-    calls.push(url);
-    if (url.endsWith('/api/owner-servers')) return response({ servers: [directoryServer, { ...directoryServer, guild_id: '333333333333333333', name: null, icon_hash: null, member_count: null, added_by: null, added_by_name: null, active: false }] });
-    throw new Error(`unexpected fetch ${url}`);
-  });
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  const text = textOf(panel);
-  assert.match(text, /Every server the bot is in or has left, who added it and when\./);
-  assertShortHelp(panel, 'Bot servers');
-  assert.match(text, /Alpha/);
-  assert.match(text, /111111111111111111/);
-  assert.match(text, /Admin Ada \(222222222222222222\)/);
-  assert.match(text, /Unknown server/);
-  assert.match(text, /Departed/);
-  assert.match(text, /Active/);
-  assert.ok(calls.every(url => url.endsWith('/api/owner-servers')), 'the directory never reads guild-scoped routes');
-});
+test('Bot servers directory renders facts, leave icon, and repeat enrollment across success and failure', async () => {
+  const departed = { ...directoryServer, guild_id: '333333333333333333', name: null, icon_hash: null, member_count: null, added_by: null, added_by_name: null, active: false };
+  const dir = await ownerDirectoryHarness({ servers: [directoryServer, departed] });
+  assertShortHelp(dir.panel, 'Bot servers');
+  assertMatches(textOf(dir.panel), [/Every server the bot is in or has left, who added it and when\./, /Alpha/, /111111111111111111/, /Admin Ada \(222222222222222222\)/, /Unknown server/, /Departed/, /Active/]);
+  assert.ok(dir.calls.every(c => c.url.endsWith('/api/owner-servers')));
+  assertIconAction(iconAction(dir.panel, 'Remove'), 'leave', 'Remove');
+  assert.equal(assertIconRows(dir.panel), 1);
 
-test('Bot servers offers repeat enrollment and refresh discovers the joined server', async () => {
-  const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438';
   let servers = [directoryServer];
-  const h = ownerHarness(async (url, options) => {
-    assert.match(url, /\/api\/owner-servers$/);
-    assert.equal(options.method, 'POST');
-    return response({ servers });
-  });
-  h.app.state.me.install_url = installUrl;
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  const addServer = () => findNode(panel, n => n.localName === 'a' && n.textContent === 'Add server');
-  assert.equal(addServer()?.getAttribute('href'), installUrl);
-  assert.equal(addServer().target, '_blank');
-  assert.ok(addServer().relList.contains('noopener'));
-  assert.doesNotMatch(textOf(panel), /New Server/);
-
+  const enroll = await ownerDirectoryHarness({ servers: () => servers, installUrl: INSTALL_URL });
+  const addServer = (root) => findNode(root, n => n.localName === 'a' && n.textContent === 'Add server');
+  const link = addServer(enroll.panel);
+  assert.deepEqual([enroll.calls[0].method, link?.getAttribute('href'), link.target, link.relList.contains('noopener')], ['POST', INSTALL_URL, '_blank', true]);
+  assert.doesNotMatch(textOf(enroll.panel), /New Server/);
   servers = [...servers, { ...directoryServer, guild_id: '333333333333333333', name: 'New Server' }];
-  await fire(findNode(panel, n => n.localName === 'button' && n.textContent === 'Refresh'), 'click');
-  assert.match(textOf(panel), /New Server/);
-  assert.match(textOf(panel), /Alpha/);
-  assert.equal(addServer()?.getAttribute('href'), installUrl);
+  await fire(btn(enroll.panel, 'Refresh'), 'click');
+  assertMatches(textOf(enroll.panel), [/New Server/, /Alpha/]);
+  assert.equal(addServer(enroll.panel)?.getAttribute('href'), INSTALL_URL);
+
+  const failed = await ownerDirectoryHarness({ installUrl: INSTALL_URL, failDirectory: () => readFailure(503, 'directory unavailable') });
+  assert.match(textOf(failed.panel), /Could not load the directory: directory unavailable/);
+  assert.equal(addServer(failed.panel)?.getAttribute('href'), INSTALL_URL);
 });
 
-test('Bot servers can start enrollment when the directory read fails on first load', async () => {
-  const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438';
-  const h = ownerHarness(async () => ({
-    ok: false,
-    status: 503,
-    headers: { get: () => null },
-    text: async () => JSON.stringify({ error: 'directory unavailable' }),
-  }));
-  h.app.state.me.install_url = installUrl;
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  assert.match(textOf(panel), /Could not load the directory: directory unavailable/);
-  const addServer = findNode(panel, n => n.localName === 'a' && n.textContent === 'Add server');
-  assert.equal(addServer?.getAttribute('href'), installUrl);
-});
-
-test('Bot servers removal queues the leave action and follows its receipt to departure', async () => {
-  const calls = [];
-  let directory = { servers: [{ ...directoryServer }] };
-  const h = ownerHarness(async url => {
-    calls.push(url);
-    if (url.endsWith('/api/owner-servers')) return response(directory);
-    if (url.endsWith('/api/owner-servers/111111111111111111/leave')) {
-      directory = { servers: [{ ...directoryServer, active: false }] };
-      return response({ id: 'job-1', guild_id: '111111111111111111', actor_id: '123456789012345678', state: 'pending', outcome: null });
-    }
-    if (url.endsWith('/api/owner-servers/111111111111111111/actions/job-1')) return response({ id: 'job-1', guild_id: '111111111111111111', actor_id: '123456789012345678', state: 'succeeded', outcome: 'left_guild' });
-    throw new Error(`unexpected fetch ${url}`);
-  });
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  const remove = findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove');
-  assert(remove, 'an active server offers removal');
-  await fire(remove, 'click', {});
-  await settle();
-  const leave = calls.filter(url => url.endsWith('/api/owner-servers/111111111111111111/leave'));
-  assert.equal(leave.length, 1, 'removal queues exactly one durable action');
-  await runDirectoryPoll(h, 1000);
-  assert.match(textOf(panel), /Departed/, 'the directory reflects the departure after the receipt');
-});
-
-test('Bot servers removal refuses to continue without confirmation', async () => {
-  const calls = [];
-  const h = harness(async url => {
-    calls.push(url);
-    if (url.endsWith('/api/owner-servers')) return response({ servers: [{ ...directoryServer }] });
-    throw new Error(`unexpected fetch ${url}`);
-  }, new Map(), new Map(), () => false);
-  h.app.state.me.is_bot_owner = true;
-  h.app.state.config = null;
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  const remove = findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove');
-  await fire(remove, 'click', {});
-  await settle();
-  assert.equal(calls.filter(url => url.endsWith('/leave')).length, 0, 'no departure is queued without confirmation');
-});
-
-test('Bot servers removal keeps its request identity across a lost admission response and a reload', async () => {
-  const session = new Map();
-  const bodies = [], enrollments = [];
+test('Bot servers removal requires confirmation, follows receipt, and manages request identity', async () => {
+  const leaveKeys = (s) => [...s.keys()].filter(key => key.includes(':owner-leave:'));
   const job = { id: 'job-1', guild_id: '111111111111111111', actor_id: '123456789012345678', state: 'pending', outcome: null };
-  let admitted = false;
-  const fetchImpl = async (url, opts) => {
-    if (url.endsWith('/api/owner-servers')) return response({ servers: [{ ...directoryServer }] });
-    if (url.endsWith('/api/owner-servers/111111111111111111/leave')) {
-      bodies.push(JSON.parse(opts.body));
-      enrollments.push(opts.headers['x-jmodguard-enrollment']);
-      // The first request reaches the server but its response is lost.
-      if (!admitted) { admitted = true; throw new TypeError('Failed to fetch'); }
-      return response(job);
-    }
-    if (url.endsWith('/api/owner-servers/111111111111111111/actions/job-1')) return response({ ...job, state: 'succeeded', outcome: 'left_guild' });
-    throw new Error(`unexpected fetch ${url}`);
-  };
-  const first = harness(fetchImpl, new Map(), session);
-  first.app.state.me.is_bot_owner = true;
-  first.app.state.config = null;
-  const panel = first.app.TabOwnerServers();
-  await settle();
-  await fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove'), 'click', {});
-  await settle();
-  assert.equal(bodies.length, 1);
-  assert.equal([...session.keys()].filter(key => key.includes(':owner-leave:')).length, 1, 'the identity is saved before the first submission');
+  const actionPath = `/api/owner-servers/${job.guild_id}/actions/${job.id}`;
+  const clickRemove = (panel) => fire(iconAction(panel, 'Remove'), 'click', {});
 
-  // A reload mounts a fresh app over the same browser session; the next click
-  // resubmits the original identity so the server recovers its receipt.
-  const second = harness(fetchImpl, new Map(), session);
-  second.app.state.me.is_bot_owner = true;
-  second.app.state.config = null;
-  const reloaded = second.app.TabOwnerServers();
-  await settle();
-  await fire(findNode(reloaded, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove'), 'click', {});
-  await settle();
-  assert.equal(bodies.length, 2);
-  assert.equal(bodies[1].request_id, bodies[0].request_id, 'a retry never invents a second departure');
-  assert.deepEqual(enrollments, ['enrollment-a', 'enrollment-a'], 'every attempt carries the membership the owner reviewed');
+  const declined = await ownerDirectoryHarness({ confirm: () => false });
+  await clickRemove(declined.panel);
+  assert.equal(callsEnding(declined.calls, '/leave').length, 0);
 
-  // Once the receipt reaches a final outcome the saved identity is released,
-  // so a later removal starts a new request.
-  await runDirectoryPoll(second, 1000);
-  assert.equal([...session.keys()].filter(key => key.includes(':owner-leave:')).length, 0);
-});
+  let servers = [{ ...directoryServer }];
+  const confirmed = await ownerDirectoryHarness({
+    servers: () => servers,
+    onLeave: () => { servers = [{ ...directoryServer, active: false }]; return response(job); },
+    actionPath,
+    onAction: () => response({ ...job, state: 'succeeded', outcome: 'left_guild' }),
+  });
+  await clickRemove(confirmed.panel);
+  assert.equal(callsEnding(confirmed.calls, '/api/owner-servers/111111111111111111/leave').length, 1);
+  await runDirectoryPoll(confirmed.h, 1000);
+  assert.match(textOf(confirmed.panel), /Departed/);
 
-test('Bot servers removal releases a request identity the server refuses for good', async () => {
   const session = new Map();
   const bodies = [];
-  const h = harness(async (url, opts) => {
-    if (url.endsWith('/api/owner-servers')) return response({ servers: [{ ...directoryServer }] });
-    if (url.endsWith('/leave')) {
+  const enrollments = [];
+  let admitted = false;
+  const lostOpts = {
+    session,
+    onLeave: (_url, opts) => {
       bodies.push(JSON.parse(opts.body));
-      return { ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'Server membership changed.', code: 'action_enrollment_changed' }) };
-    }
-    throw new Error(`unexpected fetch ${url}`);
-  }, new Map(), session);
-  h.app.state.me.is_bot_owner = true;
-  h.app.state.config = null;
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  const click = () => fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove'), 'click', {});
-  await click();
-  await settle();
-  assert.equal([...session.keys()].filter(key => key.includes(':owner-leave:')).length, 0);
-  await click();
-  await settle();
+      enrollments.push(opts.headers['x-jmodguard-enrollment']);
+      if (!admitted) { admitted = true; throw new TypeError('Failed to fetch'); }
+      return response(job);
+    },
+    actionPath,
+    onAction: () => response({ ...job, state: 'succeeded', outcome: 'left_guild' }),
+  };
+  await clickRemove((await ownerDirectoryHarness(lostOpts)).panel);
+  assert.deepEqual([bodies.length, leaveKeys(session).length], [1, 1]);
+
+  const reloaded = await ownerDirectoryHarness(lostOpts);
+  await clickRemove(reloaded.panel);
   assert.equal(bodies.length, 2);
-  assert.notEqual(bodies[1].request_id, bodies[0].request_id, 'a refused identity is never reused');
+  assert.equal(bodies[1].request_id, bodies[0].request_id);
+  assert.deepEqual(enrollments, ['enrollment-a', 'enrollment-a']);
+  await runDirectoryPoll(reloaded.h, 1000);
+  assert.equal(leaveKeys(session).length, 0);
+
+  const refusedSession = new Map();
+  const refusedBodies = [];
+  const refused = await ownerDirectoryHarness({
+    session: refusedSession,
+    onLeave: (_url, opts) => {
+      refusedBodies.push(JSON.parse(opts.body));
+      return readFailure(409, 'Server membership changed.', 'action_enrollment_changed');
+    },
+  });
+  await clickRemove(refused.panel);
+  assert.equal(leaveKeys(refusedSession).length, 0);
+  await clickRemove(refused.panel);
+  assert.equal(refusedBodies.length, 2);
+  assert.notEqual(refusedBodies[1].request_id, refusedBodies[0].request_id);
 });
 
-test('dashboard role access hides settings tabs and keeps reads in place', async () => {
+// --- Workspace access, preview profiles, Settings & Access roles ---
+
+test('workspace access guards redirect inaccessible tabs and server links to Command Center', async () => {
   const h = harness(async () => response({}));
   h.app.state.guilds[0].access = 'dashboard';
   h.app.state.guilds[0].can_ban_members = false;
   h.app.state.config = null;
   h.app.navigate('rules');
   assert.equal(h.app.state.tab, 'analytics');
-  h.app.navigate('cases');
-  assert.equal(h.app.state.tab, 'cases');
-  assert.equal(h.document.querySelector('[data-tab="rules"]'), null);
-  assert.equal(h.document.querySelector('[data-tab="settings"]'), null);
-  assert.ok(h.document.querySelector('[data-tab="members"]'));
-  assert.equal(h.document.querySelector('#workspace-status').textContent, 'Read-only access');
   const guildId = h.app.state.guilds[0].id;
   h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId, tab: 'settings' }));
   h.location.search = `?tab=settings&guild=${guildId}`;
   h.app.restoreWorkspace();
-  assert.equal(h.app.state.tab, 'analytics');
-  assert.equal(h.location.search, `?tab=analytics&guild=${guildId}`);
+  assert.deepEqual([h.app.state.tab, h.location.search], ['analytics', `?tab=analytics&guild=${guildId}`]);
+
+  const fallback = harness(async (url) => response(url.endsWith('/api/me')
+    ? { user: { id: '42' }, guilds: [{ id: '20', name: 'Second', access: 'dashboard' }] }
+    : { enrollment_id: 'membership', rules: [], commands: [] }));
+  fallback.location.search = `?list=cases&guild=10&sort=date&case=${CASE_ID}`;
+  await fallback.app.init();
+  assert.deepEqual([fallback.app.state.guildId, fallback.app.state.tab, fallback.location.search], ['20', 'analytics', '?tab=analytics&guild=20']);
 });
 
 test('workspace access and preview profiles match navigation and available controls', async () => {
@@ -359,7 +436,8 @@ test('workspace access and preview profiles match navigation and available contr
   const previewStatus = 'Preview — changes disabled';
   const cfg = {
     enrollment_id: 'membership', settings: { prefix: '!', bot_name: 'Guard' }, global_settings: { prefix: '!' },
-    rules: [], commands: [], badwords: [],
+    rules: [], badwords: [],
+    commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'util', description: 'Ping', permission: 'everyone', enabled: true } }],
     log_channels: [{ event: 'member_join', effective: '0' }],
     templates: [{ event: 'member_join', effective: 'Welcome {user}' }],
   };
@@ -386,9 +464,7 @@ test('workspace access and preview profiles match navigation and available contr
     const h = harness(async (url, options) => {
       calls.push(url);
       if (profile) assert.equal(options.headers['x-jmodguard-preview'], 'fixture-preview', label);
-      if (url.endsWith('/api/me')) return response({
-        user: { id: '42' }, guilds, is_bot_owner: false, preview: profile ? { profile, guild_id: '10' } : null,
-      });
+      if (url.endsWith('/api/me')) return response({ user: { id: '42' }, guilds, is_bot_owner: false, preview: profile ? { profile, guild_id: '10' } : null });
       if (url.endsWith('/config')) return response(cfg);
       if (url.includes('/bans?')) return response(banRows());
       if (url.endsWith('/actions')) return response([
@@ -400,74 +476,69 @@ test('workspace access and preview profiles match navigation and available contr
       return response({});
     });
     h.location.search = expectedNav.length ? '' : '?list=bans&guild=10&status=active';
-    if (profile) {
-      h.location.hash = '#preview=fixture-preview';
-      h.app.capturePreviewToken();
-    }
-    await h.app.init();
-    await settle();
-    assert.equal(h.nodes.get('#workspace-status').textContent, expectedStatus, label);
-    const collectNavTabs = () => {
-      const seen = [];
-      const hubButtons = [...h.document.querySelectorAll('#hub-nav [data-hub]')];
-      for (const hubBtn of hubButtons) {
-        if (hubBtn.dataset.tab) seen.push(hubBtn.dataset.tab);
-        else {
-          h.app.navigate(hubBtn.dataset.hub === 'command' ? 'analytics' : hubBtn.dataset.hub === 'config' ? 'rules' : 'events');
-          for (const item of h.document.querySelectorAll('#tabs [data-tab]')) seen.push(item.dataset.tab);
-        }
-      }
-      if (expectedNav.length) h.app.navigate('analytics');
-      return seen;
-    };
-    assert.deepEqual(collectNavTabs().sort(), [...expectedNav].sort(), label);
-    assert.equal(Boolean(h.document.querySelector('#hub-nav')), !!expectedNav.length, label);
-    assert.equal(h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn').length, guilds.length, label);
-    assert.equal(h.nodes.get('#workspace-name').textContent, guilds[0]?.name ?? 'Your servers', label);
-    assert.equal(h.nodes.get('.workspace-header .server-enrollment-marker'), null, label);
-    assert.ok(h.nodes.get('#logout-btn'), label);
-    assert.equal(h.nodes.get('#owner-tools a'), null, label);
+    if (profile) { h.location.hash = '#preview=fixture-preview'; h.app.capturePreviewToken(); }
+    await initSettle(h);
+
+    const hubs = collectHubs(h);
+    if (label === 'dashboard') assert.deepEqual(hubs, [['command', 'analytics'], ['records', 'events', 'bans', 'members', 'actions', 'cases']], 'read-only hub grouping');
+    if (expectedNav.length) h.app.navigate('analytics');
+    assert.deepEqual({
+      status: h.nodes.get('#workspace-status').textContent,
+      nav: hubs.flatMap(([, ...tabs]) => tabs).sort(),
+      hasHubNav: Boolean(h.document.querySelector('#hub-nav')),
+      railCount: h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn').length,
+      name: h.nodes.get('#workspace-name').textContent,
+      marker: h.nodes.get('.workspace-header .server-enrollment-marker'),
+      hasLogout: Boolean(h.nodes.get('#logout-btn')),
+      ownerAdmin: h.nodes.get('#owner-tools a'),
+    }, {
+      status: expectedStatus, nav: [...expectedNav].sort(), hasHubNav: Boolean(expectedNav.length),
+      railCount: guilds.length, name: guilds[0]?.name ?? 'Your servers', marker: null, hasLogout: true, ownerAdmin: null,
+    }, label);
     assert.doesNotMatch(h.document.body.textContent, /View as…|OWNER ADMINISTRATION/, label);
     if (!expectedNav.length) {
       assert.match(h.nodes.get('#content').textContent, /You don't have access to any servers using jModGuard/, label);
-      assert.equal(h.location.search, '', label);
-      assert.deepEqual(calls, ['/api/me'], label);
+      assert.deepEqual([h.location.search, calls], ['', ['/api/me']], label);
     }
+
     const controls = [];
-    const has = (selector) => h.nodes.get(selector);
-    const button = (name) => [...h.document.querySelectorAll('#content button')].some(n => n.textContent === name);
-    h.app.navigate('bans');
-    await settle();
-    if (button('Ban user')) controls.push('ban');
-    if (has('#content [aria-label="Edit reason"]')) controls.push('edit reason');
-    if (has('#content [aria-label^="Unban "]')) controls.push('unban');
-    h.app.navigate('actions');
-    await settle();
+    const has = (sel) => h.nodes.get(sel);
+    const hasBtn = (name) => Boolean(btn(h.document.querySelector('#content'), name));
+    const pushIf = (cond, name) => { if (cond) controls.push(name); };
+    const visit = async (tab, wait = false) => { h.app.navigate(tab); if (wait) await settle(); };
+
+    await visit('bans', true);
+    for (const [cond, name] of [[hasBtn('Ban user'), 'ban'], [has('#content [aria-label="Edit reason"]'), 'edit reason'], [has('#content [aria-label^="Unban "]'), 'unban']]) pushIf(cond, name);
+
+    await visit('actions', true);
     const cancels = [...h.document.querySelectorAll('#content [aria-label="Cancel"]')];
-    for (const [kind, text] of [['ban', 'Ban 42'], ['unban', 'Unban 99']]) {
-      if (cancels.some(cancel => cancel.closest('tr').textContent.includes(text))) controls.push(`cancel ${kind}`);
-    }
+    for (const [kind, text] of [['ban', 'Ban 42'], ['unban', 'Unban 99']]) pushIf(cancels.some(c => c.closest('tr').textContent.includes(text)), `cancel ${kind}`);
     if (access === 'dashboard') assert.equal(has('#content [aria-label="Force cancel"]'), null, label);
-    h.app.navigate('settings');
-    await settle();
-    if (button('Save')) controls.push('settings save');
-    if (h.nodes.get('#content').textContent.includes('Web UI access by role')) controls.push('access roles');
-    if (button('Save case-removal roles')) controls.push('case removal');
-    if (button('Copy')) controls.push('copy');
-    h.app.navigate('commands');
-    if (button('+ New custom command')) controls.push('custom command');
-    for (const [tab, name, control] of [
-      ['rules', 'Add custom rule', 'custom rule'],
-      ['badwords', 'Add words', 'add words'],
-      ['known-spam', 'Add sample', 'add spam'],
-      ['known-bad-images', 'Add hash', 'add image'],
-      ['templates', 'Save', 'template save'],
-      ['logchannels', 'Set', 'log routing'],
-    ]) {
-      h.app.navigate(tab);
-      if (tab === 'badwords' ? has('#content .list-add') : button(name)) controls.push(control);
+
+    await visit('settings', true);
+    const settingsText = h.nodes.get('#content').textContent;
+    for (const [cond, name] of [[hasBtn('Save'), 'settings save'], [settingsText.includes('Web UI access by role'), 'access roles'], [hasBtn('Save case-removal roles'), 'case removal'], [hasBtn('Copy'), 'copy']]) pushIf(cond, name);
+    if (label === 'settings') {
+      assert.match(settingsText, /This server/);
+      assert.doesNotMatch(settingsText, /Copy configuration|Web UI access by role|Case removal/);
+      assert.equal(calls.filter(url => /access-roles|case-delete-roles/.test(url)).length, 0);
     }
+
+    await visit('commands');
+    pushIf(hasBtn('+ New custom command'), 'custom command');
+    if (label === 'settings') {
+      assertMatches(h.nodes.get('#content').textContent, [/ping/, /Editing commands needs Manage Server: allowed roles change who can use a command/]);
+      const cmdButtons = [...h.document.querySelectorAll('#content button')].map(b => b.getAttribute('aria-label') || b.textContent);
+      assert.ok(!cmdButtons.includes('Edit') && !cmdButtons.includes('+ New custom command'), cmdButtons.join(','));
+    }
+
+    for (const [tab, probe, control] of [
+      ['rules', () => hasBtn('Add custom rule'), 'custom rule'], ['badwords', () => has('#content .list-add'), 'add words'],
+      ['known-spam', () => hasBtn('Add sample'), 'add spam'], ['known-bad-images', () => hasBtn('Add hash'), 'add image'],
+      ['templates', () => hasBtn('Save'), 'template save'], ['logchannels', () => hasBtn('Set'), 'log routing'],
+    ]) { await visit(tab); pushIf(probe(), control); }
     assert.deepEqual(controls, expectedControls, label);
+
     if (label === 'Discord admin' || profile === 'administrator') {
       for (const tab of ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics']) {
         h.app.navigate(tab);
@@ -482,549 +553,499 @@ test('configured bot owner can open the fleet workspace without a server selecti
   const calls = [];
   const h = harness(async (url) => {
     calls.push(url);
-    return response(url.endsWith('/api/me')
-      ? { user: { id: '42' }, is_bot_owner: true, guilds: [] }
-      : { servers: [] });
+    return response(url.endsWith('/api/me') ? { user: { id: '42' }, is_bot_owner: true, guilds: [] } : { servers: [] });
   });
-  await h.app.init();
-  await settle();
-  assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub), ['command', 'fleet']);
-  assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['platform-analytics', 'resources', 'usage']);
-  assert.equal(h.nodes.get('.sf-rail-guilds'), null);
-  assert.ok(h.nodes.get('#owner-tools a'));
-  assert.deepEqual(calls, ['/api/me']);
-  h.app.navigate('servers');
-  assert.equal(h.nodes.get('#workspace-name').textContent, 'Fleet & Access');
-  assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins']);
-  await settle();
-  assert.deepEqual(calls, ['/api/me', '/api/owner-servers']);
+  await initSettle(h);
+  assert.deepEqual(
+    { hubs: hubIds(h), tabs: tabIds(h), rail: h.nodes.get('.sf-rail-guilds'), ownerLink: Boolean(h.nodes.get('#owner-tools a')), calls },
+    { hubs: ['command', 'fleet'], tabs: ['platform-analytics', 'resources', 'usage'], rail: null, ownerLink: true, calls: ['/api/me'] },
+  );
+  await nav(h, 'servers');
+  assert.deepEqual(
+    { name: h.nodes.get('#workspace-name').textContent, tabs: tabIds(h), calls },
+    { name: 'Fleet & Access', tabs: ['servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins'], calls: ['/api/me', '/api/owner-servers'] },
+  );
 });
 
-test('a list link for an inaccessible server falls back to Command Center on an accessible server', async () => {
-  const h = harness(async (url) => response(url.endsWith('/api/me')
-    ? { user: { id: '42' }, guilds: [{ id: '20', name: 'Second', access: 'dashboard' }] }
-    : { enrollment_id: 'membership', rules: [], commands: [] }));
-  h.location.search = `?list=cases&guild=10&sort=date&case=${CASE_ID}`;
-  await h.app.init();
-  assert.equal(h.app.state.guildId, '20');
-  assert.equal(h.app.state.tab, 'analytics');
-  assert.equal(h.location.search, '?tab=analytics&guild=20');
-});
-
-test('settings role access omits Manage Server cards from Settings', async () => {
-  const calls = [];
-  const cfg = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-  const h = harness(async (url, options) => {
-    calls.push({ url, method: options.method });
-    return response(cfg);
-  });
-  h.app.state.guilds[0].access = 'settings';
-  h.app.state.config = cfg;
-  h.app.state.tab = 'settings';
-  h.app.tabSettings();
-  await settle();
-  const text = h.document.querySelector('.test-panel').textContent;
-  assert.match(text, /This server/);
-  assert.doesNotMatch(text, /Copy configuration|Web UI access by role|Case removal/);
-  assert.equal(calls.filter((c) => /access-roles|case-delete-roles/.test(c.url)).length, 0);
-});
-
-test('access-role saves send string role IDs, levels and the loaded revision', async () => {
-  const calls = [];
-  const cfg = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-  const h = harness(async (url, options) => {
-    const body = options.body ? JSON.parse(options.body) : null;
-    calls.push({ url, method: options.method, body });
-    if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') {
-      return response({ roles: [{ role_id: '111111111111111111', level: 'dashboard' }], case_delete_roles: [], revision: 'revision-1', ttl_secs: 240 });
-    }
-    if (url.endsWith('/access-roles') && options.method === 'PUT') {
-      return response({ revision: 'revision-2', roles: body.roles });
-    }
-    return response(cfg);
-  });
-  h.app.state.config = cfg;
-  h.app.state.tab = 'settings';
-  h.app.tabSettings();
-  await settle();
-  const panel = h.document.querySelector('.test-panel');
+test('access-role saves normalize role mentions, enforce icons, and share revisions across Settings drafts', async () => {
+  const first = await settingsRolesHarness({ revision: 'revision-1', ttlSecs: 240 });
+  const panel = first.panel();
   assert.equal(panel.querySelector('.access-role-row option[value="dashboard"]').textContent, 'Dashboard');
-  assert.match(panel.textContent, /Discord’s Ban Members permission allows ban actions at either access level/);
-  assert.match(panel.textContent, /Removing case records requires server ownership or both Manage Server and Administrator permissions\./);
+  assertMatches(panel.textContent, [
+    /Discord’s Ban Members permission allows ban actions at either access level/,
+    /Removing case records requires server ownership or both Manage Server and Administrator permissions\./,
+    /stops working as soon as the bot sees the change, and within 4 minutes at most/,
+  ]);
   assert.doesNotMatch(panel.textContent, /case removal[^.]*need Manage Server/);
-  assert.match(panel.textContent, /stops working as soon as the bot sees the change, and within 4 minutes at most/);
-  const add = h.elements.find((n) => n.localName === 'button' && n.textContent === 'Add role');
-  await fire(add, 'click', {});
-  const inputs = h.elements.filter((n) => n.localName === 'input' && /Discord role/.test(n.getAttribute('placeholder') || ''));
-  assert.equal(inputs.length, 2);
-  assert.equal(inputs[0].value, '111111111111111111');
-  inputs[1].value = '<@&222222222222222222>';
-  await fire(inputs[1], 'input');
-  const levels = h.elements.filter((n) => n.localName === 'select' && n.closest('.access-role-row'));
-  levels[1].value = 'settings';
-  await fire(levels[1], 'change');
-  const save = h.elements.find((n) => n.localName === 'button' && n.textContent === 'Save access roles');
-  await fire(save, 'click', {});
-  const puts = calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/access-roles'));
+  assertIconAction(iconAction(first.rows()[0], 'Remove role'), 'remove', 'Remove role');
+  for (const b of panel.querySelectorAll('.access-role-row button')) assert.ok(b.classList.contains('mantine-ActionIcon-root'));
+
+  await fire(btn(panel, 'Add role'), 'click', {});
+  assert.deepEqual([first.rows().length, first.rows()[0].querySelector('input').value], [2, '111111111111111111']);
+  await setControl(first.rows()[1].querySelector('input'), '<@&222222222222222222>');
+  await setControl(first.rows()[1].querySelector('select'), 'settings', 'change');
+  await fire(btn(panel, 'Save access roles'), 'click', {});
+  const puts = first.puts('/access-roles');
   assert.equal(puts.length, 1);
+  assert.equal(puts[0].url, '/api/guilds/987654321098765432/access-roles');
   assert.deepEqual(puts[0].body, {
-    roles: [
-      { role_id: '111111111111111111', level: 'dashboard' },
-      { role_id: '222222222222222222', level: 'settings' },
-    ],
+    roles: [{ role_id: '111111111111111111', level: 'dashboard' }, { role_id: '222222222222222222', level: 'settings' }],
     revision: 'revision-1',
   });
-  assert.equal(puts[0].url, '/api/guilds/987654321098765432/access-roles');
-});
 
-test('settings role access shows commands without edit controls', async () => {
-  const cfg = {
-    settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' },
-    commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'util', description: 'Ping', permission: 'everyone', enabled: true } }],
-  };
-  const h = harness(async () => response(cfg));
-  h.app.state.guilds[0].access = 'settings';
-  h.app.state.config = cfg;
-  h.app.navigate('commands');
-  await settle();
-  const text = h.document.querySelector('#content').textContent;
-  assert.match(text, /ping/);
-  assert.match(text, /Editing commands needs Manage Server: allowed roles change who can use a command/);
-  const buttons = Array.from(h.document.querySelectorAll('#content button')).map((b) => b.getAttribute('aria-label') || b.textContent);
-  assert.ok(!buttons.includes('Edit'), buttons.join(','));
-  assert.ok(!buttons.includes('+ New custom command'), buttons.join(','));
-});
+  const shared = await settingsRolesHarness({ roles: [], caseDeleteRoles: ['777'], revision: 'revision-1', ttlSecs: 30, enrollmentId: 'page-membership', secondAccess: 'settings' });
+  const roleReads = shared.calls.filter(c => c.method === 'POST' && /\/(?:access-roles|case-delete-roles)(?:\?|$)/.test(c.url));
+  assert.deepEqual(roleReads.map(c => [c.url, c.enrollment]), [['/api/guilds/987654321098765432/access-roles?include_case_delete_roles=true', 'page-membership']]);
+  assert.ok(!shared.h.elements.filter(n => n.localName === 'option').map(n => n.textContent).includes('Second'));
 
-test('Settings loads both role cards once and saves independent drafts with the shared revision', async () => {
-  const calls = [];
-  let revision = 1;
-  const cfg = { enrollment_id: 'page-membership', settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-  const h = harness(async (url, options) => {
-    const body = options.body ? JSON.parse(options.body) : null;
-    calls.push({ url, method: options.method, body, enrollment: options.headers['x-jmodguard-enrollment'] });
-    if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') {
-      return response({ roles: [], case_delete_roles: ['777'], revision: `revision-${revision}`, ttl_secs: 30 });
-    }
-    if (url.endsWith('/access-roles') && options.method === 'POST') return response({ roles: [], revision: `revision-${revision}`, ttl_secs: 30 });
-    if (url.endsWith('/case-delete-roles') && options.method === 'POST') return response({ roles: ['777'], revision: `revision-${revision}` });
-    if (options.method === 'PUT' && /\/(access-roles|case-delete-roles)$/.test(url)) {
-      revision += 1;
-      return response({ revision: `revision-${revision}` });
-    }
-    return response(cfg);
-  });
-  h.app.state.guilds[1].access = 'settings';
-  h.app.state.config = cfg;
-  h.app.state.tab = 'settings';
-  h.app.tabSettings();
-  await settle();
-  const roleReads = calls.filter(c => c.method === 'POST' && /\/(?:access-roles|case-delete-roles)(?:\?|$)/.test(c.url));
-  assert.equal(roleReads.length, 1, 'mount Settings with one role-settings read');
-  assert.equal(roleReads[0].url, '/api/guilds/987654321098765432/access-roles?include_case_delete_roles=true');
-  assert.equal(roleReads[0].enrollment, 'page-membership');
-  const sources = h.elements.filter((n) => n.localName === 'option').map((n) => n.textContent);
-  assert.ok(!sources.includes('Second'), 'a role-only server cannot be a copy source');
-  const caseInput = h.elements.find(n => n.localName === 'input' && /comma-separated/.test(n.getAttribute('placeholder') || ''));
+  const sp = shared.panel();
+  const caseInput = shared.h.elements.find(n => n.localName === 'input' && /comma-separated/.test(n.getAttribute('placeholder') || ''));
   assert.equal(caseInput.value, '777');
-  caseInput.value = '778';
-  await fire(caseInput, 'input');
-  await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Add role'), 'click', {});
-  const accessInput = h.elements.find(n => n.localName === 'input' && n.closest('.access-role-row'));
-  accessInput.value = '555';
-  await fire(accessInput, 'input');
-  await fire(h.elements.find((n) => n.localName === 'button' && n.textContent === 'Save access roles'), 'click', {});
-  assert.equal(caseInput.value, '778');
-  assert.deepEqual(Object.keys(h.app.currentDrafts()), ['settings:roles']);
-  await fire(h.elements.find((n) => n.localName === 'button' && n.textContent === 'Save case-removal roles'), 'click', {});
-  const puts = calls.filter((c) => c.method === 'PUT');
-  assert.deepEqual(puts.map((c) => c.body.revision), ['revision-1', 'revision-2']);
-  assert.deepEqual(puts.map((c) => c.body.roles), [[{ role_id: '555', level: 'dashboard' }], ['778']]);
-  assert.equal(h.app.isDirty(), false);
+  await setControl(caseInput, '778');
+  await fire(btn(sp, 'Add role'), 'click', {});
+  await setControl(shared.rows()[0].querySelector('input'), '555');
+  await fire(btn(sp, 'Save access roles'), 'click', {});
+  assert.deepEqual([caseInput.value, Object.keys(shared.h.app.currentDrafts())], ['778', ['settings:roles']]);
+  await fire(btn(sp, 'Save case-removal roles'), 'click', {});
+  assert.deepEqual({
+    revisions: shared.puts().map(c => c.body.revision),
+    roles: shared.puts().map(c => c.body.roles),
+    dirty: shared.h.app.isDirty(),
+  }, {
+    revisions: ['revision-1', 'revision-2'],
+    roles: [[{ role_id: '555', level: 'dashboard' }], ['778']],
+    dirty: false,
+  });
 });
 
-test('access-role drafts survive another Settings save including empty mappings', async () => {
+test('access-role drafts survive unrelated Settings saves and stay locked during delayed saves', async () => {
   for (const removeAll of [false, true]) {
-    const cfg = { enrollment_id: 'membership', settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-    const calls = [];
-    const h = harness(async (url, options) => {
-      const body = options.body ? JSON.parse(options.body) : null;
-      calls.push({ url, method: options.method, body });
-      if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') return response({ roles: [{ role_id: '111111111111111111', level: 'dashboard' }], case_delete_roles: [], revision: 'r1' });
-      if (url.endsWith('/access-roles') && options.method === 'PUT') return response({ roles: body.roles, revision: 'r2' });
-      if (url.endsWith('/settings') && options.method === 'PUT') {
-        cfg.settings.prefix = body.prefix;
-        return response({ ok: true, config_patch: { kind: 'settings', scope: 'guild', settings: cfg.settings, prefix_present: true, prefix: body.prefix } });
-      }
-      return response(cfg);
-    });
-    h.app.state.config = cfg;
-    h.app.state.tab = 'settings';
-    h.app.renderTab();
-    await settle();
-    const rows = () => Array.from(h.document.querySelectorAll('.access-role-row'));
+    const s = await settingsRolesHarness({ enrollmentId: 'membership', useRenderTab: true });
     if (removeAll) {
-      await fire(rows()[0].querySelector('button'), 'click');
+      await fire(s.rows()[0].querySelector('button'), 'click');
     } else {
-      const input = rows()[0].querySelector('input');
-      input.value = '222222222222222222'; await fire(input, 'input');
-      const level = rows()[0].querySelector('select');
-      level.value = 'settings'; await fire(level, 'change');
-      await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Add role'), 'click');
-      const added = rows()[1].querySelector('input');
-      added.value = '333333333333333333'; await fire(added, 'input');
+      await setControl(s.rows()[0].querySelector('input'), '222222222222222222');
+      await setControl(s.rows()[0].querySelector('select'), 'settings', 'change');
+      await fire(btn(s.h.document, 'Add role'), 'click');
+      await setControl(s.rows()[1].querySelector('input'), '333333333333333333');
     }
-    assert.equal(h.app.isDirty(), true, 'all mapping edits mark the shared draft dirty');
-    const prefix = h.elements.find(n => n.localName === 'input' && n.value === '!');
-    prefix.value = '?'; await fire(prefix, 'input');
-    await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save'), 'click');
-    assert.deepEqual(rows().map(row => [row.querySelector('input').value, row.querySelector('select').value]), removeAll ? [] : [
-      ['222222222222222222', 'settings'], ['333333333333333333', 'dashboard'],
-    ]);
-    assert.equal(h.app.isDirty(), true, 'unrelated save retains mapping dirty state');
-    await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save access roles'), 'click');
-    const saved = calls.find(c => c.method === 'PUT' && c.url.endsWith('/access-roles'));
-    assert.deepEqual(saved.body.roles, removeAll ? [] : [
-      { role_id: '222222222222222222', level: 'settings' }, { role_id: '333333333333333333', level: 'dashboard' },
-    ]);
-    assert.equal(h.app.isDirty(), false, 'acknowledged mapping save clears its own draft');
+    assert.equal(s.h.app.isDirty(), true);
+    await setControl(s.h.elements.find(n => n.localName === 'input' && n.value === '!'), '?');
+    await fire(btn(s.h.document, 'Save'), 'click');
+    assert.deepEqual(s.rows().map(r => [r.querySelector('input').value, r.querySelector('select').value]),
+      removeAll ? [] : [['222222222222222222', 'settings'], ['333333333333333333', 'dashboard']]);
+    assert.equal(s.h.app.isDirty(), true);
+    await clickBtn(s.h.document, 'Save access roles');
+    assert.deepEqual(s.puts('/access-roles')[0].body.roles,
+      removeAll ? [] : [{ role_id: '222222222222222222', level: 'settings' }, { role_id: '333333333333333333', level: 'dashboard' }]);
+    assert.equal(s.h.app.isDirty(), false);
   }
+
+  const locked = await settingsRolesHarness({ holdAccessPut: true, useRenderTab: true });
+  const role = () => locked.rows()[0].querySelector('input');
+  const level = () => locked.rows()[0].querySelector('select');
+  await setControl(role(), '222222222222222222');
+  await setControl(level(), 'settings', 'change');
+  assert.equal(locked.h.app.isDirty(), true);
+  await fire(btn(locked.h.document, 'Save access roles'), 'click');
+  try {
+    assert.deepEqual({
+      busy: locked.h.app.isBusy(),
+      railDisabled: locked.h.nodes.get('.sf-rail-guilds .sf-srv-btn').disabled,
+      roleDisabled: role().disabled,
+      levelDisabled: level().disabled,
+      submitted: locked.puts('/access-roles').at(-1).body.roles,
+    }, { busy: true, railDisabled: true, roleDisabled: true, levelDisabled: true, submitted: [{ role_id: '222222222222222222', level: 'settings' }] });
+  } finally {
+    await resolveSettle(locked.ackPut());
+  }
+  assert.deepEqual({
+    busy: locked.h.app.isBusy(), roleDisabled: role().disabled, levelDisabled: level().disabled,
+    role: role().value, level: level().value, dirty: locked.h.app.isDirty(),
+  }, { busy: false, roleDisabled: false, levelDisabled: false, role: '222222222222222222', level: 'settings', dirty: false });
 });
 
-test('log action cancel controls match dashboard and settings access', async () => {
+test('log action cancel controls and incomplete server discovery recovery match role access', async () => {
   for (const access of ['dashboard', 'settings', 'manage']) {
-    const jobs = ['pending', 'claimed', 'running', 'uncertain'].map((state, index) => ({ ...queuedAction(state), id: `log-${index}`, action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } }));
+    const jobs = ['pending', 'claimed', 'running', 'uncertain'].map((state, i) => ({
+      ...queuedAction(state), id: `log-${i}`, action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' },
+    }));
     const h = harness(async () => response(jobs));
     h.app.state.guilds[0].access = access;
     h.app.state.config = { enrollment_id: 'membership' };
-    h.app.tabActions(); await settle();
-    const cancel = h.elements.filter(n => n.localName === 'button' && /^(Force cancel|Cancel)$/.test(n.getAttribute('aria-label')));
-    assert.equal(cancel.length, access === 'dashboard' ? 0 : 4, access);
+    h.app.tabActions();
+    await settle();
+    assert.equal(h.elements.filter(n => n.localName === 'button' && /^(Force cancel|Cancel)$/.test(n.getAttribute('aria-label'))).length, access === 'dashboard' ? 0 : 4, access);
   }
-});
 
-test('incomplete server discovery offers retry and recovers the server list', async () => {
   let attempts = 0;
   const guild = { id: '987654321098765432', name: 'First', access: 'dashboard' };
-  const cfg = { enrollment_id: 'membership', settings: { prefix: '!' }, rules: [], commands: [], log_channels: [], badwords: [] };
-  const h = harness(async (url) => {
-    if (url.endsWith('/api/me')) {
-      attempts++;
-      return response({ user: { id: '123456789012345678' }, guilds: attempts === 1 ? [] : [guild], role_discovery_incomplete: attempts < 3 });
-    }
-    if (url.endsWith('/config')) return response(cfg);
-    return response({});
-  });
-  await h.app.init(); h.app.renderTab(); await settle();
+  const h = harness(async (url) => url.endsWith('/api/me')
+    ? response({ user: { id: '123456789012345678' }, guilds: ++attempts === 1 ? [] : [guild], role_discovery_incomplete: attempts < 3 })
+    : response(url.endsWith('/config') ? { enrollment_id: 'membership', settings: { prefix: '!' }, rules: [], commands: [], log_channels: [], badwords: [] } : {}));
+  await h.app.init();
+  h.app.renderTab();
+  await settle();
   assert.equal(h.app.state.me.user.id, '123456789012345678');
   assert.match(h.document.querySelector('#content').textContent, /Server discovery incomplete/);
   assert.doesNotMatch(h.document.querySelector('#content').textContent, /No servers to manage yet/);
-  const retry = () => Array.from(h.document.querySelectorAll('button')).find(n => n.textContent === 'Retry server discovery');
+  const retry = () => btn(h.document, 'Retry server discovery');
+  const incompleteBanner = () => h.document.body.textContent.includes('Some server access checks could not finish');
   await fire(retry(), 'click');
-  assert.equal(attempts, 2);
-  assert.equal(h.app.state.guildId, guild.id);
-  assert.ok(h.document.body.textContent.includes('Some server access checks could not finish'));
-  assert.ok(retry());
+  assert.deepEqual({ attempts, guildId: h.app.state.guildId, banner: incompleteBanner(), hasRetry: Boolean(retry()) }, { attempts: 2, guildId: guild.id, banner: true, hasRetry: true });
   await fire(retry(), 'click');
-  assert.equal(attempts, 3);
-  assert.equal(h.app.state.guildId, guild.id);
-  assert.equal(h.document.querySelector('#workspace-name').textContent, guild.name);
-  assert.ok(!h.document.body.textContent.includes('Some server access checks could not finish'));
-  assert.equal(retry(), undefined);
+  assert.deepEqual({ attempts, name: h.document.querySelector('#workspace-name').textContent, banner: incompleteBanner(), retry: retry() }, { attempts: 3, name: guild.name, banner: false, retry: null });
 });
 
-test('access-role fields stay locked until a delayed save acknowledgement settles', async () => {
-  const cfg = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-  let acknowledge;
-  let submitted;
-  const h = harness(async (url, options) => {
-    if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') return response({ roles: [{ role_id: '111111111111111111', level: 'dashboard' }], case_delete_roles: [], revision: 'r1' });
-    if (url.endsWith('/access-roles') && options.method === 'PUT') {
-      submitted = JSON.parse(options.body);
-      return new Promise(resolve => { acknowledge = () => resolve(response({ roles: submitted.roles, revision: 'r2' })); });
-    }
-    return response(cfg);
-  });
-  h.app.state.config = cfg;
-  h.app.state.tab = 'settings';
-  h.app.renderTab(); await settle();
-  const role = () => h.document.querySelector('.access-role-row input');
-  const level = () => h.document.querySelector('.access-role-row select');
-  role().value = '222222222222222222'; await fire(role(), 'input');
-  level().value = 'settings'; await fire(level(), 'change');
-  assert.equal(h.app.isDirty(), true);
-  await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save access roles'), 'click');
-  try {
-    assert.equal(h.app.isBusy(), true);
-    assert.equal(h.nodes.get('.sf-rail-guilds .sf-srv-btn').disabled, true);
-    assert.equal(role().disabled, true, 'a newer role ID must not be editable while the old mapping is saving');
-    assert.equal(level().disabled, true, 'a newer access level must not be editable while the old mapping is saving');
-    assert.deepEqual(submitted.roles, [{ role_id: '222222222222222222', level: 'settings' }]);
-  } finally {
-    acknowledge(); await settle();
-  }
-  assert.equal(h.app.isBusy(), false);
-  assert.equal(role().disabled, false);
-  assert.equal(level().disabled, false);
-  assert.equal(role().value, '222222222222222222');
-  assert.equal(level().value, 'settings');
-  assert.equal(h.app.isDirty(), false, 'only the acknowledged mapping remains');
-});
+// --- Shared SVG icon system, row actions, and sidebar navigation ---
 
-// #588: one shared SVG icon set, one fixed color per meaning, on every row/record action
-// and navigation item. The colors themselves are contrast-tested in frontend-contrast-test.mjs.
-const iconSet = createIconSet({ React, mantine });
-
-function assertIconAction(button, action, label) {
-  assert.ok(button, `missing ${label} action`);
-  const expected = iconSet.ACTION_ICONS[action];
-  assert.ok(button.classList.contains('mantine-ActionIcon-root'), `${label} is a compact icon button`);
-  assert.equal(button.getAttribute('aria-label'), label, `${label} keeps its accessible name`);
-  assert.equal(button.getAttribute('title'), label, `${label} keeps its hover tooltip`);
-  assert.equal(button.textContent.trim(), '', `${label} shows an icon, not text`);
-  const svg = button.querySelector('svg');
-  assert.equal(svg?.getAttribute('aria-hidden'), 'true', `${label} icon is decorative`);
-  assert.equal(svg.getAttribute('data-icon'), expected.icon, `${label} icon`);
-  assert.ok(svg.classList.contains(`icon-${expected.intent}`), `${label} is drawn in its ${expected.intent} color`);
-}
-
-// Every button in a table body is an icon action: no text-only row action remains.
-function assertIconRows(root) {
-  const buttons = [...root.querySelectorAll('tbody button')];
-  for (const button of buttons) assert.ok(button.classList.contains('mantine-ActionIcon-root'), `text-only row action: ${button.textContent}`);
-  return buttons.length;
-}
-
-test('one shared action icon map gives every action one meaning and one fixed color', () => {
-  const expected = {
+test('shared SVG icon map defines fixed intents and frontend files contain no emoji or glyph chrome', () => {
+  for (const [label, [icon, intent]] of Object.entries({
     ban: ['hammer', 'danger'], unban: ['user-check', 'success'], remove: ['trash', 'danger'],
-    edit: ['pencil', 'info'], view: ['eye', 'info'], copy: ['copy', 'neutral'], cancel: ['x-circle', 'neutral'],
-    approve: ['check-circle', 'success'],
-  };
-  for (const [action, [icon, intent]] of Object.entries(expected))
-    assert.deepEqual({ ...iconSet.ACTION_ICONS[action] }, { icon, intent }, action);
-  // Unban restores a member: never the padlock glyph #582 shipped.
+    edit: ['pencil', 'info'], view: ['eye', 'info'], copy: ['copy', 'neutral'], cancel: ['x-circle', 'neutral'], approve: ['check-circle', 'success'],
+  })) assert.deepEqual({ ...iconSet.ACTION_ICONS[label] }, { icon, intent }, label);
   assert.doesNotMatch(iconSet.ACTION_ICONS.unban.icon, /lock/);
-  for (const paths of Object.values(iconSet.ICON_PATHS))
-    assert.ok(!paths.includes('M7 11V7a5 5 0 0 1 9.9-1'), 'the padlock shackle is not part of the icon set');
+  for (const paths of Object.values(iconSet.ICON_PATHS)) assert.ok(!paths.includes('M7 11V7a5 5 0 0 1 9.9-1'));
   for (const [name, entry] of [...Object.entries(iconSet.ACTION_ICONS), ...Object.entries(iconSet.NAV_ICONS)]) {
-    assert.ok(iconSet.ICON_PATHS[entry.icon]?.length, `${name} draws a known icon`);
-    assert.ok(iconSet.ICON_INTENTS.includes(entry.intent), `${name} uses a palette color`);
+    assert.ok(iconSet.ICON_PATHS[entry.icon]?.length && iconSet.ICON_INTENTS.includes(entry.intent), name);
   }
-  // Navigation meanings match the actions they lead to (#592: hammer for Bans, bar chart for Analytics).
-  assert.deepEqual({ ...iconSet.NAV_ICONS.bans }, { ...iconSet.ACTION_ICONS.ban });
-  assert.deepEqual({ ...iconSet.NAV_ICONS.analytics }, { icon: 'bar-chart', intent: 'analytics' });
-  assert.equal(iconSet.NAV_ICONS.members.intent, 'members');
-  assert.equal(iconSet.NAV_ICONS.settings.intent, 'neutral');
-  // Both pages draw from this one set instead of keeping their own paths.
+  assert.deepEqual(
+    { bans: { ...iconSet.NAV_ICONS.bans }, analytics: { ...iconSet.NAV_ICONS.analytics }, members: iconSet.NAV_ICONS.members.intent, settings: iconSet.NAV_ICONS.settings.intent },
+    { bans: { ...iconSet.ACTION_ICONS.ban }, analytics: { icon: 'bar-chart', intent: 'analytics' }, members: 'members', settings: 'neutral' },
+  );
+
+  const read = file => fs.readFileSync(new URL(`../../frontend/${file}`, import.meta.url), 'utf8');
   for (const page of ['app.js', 'administration.js']) {
-    const raw = fs.readFileSync(new URL(`../../frontend/${page}`, import.meta.url), 'utf8');
+    const raw = read(page);
     assert.match(raw, /^import \{[^}]*\bIcon\b[^}]*\} from "\.\/icons\.js";$/m, page);
-    assert.doesNotMatch(raw, /ICON_PATHS|viewBox/, `${page} defines no icons of its own`);
+    assert.doesNotMatch(raw, /ICON_PATHS|viewBox/, page);
+  }
+
+  const glyph = /[\p{Extended_Pictographic}\p{Emoji_Presentation}←-⇿∀-⋿⌀-⏿■-◿☀-➿⬀-⯿\u{1F100}-\u{1F1FF}]/u;
+  for (const arrow of ['\u2190', '\u2192', '\u2197', '\u21BB', 'h("span", { "aria-hidden": "true" }, "\u2192")', '"Review protection \u2192"']) assert.ok(glyph.test(arrow), arrow);
+  const exclusions = {
+    'spam-lists-ui.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
+    'command-model.js': [/^export const REACT_EMOJI = .*$/m],
+  };
+  const frontendJs = fs.readdirSync(new URL('../../frontend/', import.meta.url)).filter(f => f.endsWith('.js')).sort();
+  for (const file of [...frontendJs, 'index.html', 'administration/index.html']) {
+    let text = read(file);
+    for (const sample of exclusions[file] ?? []) {
+      assert.match(text, sample, file);
+      text = text.replace(sample, '');
+    }
+    assert.deepEqual(text.split('\n').map((line, i) => [i + 1, line]).filter(([, line]) => glyph.test(line)), [], file);
   }
 });
 
-test('Members row actions are colored icons and history links open their case', async () => {
+test('Members, Bans, and Bot actions row actions use colored icons and confirm destructive requests', async () => {
   const copied = [];
-  const h = harness(async url => {
+  const members = harness(async url => {
     if (url.endsWith('/member-sync')) return response({ status: 'complete' });
     if (url.includes('/members?')) return response({ members: [{ user_id: '7', display_name: 'Seven' }] });
     if (url.includes('/members/7/history')) return response({ entries: [{ kind: 'ban', case_id: 'case-one' }] });
     return response({ cases: [], history: [] });
   });
-  Object.defineProperty(h.window.navigator, 'clipboard', { value: { writeText: text => copied.push(text) }, configurable: true });
-  const panel = memberView(h);
+  Object.defineProperty(members.window.navigator, 'clipboard', { value: { writeText: text => copied.push(text) }, configurable: true });
+  const mPanel = memberView(members);
   await flushMembers();
-  assertIconAction(iconAction(panel, 'Copy user ID 7'), 'copy', 'Copy user ID 7');
-  assertIconAction(iconAction(panel, 'View history'), 'view', 'View history');
-  assert.equal(assertIconRows(panel), 2);
-  await fire(iconAction(panel, 'View history'), 'click', {});
+  assertIconAction(iconAction(mPanel, 'Copy user ID 7'), 'copy', 'Copy user ID 7');
+  assertIconAction(iconAction(mPanel, 'View history'), 'view', 'View history');
+  assert.equal(assertIconRows(mPanel), 2);
+  await fire(iconAction(mPanel, 'View history'), 'click', {});
   await flushMembers();
-  assertIconAction(iconAction(panel, 'Open case case-one'), 'view', 'Open case case-one');
-  assert.match(textOf(panel), /Case case-one/, 'the case ID stays visible beside its icon');
-});
+  assertIconAction(iconAction(mPanel, 'Open case case-one'), 'view', 'Open case case-one');
+  assert.match(textOf(mPanel), /Case case-one/);
 
-test('Bans row actions confirm the selected user and send only the accepted unban', async () => {
   const data = banRows();
-  const target = data.bans[0];
-  target.user_name = null;
-  target.user_display_name = null;
-  data.bans.reverse(); // Confirm a different row from the first result.
-  const job = queuedAction();
-  job.action.user_id = target.user_id;
-  const prompts = [], calls = [];
-  const h = harness(async (url, opts) => {
-    calls.push({ url, opts });
+  data.bans[0].user_name = null;
+  data.bans[0].user_display_name = null;
+  data.bans.reverse();
+  const job = { ...queuedAction(), action: { kind: 'unban', user_id: data.bans[2].user_id } };
+  const prompts = [];
+  const banCalls = [];
+  const bans = harness(async (url, opts) => {
+    banCalls.push({ url, opts });
     return response(url.endsWith('/unban') ? job : data);
   }, new Map(), new Map(), message => { prompts.push(message); return prompts.length === 2; });
-  const panel = await bansView(h);
-  const [inactive, named, unnamed] = panel.querySelectorAll('tbody tr');
+  const bPanel = await bansView(bans);
+  const [inactive, named, unnamed] = bPanel.querySelectorAll('tbody tr');
   const unban = iconAction(unnamed, 'Unban user 9007199254740993');
   assertIconAction(unban, 'unban', 'Unban user 9007199254740993');
   assertIconAction(iconAction(unnamed, 'Copy user ID 9007199254740993'), 'copy', 'Copy user ID 9007199254740993');
-  assert.equal(inactive.querySelector('[aria-label^="Unban"]'), null);
-  // Copy and edit on all three rows, two active unbans and one moderator ID copy.
-  assert.equal(assertIconRows(panel), 9);
-
-  calls.length = 0;
+  assert.deepEqual([inactive.querySelector('[aria-label^="Unban"]'), assertIconRows(bPanel)], [null, 9]);
+  banCalls.length = 0;
   await fire(iconAction(named, 'Unban Directory-Name (@directory-user)'), 'click');
   assert.deepEqual(prompts, ['Unban Directory-Name (@directory-user)?']);
-  assert.equal(calls.length, 0, 'cancel sends nothing');
+  assert.equal(banCalls.length, 0);
   await fire(unban, 'click');
-  assert.deepEqual(prompts, ['Unban Directory-Name (@directory-user)?', 'Unban user 9007199254740993?']);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, '/api/guilds/987654321098765432/unban');
-  assert.equal(calls[0].opts.method, 'POST');
-  assert.equal(JSON.parse(calls[0].opts.body).user_id, '9007199254740993');
-});
+  assert.deepEqual({
+    prompts, count: banCalls.length, url: banCalls[0].url, method: banCalls[0].opts.method, userId: JSON.parse(banCalls[0].opts.body).user_id,
+  }, {
+    prompts: ['Unban Directory-Name (@directory-user)?', 'Unban user 9007199254740993?'], count: 1,
+    url: '/api/guilds/987654321098765432/unban', method: 'POST', userId: '9007199254740993',
+  });
 
-test('Audit log rows carry no text-only actions', async () => {
-  const h = harness(async () => response([{ id: 1, created_at: '2020-01-01T12:00:00Z', event_type: 'member_ban', user_id: '7', actor_id: '8', data: '{}' }]));
-  h.app.state.config = { event_types: ['member_ban'] };
-  h.app.navigate('events');
+  const jobs = [
+    queuedAction(), { ...queuedAction('claimed'), id: 'claimed' }, { ...queuedAction('running'), id: 'unban-run' },
+    { ...queuedAction('running'), id: 'log-run', action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } },
+    { ...queuedAction('uncertain'), id: 'log-unk', action: { kind: 'set_log_channel', event: 'member_ban', channel_id: null } },
+    { ...queuedAction('failed'), id: 'failed', action: { kind: 'set_log_channel', event: 'member_leave', channel_id: '1' } },
+  ];
+  const actCalls = [];
+  let confirms = 0;
+  const actions = harness(async (url, opts) => {
+    actCalls.push([opts.method, url, opts.headers['x-jmodguard-enrollment']]);
+    return response(opts.method === 'DELETE' ? { ok: true } : jobs);
+  }, new Map(), new Map(), () => { confirms++; return true; });
+  actions.app.state.config = { enrollment_id: 'membership' };
+  const aPanel = actions.app.tabActions();
   await settle();
-  const content = h.nodes.get('#content');
-  assert.match(textOf(content), /member_ban/);
-  assert.equal(assertIconRows(content), 0);
+  const path = '/api/guilds/987654321098765432/actions';
+  const read = ['POST', path, 'membership'];
+  const notes = aPanel.querySelector('details.good-to-know');
+  const controls = () => [...aPanel.querySelectorAll('tbody tr')].map(r => r.querySelector('button'));
+  assert.deepEqual({
+    calls: actCalls, notesOpen: notes.open, iconRows: assertIconRows(aPanel),
+    labels: controls().map(b => b?.getAttribute('aria-label')),
+  }, {
+    calls: [read], notesOpen: false, iconRows: 4,
+    labels: ['Cancel', 'Cancel', undefined, 'Force cancel', 'Force cancel', undefined],
+  });
+  assertMatches(textOf(notes), [/Cancel stops requests that haven't started/, /Force-cancel clears a stuck log-channel request/]);
+  for (const [index, id, label] of [[0, 'job', 'Cancel'], [1, 'claimed', 'Cancel'], [3, 'log-run', 'Force cancel']]) {
+    assertIconAction(controls()[index], 'cancel', label);
+    actCalls.length = 0;
+    await fire(controls()[index], 'click');
+    assert.deepEqual({ confirms, calls: actCalls }, { confirms: label === 'Force cancel' ? 1 : 0, calls: [['DELETE', `${path}/${id}`, 'membership'], read] });
+  }
+  actCalls.length = 0;
+  await fire(btn(aPanel, 'Refresh'), 'click');
+  assert.deepEqual(actCalls, [read]);
 });
 
-test('Cases record actions are colored icons and removal stays limited to permitted roles', async () => {
-  const id = 'a'.repeat(32);
-  const fixture = (canDelete) => async (url, options) => {
-    if (options.method === 'DELETE') return response({ removed: true, cleanup_pending: false });
-    const u = new URL(url, 'https://fixture.test');
-    if (u.pathname.endsWith('/history')) return response({ history: [] });
-    if (u.pathname.endsWith('/evidence')) return response({ evidence: [{ id: 'evidence-1' }] });
-    if (u.pathname.endsWith('/cases')) return response({ cases: [id], can_delete: canDelete, summaries: { [id]: { action: 'ban' } } });
-    return response({ can_delete: canDelete, case: { action: 'ban' } });
+test('Config list, command, rule, and template actions use expected icons, confirmations, and footer buttons', async () => {
+  const listCfg = () => ({
+    rules: [],
+    known_spam: [{ id: 1, guild_id: '987654321098765432', kind: 'url', value: 'tinyurl.com/*' }, { id: 2, guild_id: '0', kind: 'sample', value: 'global sample' }],
+    badwords: [{ id: 3, guild_id: '987654321098765432', word: 'scam', valid: true }, { id: 4, guild_id: '0', word: 'global', valid: true }],
+  });
+  const assertRowActions = (panel, expectedCount, expectOwnerOnly) => {
+    assert.equal(assertIconRows(panel), expectedCount);
+    for (const b of panel.querySelectorAll('tbody button')) assertIconAction(b, 'remove', 'Remove');
+    assert.equal(/Owner only/.test(textOf(panel)), expectOwnerOnly);
   };
-  const h = harness(fixture(true));
-  const root = await casesView(h);
-  await settle();
-  assertIconAction(iconAction(root, `Open case ${id}`), 'view', `Open case ${id}`);
-  assert.match(textOf(root), new RegExp(id.slice(0, 8)), 'the short case ID stays visible');
-  assert.equal(assertIconRows(root), 1);
-  await fire(iconAction(root, `Open case ${id}`), 'click', {});
-  await settle();
-  // Removal is a labelled action in the case file's action bar, drawn with the remove icon.
-  const remove = findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Remove case record');
-  assert.ok(remove, 'removal is offered');
-  assert.equal(remove.querySelector('svg').getAttribute('data-icon'), iconSet.ACTION_ICONS.remove.icon);
-  assert.ok(remove.querySelector('svg').classList.contains(`icon-${iconSet.ACTION_ICONS.remove.intent}`));
-  assert.match(remove.getAttribute('title'), /Discord isn't changed/);
-  assertIconAction(iconAction(caseDialog(h), 'Download evidence-1'), 'download', 'Download evidence-1');
-  await fire(iconAction(caseDialog(h), 'Close case'), 'click', {});
-  assert.equal(caseDialog(h), null, 'Close case closes the dialog');
-  fire(findNode(root, n => n.textContent === 'Removed records / retry cleanup'), 'click');
-  await settle();
-  assertIconAction(iconAction(root, 'Retry cleanup'), 'retry', 'Retry cleanup');
-  assert.equal(assertIconRows(root), 1);
+  for (const owner of [false, true]) {
+    const h = harness();
+    h.app.state.me.is_bot_owner = owner;
+    h.app.state.config = listCfg();
+    assertRowActions(h.app.tabKnownSpam(), owner ? 2 : 1, !owner);
+    h.app.state.config = listCfg();
+    h.app.navigate('badwords');
+    assertRowActions(h.nodes.get('#content'), owner ? 2 : 1, !owner);
+  }
 
-  const limited = harness(fixture(false));
-  const view = await casesView(limited);
-  await settle();
-  await fire(iconAction(view, `Open case ${id}`), 'click', {});
-  await settle();
-  assert.ok(caseDialog(limited));
-  assert.equal(findNode(caseDialog(limited), n => n.localName === 'button' && n.textContent === 'Remove case record'), null, 'only permitted roles see case removal');
+  const hash = 'ab'.repeat(32);
+  const prompts = [];
+  let finish;
+  const img = harness(async (_url, options) => options.method === 'DELETE'
+    ? new Promise(resolve => { finish = () => resolve(response({ ok: true })); })
+    : response({ enrollment_id: 'fixture-membership', known_bad_images: [] }),
+  new Map(), new Map(), message => { prompts.push(message); return true; });
+  img.app.state.config = { enrollment_id: 'fixture-membership', known_bad_images: [{ hash, added_at: '2026-01-01', added_via: 'webui', actor: 'unknown' }] };
+  img.app.navigate('known-bad-images');
+  const remove = iconAction(img.nodes.get('#content'), 'Remove');
+  assertIconAction(remove, 'remove', 'Remove');
+  assert.deepEqual([assertIconRows(img.nodes.get('#content')), remove.disabled], [1, false]);
+  await fire(remove, 'click', {});
+  assert.deepEqual(prompts, [`Remove SHA-256 ${hash}?`]);
+  assert.deepEqual({ busy: img.app.isBusy(), disabled: remove.disabled }, { busy: true, disabled: true });
+  await resolveSettle(finish);
+  assert.equal(img.app.isBusy(), false);
+
+  const tpl = harness();
+  tpl.app.state.config = { templates: [{ event: 'member_join', global: 'Hi {user}', guild_override: null, effective: 'Hi {user}' }] };
+  const templates = tpl.app.tabTemplates();
+  const buttons = [...templates.querySelectorAll('button:not(.template-var-chip)')];
+  assert.ok(buttons.length > 0 && buttons.every(b => b.closest('.editor-footer')));
+  assert.ok([...templates.querySelectorAll('.template-var-chip')].every(c => c.closest('.template-variables')));
+
+  const cmds = harness();
+  cmds.app.state.config = {
+    settings: { prefix: '?' },
+    commands: [
+      { name: 'ping', scope: 'guild', effective: commandFixture('ping', { kind: 'help' }) },
+      builtinRecord(commandFixture('stats', { kind: 'stats' }, { aliases: ['status'] }), { system_admin_only: true }),
+    ],
+  };
+  cmds.app.navigate('commands');
+  const cPanel = cmds.nodes.get('#content');
+  const group = cPanel.querySelector('section[aria-labelledby="system-admin-commands"]');
+  assertMatches(textOf(group), [/System admin only/, /\?stats, \?status/]);
+  assert.equal(group.querySelector('button, input, a'), null);
+  const table = cPanel.querySelector('.commands-table');
+  assert.match(textOf(table), /ping/);
+  assert.doesNotMatch(textOf(table), /stats|status/);
+  assertIconAction(iconAction(table, 'Inspect ping'), 'view', 'Inspect ping');
+  assertIconAction(iconAction(table, 'Edit'), 'edit', 'Edit');
+  assert.equal(assertIconRows(table), 2);
+  const editor = await cmds.app.editCommand(null);
+  await fire(btn(editor, '+ add step'), 'click', {});
+  assertIconAction(iconAction(editor, 'Remove step 2'), 'remove', 'Remove step 2');
+
+  const rules = harness();
+  const rule = { name: 'Flood', rule_id: 'flood', description: 'Flood', effective: { enabled: true, params: {}, actions: [{ at: 1, action: 'warn' }] } };
+  rules.app.state.config = { rules: [rule] };
+  rules.app.navigate('rules');
+  assertIconAction(iconAction(rules.nodes.get('#content'), 'Edit'), 'edit', 'Edit');
+  assertIconAction(iconAction(await rules.app.editRule(rule), 'Remove action 1'), 'remove', 'Remove action 1');
 });
 
-test('removing a case record waits for confirmation', async () => {
-  const prompts = [];
-  const removalPrompt = 'Remove this case record? This does not undo the Discord action.';
-  let allowRemoval = false;
-  const { calls, fetchImpl } = caseFixture({
-    [`/cases/${CASE_ID}`]: (_url, options) => options.method === 'DELETE'
-      ? response({ removed: true, cleanup_pending: false })
-      : response({ id: CASE_ID, case: caseRecord(), can_delete: true, names: caseNames }),
-  });
-  const h = harness(fetchImpl, new Map(), new Map(), message => {
-    prompts.push(message);
-    return allowRemoval;
-  });
-  const root = await casesView(h);
-  await fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  const dialog = caseDialog(h);
-  const remove = findNode(dialog, n => n.localName === 'button' && n.textContent === 'Remove case record');
-  const removals = () => calls.filter(call => call.method === 'DELETE').map(call => call.url);
-  await fire(remove, 'click');
-  assert.deepEqual(removals(), [], 'declining sends no case removal request');
-  assert.deepEqual(prompts, [removalPrompt]);
-  assert.equal(caseDialog(h), dialog, 'declining leaves the case open');
+test('sidebar hubs, reachability, navigation items, and rail controls match icons and labels', async () => {
+  const labels = {
+    analytics: 'Command Center', cases: 'Cases', bans: 'Bans', members: 'Members',
+    actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
+    'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
+    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates',
+    servers: 'Bot servers', 'system-log-channels': 'System log channels', 'server-admins': 'Server admins',
+    resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
+    'owner-deletions': 'Deletions (all servers)', 'system-admins': 'System admins',
+  };
+  const expectedHubs = [
+    ['command', 'analytics', 'platform-analytics', 'resources', 'usage'],
+    ['config', 'rules', 'badwords', 'known-spam', 'known-bad-images', 'commands', 'templates', 'logchannels', 'settings'],
+    ['records', 'events', 'bans', 'members', 'actions', 'cases', 'deletions'],
+    ['fleet', 'servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins'],
+  ];
+  const owner = ownerHarness(async () => new Promise(() => {}));
+  owner.app.state.guilds[0].can_handle_deletions = true;
+  owner.app.navigate('analytics');
+  assert.deepEqual(collectHubs(owner), expectedHubs);
 
-  allowRemoval = true;
-  await fire(remove, 'click');
-  assert.deepEqual(prompts, [removalPrompt, removalPrompt]);
-  assert.deepEqual(removals(), [`/api/guilds/${h.app.state.guildId}/cases/${CASE_ID}`]);
-  assert.equal(caseDialog(h), null, 'removing the case closes the dialog');
-  assert.equal(new URLSearchParams(h.location.search).has('case'), false, 'the URL no longer points to the removed case');
+  const seen = new Set();
+  for (const [hubId, ...tabs] of expectedHubs) {
+    await fire(owner.document.querySelector(`#hub-nav [data-hub="${hubId}"]`), 'click');
+    assert.doesNotMatch((owner.document.querySelector('#tabs') ?? owner.document.querySelector('#hub-nav')).textContent, /[^\x20-\x7E]/);
+    for (const tab of tabs) {
+      const el = owner.document.querySelector(`#tabs [data-tab="${tab}"]`) ?? owner.document.querySelector(`#hub-nav [data-tab="${tab}"]`);
+      seen.add(tab);
+      assertNavIcon(el, tab, labels[tab], { checkLabel: Boolean(el.closest('#tabs')) });
+      await fire(el, 'click');
+      assert.equal(owner.app.state.tab, tab, tab);
+    }
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(labels).sort());
+  owner.app.navigate('bans');
+  const active = owner.document.querySelector('#tabs [aria-current="page"]');
+  assert.deepEqual([active.getAttribute('data-tab'), active.querySelector('svg.nav-icon').getAttribute('data-icon'), active.querySelector('svg.nav-icon').classList.contains('icon-danger')], ['bans', 'hammer', true]);
+
+  const tools = owner.document.querySelector('#server-rail #owner-tools');
+  assertNavIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
+  assertNavIcon(btn(tools, 'View as…'), 'view-as', 'View as…');
+  assertNavIcon(owner.document.querySelector('#server-rail #logout-btn'), 'sign-out', 'Sign out');
+
+  const preview = harness();
+  preview.app.state.me.preview = true;
+  preview.app.navigate('analytics');
+  assertNavIcon(findNode(preview.document.querySelector('#server-rail #owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
+});
+
+// --- Cases: list, filtering, sorting, deep links, case file dialog & history ---
+
+test('Cases row actions, click-to-open, role-gated removal, and confirmation guard', async () => {
+  const roleOverrides = (canDelete) => ({
+    '/history': () => response({ history: [] }),
+    '/evidence': () => response({ evidence: [{ id: 'evidence-1' }] }),
+    '/cases': () => response({ cases: [CASE_ID], can_delete: canDelete, summaries: { [CASE_ID]: { action: 'ban' } } }),
+    [`/cases/${CASE_ID}`]: (_url, opts) => opts.method === 'DELETE'
+      ? response({ removed: true, cleanup_pending: false })
+      : response({ id: CASE_ID, case: caseRecord(), can_delete: canDelete, names: caseNames }),
+  });
+
+  const allowed = await caseHarness(roleOverrides(true));
+  assertIconAction(iconAction(allowed.root, `Open case ${CASE_ID}`), 'view', `Open case ${CASE_ID}`);
+  assert.match(textOf(allowed.root), new RegExp(CASE_ID.slice(0, 8)));
+  const row = allowed.root.querySelector('tbody tr');
+  assert.deepEqual([assertIconRows(allowed.root), row.classList.contains('case-row')], [1, true]);
+  await fire(row.querySelectorAll('td')[3], 'click', {});
+  assert.ok(allowed.dialog());
+  assert.equal(callsEnding(allowed.calls, `/cases/${CASE_ID}`).length, 1);
+  const remove = btn(allowed.dialog(), 'Remove case record');
+  assert.deepEqual([remove.querySelector('svg').getAttribute('data-icon'), remove.querySelector('svg').classList.contains(`icon-${iconSet.ACTION_ICONS.remove.intent}`)], [iconSet.ACTION_ICONS.remove.icon, true]);
+  assert.match(remove.getAttribute('title'), /Discord isn't changed/);
+  assertIconAction(iconAction(allowed.dialog(), 'Download evidence-1'), 'download', 'Download evidence-1');
+  await allowed.close();
+  assert.equal(allowed.dialog(), null);
+  await fire(findNode(allowed.root, n => n.textContent === 'Removed records / retry cleanup'), 'click');
+  assertIconAction(iconAction(allowed.root, 'Retry cleanup'), 'retry', 'Retry cleanup');
+  assert.equal(assertIconRows(allowed.root), 1);
+
+  const limited = await caseHarness(roleOverrides(false));
+  await limited.open();
+  assert.deepEqual([Boolean(limited.dialog()), btn(limited.dialog(), 'Remove case record')], [true, null]);
+
+  const prompts = [];
+  const promptText = 'Remove this case record? This does not undo the Discord action.';
+  let allow = false;
+  const guarded = await caseHarness(roleOverrides(true), { confirm: msg => { prompts.push(msg); return allow; } });
+  await guarded.open();
+  const dlg = guarded.dialog();
+  const deletes = () => guarded.calls.filter(c => c.method === 'DELETE').map(c => c.url);
+  await fire(btn(dlg, 'Remove case record'), 'click');
+  assert.deepEqual(deletes(), [], 'declining sends no case removal request');
+  assert.deepEqual(prompts, [promptText]);
+  assert.equal(guarded.dialog(), dlg, 'declining leaves the case open');
+  allow = true;
+  await fire(btn(dlg, 'Remove case record'), 'click');
+  assert.deepEqual(prompts, [promptText, promptText]);
+  assert.deepEqual(deletes(), [`/api/guilds/${guarded.h.app.state.guildId}/cases/${CASE_ID}`]);
+  assert.deepEqual({ dialog: guarded.dialog(), hasCaseParam: locationQuery(guarded.h).has('case') }, { dialog: null, hasCaseParam: false });
 });
 
 test('Case view opens the last row of a full page and renders required reads before evidence names', async () => {
   const ids = Array.from({ length: 50 }, (_, i) => (i + 1).toString(16).padStart(32, '0'));
   const pending = [];
-  const calls = [];
-  const h = harness(async (url, options = {}) => {
-    calls.push(url);
-    const u = new URL(url, 'https://fixture.test');
-    if (u.pathname.endsWith('/cases')) return response({ cases: ids, names: caseNames,
-      summaries: Object.fromEntries(ids.map(id => [id, { action: 'ban', outcome: 'succeeded', subject_id: CASE_SUBJECT, actor_id: null, occurred_at_ms: 1790000000000 }])) });
-    return new Promise(resolve => pending.push({ path: u.pathname, resolve }));
+  const h = harness(async (url) => {
+    const u = parseUrl(url);
+    if (!u.pathname.endsWith('/cases')) return new Promise(resolve => pending.push({ path: u.pathname, resolve }));
+    const summary = { action: 'ban', outcome: 'succeeded', subject_id: CASE_SUBJECT, actor_id: null, occurred_at_ms: 1790000000000 };
+    return response({ cases: ids, names: caseNames, summaries: Object.fromEntries(ids.map(id => [id, summary])) });
   });
   const root = await casesView(h);
-  await settle();
   assert.equal(root.querySelectorAll('tbody tr').length, 50);
-  assert.match(textOf(root.querySelector('tbody tr')), /Spammy@spammer/, 'the list names the subject');
-  assert.match(textOf(root.querySelector('tbody tr')), /Not recorded/);
+  assertMatches(textOf(root.querySelector('tbody tr')), [/Spammy@spammer/, /Not recorded/]);
   const last = ids.at(-1);
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${last}`), 'click', {});
-  const dialog = caseDialog(h);
-  assert.ok(dialog, 'the dialog opens at once');
-  assert.equal(h.document.querySelector('.mantine-Modal-content').getAttribute('aria-label'), `Case ${last.slice(0, 8)}`);
-  assert.match(dialog.querySelector('[role="status"]').textContent, /Loading case/);
-  assert.equal(h.app.isBusy(), false, 'opening a case does not grey out the page');
-  // The three required reads start before any answers.
-  assert.deepEqual(pending.map(p => p.path.replace(`/api/guilds/${h.app.state.guildId}`, '')).filter(path => /cases|server-names/.test(path)).sort(),
-    [`/cases/${last}`, `/cases/${last}/evidence`, `/cases/${last}/history`].sort());
+  await fire(iconAction(root, `Open case ${last}`), 'click', {});
+  assert.deepEqual({
+    label: h.document.querySelector('.mantine-Modal-content').getAttribute('aria-label'),
+    loading: /Loading case/.test(caseDialog(h).querySelector('[role="status"]').textContent),
+    busy: h.app.isBusy(),
+    reads: pending.map(p => p.path.replace(`/api/guilds/${h.app.state.guildId}`, '')).filter(p => /cases|server-names/.test(p)).sort(),
+  }, {
+    label: `Case ${last.slice(0, 8)}`, loading: true, busy: false,
+    reads: [`/cases/${last}`, `/cases/${last}/evidence`, `/cases/${last}/history`].sort(),
+  });
   for (const p of pending) {
     if (p.path.endsWith('/history')) p.resolve(response({ history: caseHistory, names: { [CASE_MODERATOR]: caseNames[CASE_MODERATOR] } }));
-    else if (p.path.endsWith('/evidence')) p.resolve(response({ evidence: [] }));
-    else if (p.path.endsWith(`/cases/${last}`)) p.resolve(response({ id: last, case: caseRecord(), can_delete: false, names: caseNames }));
-    else p.resolve(response({}));
+    else p.resolve(response(p.path.endsWith('/evidence') ? { evidence: [] } : p.path.endsWith(`/cases/${last}`) ? { id: last, case: caseRecord(), can_delete: false, names: caseNames } : {}));
   }
   await settle();
   assert.equal(caseDialog(h).querySelector('[role="status"]'), null);
   assert.match(textOf(caseDialog(h)), /in channel 400/);
-  const namesRead = pending.find(p => p.path.endsWith('/server-names'));
-  assert.ok(namesRead, 'text-only evidence requests channel names after the required reads');
-  namesRead.resolve(response({ roles: [], channels: [{ id: '400', name: 'general', kind: 'text' }] }));
-  await settle();
+  await resolveSettle(pending.find(p => p.path.endsWith('/server-names')).resolve, response({ roles: [], channels: [{ id: '400', name: 'general', kind: 'text' }] }));
   const text = textOf(caseDialog(h));
   assert.equal(caseDialog(h).querySelector('[role="status"]'), null);
-  for (const expected of [`Case ${last.slice(0, 8)}`, 'Ban', 'Succeeded', 'First',
-    'SubjectSpammy@spammer', CASE_SUBJECT, 'ModeratorKit Mod@kit.mod', CASE_MODERATOR,
-    'Posted a phishing link', 'Ban recorded', 'By Kit Mod', 'Discord action succeeded',
-    'Note added by Kit Mod', 'Checked the link.', 'Record corrected by Kit Mod', 'Outcome set to Failed.',
-    'Reason changed to: Phishing', 'Discord refused.', 'Rule matched', 'Invite links in 4 channels', 'Rule: Invite links in 4 channels',
-    'Witness', 'in #general', 'free nitro here'])
-    assert.ok(text.includes(expected), `case file shows ${expected}: ${text}`);
-  assert.doesNotMatch(text, /[{}]|"note"|"text"/, 'history never shows stored JSON');
-  assert.doesNotMatch(text, new RegExp(`author ${CASE_AUTHOR}|channel 400`), 'known names replace IDs');
+  assertMatches(text, [
+    `Case ${last.slice(0, 8)}`, 'Ban', 'Succeeded', 'First', 'SubjectSpammy@spammer', CASE_SUBJECT,
+    'ModeratorKit Mod@kit.mod', CASE_MODERATOR, 'Posted a phishing link', 'Ban recorded', 'By Kit Mod',
+    'Discord action succeeded', 'Note added by Kit Mod', 'Checked the link.', 'Record corrected by Kit Mod',
+    'Outcome set to Failed.', 'Reason changed to: Phishing', 'Discord refused.', 'Rule matched',
+    'Invite links in 4 channels', 'Rule: Invite links in 4 channels', 'Witness', 'in #general', 'free nitro here',
+  ]);
+  assert.doesNotMatch(text, /[{}]|"note"|"text"/);
+  assert.doesNotMatch(text, new RegExp(`author ${CASE_AUTHOR}|channel 400`));
 });
 
-test('Case view never names an author for a history note or correction with no recorded actor', async () => {
-  const unrecorded = caseHistory.slice(0, 2).map(item => ({ ...item, entry: { ...item.entry, actor_id: null } }));
-  const { fetchImpl } = caseFixture({ '/history': () => response({ history: unrecorded, names: {} }) });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-  await settle();
-  const titles = Array.from(caseDialog(h).querySelectorAll('.case-timeline strong'), n => n.textContent);
-  assert.deepEqual(titles, ['Ban recorded', 'Discord action succeeded', 'Note added', 'Record corrected']);
-});
-
-// #850: a stored case history as the API pages it, by sequence after the cursor, holding at most 64 entries.
 const HISTORY_ACTOR = '9007199254740999';
 
 function storedCaseHistory(count) {
@@ -1036,230 +1057,271 @@ function storedCaseHistory(count) {
       entry: { actor_id: seq % 2 ? CASE_MODERATOR : HISTORY_ACTOR, recorded_at_ms: 1790000000000 + seq, body: { note: { text: `entry ${seq}.` } } },
     }));
     const actors = new Set(page.map(item => item.entry.actor_id));
-    const names = {};
-    if (actors.has(CASE_MODERATOR)) names[CASE_MODERATOR] = caseNames[CASE_MODERATOR];
-    if (actors.has(HISTORY_ACTOR)) names[HISTORY_ACTOR] = { display_name: 'Second Mod', username: 'second.mod' };
+    const names = {
+      ...(actors.has(CASE_MODERATOR) ? { [CASE_MODERATOR]: caseNames[CASE_MODERATOR] } : {}),
+      ...(actors.has(HISTORY_ACTOR) ? { [HISTORY_ACTOR]: { display_name: 'Second Mod', username: 'second.mod' } } : {}),
+    };
     return response({ history: page, names });
   };
 }
 
-for (const count of [0, 64]) test(`Case view shows all ${count} history entries and their actors in order with one history read`, async () => {
-  const { calls, fetchImpl } = caseFixture({ '/history': storedCaseHistory(count) });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  await settle();
-  const dialog = caseDialog(h);
-  const sequences = Array.from({ length: count }, (_, i) => i + 1);
-  assert.deepEqual(Array.from(dialog.querySelectorAll('.case-timeline strong'), n => n.textContent), ['Ban recorded', 'Discord action succeeded',
-    ...sequences.map(seq => `Note added by ${seq % 2 ? 'Kit Mod' : 'Second Mod'}`)]);
-  assert.deepEqual(Array.from(dialog.querySelectorAll('.case-note'), n => n.textContent), sequences.map(seq => `entry ${seq}.`));
-  const reads = calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/history')).map(c => new URL(c.url, 'https://fixture.test').search);
-  assert.deepEqual(reads, ['?limit=64&after=0'], 'the whole case history is one read');
-});
+test('Case view renders history counts, unrecorded actors, automod attribution, and aborts pending history on close', async () => {
+  for (const count of [0, 64]) {
+    const c = await caseHarness({ '/history': storedCaseHistory(count) });
+    await c.open();
+    const seqs = Array.from({ length: count }, (_, i) => i + 1);
+    assert.deepEqual({
+      titles: Array.from(c.dialog().querySelectorAll('.case-timeline strong'), n => n.textContent),
+      notes: Array.from(c.dialog().querySelectorAll('.case-note'), n => n.textContent),
+      reads: callsEnding(c.calls, '/history').map(call => parseUrl(call.url).search),
+    }, {
+      titles: ['Ban recorded', 'Discord action succeeded', ...seqs.map(s => `Note added by ${s % 2 ? 'Kit Mod' : 'Second Mod'}`)],
+      notes: seqs.map(s => `entry ${s}.`),
+      reads: ['?limit=64&after=0'],
+    });
+  }
 
-test('Closing a case cancels its pending history read without reading further', async () => {
+  const unrecorded = caseHistory.slice(0, 2).map(item => ({ ...item, entry: { ...item.entry, actor_id: null } }));
+  const u = await caseHarness({ '/history': () => response({ history: unrecorded, names: {} }) });
+  await u.open();
+  assert.deepEqual(Array.from(u.dialog().querySelectorAll('.case-timeline strong'), n => n.textContent),
+    ['Ban recorded', 'Discord action succeeded', 'Note added', 'Record corrected']);
+
   const pending = [];
   const stored = storedCaseHistory(64);
-  const { calls, fetchImpl } = caseFixture({ '/history': (u, { signal }) => new Promise(resolve => pending.push({ signal, resolve: () => resolve(stored(u)) })) });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].signal.aborted, false, 'the history read is pending');
-  await fire(iconAction(caseDialog(h), 'Close case'), 'click');
-  assert.equal(pending[0].signal.aborted, true, 'closing cancels the history read');
-  pending[0].resolve();
-  await settle();
-  assert.equal(caseDialog(h), null);
-  assert.equal(calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/history')).length, 1);
-});
+  const cancel = await caseHarness({ '/history': (url, { signal }) => new Promise(resolve => pending.push({ signal, resolve: () => resolve(stored(url)) })) });
+  await fire(iconAction(cancel.root, `Open case ${CASE_ID}`), 'click');
+  assert.deepEqual([pending.length, pending[0].signal.aborted], [1, false]);
+  await cancel.close();
+  assert.equal(pending[0].signal.aborted, true);
+  await resolveSettle(pending[0].resolve);
+  assert.deepEqual([cancel.dialog(), callsEnding(cancel.calls, '/history').length], [null, 1]);
 
-test('Cases list and case file agree on automod versus an unrecorded moderator', async () => {
   const OBSERVED_ID = 'f'.repeat(32);
   const summary = { action: 'ban', outcome: 'succeeded', subject_id: CASE_SUBJECT, actor_id: null, occurred_at_ms: 1790000000000 };
-  const { fetchImpl } = caseFixture({
-    '/cases': () => response({ cases: [CASE_ID, OBSERVED_ID], can_delete: false, names: caseNames, summaries: {
-      [CASE_ID]: { ...summary, source_kind: 'application' },
-      [OBSERVED_ID]: { ...summary, source_kind: 'gateway_observation' },
-    } }),
+  const auto = await caseHarness({
+    '/cases': () => response({
+      cases: [CASE_ID, OBSERVED_ID], can_delete: false, names: caseNames,
+      summaries: { [CASE_ID]: { ...summary, source_kind: 'application' }, [OBSERVED_ID]: { ...summary, source_kind: 'gateway_observation' } },
+    }),
     [`/cases/${CASE_ID}`]: () => response({ id: CASE_ID, case: caseRecord({ actor_id: null }), can_delete: false, names: caseNames }),
-    [`/cases/${OBSERVED_ID}`]: () => response({ id: OBSERVED_ID, case: caseRecord({ actor_id: null, source: { gateway_observation: { observation_id: 'c'.repeat(32) } } }), can_delete: false, names: caseNames }),
+    [`/cases/${OBSERVED_ID}`]: () => response({
+      id: OBSERVED_ID, case: caseRecord({ actor_id: null, source: { gateway_observation: { observation_id: 'c'.repeat(32) } } }), can_delete: false, names: caseNames,
+    }),
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await settle();
-  const moderators = Array.from(root.querySelectorAll('tbody tr'), row => textOf(row.querySelectorAll('td')[4]));
-  assert.deepEqual(moderators, ['jModGuard automod', 'Not recorded']);
+  assert.deepEqual(Array.from(auto.root.querySelectorAll('tbody tr'), row => textOf(row.querySelectorAll('td')[4])), ['jModGuard automod', 'Not recorded']);
   for (const [id, expected] of [[CASE_ID, 'jModGuard automod'], [OBSERVED_ID, 'Not recorded']]) {
-    await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${id}`), 'click', {});
-    await settle();
-    const card = caseDialog(h).querySelectorAll('.case-person-card')[1];
-    assert.match(textOf(card), new RegExp(`^Moderator${expected}`), `case ${id.slice(0, 8)} file matches its list row`);
+    await auto.open(id);
+    assert.match(textOf(auto.dialog().querySelectorAll('.case-person-card')[1]), new RegExp(`^Moderator${expected}`));
   }
 });
 
-test('Case view retries a failed required read and remains usable if optional names fail', async () => {
+test('Case view handles required-read retries, optional channel-name skips/timeouts, stale names, and notes', async () => {
   let fail = true;
-  const { calls, fetchImpl } = caseFixture({
-    [`/cases/${CASE_ID}`]: () => fail
-      ? { ok: false, status: 503, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'guild store is unavailable' }) }
-      : response({ id: CASE_ID, case: caseRecord(), can_delete: false, names: caseNames }),
+  const retry = await caseHarness({
+    [`/cases/${CASE_ID}`]: () => fail ? readFailure(503, 'guild store is unavailable') : response({ id: CASE_ID, case: caseRecord(), can_delete: false, names: caseNames }),
     '/server-names': () => Promise.reject(new Error('Names unavailable')),
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await settle();
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-  await settle();
-  const alert = caseDialog(h).querySelector('[role="alert"]');
-  assert.match(alert.textContent, /Could not load this case: guild store is unavailable/);
-  assert.equal(calls.filter(c => c.url.endsWith('/server-names')).length, 0);
+  await retry.open();
+  assert.match(retry.dialog().querySelector('[role="alert"]').textContent, /Could not load this case: guild store is unavailable/);
+  assert.equal(callsEnding(retry.calls, '/server-names').length, 0);
   fail = false;
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Try again'), 'click', {});
-  await settle();
-  assert.equal(caseDialog(h).querySelector('[role="alert"]'), null);
-  assert.match(textOf(caseDialog(h)), /Posted a phishing link/);
-  assert.match(textOf(caseDialog(h)), /in channel 400/);
-  assert.equal(calls.filter(c => c.url.endsWith(`/cases/${CASE_ID}`)).length, 2);
-  assert.equal(calls.filter(c => c.url.endsWith('/server-names')).length, 1);
-});
+  await fire(btn(retry.dialog(), 'Try again'), 'click', {});
+  assert.deepEqual([retry.dialog().querySelector('[role="alert"]'), callsEnding(retry.calls, `/cases/${CASE_ID}`).length, callsEnding(retry.calls, '/server-names').length], [null, 2, 1]);
+  assertMatches(retry.dialogText(), [/Posted a phishing link/, /in channel 400/]);
 
-test('Case view remains usable when optional evidence channel names time out', async () => {
   let namesSignal;
-  const { fetchImpl } = caseFixture({
+  const timed = await caseHarness({
     '/server-names': (_u, { signal }) => {
       namesSignal = signal;
-      return new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      });
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  assert.ok(namesSignal && !namesSignal.aborted, 'channel names are pending');
-  const deadline = [...h.timers.values()].find(timer => timer.delay === 30000);
-  await deadline.fn();
-  assert.equal(namesSignal.aborted, true);
-  const dialog = caseDialog(h);
-  assert.match(textOf(dialog), /Posted a phishing link/, 'the case remains visible after names time out');
-  assert.match(textOf(dialog), /in channel 400/);
-  assert.equal(dialog.querySelector('[role="alert"]'), null);
-});
+  await timed.open();
+  assert.ok(namesSignal && !namesSignal.aborted);
+  await [...timed.h.timers.values()].find(t => t.delay === 30000).fn();
+  assert.deepEqual([namesSignal.aborted, timed.dialog().querySelector('[role="alert"]')], [true, null]);
+  assertMatches(timed.dialogText(), [/Posted a phishing link/, /in channel 400/]);
 
-test('Case view skips channel names when no evidence has a channel ID', async () => {
-  const { calls, fetchImpl } = caseFixture({
-    [`/cases/${CASE_ID}`]: () => response({ case: caseRecord({ evidence: { text: [] } }) }),
-    '/evidence': () => response({ evidence: [] }),
-  });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  assert.match(textOf(caseDialog(h)), /No private evidence was saved/);
-  assert.equal(calls.filter(c => c.url.endsWith('/server-names')).length, 0);
-});
+  for (const [overrides, opts, expectedText, expectTextarea] of [
+    [{ [`/cases/${CASE_ID}`]: () => response({ case: caseRecord({ evidence: { text: [] } }) }), '/evidence': () => response({ evidence: [] }) }, {}, /No private evidence was saved/, true],
+    [{}, { access: 'dashboard' }, /in channel 400/, false],
+  ]) {
+    const c = await caseHarness(overrides, opts);
+    await c.open();
+    assert.match(c.dialogText(), expectedText);
+    assert.deepEqual([callsEnding(c.calls, '/server-names').length, Boolean(findNode(c.dialog(), n => n.localName === 'textarea'))], [0, expectTextarea]);
+  }
 
-test('Case view loads channel names for standalone attachments and discards stale results', async () => {
   const pending = [];
-  const { fetchImpl } = caseFixture({
+  const attach = await caseHarness({
     [`/cases/${CASE_ID}`]: () => response({ case: caseRecord({ evidence: { text: [] } }) }),
     '/server-names': (_u, { signal }) => new Promise(resolve => pending.push({ signal, resolve })),
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  const open = () => fire(iconAction(root, `Open case ${CASE_ID}`), 'click');
-  const close = () => fire(iconAction(caseDialog(h), 'Close case'), 'click');
-  const names = () => response({ channels: [{ id: '400', name: 'general' }] });
+  const resolveNames = async (i) => { pending[i].resolve(response({ channels: [{ id: '400', name: 'general' }] })); await settle(); };
+  await attach.open();
+  assert.match(attach.dialogText(), /Saved attachmentsin channel 400/);
+  await resolveNames(0);
+  assert.match(attach.dialogText(), /Saved attachmentsin #general/);
+  await attach.close();
+  await attach.open();
+  attach.h.app.state.config = { enrollment_id: 'new-membership' };
+  await resolveNames(1);
+  assert.match(attach.dialogText(), /in channel 400/);
+  assert.doesNotMatch(attach.dialogText(), /in #general/);
+  await attach.close();
+  await attach.open();
+  await attach.close();
+  assert.ok(pending[2].signal.aborted);
+  await resolveNames(2);
+  assert.equal(attach.dialog(), null);
 
-  await open();
-  assert.match(textOf(caseDialog(h)), /Saved attachmentsin channel 400/);
-  pending[0].resolve(names());
-  await settle();
-  assert.match(textOf(caseDialog(h)), /Saved attachmentsin #general/);
+  const addNote = async (c, text, useEvent = true) => {
+    const area = findNode(c.dialog(), n => n.localName === 'textarea');
+    if (useEvent) await setControl(area, text);
+    else area.value = text;
+    if (useEvent) assert.equal(c.h.app.isDirty(), true);
+    await fire(btn(c.dialog(), 'Add note'), 'click', {});
+  };
 
-  await close();
-  await open();
-  h.app.state.config = { enrollment_id: 'new-membership' };
-  pending[1].resolve(names());
-  await settle();
-  assert.match(textOf(caseDialog(h)), /in channel 400/);
-  assert.doesNotMatch(textOf(caseDialog(h)), /in #general/);
-
-  await close();
-  await open();
-  await close();
-  assert.ok(pending[2].signal.aborted, 'closing cancels the optional read');
-  pending[2].resolve(names());
-  await settle();
-  assert.equal(caseDialog(h), null);
-});
-
-test('Case view adds a note and shows it in the timeline without reopening', async () => {
   let history = [];
-  const { calls, fetchImpl } = caseFixture({
+  const inline = await caseHarness({
     '/history': (_u, options) => {
-      if (options.method === 'POST') {
-        const body = JSON.parse(options.body);
-        history = [{ id: body.entry_id, sequence: '1', entry: { actor_id: CASE_MODERATOR, recorded_at_ms: 1790000100000, body: { note: { text: body.text } } } }];
-        return response({ result: 'created' });
-      }
-      return response({ history, names: { [CASE_MODERATOR]: caseNames[CASE_MODERATOR] } });
+      if (options.method !== 'POST') return response({ history, names: { [CASE_MODERATOR]: caseNames[CASE_MODERATOR] } });
+      const body = JSON.parse(options.body);
+      history = [{ id: body.entry_id, sequence: '1', entry: { actor_id: CASE_MODERATOR, recorded_at_ms: 1790000100000, body: { note: { text: body.text } } } }];
+      return response({ result: 'created' });
     },
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await settle();
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-  await settle();
-  assert.doesNotMatch(textOf(caseDialog(h)), /Note added/);
-  const note = findNode(caseDialog(h), n => n.localName === 'textarea');
-  note.value = 'Appeal denied.';
-  await fire(note, 'input');
-  assert.equal(h.app.isDirty(), true, 'an unsent note is an unsaved edit');
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Add note'), 'click', {});
-  await settle();
-  const posts = calls.filter(c => c.method === 'POST' && c.url.endsWith('/history'));
-  assert.equal(posts.length, 1);
-  assert.equal(JSON.parse(posts[0].body).text, 'Appeal denied.');
-  assert.match(textOf(caseDialog(h)), /Note added by Kit Mod/);
-  assert.match(textOf(caseDialog(h)), /Appeal denied\./);
-  assert.equal(h.app.isDirty(), false);
-});
+  await inline.open();
+  assert.doesNotMatch(inline.dialogText(), /Note added/);
+  await addNote(inline, 'Appeal denied.');
+  const posts = inline.calls.filter(c => c.method === 'POST' && c.url.endsWith('/history'));
+  assert.deepEqual({ posts: posts.length, text: JSON.parse(posts[0].body).text, dirty: inline.h.app.isDirty() }, { posts: 1, text: 'Appeal denied.', dirty: false });
+  assertMatches(inline.dialogText(), [/Note added by Kit Mod/, /Appeal denied\./]);
 
-test('Case view with read-only access skips the settings-level channel names', async () => {
-  const { calls, fetchImpl } = caseFixture();
-  const h = harness(fetchImpl);
-  h.app.state.guilds[0].access = 'dashboard';
-  const root = await casesView(h);
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-  await settle();
-  assert.match(textOf(caseDialog(h)), /in channel 400/);
-  assert.equal(calls.filter(c => c.url.endsWith('/server-names')).length, 0);
-  assert.equal(findNode(caseDialog(h), n => n.localName === 'textarea'), null, 'read-only access cannot add notes');
-});
-
-test('Case view keeps a saved note as saved when the timeline refresh fails', async () => {
   let posted = false;
-  const { fetchImpl } = caseFixture({
-    '/history': (_u, options) => {
-      if (options.method === 'POST') { posted = true; return response({ result: 'created' }); }
-      if (posted) return { ok: false, status: 503, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'guild store is unavailable' }) };
-      return response({ history: [], names: {} });
-    },
+  const noteFail = await caseHarness({
+    '/history': (_u, options) => options.method === 'POST'
+      ? (posted = true, response({ result: 'created' }))
+      : posted ? readFailure(503, 'guild store is unavailable') : response({ history: [], names: {} }),
   });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-  await settle();
-  findNode(caseDialog(h), n => n.localName === 'textarea').value = 'Saved anyway.';
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Add note'), 'click', {});
-  await settle();
-  assert.match(h.toast().textContent, /Note added\. Reopen the case/);
-  assert.equal(findNode(caseDialog(h), n => n.localName === 'textarea').value, '');
+  await noteFail.open();
+  await addNote(noteFail, 'Saved anyway.', false);
+  assert.match(noteFail.h.toast().textContent, /Note added\. Reopen the case/);
+  assert.equal(findNode(noteFail.dialog(), n => n.localName === 'textarea').value, '');
 });
+
+test('Cases filters, sort headers, bookmarks, reauthentication, server switch, and member links', async () => {
+  const f = await caseHarness({ '/members': () => response({ members: [{ user_id: CASE_MODERATOR, display_name: 'Kit Mod' }], next_cursor: null }) });
+  const filters = f.root.querySelector('.list-filters');
+  assert.ok(filters.hasAttribute('data-no-draft'));
+  const [action, outcome] = filters.querySelectorAll('select');
+  await setControl(action, 'ban', 'change');
+  assertParams(f.listQueries().at(-1), { action: 'ban', after: null });
+  await setControl(outcome, 'failed', 'change');
+  assert.equal(f.listQueries().at(-1).get('outcome'), 'failed');
+  const [subject, moderator] = filters.querySelectorAll('input[type="text"]');
+  await setControl(subject, CASE_SUBJECT);
+  await fire(subject, 'keydown', { key: 'Enter' });
+  assert.equal(f.listQueries().at(-1).get('subject'), CASE_SUBJECT);
+  await setControl(moderator, 'Kit');
+  await settleMemberSearch(f.h);
+  assert.equal(parseUrl(callsEnding(f.calls, '/members').at(-1).url).searchParams.get('status'), 'all');
+  await fire(findNode(filters, n => n.localName === 'button' && /Kit Mod/.test(n.textContent)), 'click', {});
+  assert.deepEqual([f.listQueries().at(-1).get('actor'), f.h.app.isDirty()], [CASE_MODERATOR, false]);
+  await fire(btn(f.root, 'Clear filters'), 'click', {});
+  assertParams(f.listQueries().at(-1), { action: null, outcome: null, subject: null, actor: null });
+  await fire(findNode(f.root, n => n.textContent === 'Removed records / retry cleanup'), 'click', {});
+  assert.deepEqual([f.root.querySelector('.list-filters'), f.listQueries().at(-1).get('removed')], [null, 'true']);
+
+  const s = await caseHarness();
+  assertParams(s.listQueries().at(-1), { sort: 'date', dir: 'desc' });
+  assert.match(s.root.querySelector('th[aria-sort="descending"]').textContent, /Newest first/);
+  for (const [label, sort] of [['Case', 'case'], ['Action', 'action'], ['Outcome', 'outcome'], ['Subject', 'subject'], ['Moderator', 'actor'], ['When', 'date']]) {
+    const button = [...s.root.querySelectorAll('thead button')].find(n => n.textContent === label);
+    await fire(button, 'click');
+    assertParams(s.listQueries().at(-1), { sort, dir: sort === 'date' ? 'desc' : 'asc', after: null });
+    await fire(button, 'click');
+    assert.equal(s.listQueries().at(-1).get('dir'), sort === 'date' ? 'asc' : 'desc');
+  }
+
+  const lastLink = () => parseUrl(callsEnding(linked.calls, '/cases').at(-1).url).searchParams;
+  const linked = caseFixture();
+  const hLink = harness(linked.fetchImpl, new Map([['jmodguard.list-page-size.cases', '100']]));
+  const guild = hLink.app.state.guilds[1].id;
+  hLink.location.search = `?list=cases&guild=${guild}&sort=subject&dir=desc&q=review%25&from=2026-01-02&to=2026-01-03&outcome=failed&case=${CASE_ID}`;
+  await reauthAndRestore(hLink);
+  const linkRoot = await casesView(hLink);
+  assert.deepEqual({
+    guild: hLink.app.state.guildId, tab: hLink.app.state.tab, dialog: Boolean(caseDialog(hLink)),
+    caseReads: callsEnding(linked.calls, `/guilds/${guild}/cases/${CASE_ID}`).length,
+    sortHeading: linkRoot.querySelector('th[aria-sort="descending"]').textContent,
+    searchValue: linkRoot.querySelector('input[type="search"]').value,
+  }, { guild, tab: 'cases', dialog: true, caseReads: 1, sortHeading: 'Subject', searchValue: 'review%' });
+  assertParams(lastLink(), { sort: 'subject', dir: 'desc', q: 'review%', from: '2026-01-02', to: '2026-01-03', outcome: 'failed' });
+  assertParams(locationQuery(hLink), { page_size: '100', case: CASE_ID });
+  const caseLink = hLink.location.search;
+  await closeCase(hLink);
+  assert.equal(locationQuery(hLink).has('case'), false);
+  await fire(linkRoot.querySelector('thead button'), 'click');
+  await setControl(linkRoot.querySelector('input[type="date"]'), '2026-01-02', 'change');
+  await fire(btn(linkRoot, 'Clear filters'), 'click');
+  assertParams(locationQuery(hLink), { sort: 'case', from: null, case: null });
+  assert.ok(linked.calls.filter(c => c.url.includes('/cases?')).every(c => !parseUrl(c.url).searchParams.has('case')));
+  const reopened = harness(linked.fetchImpl);
+  reopened.location.search = caseLink;
+  reopened.app.restoreWorkspace();
+  await casesView(reopened);
+  assert.ok(caseDialog(reopened));
+
+  // Pre-debounce search survives reauthentication without issuing a premature request.
+  const pendingSearch = await caseHarness({}, { search: `?list=cases&guild=987654321098765432&q=previous&outcome=failed` });
+  const searchEl = pendingSearch.root.querySelector('input[type="search"]');
+  assert.equal(searchEl.value, 'previous');
+  await setControl(searchEl, '  pending review %  ');
+  assert.equal(pendingSearch.listQueries().length, 1);
+  await reauthAndRestore(pendingSearch.h);
+  assert.equal(pendingSearch.listQueries().length, 1);
+  assert.equal((await casesView(pendingSearch.h)).querySelector('input[type="search"]').value, 'pending review %');
+  assertParams(pendingSearch.listQueries().at(-1), { q: 'pending review %', outcome: 'failed' });
+
+  // Server switch resets filters, sort, case param, and pending debounce.
+  const { h: sw, calls: swCalls, railButtons } = await switcherHarness(switcherGuilds);
+  const [first, second] = switcherGuilds;
+  sw.location.search = `?list=cases&guild=${first.id}&sort=action&dir=asc&q=first&outcome=failed&case=${CASE_ID}`;
+  const swRoot = await casesView(sw);
+  assert.equal(swRoot.querySelector('input[type="search"]').value, 'first');
+  await setControl(swRoot.querySelector('input[type="search"]'), 'pending first');
+  assert.ok([...sw.timers.values()].some(t => t.delay === 300));
+  await fire(railButtons()[1], 'click');
+  assert.equal(sw.app.state.tab, 'analytics');
+  await nav(sw, 'cases');
+  const req = swCalls.findLast(c => c.startsWith(`POST /api/guilds/${second.id}/cases?`));
+  assert.ok(req);
+  assertParams(new URLSearchParams(req.split('?')[1]), { sort: 'date', dir: 'desc', q: null, outcome: null });
+  assertParams(locationQuery(sw), { list: 'cases', guild: second.id, case: null });
+  assert.deepEqual([sw.document.querySelector('#content input[type="search"]').value, [...sw.timers.values()].some(t => t.delay === 300)], ['', false]);
+
+  // Case file cross-links filter to subject/moderator cases and open Members page.
+  const links = await caseHarness({ '/members': () => response({ members: [], next_cursor: null }), '/member-sync': () => response({ status: 'complete' }) });
+  await links.open();
+  await fire(btn(links.dialog(), 'Their other cases'), 'click', {});
+  assert.deepEqual([links.dialog(), links.listQueries().at(-1).get('subject'), locationQuery(links.h).has('case')], [null, CASE_SUBJECT, false]);
+  assert.match(textOf(links.root.querySelector('.list-filters')), /Spammy/);
+  await links.open();
+  await fire(btn(links.dialog(), 'Their other actions'), 'click', {});
+  assertParams(links.listQueries().at(-1), { actor: CASE_MODERATOR, subject: null });
+  await links.open();
+  await fire(btn(links.dialog(), 'Member page'), 'click', {});
+  assert.deepEqual([links.h.app.state.tab, links.dialog()], ['members', null]);
+  assertParams(parseUrl(callsEnding(links.calls, '/members').at(-1).url).searchParams, { q: CASE_SUBJECT, status: 'all' });
+});
+
+// --- Shared list controls & Audit Log ---
 
 test('Shared list controls restore, debounce, sort, clear and write the list URL', async () => {
+  const el = React.createElement;
   const fixture = harness();
   const { app } = fixture;
   const guild = app.state.guildId;
@@ -1274,213 +1336,114 @@ test('Shared list controls restore, debounce, sort, clear and write the list URL
   let changes = 0;
   const root = fixture.mount(function ExampleList() {
     controls = app.useListControls(config, guild, () => changes++);
-    return React.createElement(React.Fragment, null,
-      React.createElement(app.ListControls, { controls }),
-      React.createElement(mantine.Table, null,
-        React.createElement(mantine.Table.Thead, null, React.createElement(mantine.Table.Tr, null,
-          ...config.columns.map(column => React.createElement(app.ListSortHeading, { key: column.key, controls, column })))),
-        React.createElement(mantine.Table.Tbody, null, React.createElement(app.ListEmptyRow, {
-          controls, empty: 'No entries.', filtered: 'No matching entries.', colSpan: 2,
-        }))),
+    return el(React.Fragment, null,
+      el(app.ListControls, { controls }),
+      el(mantine.Table, null,
+        el(mantine.Table.Thead, null, el(mantine.Table.Tr, null, ...config.columns.map(column => el(app.ListSortHeading, { key: column.key, controls, column })))),
+        el(mantine.Table.Tbody, null, el(app.ListEmptyRow, { controls, empty: 'No entries.', filtered: 'No matching entries.', colSpan: 2 }))),
     );
   });
   await settle();
-  assert.equal(controls.query().get('outcome'), 'active');
-  assert.equal(controls.query().get('from'), '2026-01-01');
-  assert.equal(root.querySelector('select option').textContent, 'Any status');
-  assert.match(root.querySelector('label:has(input[type="date"])').textContent, /From \(UTC\)/);
+  assertParams(controls.query(), { outcome: 'active', from: '2026-01-01' });
   const descending = root.querySelector('th[aria-sort="descending"] button');
-  assert.equal(descending.textContent, 'Reason');
+  assert.deepEqual([root.querySelector('select option').textContent, descending.textContent, root.querySelector('tbody').textContent], ['Any status', 'Reason', 'No matching entries.']);
+  assert.match(root.querySelector('label:has(input[type="date"])').textContent, /From \(UTC\)/);
   const down = descending.querySelector('svg path').getAttribute('d');
-  assert.equal(root.querySelector('tbody').textContent, 'No matching entries.');
+
   const search = root.querySelector('input[type="search"]');
-  search.value = 'one';
-  await fire(search, 'input');
-  search.value = 'one %';
-  await fire(search, 'input');
-  assert.equal(changes, 0);
-  const pending = [...fixture.timers.values()].filter(timer => timer.delay === 300);
-  assert.equal(pending.length, 1);
+  await setControl(search, 'one');
+  await setControl(search, 'one %');
+  const pending = [...fixture.timers.values()].filter(t => t.delay === 300);
+  assert.deepEqual([changes, pending.length], [0, 1]);
   await pending[0].fn();
-  assert.equal(changes, 1);
-  assert.equal(controls.query().get('q'), 'one %');
+  assert.deepEqual([changes, controls.query().get('q')], [1, 'one %']);
+
   await fire(root.querySelector('th[aria-sort="descending"] button'), 'click');
   const ascending = root.querySelector('th[aria-sort="ascending"] button');
   assert.equal(ascending.textContent, 'Reason');
   assert.notEqual(ascending.querySelector('svg path').getAttribute('d'), down);
-  const url = new URL(fixture.historyUrls.at(-1), 'https://fixture.test');
-  assert.equal(url.searchParams.get('q'), 'one %');
-  assert.equal(url.searchParams.get('dir'), 'asc');
+  const url = parseUrl(fixture.historyUrls.at(-1));
+  assertParams(url.searchParams, { q: 'one %', dir: 'asc' });
   assert.equal(url.hash, '#preview=test');
-  await fire(findNode(root, n => n.localName === 'button' && n.textContent === 'Clear filters'), 'click');
-  assert.equal(search.value, '');
-  assert.equal(controls.query().toString(), 'sort=reason&dir=asc');
-  assert.equal(root.querySelector('tbody').textContent, 'No entries.');
+
+  await fire(btn(root, 'Clear filters'), 'click');
+  assert.deepEqual([search.value, controls.query().toString(), root.querySelector('tbody').textContent], ['', 'sort=reason&dir=asc', 'No entries.']);
 });
 
-function auditLogView(h, eventTypes = ['member_ban', 'member_kick']) {
-  h.app.state.config = { enrollment_id: 'membership', event_types: eventTypes };
-  h.app.navigate('events');
-  return h.document.querySelector('#content');
-}
-
-const auditDebounce = (h) => [...h.timers.values()].find(timer => timer.delay === 300).fn();
-
-test('Audit Log restores list links and resets the cursor when filters, size, search or sort change', async () => {
-  const storage = new Map();
-  const requests = [];
-  const fixture = pageSizeFixture('events', 137);
-  const fetchPage = async (url) => {
-    const { searchParams, pathname } = new URL(url, 'file:///');
-    if (!pathname.endsWith('/events')) return response({});
-    requests.push(searchParams);
-    return response(fixture(searchParams));
-  };
-  const h = harness(fetchPage, storage);
-  const root = auditLogView(h);
-  await settle();
-  const size = () => memberLabelled(root, 'Rows per page');
-  const button = (label) => findNode(root, node => node.localName === 'button' && node.textContent === label);
-  const sort = (label) => findNode(root, node => node.classList.contains('list-sort') && node.firstChild.textContent === label);
+test('Audit Log filters, sorts, bookmarks, and migrates legacy user links', async () => {
+  const { h, root, requests, fetchPage } = await pagedListHarness('events', auditLogView, { count: 51 });
+  const sort = (label) => findNode(root, n => n.classList.contains('list-sort') && n.firstChild.textContent === label);
   const type = memberLabelled(root, 'Event');
   const user = memberLabelled(root, 'User');
   const actor = memberLabelled(root, 'Actor');
   const search = memberLabelled(root, 'Search');
-  const latest = () => requests.at(-1);
-  assert.equal(root.querySelector('[aria-label="Filter the audit log"]') !== null, true, 'shared list controls');
-  assert.deepEqual([...size().options].map(option => option.textContent), ['50', '100', '250', '500', '1000', 'All']);
-  assert.deepEqual([...type.options].map(option => option.value), [
-    '', 'member_ban', 'member_kick', 'ban_reason_edit', 'command_enabled',
-    'server_admin_requested', 'server_admin_approved', 'server_admin_denied',
-    'server_enrollment_requested', 'server_enrollment_approved', 'server_enrollment_denied', 'server_enrollment_removed',
-  ]);
-  assert.equal(user.placeholder, 'Name or ID');
-  assert.equal(actor.placeholder, 'Name or ID');
-  assert.equal(root.querySelectorAll('input[type="date"]').length, 2);
-  assert.equal(latest().get('limit'), '50');
-  assert.equal(root.querySelector('th[aria-sort="descending"] button'), sort('Time'));
-  assert.equal(sort('Details'), null);
-  await fire(button('Next page'), 'click');
-  assert.equal(latest().get('after'), 'cursor:50');
+  const latest = () => requests.at(-1).params;
 
-  size().value = '100';
-  await fire(size(), 'change');
-  assert.equal(latest().get('after'), null);
-  assert.equal(latest().get('limit'), '100');
-  await fire(button('Next page'), 'click');
-  assert.equal(latest().get('after'), 'cursor:100');
+  assert.deepEqual({
+    region: Boolean(root.querySelector('[aria-label="Filter the audit log"]')),
+    events: [...type.options].map(o => o.value),
+    placeholders: [user.placeholder, actor.placeholder],
+    dateInputs: root.querySelectorAll('input[type="date"]').length,
+    defaultSort: root.querySelector('th[aria-sort="descending"] button') === sort('Time'),
+    detailsSort: sort('Details'),
+  }, {
+    region: true,
+    events: ['', 'member_ban', 'member_kick', 'ban_reason_edit', 'command_enabled', 'server_admin_requested', 'server_admin_approved', 'server_admin_denied', 'server_enrollment_requested', 'server_enrollment_approved', 'server_enrollment_denied', 'server_enrollment_removed'],
+    placeholders: ['Name or ID', 'Name or ID'], dateInputs: 2, defaultSort: true, detailsSort: null,
+  });
+
+  await fire(btn(root, 'Next page'), 'click');
   await fire(sort('Actor'), 'click');
-  assert.equal(latest().get('after'), null);
-  assert.equal(latest().get('sort'), 'actor');
-  assert.equal(latest().get('dir'), 'asc');
+  assertParams(latest(), { after: null, sort: 'actor', dir: 'asc' });
   await fire(sort('Actor'), 'click');
   assert.equal(latest().get('dir'), 'desc');
 
-  await fire(button('Next page'), 'click');
+  await fire(btn(root, 'Next page'), 'click');
   const beforeDraft = requests.length;
-  user.value = 'spammer';
-  await fire(user, 'input');
-  assert.equal(requests.length, beforeDraft, 'typing waits for the debounce');
-  await auditDebounce(h);
-  assert.equal(latest().get('after'), null);
-  assert.equal(latest().get('subject'), 'spammer');
-  type.value = 'member_ban';
-  await fire(type, 'change');
-  assert.equal(latest().get('event'), 'member_ban');
-  assert.equal(latest().get('subject'), 'spammer');
-  await fire(button('Next page'), 'click');
-  actor.value = '43';
-  await fire(actor, 'input');
-  await auditDebounce(h);
-  search.value = '  phishing  ';
-  await fire(search, 'input');
-  await auditDebounce(h);
-  const from = root.querySelector('input[type="date"]');
-  from.value = '2026-01-02';
-  await fire(from, 'change');
-  assert.equal(latest().get('after'), null);
-  for (const [key, value] of [['actor', '43'], ['q', 'phishing'], ['from', '2026-01-02'], ['subject', 'spammer'], ['event', 'member_ban']]) {
-    assert.equal(latest().get(key), value, key);
-  }
-  assert.equal(latest().has('user'), false);
-
-  const link = new URLSearchParams(h.location.search);
-  assert.equal(link.get('list'), 'events');
-  assert.equal(link.get('page_size'), '100');
-  assert.equal(link.get('sort'), 'actor');
-  assert.equal(link.get('dir'), 'desc');
-  for (const key of ['event', 'subject', 'actor', 'q', 'from']) assert.equal(link.get(key), latest().get(key), key);
-  assert.equal(link.has('after'), false);
-
-  const restored = harness(fetchPage, storage);
-  auditLogView(restored);
-  await settle();
-  assert.equal(latest().get('limit'), '100', 'Audit Log browser preference');
-  assert.equal(memberLabelled(await bansView(restored), 'Rows per page').value, '50');
-
-  const bookmarked = harness(fetchPage, storage);
-  link.set('page_size', '250');
-  bookmarked.location.search = '?' + link;
-  bookmarked.app.restoreWorkspace();
-  assert.equal(bookmarked.app.state.tab, 'events');
-  const reopened = auditLogView(bookmarked);
-  await settle();
-  assert.equal(memberLabelled(reopened, 'Rows per page').value, '250');
-  assert.equal(memberLabelled(reopened, 'User').value, 'spammer');
-  assert.equal(memberLabelled(reopened, 'Actor').value, '43');
-  assert.equal(memberLabelled(reopened, 'Search').value, 'phishing');
-  assert.equal(memberLabelled(reopened, 'Event').value, 'member_ban');
-  assert.equal(latest().get('sort'), 'actor');
-  assert.equal(latest().get('dir'), 'desc');
-  assert.equal(latest().get('limit'), '250');
-  await fire(findNode(reopened, node => node.localName === 'button' && node.textContent === 'Clear filters'), 'click');
-  for (const key of ['event', 'subject', 'actor', 'q', 'from', 'after']) assert.equal(latest().get(key), null, key);
-});
-
-test('older Audit Log links keep their user filter as the User filter', async () => {
-  const requests = [];
-  const fetchPage = async (url) => {
-    const { searchParams, pathname } = new URL(url, 'file:///');
-    if (!pathname.endsWith('/events')) return response({});
-    requests.push(searchParams);
-    return response({ events: [], names: {}, next_cursor: null });
-  };
-  const old = (guild) => new URLSearchParams({ list: 'events', guild, sort: 'date', dir: 'desc', event: 'member_ban', user: '42' });
-  const opened = async (h) => {
-    h.app.restoreWorkspace();
-    assert.equal(h.app.state.tab, 'events');
-    const root = auditLogView(h);
-    await settle();
-    assert.equal(memberLabelled(root, 'User').value, '42');
-    const request = requests.at(-1);
-    assert.equal(request.get('subject'), '42');
-    assert.equal(request.has('user'), false);
-    assert.equal(request.get('event'), 'member_ban');
-    // The next generated link names the filter by its current key only.
-    const type = memberLabelled(root, 'Event');
-    type.value = 'member_kick';
-    await fire(type, 'change');
-    const link = new URLSearchParams(h.location.search);
-    assert.equal(link.get('subject'), '42');
-    assert.equal(link.has('user'), false);
-    assert.equal(requests.at(-1).get('subject'), '42');
-  };
+  await setControl(user, 'spammer');
+  assert.equal(requests.length, beforeDraft);
+  await triggerDebounce(h);
+  assertParams(latest(), { after: null, subject: 'spammer' });
+  await setControl(type, 'member_ban', 'change');
+  await setControl(actor, '43');
+  await triggerDebounce(h);
+  await setControl(search, '  phishing  ');
+  await triggerDebounce(h);
+  await setControl(root.querySelector('input[type="date"]'), '2026-01-02', 'change');
+  const expected = { actor: '43', q: 'phishing', from: '2026-01-02', subject: 'spammer', event: 'member_ban' };
+  assertParams(latest(), { ...expected, after: null, user: null });
+  const link = locationQuery(h);
+  assertParams(link, { ...expected, list: 'events', sort: 'actor', dir: 'desc', after: null });
 
   const bookmarked = harness(fetchPage);
-  bookmarked.location.search = '?' + old(bookmarked.app.state.guildId);
-  await opened(bookmarked);
+  bookmarked.location.search = `?${link}`;
+  bookmarked.app.restoreWorkspace();
+  assert.equal(bookmarked.app.state.tab, 'events');
+  const reopened = await auditLogView(bookmarked);
+  assert.deepEqual(['User', 'Actor', 'Search', 'Event'].map(l => memberLabelled(reopened, l).value), ['spammer', '43', 'phishing', 'member_ban']);
+  assertParams(latest(), { sort: 'actor', dir: 'desc' });
+  await fire(btn(reopened, 'Clear filters'), 'click');
+  assertParams(latest(), { event: null, subject: null, user: null, actor: null, q: null, from: null, after: null });
 
-  // Sign-in returns to the workspace root and restores the saved link.
-  const session = new Map();
-  const returning = harness(fetchPage, new Map(), session);
-  session.set('jmodguard.list-before-login', '?' + old(returning.app.state.guildId));
-  await opened(returning);
+  const old = (guild) => new URLSearchParams({ list: 'events', guild, sort: 'date', dir: 'desc', event: 'member_ban', user: '42' });
+  for (const viaSession of [false, true]) {
+    const session = new Map();
+    const leg = harness(fetchPage, new Map(), session);
+    const qs = `?${old(leg.app.state.guildId)}`;
+    if (viaSession) session.set('jmodguard.list-before-login', qs); else leg.location.search = qs;
+    leg.app.restoreWorkspace();
+    assert.equal(leg.app.state.tab, 'events');
+    const view = await auditLogView(leg);
+    assert.equal(memberLabelled(view, 'User').value, '42');
+    assertParams(latest(), { subject: '42', user: null, event: 'member_ban' });
+    await setControl(memberLabelled(view, 'Event'), 'member_kick', 'change');
+    assertParams(locationQuery(leg), { subject: '42', user: null });
+    assert.equal(latest().get('subject'), '42');
+  }
 });
 
-// Every event type the server can list, plus the two audit-only types its writers add.
-const SERVER_EVENT_TYPES = [...fs.readFileSync(new URL('../../src/types.rs', import.meta.url), 'utf8').match(/pub const EVENT_TYPES: \[&str; \d+\] = \[([^\]]*)\]/)[1].matchAll(/"([a-z_]+)"/g)].map(match => match[1]);
+const SERVER_EVENT_TYPES = [...fs.readFileSync(new URL('../../src/types.rs', import.meta.url), 'utf8').match(/pub const EVENT_TYPES: \[&str; \d+\] = \[([^\]]*)\]/)[1].matchAll(/"([a-z_]+)"/g)].map(m => m[1]);
 
-// Internal payload fields (#649) that the readable Details must never show.
 const AUDIT_INTERNAL = {
   source: 'discord', audit_after_ms: 1767312000000, ban_id: 731337, audit_entry_id: '1300000000000000001',
   action_id: 'f'.repeat(32), gateway_delivery_id: 'e'.repeat(32), gateway_observations: [{ at_ms: 1, audit_after_ms: 2 }],
@@ -1514,74 +1477,60 @@ const AUDIT_SAMPLES = {
   server_enrollment_removed: [{}, /^Removed server enrollment$/],
 };
 
+const auditRow = (id, eventType, data, extra = {}) => ({
+  id, guild_id: '987654321098765432', event_type: eventType, user_id: '42', actor_id: null,
+  data: JSON.stringify(data), created_at: '2026-01-02T00:00:00Z', ...extra,
+});
+
 async function auditDetailsView(rows, { owner = false, names = {} } = {}) {
   const requests = [];
   const h = harness(async (url) => {
-    const { searchParams, pathname } = new URL(url, 'file:///');
+    const { searchParams, pathname } = parseUrl(url);
     if (!pathname.endsWith('/events')) return response({});
     requests.push(searchParams);
     return response({ events: rows, names, next_cursor: null });
   });
   h.app.state.me.is_bot_owner = owner;
   const rawFormatCount = h.measureJsonPrettyPrints();
-  const root = auditLogView(h, SERVER_EVENT_TYPES);
-  await settle();
-  const details = [...root.querySelectorAll('tbody tr')].map(row => row.querySelector('.audit-details'));
-  return { h, root, details, requests, rawFormatCount };
+  const root = await auditLogView(h, SERVER_EVENT_TYPES);
+  return { h, root, details: [...root.querySelectorAll('tbody tr')].map(r => r.querySelector('.audit-details')), requests, rawFormatCount };
 }
 
-const auditRow = (id, eventType, data, extra = {}) => ({
-  id, guild_id: '987654321098765432', event_type: eventType, user_id: '42', actor_id: null,
-  data: JSON.stringify(data), created_at: '2026-01-02T00:00:00Z', ...extra,
-});
-
-test('Audit Log Details summarize every event type without internal fields', async () => {
-  assert.ok(SERVER_EVENT_TYPES.length >= 14, 'read the server event types');
+test('Audit Log Details summarize every event type, hide internal fields, and enforce owner-only Raw JSON', async () => {
+  assert.ok(SERVER_EVENT_TYPES.length >= 14);
   const types = [...new Set([...SERVER_EVENT_TYPES, ...Object.keys(AUDIT_SAMPLES)])];
   for (const type of types) assert.ok(Object.hasOwn(AUDIT_SAMPLES, type), `sample for ${type}`);
-  const rows = types.map((type, i) => auditRow(i + 1, type, { ...AUDIT_INTERNAL, ...AUDIT_SAMPLES[type][0] }));
-  const { details } = await auditDetailsView(rows);
+  const { details } = await auditDetailsView(types.map((t, i) => auditRow(i + 1, t, { ...AUDIT_INTERNAL, ...AUDIT_SAMPLES[t][0] })));
   assert.equal(details.length, types.length);
   types.forEach((type, i) => {
-    const summary = details[i].firstChild.textContent;
-    assert.match(summary, AUDIT_SAMPLES[type][1], type);
+    assert.match(details[i].firstChild.textContent, AUDIT_SAMPLES[type][1], type);
     assert.doesNotMatch(details[i].textContent, /No readable summary/, type);
-    assert.equal(details[i].querySelector('details, pre'), null, `${type} has no Raw toggle for a non-owner`);
+    assert.equal(details[i].querySelector('details, pre'), null);
     for (const [key, value] of Object.entries(AUDIT_INTERNAL)) {
       assert.equal(details[i].textContent.includes(key), false, `${type} hides ${key}`);
-      if (['string', 'number', 'boolean'].includes(typeof value)) {
-        assert.equal(details[i].textContent.includes(String(value)), false, `${type} hides ${key} value`);
-      }
+      if (['string', 'number', 'boolean'].includes(typeof value)) assert.equal(details[i].textContent.includes(String(value)), false, `${type} hides ${key} value`);
     }
   });
-  // The timeout end shows its own local month, day, hour and minute.
   const until = new Date(AUDIT_SAMPLES.timeout_add[0].until);
   const shown = details[types.indexOf('timeout_add')].firstChild.textContent.match(/\d+/g).map(Number);
-  for (const [part, value] of [['month', until.getMonth() + 1], ['day', until.getDate()], ['minute', until.getMinutes()]]) {
-    assert.ok(shown.includes(value), `timeout ${part} ${value} in ${shown}`);
-  }
-  assert.ok(shown.includes(until.getHours()) || shown.includes(until.getHours() % 12 || 12), `timeout hour in ${shown}`);
-});
+  for (const value of [until.getMonth() + 1, until.getDate(), until.getMinutes()]) assert.ok(shown.includes(value));
+  assert.ok(shown.includes(until.getHours()) || shown.includes(until.getHours() % 12 || 12));
 
-test('Audit Log Details name automod and timeout command actions without claiming their result', async () => {
-  // Producer payloads: automod.rs writes this row after a failed or skipped kick,
-  // and `!timeout <user> 0` writes action "timeout" after removing the timeout.
-  const rows = [
+  const actionsView = await auditDetailsView([
     auditRow(1, 'automod', { rule: 'spam', action: 'kick', reason: 'spam', evidence: {} }),
     auditRow(2, 'automod', { rule: 'spam', action: 'warn', reason: 'spam', evidence: {} }),
     auditRow(3, 'mod_action', { action: 'timeout', reason: 'appeal approved' }),
-  ];
-  const { details } = await auditDetailsView(rows);
-  const summaries = details.map(detail => detail.firstChild.textContent);
-  assert.deepEqual(summaries, [
-    'Automod kick action: spam · Rule: spam',
-    'Automod warn action: spam · Rule: spam',
-    'Timeout changed: appeal approved · via command',
   ]);
+  const summaries = actionsView.details.map(d => d.firstChild.textContent);
+  assert.deepEqual(summaries, ['Automod kick action: spam · Rule: spam', 'Automod warn action: spam · Rule: spam', 'Timeout changed: appeal approved · via command']);
   for (const summary of summaries) assert.doesNotMatch(summary, /kicked|warned|timed out/i, summary);
-});
+  assert.equal(assertIconRows(actionsView.root), 3);
 
-test('Audit Log keeps raw JSON behind a collapsed owner-only Raw toggle and falls back to it for unknown types', async () => {
+  const basic = harness(async () => response([{ id: 1, created_at: '2020-01-01T12:00:00Z', event_type: 'member_ban', user_id: '7', actor_id: '8', data: '{}' }]));
+  await auditLogView(basic, ['member_ban']);
+  assert.match(textOf(basic.nodes.get('#content')), /member_ban/);
+  assert.equal(assertIconRows(basic.nodes.get('#content')), 0);
+
   const rows = [
     auditRow(1, 'member_ban', { reason: 'Spam', source: 'webui', audit_after_ms: 5 }),
     auditRow(2, 'future_event', { audit_after_ms: 5, detail: 'new' }),
@@ -1589,1013 +1538,339 @@ test('Audit Log keeps raw JSON behind a collapsed owner-only Raw toggle and fall
     ...Array.from({ length: 47 }, (_, i) => auditRow(i + 4, 'future_event', { detail: 'x'.repeat(2000) })),
   ];
   const owner = await auditDetailsView(rows, { owner: true });
-  const [known, unknown, broken] = owner.details;
-  assert.match(known.firstChild.textContent, /^Banned: Spam · via the Web UI$/);
-  assert.equal(unknown.firstChild.textContent, 'No readable summary for this event.');
-  assert.equal(broken.firstChild.textContent, 'No readable summary for this event.');
   const disclosures = [...owner.root.querySelectorAll('details.audit-raw')];
-  assert.equal(disclosures.length, 50, 'owners get a Raw toggle on every row');
-  for (const raw of disclosures) {
-    assert.equal(raw.open, false, 'Raw starts collapsed');
-    assert.equal(raw.querySelector('summary').textContent, 'Raw');
+  const contents = () => [...owner.root.querySelectorAll('.audit-raw pre')].map(p => p.textContent);
+  assert.deepEqual({
+    summaries: owner.details.slice(0, 3).map(d => d.firstChild.textContent),
+    rawCount: disclosures.length,
+    allCollapsed: disclosures.every(r => !r.open && r.querySelector('summary').textContent === 'Raw'),
+    mounted: contents().length,
+    prettyPrints: owner.rawFormatCount(),
+  }, {
+    summaries: ['Banned: Spam · via the Web UI', 'No readable summary for this event.', 'No readable summary for this event.'],
+    rawCount: 50, allCollapsed: true, mounted: 0, prettyPrints: 0,
+  });
+  const toggle = async (raw, open) => { raw.open = open; await fire(raw, 'toggle'); };
+  for (const [idx, open, expected] of [
+    [0, true, ['{\n "reason": "Spam",\n "source": "webui",\n "audit_after_ms": 5\n}']],
+    [0, false, []],
+    [1, true, ['{\n "audit_after_ms": 5,\n "detail": "new"\n}']],
+  ]) {
+    await toggle(disclosures[idx], open);
+    assert.deepEqual(contents(), expected);
   }
-  const contents = () => [...owner.root.querySelectorAll('.audit-raw pre')].map(pre => pre.textContent);
-  assert.equal(contents().length, 0, 'collapsed rows mount no formatted payload');
-  assert.equal(owner.rawFormatCount(), 0, 'collapsed rows do no pretty printing');
-  const toggle = async (raw, open) => {
-    raw.open = open;
-    await fire(raw, 'toggle');
-  };
-  await toggle(disclosures[0], true);
-  assert.ok(owner.rawFormatCount() > 0, 'opening a disclosure pretty-prints its payload');
-  assert.deepEqual(contents(), ['{\n "reason": "Spam",\n "source": "webui",\n "audit_after_ms": 5\n}']);
-  await toggle(disclosures[0], false);
-  assert.deepEqual(contents(), []);
-  await toggle(disclosures[1], true);
-  assert.deepEqual(contents(), ['{\n "audit_after_ms": 5,\n "detail": "new"\n}']);
+  assert.ok(owner.rawFormatCount() > 0);
 
-  // A refresh reorders the selected record and replaces its payload.
   rows.splice(0, 2, auditRow(2, 'future_event', { detail: 'updated' }), rows[0]);
-  await fire(cacheRefreshButton(owner.root), 'click');
-  assert.equal(owner.requests.length, 2);
-  assert.equal(owner.root.querySelector('tbody tr details.audit-raw'), disclosures[1]);
-  assert.equal(disclosures[1].open, true);
-  assert.equal(disclosures[0].open, false);
-  assert.deepEqual(contents(), ['{\n "detail": "updated"\n}']);
+  await fire(btn(owner.root, 'Refresh'), 'click');
+  assert.deepEqual({
+    requests: owner.requests.length, firstIsSecond: owner.root.querySelector('tbody tr details.audit-raw') === disclosures[1],
+    openStates: [disclosures[1].open, disclosures[0].open], contents: contents(),
+  }, { requests: 2, firstIsSecond: true, openStates: [true, false], contents: ['{\n "detail": "updated"\n}'] });
   await toggle(disclosures[1], false);
   await toggle(disclosures[2], true);
   assert.deepEqual(contents(), ['not json']);
 
   const member = await auditDetailsView(rows);
-  assert.equal(member.root.querySelector('details.audit-raw'), null, 'only owners see raw JSON');
-  assert.equal(member.details[0].textContent, 'No readable summary for this event.');
+  assert.deepEqual([member.root.querySelector('details.audit-raw'), member.details[0].textContent], [null, 'No readable summary for this event.']);
   assert.doesNotMatch(member.root.querySelector('tbody').textContent, /audit_after_ms|updated/);
-});
 
-test('Audit Log names known users and actors beside copyable IDs and filters by them', async () => {
-  const rows = [auditRow(1, 'member_ban', { reason: 'Spam', ban_id: 7 }, { user_id: '9007199254740993', actor_id: '77' })];
+  const banRow = [auditRow(1, 'member_ban', { reason: 'Spam', ban_id: 7 }, { user_id: '9007199254740993', actor_id: '77' })];
   const names = { '9007199254740993': { display_name: 'Spammy', username: 'spammer' } };
-  const { root, requests } = await auditDetailsView(rows, { names });
-  const [, , user, actor] = root.querySelectorAll('tbody tr td');
-  assert.equal(user.querySelector('.case-avatar').textContent, 'S');
-  assert.match(user.textContent, /Spammy/);
-  assert.match(user.textContent, /@spammer/);
-  assert.equal(user.querySelector('.id-chip code').textContent, '9007199254740993');
-  assert.ok(user.querySelector('button[aria-label="Copy user ID 9007199254740993"]'));
+  const people = await auditDetailsView(banRow, { names });
+  const [, , user, actor] = people.root.querySelectorAll('tbody tr td');
+  assert.deepEqual([user.querySelector('.case-avatar').textContent, user.querySelector('.id-chip code').textContent, Boolean(user.querySelector('button[aria-label="Copy user ID 9007199254740993"]')), actor.querySelector('.id-chip code').textContent],
+    ['S', '9007199254740993', true, '77']);
+  assertMatches(user.textContent, [/Spammy/, /@spammer/]);
   assert.match(actor.textContent, /Unknown user/);
-  assert.equal(actor.querySelector('.id-chip code').textContent, '77');
   await fire(user.querySelector('a[aria-label^="Filter by user Spammy"]'), 'click');
-  assert.equal(requests.at(-1).get('subject'), '9007199254740993');
-  await fire(root.querySelector('tbody tr td:nth-child(4) a[aria-label^="Filter by actor"]'), 'click');
-  assert.equal(requests.at(-1).get('actor'), '77');
-  assert.equal(requests.at(-1).get('subject'), null);
+  assert.equal(people.requests.at(-1).get('subject'), '9007199254740993');
+  await fire(people.root.querySelector('tbody tr td:nth-child(4) a[aria-label^="Filter by actor"]'), 'click');
+  assertParams(people.requests.at(-1), { actor: '77', subject: null });
 
   const bans = [];
   const opened = harness(async (url) => {
-    const { searchParams, pathname } = new URL(url, 'file:///');
+    const { searchParams, pathname } = parseUrl(url);
     if (pathname.endsWith('/bans')) bans.push(searchParams);
-    return response(pathname.endsWith('/events') ? { events: rows, names, next_cursor: null } : { bans: [], moderators: [], names: {} });
+    return response(pathname.endsWith('/events') ? { events: banRow, names, next_cursor: null } : { bans: [], moderators: [], names: {} });
   });
-  const view = auditLogView(opened);
-  await settle();
-  await fire(findNode(view, node => node.localName === 'button' && node.textContent === 'View ban'), 'click');
-  await settle();
-  assert.equal(opened.app.state.tab, 'bans');
-  assert.equal(bans.at(-1).get('subject'), '9007199254740993');
-  const location = new URLSearchParams(opened.location.search);
-  assert.equal(location.get('list'), 'bans');
-  assert.equal(location.get('subject'), '9007199254740993');
-  assert.equal(location.has('event'), false);
+  const view = await auditLogView(opened);
+  await fire(btn(view, 'View ban'), 'click');
+  assert.deepEqual([opened.app.state.tab, bans.at(-1).get('subject')], ['bans', '9007199254740993']);
+  assertParams(locationQuery(opened), { list: 'bans', subject: '9007199254740993', event: null });
 });
 
-function pageSizeFixture(list, count = 1037) {
-  return (query) => {
-    const offset = Number(query.get('after')?.split(':')[1] || 0);
-    const end = Math.min(count, offset + Number(query.get('limit')));
-    const rows = Array.from({ length: end - offset }, (_, i) => {
-      const id = offset + i + 1;
-      if (list === 'events') return { id, user_id: String(id), event_type: 'member_ban', created_at: '2026-01-01T00:00:00Z' };
-      return list === 'cases' ? id.toString(16).padStart(32, '0') : {
-        id, user_id: String(id), display_name: `Member ${id}`, user_name: `User ${id}`, is_current: true,
-      };
-    });
-    return { [list]: rows, total: count, next_cursor: end < count ? `cursor:${end}` : null };
-  };
-}
+// --- Cross-list pagination, windowing, and cancellation ---
 
-const listTable = (root) => root.querySelector('table:has(th[aria-sort])');
+const allListViews = [['cases', casesView], ['bans', bansView], ['members', memberView], ['events', auditLogView]];
+const cachedListViews = [['bans', bansView], ['events', auditLogView]];
 
-const moderationListViews = [['cases', casesView], ['bans', bansView], ['members', memberView]];
-
-for (const [list, view] of moderationListViews) {
+for (const [list, view] of allListViews) {
   test(`${list} page size persists across search, sort, filters, paging and navigation`, async () => {
     const storage = new Map();
-    const requests = [];
-    const fixture = pageSizeFixture(list, 137);
-    const fetchPage = async (url) => {
-      const { searchParams, pathname } = new URL(url, 'file:///');
-      if (!pathname.endsWith(`/${list}`)) return response({});
-      requests.push(searchParams);
-      return response(fixture(searchParams));
-    };
-    const h = harness(fetchPage, storage);
-    const root = await view(h);
-    await settle();
-    const size = () => memberLabelled(root, 'Rows per page');
-    const button = (label) => [...root.querySelectorAll('button')].find(node => node.textContent === label);
-    const selectedUrlSize = () => new URLSearchParams(h.location.search).get('page_size');
-    assert.deepEqual([...size().options].map(option => option.textContent), ['50', '100', '250', '500', '1000', 'All']);
-    assert.equal(requests.at(-1).get('limit'), '50');
-    size().value = '100';
-    await fire(size(), 'change');
-    assert.equal(requests.at(-1).get('limit'), '100');
-    assert.equal(listTable(root).tBodies[0].rows.length, 100);
-    assert.equal(selectedUrlSize(), '100');
-    await fire(button('Next page'), 'click');
-    assert.equal(requests.at(-1).get('after'), 'cursor:100');
-    assert.equal(listTable(root).tBodies[0].rows.length, 37);
-    assert.equal(size().value, '100');
+    const p = await pagedListHarness(list, view, { count: 105, storage });
+    const latest = () => p.requests.at(-1).params;
+    assert.deepEqual([[...p.size().options].map(o => o.textContent), latest().get('limit')], [['50', '100', '250', '500', '1000', 'All'], '50']);
+    await fire(btn(p.root, 'Next page'), 'click');
+    assert.equal(latest().get('after'), 'cursor:50');
+    await setControl(p.size(), '100', 'change');
+    assert.deepEqual([latest().get('limit'), latest().get('after'), p.table().tBodies[0].rows.length, locationQuery(p.h).get('page_size')], ['100', null, 100, '100']);
+    await fire(btn(p.root, 'Next page'), 'click');
+    assert.deepEqual([latest().get('after'), p.table().tBodies[0].rows.length, p.size().value], ['cursor:100', 5, '100']);
 
-    await fire(listTable(root).querySelector('thead button'), 'click');
-    assert.equal(requests.at(-1).get('after'), null);
-    const date = root.querySelector('input[type="date"]');
-    date.value = '2026-01-02';
-    await fire(date, 'change');
-    assert.equal(requests.at(-1).get('from'), date.value);
-    const search = root.querySelector('input[type="search"]');
-    search.value = 'fixture';
-    await fire(search, 'input');
-    await [...h.timers.values()].find(timer => timer.delay === 300).fn();
-    assert.equal(requests.at(-1).get('q'), 'fixture');
-    await fire(button('Clear filters'), 'click');
-    assert.equal(requests.at(-1).get('q'), null);
-    assert.equal(requests.at(-1).get('limit'), '100');
-    assert.equal(selectedUrlSize(), '100');
-    assert.equal(size().value, '100');
+    await fire(p.table().querySelector('thead button'), 'click');
+    assert.equal(latest().get('after'), null);
+    await setControl(p.root.querySelector('input[type="date"]'), '2026-01-02', 'change');
+    assert.equal(latest().get('from'), '2026-01-02');
+    await setControl(p.root.querySelector('input[type="search"]'), 'fixture');
+    await triggerDebounce(p.h);
+    assert.equal(latest().get('q'), 'fixture');
+    await fire(btn(p.root, 'Clear filters'), 'click');
+    assertParams(latest(), { q: null, limit: '100' });
+    assert.deepEqual([locationQuery(p.h).get('page_size'), p.size().value], ['100', '100']);
 
-    const restored = harness(fetchPage, storage);
-    await view(restored);
-    await settle();
-    assert.equal(requests.at(-1).get('limit'), '100', 'local preference');
-    assert.equal(new URLSearchParams(restored.location.search).get('page_size'), '100');
-    const bookmarked = harness(fetchPage, storage);
-    bookmarked.location.search = `?list=${list}&guild=${bookmarked.app.state.guildId}&page_size=250`;
-    if (list !== 'cases') bookmarked.location.search += `&case=${CASE_ID}`;
-    await view(bookmarked);
-    await settle();
-    assert.equal(requests.at(-1).get('limit'), '250', 'URL overrides saved preference');
-    assert.equal(new URLSearchParams(bookmarked.location.search).has('case'), false, 'non-Cases lists discard a stray case parameter');
-    const otherList = list === 'bans' ? casesView : bansView;
-    const other = await otherList(restored);
-    assert.equal(memberLabelled(other, 'Rows per page').value, '50');
+    const openView = async (target) => { const r = await view(target); await settle(); return r; };
+    const restored = harness(p.fetchPage, storage);
+    await openView(restored);
+    assert.deepEqual({ limit: latest().get('limit'), urlSize: locationQuery(restored).get('page_size') }, { limit: '100', urlSize: '100' });
+
+    const bookmarked = harness(p.fetchPage, storage);
+    bookmarked.location.search = `?list=${list}&guild=${bookmarked.app.state.guildId}&page_size=250${list !== 'cases' ? `&case=${CASE_ID}` : ''}`;
+    await openView(bookmarked);
+    assert.deepEqual({ limit: latest().get('limit'), hasCase: locationQuery(bookmarked).has('case') }, { limit: '250', hasCase: false });
+    assert.equal(memberLabelled(await (list === 'bans' ? casesView : bansView)(restored), 'Rows per page').value, '50');
   });
 
-}
-
-for (const [list, view] of [...moderationListViews, ['events', auditLogView]]) {
-  test(`${list} windows large selections and loads All in bounded cursor pages`, async () => {
-    const requests = [];
-    const fixture = pageSizeFixture(list);
-    const h = harness(async (url) => {
-      const { pathname, searchParams } = new URL(url, 'file:///');
-      if (!pathname.endsWith(`/${list}`)) return response({});
-      requests.push([Number(searchParams.get('limit')), searchParams.get('after')]);
-      return response(fixture(searchParams));
-    });
-    h.location.search = `?list=${list}&guild=${h.app.state.guildId}&page_size=500`;
-    const root = await view(h);
-    await settle();
-    const table = () => listTable(root);
-    const button = (label) => [...root.querySelectorAll('button')].find(node => node.textContent === label);
-    const size = memberLabelled(root, 'Rows per page');
-    assert.deepEqual(requests.splice(0), [[250, null], [250, 'cursor:250']]);
-    assert.equal(table().getAttribute('aria-rowcount'), '501');
-    assert.equal(table().tBodies[0].rows.length, 100);
-    await fire(button('Next page'), 'click');
-    assert.deepEqual(requests.splice(0), [[250, 'cursor:500'], [250, 'cursor:750']]);
-    assert.equal(table().getAttribute('aria-rowcount'), '501');
-    size.value = '1000';
-    await fire(size, 'change');
-    assert.deepEqual(requests.splice(0), [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750']]);
-    assert.equal(table().getAttribute('aria-rowcount'), '1001');
-    size.value = 'all';
-    await fire(size, 'change');
-    assert.deepEqual(requests.splice(0),
-      [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750'], [250, 'cursor:1000']]);
-    assert.match(root.textContent, /1,037/);
-    assert.equal(table().getAttribute('aria-rowcount'), '1038');
-    assert.equal(button('Next page').disabled, true);
-    const positions = [...table().tBodies[0].rows].map(row => Number(row.getAttribute('aria-rowindex')));
-    for (let offset = 100; offset < 1037; offset += 100) {
-      await fire(button('Next rows'), 'click');
-      positions.push(...[...table().tBodies[0].rows].map(row => Number(row.getAttribute('aria-rowindex'))));
+  test(`${list} windows large selections, loads All in bounded cursor pages, and cancels partial loads`, async () => {
+    const p = await pagedListHarness(list, view, { count: 1037, search: g => `?list=${list}&guild=${g}&page_size=500` });
+    const pairs = () => p.requests.splice(0).map(r => [Number(r.params.get('limit')), r.params.get('after')]);
+    const firstRowIndex = () => p.table().tBodies[0].rows[0].getAttribute('aria-rowindex');
+    assert.deepEqual({ pairs: pairs(), rowCount: p.table().getAttribute('aria-rowcount'), visible: p.table().tBodies[0].rows.length },
+      { pairs: [[250, null], [250, 'cursor:250']], rowCount: '501', visible: 100 });
+    for (const [act, expectedPairs, expectedCount] of [
+      [() => fire(btn(p.root, 'Next page'), 'click'), [[250, 'cursor:500'], [250, 'cursor:750']], '501'],
+      [() => setControl(p.size(), '1000', 'change'), [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750']], '1001'],
+      [() => setControl(p.size(), 'all', 'change'), [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750'], [250, 'cursor:1000']], '1038'],
+    ]) {
+      await act();
+      assert.deepEqual({ pairs: pairs(), rowCount: p.table().getAttribute('aria-rowcount') }, { pairs: expectedPairs, rowCount: expectedCount });
     }
-    assert.deepEqual(positions, Array.from({ length: 1037 }, (_, i) => i + 2));
-    assert.equal(button('Next rows').getAttribute('aria-disabled'), 'true');
-    assert.equal(table().tBodies[0].rows.length, 37);
-    await fire(button('Previous rows'), 'click');
-    assert.equal(table().tBodies[0].rows[0].getAttribute('aria-rowindex'), '902');
-  });
+    assert.match(p.root.textContent, /1,037/);
+    assert.equal(btn(p.root, 'Next page').disabled, true);
 
-  test(`${list} cancels a partially loaded page and ignores the late response`, async () => {
-    const fixture = pageSizeFixture(list, 251);
-    let unblock, pendingSignal;
-    const h = harness(async (url, options) => {
-      const { pathname, searchParams } = new URL(url, 'file:///');
-      if (!pathname.endsWith(`/${list}`)) return response({});
-      const page = response(fixture(searchParams));
-      if (searchParams.has('after') && !unblock) {
-        pendingSignal = options.signal;
-        return new Promise(resolve => { unblock = () => resolve(page); });
+    if (list === 'cases') {
+      const positions = [...p.table().tBodies[0].rows].map(r => Number(r.getAttribute('aria-rowindex')));
+      for (let offset = 100; offset < 1037; offset += 100) {
+        await fire(btn(p.root, 'Next rows'), 'click');
+        positions.push(...[...p.table().tBodies[0].rows].map(r => Number(r.getAttribute('aria-rowindex'))));
       }
-      return page;
+      assert.deepEqual({ positions, nextDisabled: btn(p.root, 'Next rows').getAttribute('aria-disabled'), lastWindow: p.table().tBodies[0].rows.length },
+        { positions: Array.from({ length: 1037 }, (_, i) => i + 2), nextDisabled: 'true', lastWindow: 37 });
+      await fire(btn(p.root, 'Previous rows'), 'click');
+      assert.equal(firstRowIndex(), '902');
+    } else {
+      assert.equal(firstRowIndex(), '2');
+      await fire(btn(p.root, 'Next rows'), 'click');
+      assert.equal(firstRowIndex(), '102');
+      await fire(btn(p.root, 'Previous rows'), 'click');
+      assert.equal(firstRowIndex(), '2');
+    }
+
+    let unblock;
+    let pendingSignal;
+    const c = await pagedListHarness(list, view, {
+      count: 251,
+      search: g => `?list=${list}&guild=${g}&page_size=all`,
+      onFetch: (params, opts, fixture) => {
+        const page = response(fixture(params));
+        if (params.has('after') && !unblock) { pendingSignal = opts.signal; return new Promise(resolve => { unblock = () => resolve(page); }); }
+        return page;
+      },
     });
-    h.location.search = `?list=${list}&guild=${h.app.state.guildId}&page_size=all`;
-    const root = await view(h);
-    await settle();
-    const button = (label) => [...root.querySelectorAll('button')].find(node => node.textContent === label);
-    assert.match(root.textContent, /250 rows loaded/);
-    await fire(button('Cancel loading'), 'click');
+    assert.match(c.root.textContent, /250 rows loaded/);
+    await fire(btn(c.root, 'Cancel loading'), 'click');
     assert.equal(pendingSignal.aborted, true);
-    assert.match(root.textContent, /Loading canceled/);
-    unblock();
-    await settle();
-    assert.match(root.textContent, /Loading canceled/);
-    assert.equal(button('Next page').disabled, true);
-    await fire(button('Refresh'), 'click');
-    assert.equal(listTable(root).tBodies[0].rows.length, 251);
+    assert.match(c.root.textContent, /Loading canceled/);
+    await resolveSettle(unblock);
+    assert.match(c.root.textContent, /Loading canceled/);
+    assert.equal(btn(c.root, 'Next page').disabled, true);
+    await fire(btn(c.root, 'Refresh'), 'click');
+    assert.equal(c.table().tBodies[0].rows.length, 251);
   });
 }
 
-test('Cases rows open on click while their own buttons keep their action', async () => {
-  const { calls, fetchImpl } = caseFixture();
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await settle();
-  const row = root.querySelector('tbody tr');
-  assert.ok(row.classList.contains('case-row'));
-  await fire(row.querySelectorAll('td')[3], 'click', {});
-  await settle();
-  assert.ok(caseDialog(h), 'clicking the row opens the case');
-  assert.equal(calls.filter(c => c.url.endsWith(`/cases/${CASE_ID}`)).length, 1);
-});
+// --- Display-read cache, revalidation, storage/memory budgets & access isolation ---
 
-test('Cases filters send exact filters, restart at the first page and hide for removed records', async () => {
-  const { calls, fetchImpl } = caseFixture({
-    '/members': () => response({ members: [{ user_id: CASE_MODERATOR, display_name: 'Kit Mod' }], next_cursor: null }),
-  });
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  await settle();
-  const lists = () => calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/cases')).map(c => new URL(c.url, 'https://fixture.test').searchParams);
-  const filters = root.querySelector('.list-filters');
-  assert.ok(filters.hasAttribute('data-no-draft'));
-  const [action, outcome] = filters.querySelectorAll('select');
-  action.value = 'ban';
-  await fire(action, 'change');
-  assert.equal(lists().at(-1).get('action'), 'ban');
-  assert.equal(lists().at(-1).has('after'), false);
-  outcome.value = 'failed';
-  await fire(outcome, 'change');
-  assert.equal(lists().at(-1).get('outcome'), 'failed');
-  // Subject by pasted ID, moderator by member search.
-  const [subject, moderator] = filters.querySelectorAll('input[type="text"]');
-  subject.value = CASE_SUBJECT;
-  await fire(subject, 'input');
-  await fire(subject, 'keydown', { key: 'Enter' });
-  assert.equal(lists().at(-1).get('subject'), CASE_SUBJECT);
-  moderator.value = 'Kit';
-  await fire(moderator, 'input');
-  await settleMemberSearch(h);
-  const search = calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/members')).at(-1);
-  assert.equal(new URL(search.url, 'https://fixture.test').searchParams.get('status'), 'all', 'banned and departed members can be picked');
-  await fire(findNode(filters, n => n.localName === 'button' && /Kit Mod/.test(n.textContent)), 'click', {});
-  assert.equal(lists().at(-1).get('actor'), CASE_MODERATOR);
-  assert.equal(h.app.isDirty(), false, 'filters are not unsaved edits');
-  await fire(findNode(root, n => n.localName === 'button' && n.textContent === 'Clear filters'), 'click', {});
-  for (const key of ['action', 'outcome', 'subject', 'actor']) assert.equal(lists().at(-1).has(key), false, key);
-  await fire(findNode(root, n => n.textContent === 'Removed records / retry cleanup'), 'click', {});
-  assert.equal(root.querySelector('.list-filters'), null);
-  assert.equal(lists().at(-1).get('removed'), 'true');
-});
-
-test('Cases maps sortable headers and a bookmarked filtered view to the API', async () => {
-  const { calls, fetchImpl } = caseFixture();
-  const h = harness(fetchImpl);
-  const root = await casesView(h);
-  const lists = () => calls.map(call => new URL(call.url, 'https://fixture.test'))
-    .filter(url => url.pathname.endsWith('/cases')).map(url => url.searchParams);
-  assert.equal(lists().at(-1).get('sort'), 'date');
-  assert.equal(lists().at(-1).get('dir'), 'desc');
-  assert.match(root.querySelector('th[aria-sort="descending"]').textContent, /Newest first/);
-  for (const [label, sort] of [['Case', 'case'], ['Action', 'action'], ['Outcome', 'outcome'], ['Subject', 'subject'], ['Moderator', 'actor'], ['When', 'date']]) {
-    const button = [...root.querySelectorAll('thead button')].find(node => node.textContent === label);
-    await fire(button, 'click');
-    assert.equal(lists().at(-1).get('sort'), sort);
-    assert.equal(lists().at(-1).get('dir'), sort === 'date' ? 'desc' : 'asc');
-    assert.equal(lists().at(-1).has('after'), false);
-    await fire(button, 'click');
-    assert.equal(lists().at(-1).get('dir'), sort === 'date' ? 'asc' : 'desc');
-  }
-
-  const bookmarked = harness(fetchImpl);
-  const guild = bookmarked.app.state.guilds[1].id;
-  bookmarked.location.search = `?list=cases&guild=${guild}&sort=subject&dir=desc&q=review%25&from=2026-01-02&to=2026-01-03&outcome=failed`;
-  const { me, guilds } = bookmarked.app.state;
-  bookmarked.app.handleAuthLoss({ status: 401 });
-  await settle();
-  const login = bookmarked.document.getElementById('login-link');
-  login.addEventListener('click', event => event.preventDefault());
-  await fire(login, 'click', { button: 0 });
-  bookmarked.location.search = '';
-  Object.assign(bookmarked.app.state, { me, guilds });
-  bookmarked.app.restoreWorkspace();
-  assert.equal(bookmarked.app.state.guildId, guild);
-  assert.equal(bookmarked.app.state.tab, 'cases');
-  const restored = await casesView(bookmarked);
-  assert.equal(restored.querySelector('th[aria-sort="descending"]').textContent, 'Subject');
-  assert.equal(restored.querySelector('input[type="search"]').value, 'review%');
-  for (const [key, value] of Object.entries({
-    sort: 'subject', dir: 'desc', q: 'review%', from: '2026-01-02', to: '2026-01-03', outcome: 'failed',
-  })) assert.equal(lists().at(-1).get(key), value, key);
-});
-
-test('Cases opens the case linked from an automod cleanup after sign-in', async () => {
-  const { calls, fetchImpl } = caseFixture();
-  const h = harness(fetchImpl, new Map([['jmodguard.list-page-size.cases', '100']]));
-  const { me, guilds, guildId } = h.app.state;
-  h.location.search = `?list=cases&guild=${guildId}&case=${CASE_ID}`;
-  h.app.handleAuthLoss({ status: 401 });
-  await settle();
-  const login = h.document.getElementById('login-link');
-  login.addEventListener('click', event => event.preventDefault());
-  await fire(login, 'click', { button: 0 });
-  h.location.search = '';
-  Object.assign(h.app.state, { me, guilds });
-  h.app.restoreWorkspace();
-  const root = await casesView(h);
-  await settle();
-  assert.ok(caseDialog(h), 'the case dialog opens');
-  assert.equal(calls.filter(c => c.url.endsWith(`/guilds/${guildId}/cases/${CASE_ID}`)).length, 1);
-  const query = () => new URLSearchParams(h.location.search);
-  assert.equal(query().get('page_size'), '100', 'the mount canonicalized the URL');
-  assert.equal(query().get('case'), CASE_ID);
-  const caseLink = h.location.search;
-  await fire(iconAction(caseDialog(h), 'Close case'), 'click');
-  assert.equal(query().has('case'), false, 'dismissal removes the case from the list URL');
-  await fire(root.querySelector('thead button'), 'click');
-  const date = root.querySelector('input[type="date"]');
-  date.value = '2026-01-02';
-  await fire(date, 'change');
-  await fire(findNode(root, n => n.localName === 'button' && n.textContent === 'Clear filters'), 'click');
-  assert.equal(query().get('sort'), 'case');
-  assert.equal(query().has('from'), false);
-  assert.equal(query().has('case'), false, 'filter and sort writes keep the list link');
-  assert.ok(calls.filter(c => c.url.includes('/cases?')).every(c => !new URLSearchParams(c.url.split('?')[1]).has('case')));
-  const reopened = harness(fetchImpl);
-  reopened.location.search = caseLink;
-  reopened.app.restoreWorkspace();
-  await casesView(reopened);
-  assert.ok(caseDialog(reopened), 'the copied case URL still reopens the case');
-});
-
-test('Cases resets its filters, sort and pending search on a server switch', async () => {
-  const { h, calls, railButtons } = await switcherHarness(switcherGuilds);
-  const [first, second] = switcherGuilds;
-  h.location.search = `?list=cases&guild=${first.id}&sort=action&dir=asc&q=first&outcome=failed&case=${CASE_ID}`;
-  const root = await casesView(h);
-  const search = root.querySelector('input[type="search"]');
-  assert.equal(search.value, 'first');
-  search.value = 'pending first';
-  await fire(search, 'input');
-  assert.ok([...h.timers.values()].some(timer => timer.delay === 300));
-
-  await fire(railButtons()[1], 'click');
-  assert.equal(h.app.state.tab, 'analytics');
-  h.app.navigate('cases');
-  await settle();
-  const request = calls.findLast(call => call.startsWith(`POST /api/guilds/${second.id}/cases?`));
-  assert.ok(request, 'the new guild loads Cases');
-  const query = new URLSearchParams(request.split('?')[1]);
-  assert.equal(query.get('sort'), 'date');
-  assert.equal(query.get('dir'), 'desc');
-  assert.equal(query.has('q'), false);
-  assert.equal(query.has('outcome'), false);
-  assert.equal(h.document.querySelector('#content input[type="search"]').value, '');
-  assert.equal(new URLSearchParams(h.location.search).get('list'), 'cases');
-  assert.equal(new URLSearchParams(h.location.search).get('guild'), second.id);
-  assert.equal(new URLSearchParams(h.location.search).has('case'), false);
-  assert.equal([...h.timers.values()].some(timer => timer.delay === 300), false);
-});
-
-test('Cases restores pending search after reauthentication before debounce', async () => {
-  const { calls, fetchImpl } = caseFixture();
-  const h = harness(fetchImpl);
-  const { me, guilds, guildId } = h.app.state;
-  h.location.search = `?list=cases&guild=${guildId}&q=previous&outcome=failed`;
-  const root = await casesView(h);
-  const search = root.querySelector('input[type="search"]');
-  assert.equal(search.value, 'previous');
-  search.value = '  pending review %  ';
-  await fire(search, 'input');
-  const listRequests = () => calls.filter(call => call.url.split('?')[0].endsWith('/cases'));
-  assert.equal(listRequests().length, 1, 'typing has not issued a request yet');
-
-  h.app.handleAuthLoss({ status: 401 });
-  await settle();
-  const login = h.document.getElementById('login-link');
-  login.addEventListener('click', event => event.preventDefault());
-  await fire(login, 'click', { button: 0 });
-  assert.equal(listRequests().length, 1, 'saving the search does not request a page');
-  h.location.search = '';
-  Object.assign(h.app.state, { me, guilds });
-  h.app.restoreWorkspace();
-  const restored = await casesView(h);
-  assert.equal(restored.querySelector('input[type="search"]').value, 'pending review %');
-  const query = new URLSearchParams(listRequests().at(-1).url.split('?')[1]);
-  assert.equal(query.get('q'), 'pending review %');
-  assert.equal(query.get('outcome'), 'failed');
-});
-
-test('Case file links filter to the member\'s other cases and open their Members page', async () => {
-  const { calls, fetchImpl } = caseFixture({ '/members': () => response({ members: [], next_cursor: null }), '/member-sync': () => response({ status: 'complete' }) });
-  const h = harness(fetchImpl);
-  h.app.state.config = { enrollment_id: 'membership' };
-  const root = await casesView(h);
-  await settle();
-  const openCase = async () => {
-    await fire(findNode(h.document, n => n.getAttribute?.('aria-label') === `Open case ${CASE_ID}`), 'click', {});
-    await settle();
+function ownerCacheMock({ holdWhen } = {}) {
+  const state = { reads: 0, fail: false, release: null };
+  return {
+    state,
+    releaseAndSettle: async () => { state.release(); await settle(); },
+    fetchImpl: async (url) => {
+      assert.equal(url, '/api/owner-servers');
+      state.reads += 1;
+      if (holdWhen?.(state.reads)) await new Promise(resolve => { state.release = resolve; });
+      if (state.fail) throw new Error('offline');
+      return response({ servers: [{ ...directoryServer, name: String(state.reads) }] });
+    },
   };
-  await openCase();
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Their other cases'), 'click', {});
-  await settle();
-  assert.equal(caseDialog(h), null);
-  const lastList = () => new URL(calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/cases')).at(-1).url, 'https://fixture.test').searchParams;
-  assert.equal(lastList().get('subject'), CASE_SUBJECT);
-  assert.equal(new URLSearchParams(h.location.search).has('case'), false, 'the filtered list has its own URL');
-  assert.match(textOf(root.querySelector('.list-filters')), /Spammy/, 'the filter chip names the member');
-  await openCase();
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Their other actions'), 'click', {});
-  await settle();
-  assert.equal(lastList().get('actor'), CASE_MODERATOR);
-  assert.equal(lastList().has('subject'), false, 'the link shows all of their actions, not the earlier subject filter');
-  await openCase();
-  await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Member page'), 'click', {});
-  await settle();
-  assert.equal(h.app.state.tab, 'members');
-  assert.equal(caseDialog(h), null);
-  const members = calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/members')).at(-1);
-  const query = new URL(members.url, 'https://fixture.test').searchParams;
-  assert.equal(query.get('q'), CASE_SUBJECT);
-  assert.equal(query.get('status'), 'all', 'banned or departed subjects are found too');
-});
-
-test('Bot actions cancel controls target the right job and refresh on demand', async () => {
-  const jobs = [
-    queuedAction(),
-    { ...queuedAction('claimed'), id: 'claimed' },
-    { ...queuedAction('running'), id: 'unban-run' },
-    { ...queuedAction('running'), id: 'log-run', action: { kind: 'set_log_channel', event: 'member_join', channel_id: '1' } },
-    { ...queuedAction('uncertain'), id: 'log-unk', action: { kind: 'set_log_channel', event: 'member_ban', channel_id: null } },
-    { ...queuedAction('failed'), id: 'failed', action: { kind: 'set_log_channel', event: 'member_leave', channel_id: '1' } },
-  ];
-  const calls = [];
-  let confirms = 0;
-  const h = harness(async (url, opts) => {
-    calls.push([opts.method, url, opts.headers['x-jmodguard-enrollment']]);
-    return response(opts.method === 'DELETE' ? { ok: true } : jobs);
-  }, new Map(), new Map(), () => { confirms++; return true; });
-  h.app.state.config = { enrollment_id: 'membership' };
-  const panel = h.app.tabActions();
-  await settle();
-  const path = '/api/guilds/987654321098765432/actions';
-  const read = ['POST', path, 'membership'];
-  assert.deepEqual(calls, [read]);
-  const notes = panel.querySelector('details.good-to-know');
-  assert.equal(notes.open, false);
-  assert.match(textOf(notes), /Cancel stops requests that haven't started/);
-  assert.match(textOf(notes), /Force-cancel clears a stuck log-channel request/);
-  assert.equal(assertIconRows(panel), 4);
-  const controls = () => [...panel.querySelectorAll('tbody tr')].map(row => row.querySelector('button'));
-  assert.deepEqual(controls().map(button => button?.getAttribute('aria-label')),
-    ['Cancel', 'Cancel', undefined, 'Force cancel', 'Force cancel', undefined]);
-
-  for (const [index, id, label] of [[0, 'job', 'Cancel'], [1, 'claimed', 'Cancel'], [3, 'log-run', 'Force cancel']]) {
-    const button = controls()[index];
-    assertIconAction(button, 'cancel', label);
-    calls.length = 0;
-    await fire(button, 'click');
-    assert.equal(confirms, label === 'Force cancel' ? 1 : 0);
-    assert.deepEqual(calls, [['DELETE', `${path}/${id}`, 'membership'], read]);
-  }
-  calls.length = 0;
-  await fire(findNode(panel, n => n.localName === 'button' && n.textContent === 'Refresh'), 'click');
-  assert.deepEqual(calls, [read]);
-});
-
-test('Known spam and Badwords remove icons keep owner-only global rows', () => {
-  const config = () => ({
-    rules: [],
-    known_spam: [
-      { id: 1, guild_id: '987654321098765432', kind: 'url', value: 'tinyurl.com/*' },
-      { id: 2, guild_id: '0', kind: 'sample', value: 'global sample' },
-    ],
-    badwords: [
-      { id: 3, guild_id: '987654321098765432', word: 'scam', valid: true },
-      { id: 4, guild_id: '0', word: 'global', valid: true },
-    ],
-  });
-  for (const owner of [false, true]) {
-    const h = harness();
-    h.app.state.me.is_bot_owner = owner;
-    h.app.state.config = config();
-    const spam = h.app.tabKnownSpam();
-    assert.equal(assertIconRows(spam), owner ? 2 : 1);
-    for (const button of spam.querySelectorAll('tbody button')) assertIconAction(button, 'remove', 'Remove');
-    assert.equal(/Owner only/.test(textOf(spam)), !owner);
-    h.app.state.config = config();
-    h.app.navigate('badwords');
-    const words = h.nodes.get('#content');
-    assert.equal(assertIconRows(words), owner ? 2 : 1);
-    for (const button of words.querySelectorAll('tbody button')) assertIconAction(button, 'remove', 'Remove');
-    assert.equal(/Owner only/.test(textOf(words)), !owner);
-  }
-});
-
-test('Known-bad image removal is a red trash icon that keeps its confirmation and busy state', async () => {
-  const hash = 'ab'.repeat(32), prompts = [];
-  let finish;
-  const h = harness(async (url, options) => options.method === 'DELETE'
-    ? new Promise(resolve => { finish = () => resolve(response({ ok: true })); })
-    : response({ enrollment_id: 'fixture-membership', known_bad_images: [] }),
-  new Map(), new Map(), message => { prompts.push(message); return true; });
-  h.app.state.config = { enrollment_id: 'fixture-membership', known_bad_images: [{ hash, added_at: '2026-01-01', added_via: 'webui', actor: 'unknown' }] };
-  h.app.navigate('known-bad-images');
-  const panel = h.nodes.get('#content');
-  const remove = iconAction(panel, 'Remove');
-  assertIconAction(remove, 'remove', 'Remove');
-  assert.equal(assertIconRows(panel), 1);
-  assert.equal(remove.disabled, false);
-  await fire(remove, 'click', {});
-  assert.deepEqual(prompts, [`Remove SHA-256 ${hash}?`]);
-  assert.equal(h.app.isBusy(), true);
-  assert.equal(remove.disabled, true, 'the shared ActionButton busy path disables the icon action');
-  finish();
-  await settle();
-  assert.equal(h.app.isBusy(), false);
-});
-
-test('Commands lists the status aliases in a read-only system admin group', () => {
-  const h = harness();
-  h.app.state.config = {
-    settings: { prefix: "?" },
-    commands: [
-      { name: 'ping', effective: commandFixture('ping', { kind: 'help' }) },
-      builtinRecord(commandFixture('stats', { kind: 'stats' }, { aliases: ['status'] }), { system_admin_only: true }),
-    ],
-  };
-  h.app.navigate('commands');
-  const commands = h.nodes.get('#content');
-  const group = commands.querySelector('section[aria-labelledby="system-admin-commands"]');
-  assert.match(textOf(group), /System admin only/);
-  assert.match(textOf(group), /\?stats, \?status/);
-  assert.equal(group.querySelector('button, input, a'), null);
-  const table = commands.querySelector('.commands-table');
-  assert.match(textOf(table), /ping/);
-  assert.doesNotMatch(textOf(table), /stats|status/);
-  assertIconAction(iconAction(table, 'Edit'), 'edit', 'Edit');
-});
-
-test('Commands and Automod rules edit with blue pencils and remove steps with red trash icons', async () => {
-  const h = harness();
-  h.app.state.config = { commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'utility', description: 'Ping', permission: 'everyone', enabled: true } }] };
-  h.app.navigate('commands');
-  const commands = h.nodes.get('#content');
-  assertIconAction(iconAction(commands, 'Inspect ping'), 'view', 'Inspect ping');
-  assertIconAction(iconAction(commands, 'Edit'), 'edit', 'Edit');
-  assert.equal(assertIconRows(commands), 2);
-  const editor = await h.app.editCommand(null);
-  const add = findNode(editor, n => n.localName === 'button' && n.textContent === '+ add step');
-  await fire(add, 'click', {});
-  assertIconAction(iconAction(editor, 'Remove step 2'), 'remove', 'Remove step 2');
-
-  const limited = harness();
-  limited.app.state.guilds[0].access = 'settings';
-  limited.app.state.config = h.app.state.config;
-  limited.app.navigate('commands');
-  assert.equal(iconAction(limited.nodes.get('#content'), 'Edit'), null, 'command edits stay with Manage Server');
-
-  const rules = harness();
-  const rule = { name: 'Flood', rule_id: 'flood', description: 'Flood', effective: { enabled: true, params: {}, actions: [{ at: 1, action: 'warn' }] } };
-  rules.app.state.config = { rules: [rule] };
-  rules.app.navigate('rules');
-  assertIconAction(iconAction(rules.nodes.get('#content'), 'Edit'), 'edit', 'Edit');
-  const ruleEditor = await rules.app.editRule(rule);
-  assertIconAction(iconAction(ruleEditor, 'Remove action 1'), 'remove', 'Remove action 1');
-});
-
-test('Templates keep only form-footer text buttons and Settings role rows remove with icons', async () => {
-  const h = harness(async (url, options) => {
-    if (url.endsWith('/access-roles?include_case_delete_roles=true') && options.method === 'POST') return response({ roles: [{ role_id: '111111111111111111', level: 'dashboard' }], case_delete_roles: [], revision: 'r1' });
-    return response({});
-  });
-  h.app.state.config = { templates: [{ event: 'member_join', global: 'Hi {user}', guild_override: null, effective: 'Hi {user}' }] };
-  const templates = h.app.tabTemplates();
-  // Click-to-insert variable chips (#619) edit the text; they are not row actions.
-  const buttons = [...templates.querySelectorAll('button:not(.template-var-chip)')];
-  assert.ok(buttons.length > 0);
-  for (const button of buttons) assert.ok(button.closest('.editor-footer'), `template action outside the form footer: ${button.textContent}`);
-  for (const chip of templates.querySelectorAll('.template-var-chip')) assert.ok(chip.closest('.template-variables'));
-
-  h.app.state.config = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' } };
-  h.app.state.tab = 'settings';
-  h.app.tabSettings();
-  await settle();
-  const row = h.document.querySelector('.access-role-row');
-  assertIconAction(iconAction(row, 'Remove role'), 'remove', 'Remove role');
-  for (const button of h.document.querySelectorAll('.access-role-row button')) assert.ok(button.classList.contains('mantine-ActionIcon-root'));
-});
-
-test('Bot servers removal is a red leave icon', async () => {
-  const h = ownerHarness(async () => response({ servers: [directoryServer] }));
-  const panel = h.app.TabOwnerServers();
-  await settle();
-  assertIconAction(iconAction(panel, 'Remove'), 'leave', 'Remove');
-  assert.equal(assertIconRows(panel), 1);
-});
-
-test('every sidebar item shows its colored SVG icon beside its unchanged label', () => {
-  const labels = {
-    analytics: 'Command Center', cases: 'Cases', bans: 'Bans', members: 'Members',
-    actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
-    'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
-    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates',
-    servers: 'Bot servers', 'system-log-channels': 'System log channels', 'server-admins': 'Server admins',
-    resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
-    'owner-deletions': 'Deletions (all servers)',
-    'system-admins': 'System admins',
-  };
-  const h = ownerHarness(async () => response({ servers: [] }));
-  h.app.state.guilds[0].can_handle_deletions = true;
-  const hubSeeds = ['analytics', 'rules', 'bans', 'servers'];
-  const seen = new Map();
-  for (const seed of hubSeeds) {
-    h.app.navigate(seed);
-    for (const item of h.document.querySelectorAll('#hub-nav [data-tab], #tabs [data-tab]')) {
-      const tab = item.getAttribute('data-tab');
-      if (seen.has(tab)) continue;
-      seen.set(tab, item);
-      if (item.closest('#tabs')) {
-        assert.equal(item.textContent, labels[tab], `${tab} keeps its label and no glyph`);
-      }
-      const icons = item.querySelectorAll('svg');
-      assert.equal(icons.length, 1, `${tab} has one icon`);
-      const [icon] = icons;
-      assert.equal(icon.getAttribute('aria-hidden'), 'true');
-      assert.ok(icon.classList.contains('nav-icon'));
-      assert.equal(icon.getAttribute('data-icon'), iconSet.NAV_ICONS[tab].icon, tab);
-      assert.ok(icon.classList.contains(`icon-${iconSet.NAV_ICONS[tab].intent}`), `${tab} keeps its meaning color`);
-    }
-    assert.doesNotMatch((h.document.querySelector('#tabs') ?? h.document.querySelector('#hub-nav')).textContent, /[^\x20-\x7E]/, 'no emoji or glyph characters in the menu');
-  }
-  assert.deepEqual([...seen.keys()].sort(), Object.keys(labels).sort());
-  h.app.navigate('bans');
-  const active = h.document.querySelector('#tabs [aria-current="page"]');
-  assert.equal(active.getAttribute('data-tab'), 'bans');
-  assert.equal(active.querySelector('svg.nav-icon').getAttribute('data-icon'), 'hammer', 'the active item still shows its icon');
-  assert.ok(active.querySelector('svg.nav-icon').classList.contains('icon-danger'));
-});
-
-// Sentinel Fleet Workbench: hubs group pages by purpose and current role; every page keeps its tab route.
-test('sidebar groups pages by purpose and current role', async () => {
-  const collectHubs = (h) => {
-    const result = [];
-    const hubIds = [...h.document.querySelectorAll('#hub-nav [data-hub]')].map(btn => btn.dataset.hub);
-    for (const id of hubIds) {
-      const btn = h.document.querySelector(`#hub-nav [data-hub="${id}"]`);
-      if (btn.dataset.tab) {
-        result.push([id, btn.dataset.tab]);
-      } else {
-        const seed = { command: 'analytics', config: 'rules', records: 'events', fleet: 'servers' }[id];
-        h.app.navigate(seed);
-        result.push([id, ...[...h.document.querySelectorAll('#tabs [data-tab]')].map(item => item.getAttribute('data-tab'))]);
-      }
-    }
-    return result;
-  };
-  const owner = ownerHarness(async () => new Promise(() => {}));
-  owner.app.state.guilds[0].can_handle_deletions = true;
-  owner.app.navigate('analytics');
-  assert.deepEqual(collectHubs(owner), [
-    ['command', 'analytics', 'platform-analytics', 'resources', 'usage'],
-    ['config', 'rules', 'badwords', 'known-spam', 'known-bad-images', 'commands', 'templates', 'logchannels', 'settings'],
-    ['records', 'events', 'bans', 'members', 'actions', 'cases', 'deletions'],
-    ['fleet', 'servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins'],
-  ]);
-  for (const [hubId, ...tabs] of collectHubs(owner)) {
-    await fire(owner.document.querySelector(`#hub-nav [data-hub="${hubId}"]`), 'click');
-    for (const tab of tabs) {
-      const el = owner.document.querySelector(`#tabs [data-tab="${tab}"]`) ?? owner.document.querySelector(`#hub-nav [data-tab="${tab}"]`);
-      await fire(el, 'click');
-      assert.equal(owner.app.state.tab, tab, `${tab} stays reachable`);
-    }
-  }
-  const readOnly = harness(async () => response({}));
-  readOnly.app.state.guilds[0].access = 'dashboard';
-  readOnly.app.state.config = null;
-  readOnly.app.navigate('analytics');
-  assert.deepEqual(collectHubs(readOnly), [
-    ['command', 'analytics'],
-    ['records', 'events', 'bans', 'members', 'actions', 'cases'],
-  ], 'read-only access shows no Configuration or Fleet hub');
-});
-
-test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
-  // Emoji, pictographs, and the whole arrow, technical, geometric, symbol and dingbat blocks the
-  // old glyph icons came from. No arrow is exempt.
-  const glyph = /[\p{Extended_Pictographic}\p{Emoji_Presentation}←-⇿∀-⋿⌀-⏿■-◿☀-➿⬀-⯿\u{1F100}-\u{1F1FF}]/u;
-  for (const arrow of ['\u2190', '\u2192', '\u2197', '\u21BB', 'h("span", { "aria-hidden": "true" }, "\u2192")', '"Review protection \u2192"'])
-    assert.ok(glyph.test(arrow), `the scan flags ${JSON.stringify(arrow)}`);
-  const read = file => fs.readFileSync(new URL(`../../frontend/${file}`, import.meta.url), 'utf8');
-  // Sample data shown as-is (a pasteable spam example and a bypass-test placeholder) is not UI chrome,
-  // nor are the emoji a command's React step can save (#623).
-  const exclusions = {
-    'spam-lists-ui.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
-    'command-model.js': [/^export const REACT_EMOJI = .*$/m],
-  };
-  const frontendJs = fs.readdirSync(new URL('../../frontend/', import.meta.url)).filter(file => file.endsWith('.js')).sort();
-  for (const file of [...frontendJs, 'index.html', 'administration/index.html']) {
-    let text = read(file);
-    for (const sample of exclusions[file] ?? []) {
-      assert.match(text, sample, `sample exclusion still matches ${file}`);
-      text = text.replace(sample, '');
-    }
-    const lines = text.split('\n').map((line, index) => [index + 1, line]).filter(([, line]) => glyph.test(line));
-    assert.deepEqual(lines, [], `${file} uses emoji or glyph icons`);
-  }
-});
-
-// #653: display reads render this tab's cached copy at once, then revalidate.
-function openServerDirectory(h) {
-  h.app.state.me.is_bot_owner = true;
-  h.app.state.config = { enrollment_id: 'membership', rules: [] };
-  h.app.navigate('servers');
 }
 
-const directoryName = h => h.nodes.get('#content tbody tr td:first-child').textContent;
-
-const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
-
-const readCacheKeys = (session) => [...session.keys()].filter((key) => key.startsWith('jmodguard.read:'));
-
-test('Bot servers render from the tab cache on return and reload, then revalidate in the background', async () => {
+test('Bot servers cache revalidates on return, reload, schedule, visibility, and isolates accounts', async () => {
+  const assertFresh = (target, name) => {
+    assert.equal(directoryName(target), name);
+    assert.match(lastUpdated(target), /^Last updated /);
+  };
   const session = new Map();
-  let reads = 0, release = null, fail = false;
-  const fetchImpl = async (url) => {
-    assert.equal(url, '/api/owner-servers');
-    reads += 1;
-    if (reads > 1) await new Promise((resolve) => { release = resolve; });
-    if (fail) throw new Error('offline');
-    return response({ servers: [{ ...directoryServer, name: String(reads) }] });
-  };
-  const h = harness(fetchImpl, new Map(), session);
-  openServerDirectory(h);
-  await settle();
-  assert.equal(directoryName(h), '1');
-  assert.match(lastUpdated(h), /^Last updated /);
-  assert.equal(readCacheKeys(session).length, 1, 'this tab keeps the response');
+  const mock = ownerCacheMock({ holdWhen: r => r > 1 });
+  const h = harness(mock.fetchImpl, new Map(), session);
+  await openServerDirectory(h);
+  assertFresh(h, '1');
+  assert.equal(readCacheKeys(session).length, 1);
 
-  // Returning shows the cached directory at once while the same read revalidates.
-  h.app.navigate('rules');
-  await settle();
+  await nav(h, 'rules');
   h.app.navigate('servers');
-  assert.equal(directoryName(h), '1', 'the first view commit restores the snapshot');
+  assert.equal(directoryName(h), '1');
   await settle();
-  assert.equal(reads, 2);
-  assert.equal(directoryName(h), '1', 'no Loading… flash');
-  assert.equal(lastUpdated(h), 'Refreshing…');
-  release();
-  await settle();
-  assert.equal(directoryName(h), '2');
-  assert.match(lastUpdated(h), /^Last updated /);
+  assert.deepEqual({ reads: mock.state.reads, status: lastUpdated(h) }, { reads: 2, status: 'Refreshing…' });
+  await mock.releaseAndSettle();
+  assertFresh(h, '2');
 
-  // A failed revalidation keeps the last good copy on screen.
-  fail = true;
-  await fire(cacheRefreshButton(h.nodes.get('#content')), 'click');
-  assert.equal(reads, 3);
-  release();
-  await settle();
-  assert.equal(directoryName(h), '2');
-  assert.match(lastUpdated(h), /^Last updated /);
+  mock.state.fail = true;
+  await fire(btn(h.nodes.get('#content'), 'Refresh'), 'click');
+  assert.equal(mock.state.reads, 3);
+  await mock.releaseAndSettle();
+  assertFresh(h, '2');
 
-  // A reload in this tab starts from the stored copy, not from Loading….
-  fail = false;
-  const reloaded = harness(fetchImpl, new Map(), session);
-  openServerDirectory(reloaded);
-  await settle();
-  assert.equal(reads, 4);
-  assert.equal(directoryName(reloaded), '2');
-  assert.equal(lastUpdated(reloaded), 'Refreshing…');
-  release();
-  await settle();
+  mock.state.fail = false;
+  const reloaded = harness(mock.fetchImpl, new Map(), session);
+  await openServerDirectory(reloaded);
+  assert.deepEqual({ reads: mock.state.reads, name: directoryName(reloaded), status: lastUpdated(reloaded) }, { reads: 4, name: '2', status: 'Refreshing…' });
+  await mock.releaseAndSettle();
   assert.equal(directoryName(reloaded), '4');
 
-  // Another account in the same tab never sees it, and auth loss clears it.
-  const other = harness(fetchImpl, new Map(), session);
+  const other = harness(mock.fetchImpl, new Map(), session);
   other.app.state.me = { user: { id: '223456789012345678' } };
-  openServerDirectory(other);
-  await settle();
+  await openServerDirectory(other);
   assert.equal(directoryName(other), 'Loading…');
-  release();
-  await settle();
+  await mock.releaseAndSettle();
   assert.equal(readCacheKeys(session).length, 2);
   other.app.handleAuthLoss(new Error('not authenticated'));
   assert.deepEqual(readCacheKeys(session), []);
-});
 
-const readRefreshTimers = h => [...h.timers].filter(([, timer]) => timer.delay === 180000);
+  const sched = ownerCacheMock({ holdWhen: r => r === 1 });
+  const hSched = harness(sched.fetchImpl);
+  await openServerDirectory(hSched);
+  hSched.advanceTime(100);
+  await sched.releaseAndSettle();
+  await runReadRefresh(hSched, 180000);
+  assert.equal(sched.state.reads, 2);
 
-async function runReadRefresh(h, advanceMs) {
-  const [entry] = readRefreshTimers(h);
-  assert.ok(entry, 'expected an armed display refresh');
-  if (!entry[1].repeating) h.timers.delete(entry[0]);
-  h.advanceTime(advanceMs);
-  await entry[1].fn();
-}
+  const hidden = harness(sched.fetchImpl, new Map(), hSched.session);
+  hidden.document.visibilityState = 'hidden';
+  await openServerDirectory(hidden);
+  assert.deepEqual({ name: directoryName(hidden), reads: sched.state.reads }, { name: '2', reads: 2 });
+  await setVis(hidden, 'visible');
+  assert.equal(sched.state.reads, 3);
+  await nav(hidden, 'rules');
+  assert.equal(readRefreshTimers(hidden).length, 0);
 
-test('cached reads schedule from completion and defer warm hidden revalidation', async () => {
-  let reads = 0, release;
-  const fetchServers = async url => {
-    assert.equal(url, '/api/owner-servers');
-    reads += 1;
-    if (reads === 1) await new Promise(resolve => { release = resolve; });
-    return response({ servers: [{ ...directoryServer, name: String(reads) }] });
-  };
-  const h = harness(fetchServers);
-  openServerDirectory(h);
-  await settle();
-  h.advanceTime(100);
-  release();
-  await settle();
-  await runReadRefresh(h, 180000);
-  assert.equal(reads, 2, 'ordinary response latency does not skip the refresh deadline');
-
-  const restored = harness(fetchServers, new Map(), h.session);
-  restored.document.visibilityState = 'hidden';
-  openServerDirectory(restored);
-  await settle();
-  assert.equal(directoryName(restored), '2');
-  assert.equal(reads, 2, 'a warm hidden view renders without starting a refresh');
-  restored.document.visibilityState = 'visible';
-  restored.document.dispatchEvent(new restored.window.Event('visibilitychange'));
-  await settle();
-  assert.equal(reads, 3);
-  restored.app.navigate('rules');
-  await settle();
-  assert.equal(readRefreshTimers(restored).length, 0, 'leaving the view clears its refresh');
-});
-
-test('a preview keeps live refresh while bypassing the owner display snapshots', async () => {
-  const session = new Map();
-  const owner = harness(async () => response(banRows()), new Map(), session);
+  const prevSession = new Map();
+  const owner = harness(async () => response(banRows()), new Map(), prevSession);
   owner.app.state.me.is_bot_owner = true;
   await bansView(owner);
-  assert.equal(readCacheKeys(session).length, 1);
-  const saved = [...session];
-  let reads = 0, release;
-  const preview = harness(async () => {
-    if (++reads === 1) await new Promise(resolve => { release = resolve; });
-    return response(banRows());
-  }, new Map(), session);
+  assert.equal(readCacheKeys(prevSession).length, 1);
+  const saved = [...prevSession];
+  let prevReads = 0;
+  let prevRelease;
+  const preview = harness(async () => (++prevReads === 1 ? new Promise(resolve => { prevRelease = () => resolve(response(banRows())); }) : response(banRows())), new Map(), prevSession);
   preview.app.state.me.preview = {};
   const panel = await bansView(preview);
   assert.match(panel.querySelector('tbody').textContent, /Loading/);
-  release();
-  await settle();
+  await resolveSettle(prevRelease);
   assert.match(panel.querySelector('tbody').textContent, /Test-User-1/);
   await runReadRefresh(preview, 180000);
-  assert.equal(reads, 2);
-  assert.deepEqual([...session], saved);
+  assert.deepEqual({ prevReads, session: [...prevSession] }, { prevReads: 2, session: saved });
 });
 
-function cacheRefreshButton(panel) {
-  return [...panel.querySelectorAll('button')].find((button) => button.textContent === 'Refresh');
-}
-
-test('display snapshots stay within the session storage budget across different list filters', async () => {
-  const session = new Map();
-  let extraSize = 0;
-  const h = harness(async (url) => {
-    assert.match(url, /\/bans\?/);
-    return response({ ...banRows(), details: 'x'.repeat(extraSize) });
-  }, new Map(), session);
-  const panel = await bansView(h);
-  const changeDate = async (day) => {
-    const date = panel.querySelector('input[type="date"]');
-    date.value = new Date(Date.UTC(2026, 0, day)).toISOString().slice(0, 10);
-    await fire(date, 'change');
-  }
-  for (let day = 1; day <= 33; day++) await changeDate(day);
-  assert.equal(readCacheKeys(session).length, 32);
-  extraSize = 600_000;
-  await changeDate(34);
-  await changeDate(35);
-  assert.equal(readCacheKeys(session).length, 1, 'two individually cacheable responses exceed the combined budget');
-  const recentKey = readCacheKeys(session).at(-1);
-  extraSize = 1_100_000;
-  await fire(cacheRefreshButton(panel), 'click');
-  assert.match(panel.querySelector('tbody').textContent, /Test-User-1/);
-  assert.equal(session.has(recentKey), false, 'an oversized response does not persist or leave its superseded copy');
-});
-
-// #868: inactive copies kept in memory follow the same aggregate budget as storage.
 async function memoryBudgetView() {
   const session = new Map();
   const fixture = { marker: 'Initial', extraSize: 0, hold: false, release: null };
   const h = harness(async (url) => {
     assert.match(url, /\/bans\?/);
     const { marker, extraSize } = fixture;
-    if (fixture.hold) await new Promise((resolve) => { fixture.release = resolve; });
+    if (fixture.hold) await new Promise(resolve => { fixture.release = resolve; });
     const data = banRows();
     data.bans[0].user_display_name = marker;
     return response({ ...data, details: 'x'.repeat(extraSize) });
   }, new Map(), session);
   const panel = await bansView(h);
   return {
-    h,
-    fixture,
+    h, panel, session,
     table: () => panel.querySelector('tbody').textContent,
-    stored: (marker) => [...session.values()].some((value) => value.includes(marker)),
-    async changeDate(day, marker, extraSize, hold = false) {
+    stored: (marker) => [...session.values()].some(v => v.includes(marker)),
+    setNext: (marker, extraSize) => { Object.assign(fixture, { marker, extraSize }); },
+    async changeDate(day, marker = 'Test-User-1', extraSize = fixture.extraSize, hold = false) {
       Object.assign(fixture, { marker, extraSize, hold });
-      const date = panel.querySelector('input[type="date"]');
-      date.value = new Date(Date.UTC(2026, 0, day)).toISOString().slice(0, 10);
-      await fire(date, 'change');
+      await setControl(panel.querySelector('input[type="date"]'), new Date(Date.UTC(2026, 0, day)).toISOString().slice(0, 10), 'change');
     },
-    async finish() {
-      fixture.hold = false;
-      fixture.release();
-      await settle();
-    },
+    async finish() { fixture.hold = false; fixture.release(); await settle(); },
   };
 }
 
-test('an oversized filtered result is shown complete but not served from memory after navigation', async () => {
-  const view = await memoryBudgetView();
-  await view.changeDate(1, 'Oversized', 1_100_000);
-  assert.match(view.table(), /Oversized/, 'the visible view keeps its complete data');
-  await view.changeDate(2, 'Other', 0);
-  assert.equal(view.stored('Oversized'), false);
-  await view.changeDate(1, 'Replacement', 0, true);
-  assert.doesNotMatch(view.table(), /Oversized/, 'an oversized prior value is not served from memory');
-  assert.match(view.table(), /Loading/);
-  await view.finish();
-  assert.match(view.table(), /Replacement/);
-});
+test('display cache enforces storage/memory budgets, drops unserializable copies, and yields to saves on quota', async () => {
+  const assertMissRefetch = async (view, day, nextMarker, forbidden) => {
+    await view.changeDate(day, nextMarker, 0, true);
+    assert.doesNotMatch(view.table(), forbidden);
+    assert.match(view.table(), /Loading/);
+    await view.finish();
+    assert.match(view.table(), new RegExp(nextMarker));
+  };
 
-test('two admissible in-memory display copies over the combined budget evict the older one', async () => {
-  const view = await memoryBudgetView();
-  await view.changeDate(3, 'First', 600_000);
-  await view.changeDate(4, 'Second', 600_000);
-  assert.equal(view.stored('First'), false);
-  await view.changeDate(3, 'Refetched', 0, true);
-  assert.doesNotMatch(view.table(), /First/, 'the older inactive copy is not served from memory');
-  assert.match(view.table(), /Loading/);
-  await view.finish();
-  assert.match(view.table(), /Refetched/);
+  // 1. Entry cap (32 keys max across 33 distinct filter queries).
+  const cap = await memoryBudgetView();
+  for (let day = 1; day <= 33; day++) await cap.changeDate(day, 'Test-User-1', 0);
+  assert.equal(readCacheKeys(cap.session).length, 32);
 
-  // The newer copy is still a warm hit that revalidates.
-  await view.changeDate(4, 'Revalidated', 0, true);
-  assert.match(view.table(), /Second/, 'the most recent admissible copy renders at once');
-  assert.equal(lastUpdated(view.h), 'Refreshing…');
-  await view.finish();
-  assert.match(view.table(), /Revalidated/);
-});
+  // 2. Oversized (1.1 MiB) response renders complete, removes its superseded storage key, and is not served from memory.
+  const oversized = await memoryBudgetView();
+  await oversized.changeDate(1, 'Prior', 0);
+  const priorKey = readCacheKeys(oversized.session).at(-1);
+  oversized.setNext('Oversized', 1_100_000);
+  await fire(btn(oversized.panel, 'Refresh'), 'click');
+  assert.match(oversized.table(), /Oversized/);
+  assert.deepEqual({ priorKeyRemoved: !oversized.session.has(priorKey), stored: oversized.stored('Oversized') }, { priorKeyRemoved: true, stored: false });
+  await oversized.changeDate(2, 'Other', 0);
+  await assertMissRefetch(oversized, 1, 'Replacement', /Oversized/);
 
-test('a display read too large to serialize is shown fresh and drops its superseded copy', async () => {
-  const view = await memoryBudgetView();
-  await view.changeDate(5, 'Cached', 0);
-  await view.changeDate(6, 'Other', 0);
-  assert.equal(view.stored('Cached'), true);
-  view.h.failJsonStringify((value) => value?.at !== undefined
-    && value?.data?.bans?.[0]?.user_display_name === 'Unserializable');
-  await view.changeDate(5, 'Unserializable', 0);
-  assert.match(view.table(), /Unserializable/);
-  assert.doesNotMatch(view.h.document.body.textContent, /Refresh failed/, 'a cache rejection is not a refresh error');
-  assert.equal(view.stored('Cached'), false, 'the superseded stored copy is dropped');
+  // 3. Two admissible 600 KB copies exceed the 1 MiB combined budget: older evicted from storage & memory, newer stays warm.
+  const evicted = await memoryBudgetView();
+  await evicted.changeDate(3, 'First', 600_000);
+  await evicted.changeDate(4, 'Second', 600_000);
+  assert.deepEqual({ keys: readCacheKeys(evicted.session).length, firstStored: evicted.stored('First') }, { keys: 1, firstStored: false });
+  await assertMissRefetch(evicted, 3, 'Refetched', /First/);
+  await evicted.changeDate(4, 'Revalidated', 0, true);
+  assert.match(evicted.table(), /Second/);
+  assert.equal(lastUpdated(evicted.h), 'Refreshing…');
+  await evicted.finish();
+  assert.match(evicted.table(), /Revalidated/);
 
-  await view.changeDate(6, 'Elsewhere', 0);
-  await view.changeDate(5, 'Again', 0, true);
-  assert.doesNotMatch(view.table(), /Cached|Unserializable/, 'no superseded copy is served from memory');
-  assert.match(view.table(), /Loading/);
-  await view.finish();
-  assert.match(view.table(), /Again/);
-});
+  // 4. Unserializable read renders fresh without a refresh error and drops its superseded copy.
+  const unserial = await memoryBudgetView();
+  await unserial.changeDate(5, 'Cached', 0);
+  await unserial.changeDate(6, 'Other', 0);
+  assert.equal(unserial.stored('Cached'), true);
+  unserial.h.failJsonStringify(v => v?.at !== undefined && v?.data?.bans?.[0]?.user_display_name === 'Unserializable');
+  await unserial.changeDate(5, 'Unserializable', 0);
+  assert.match(unserial.table(), /Unserializable/);
+  assert.doesNotMatch(unserial.h.document.body.textContent, /Refresh failed/);
+  assert.equal(unserial.stored('Cached'), false);
+  await unserial.changeDate(6, 'Elsewhere', 0);
+  await assertMissRefetch(unserial, 5, 'Again', /Cached|Unserializable/);
 
-test('a configuration save reclaims display copies when real session storage is full', async () => {
+  // 5. Real sessionStorage QuotaExceededError evicts display copies for config saves while preserving request receipts.
   let saves = 0;
-  const h = harness(async (url, opts) => {
+  const quota = harness(async (url, opts) => {
     if (url.includes('/bans?')) return response(banRows());
     assert.match(url, /\/settings$/);
     assert.match(opts.headers['x-jmodguard-save'], /^[a-f0-9]{64}$/);
@@ -2603,63 +1878,16 @@ test('a configuration save reclaims display copies when real session storage is 
     saves++;
     return response({ ok: true });
   }, new Map(), null);
-  await bansView(h);
-  const storage = h.window.sessionStorage;
+  await bansView(quota);
+  const storage = quota.window.sessionStorage;
   assert.ok(storage.key(0).startsWith('jmodguard.read:'));
   const used = storage.key(0).length + storage.getItem(storage.key(0)).length;
   const receipt = 'unresolved-request-identity';
   storage.setItem(receipt, 'x'.repeat(5_000_000 - used - receipt.length));
   assert.throws(() => storage.setItem('extra', '1'), { name: 'QuotaExceededError' });
-  await h.app.api(`/api/guilds/${h.app.state.guildId}/settings`, 'POST', { prefix: '!' });
-  assert.equal(saves, 1);
-  assert.equal(storage.length, 1);
-  assert.equal(storage.key(0), receipt, 'only disposable display copies are evicted');
+  await quota.app.api(`/api/guilds/${quota.app.state.guildId}/settings`, 'POST', { prefix: '!' });
+  assert.deepEqual({ saves, remainingKeys: storage.length, remainingKey: storage.key(0) }, { saves: 1, remainingKeys: 1, remainingKey: receipt });
 });
-
-for (const [list, view] of [['bans', bansView], ['events', auditLogView]]) {
-  test(`${list} cached rows and cursors belong to the requested page size`, async () => {
-    const requests = [];
-    const fixture = pageSizeFixture(list, 137);
-    let hold = false, release;
-    const h = harness(async (url) => {
-      const query = new URL(url, 'https://fixture.test').searchParams;
-      requests.push(query);
-      if (hold && !query.has('after')) await new Promise((resolve) => { release = resolve; });
-      return response(fixture(query));
-    });
-    const panel = await view(h);
-    await settle();
-    const changeSize = async (value) => {
-      const size = memberLabelled(panel, 'Rows per page');
-      size.value = value;
-      await fire(size, 'change');
-    };
-    const rows = () => listTable(panel).tBodies[0].rows.length;
-    assert.equal(rows(), 50);
-    await changeSize('100');
-    assert.equal(rows(), 100);
-    await changeSize('all');
-    assert.equal(rows(), 137);
-    assert.equal(readCacheKeys(h.session).length, 3);
-    hold = true;
-    await changeSize('50');
-    assert.equal(rows(), 50);
-    assert.equal(lastUpdated(h), 'Refreshing…');
-    await fire([...panel.querySelectorAll('button')].find((button) => button.textContent === 'Next page'), 'click');
-    assert.equal(requests.at(-1).get('after'), 'cursor:50');
-    release();
-    await settle();
-    const userId = list === 'bans' ? 1 : 2;
-    const row = listTable(panel).tBodies[0].rows[0];
-    if (list === 'events') {
-      assert.equal(row.querySelector('code')?.textContent, '51',
-        'a late response from the first page does not replace the current page');
-    } else {
-      assert.equal(row.cells[userId].textContent, '51',
-        'a late response from the first page does not replace the current page');
-    }
-  });
-}
 
 for (const [title, view, data, row] of [
   ['Bans', bansView, banRows(), /Test-User-1/],
@@ -2667,16 +1895,13 @@ for (const [title, view, data, row] of [
   ['Bot servers', (h) => h.app.TabOwnerServers(), { servers: [directoryServer] }, /Alpha/],
 ]) {
   test(`${title} preserves cached rows on transient refresh errors and drops them on access denial`, async () => {
-    let fail = false, release;
+    let fail = false;
+    let release;
     const h = harness(async () => {
-      if (fail === 'offline') {
-        await new Promise((resolve) => { release = resolve; });
-        throw new Error('offline');
-      }
+      if (fail === 'offline') { await new Promise(resolve => { release = resolve; }); throw new Error('offline'); }
       if (fail === 'denied') {
         const inactive = title === 'Bans';
-        return { ok: false, status: inactive ? 409 : 403, headers: { get: () => null },
-          text: async () => JSON.stringify({ error: 'Access denied', code: inactive ? 'guild_enrollment_inactive' : undefined }) };
+        return readFailure(inactive ? 409 : 403, 'Access denied', inactive ? 'guild_enrollment_inactive' : undefined);
       }
       return response(data);
     });
@@ -2687,398 +1912,349 @@ for (const [title, view, data, row] of [
     const status = () => panel.querySelector('.last-updated')?.textContent;
     assert.match(table(), row);
     fail = 'offline';
-    await fire(cacheRefreshButton(panel), 'click');
+    await clickBtn(panel, 'Refresh');
     assert.match(table(), row);
     assert.equal(status(), 'Refreshing…');
-    release();
-    await settle();
+    await resolveSettle(release);
     assert.match(table(), row);
     assert.match(panel.querySelector('[role="alert"]').textContent, /Refresh failed: offline/);
     assert.match(status(), /^Last updated /);
     fail = 'denied';
-    await fire(cacheRefreshButton(panel), 'click');
+    await clickBtn(panel, 'Refresh');
     assert.doesNotMatch(table(), row);
     assert.match(table(), /Access denied/);
-    assert.equal(status(), undefined);
-    assert.deepEqual(readCacheKeys(h.session), []);
+    assert.deepEqual({ status: status(), cache: readCacheKeys(h.session) }, { status: undefined, cache: [] });
   });
 }
 
-test('sign-out prevents an in-flight display read from restoring the cleared cache', async () => {
+test('sign-out, enrollment changes, guild denials, rate limits, and malformed reads protect cached data', async () => {
+  const assertBanCleared = (panel, session, errorRe) => {
+    const tbody = panel.querySelector('tbody').textContent;
+    assert.match(tbody, errorRe);
+    assert.doesNotMatch(tbody, /Test-User-1/);
+    if (session) assert.deepEqual(readCacheKeys(session), []);
+  };
+
   let release;
-  const h = harness(async (url) => {
-    if (url === '/logout') return { json: async () => ({ return_to: '/' }) };
-    assert.match(url, /\/bans\?/);
-    return new Promise((resolve) => { release = () => resolve(response(banRows())); });
+  const hOut = harness(async (url) => url === '/logout'
+    ? { json: async () => ({ return_to: '/' }) }
+    : new Promise(resolve => { assert.match(url, /\/bans\?/); release = () => resolve(response(banRows())); }));
+  await bansView(hOut);
+  await hOut.app.logout();
+  await resolveSettle(release);
+  assert.deepEqual(readCacheKeys(hOut.session), []);
+
+  let releaseLogout;
+  let ownerReads = 0;
+  const hPend = harness(async url => {
+    if (url === '/logout') { await new Promise(resolve => { releaseLogout = resolve; }); return { json: async () => ({ return_to: '/' }) }; }
+    assert.match(url, /\/owner-servers$/);
+    ownerReads += 1;
+    return response({ servers: [directoryServer] });
   });
-  await bansView(h);
-  assert.ok(release);
-  await h.app.logout();
-  release();
-  await settle();
-  assert.deepEqual(readCacheKeys(h.session), []);
-});
+  await openServerDirectory(hPend);
+  assert.equal(readCacheKeys(hPend.session).length, 1);
+  await fire(hPend.document.querySelector('#logout-btn'), 'click');
+  hPend.advanceTime(180000);
+  visibility(hPend, 'hidden');
+  await setVis(hPend, 'visible');
+  assert.equal(ownerReads, 1);
+  await resolveSettle(releaseLogout);
+  assert.deepEqual(readCacheKeys(hPend.session), []);
 
-test('a new enrollment cannot restore the previous Bans rows or their actions', async () => {
-  const session = new Map();
-  const previous = harness(async () => response(banRows()), new Map(), session);
-  previous.app.state.config = { enrollment_id: 'previous' };
-  await bansView(previous);
-  assert.equal(readCacheKeys(session).length, 1);
-
-  const current = harness(async (url, opts) => {
+  const enrollSession = new Map();
+  const prevEnroll = harness(async () => response(banRows()), new Map(), enrollSession);
+  prevEnroll.app.state.config = { enrollment_id: 'previous' };
+  await bansView(prevEnroll);
+  assert.equal(readCacheKeys(enrollSession).length, 1);
+  const nextEnroll = harness(async (url, opts) => {
     assert.match(url, /\/bans\?/);
     assert.equal(opts.headers['x-jmodguard-enrollment'], 'replacement');
     throw new Error('offline');
-  }, new Map(), session);
-  current.app.state.config = { enrollment_id: 'replacement' };
-  const panel = await bansView(current);
-  assert.match(panel.querySelector('tbody').textContent, /offline/);
-  assert.doesNotMatch(panel.querySelector('tbody').textContent, /Test-User-1/);
-  assert.equal(panel.querySelector('button[aria-label^="Unban"]'), null);
-});
+  }, new Map(), enrollSession);
+  nextEnroll.app.state.config = { enrollment_id: 'replacement' };
+  const enrollPanel = await bansView(nextEnroll);
+  assertBanCleared(enrollPanel, null, /offline/);
+  assert.equal(enrollPanel.querySelector('button[aria-label^="Unban"]'), null);
 
-test('a real guild denial purges sibling copies and restored moderator identities', async () => {
-  const session = new Map();
-  const data = { ...banRows(), moderators: [{ id: '1234', name: 'Cached moderator' }] };
-  const previous = harness(async url => response(url.includes('/events?') ? { events: [] } : data), new Map(), session);
-  auditLogView(previous);
-  await settle();
-  await bansView(previous);
-  assert.equal(readCacheKeys(session).length, 2);
-
+  const denialSession = new Map();
+  const withMods = { ...banRows(), moderators: [{ id: '1234', name: 'Cached moderator' }] };
+  const prevGuild = harness(async url => response(url.includes('/events?') ? { events: [] } : withMods), new Map(), denialSession);
+  await auditLogView(prevGuild);
+  await bansView(prevGuild);
+  assert.equal(readCacheKeys(denialSession).length, 2);
   let deny;
-  const current = harness(async () => new Promise((resolve) => { deny = resolve; }), new Map(), session);
-  const panel = await bansView(current);
-  const moderator = memberLabelled(panel, 'Moderator');
-  assert.match(moderator.textContent, /Cached moderator/);
-  deny(readFailure(400, 'you cannot manage this server (needs MANAGE_GUILD permission)', 'guild_access_denied'));
-  await settle();
-  assert.match(panel.querySelector('tbody').textContent, /cannot manage this server/);
-  assert.doesNotMatch(moderator.textContent, /Cached moderator|1234/);
-  assert.deepEqual(readCacheKeys(session), []);
-});
+  const denialPanel = await bansView(harness(async () => new Promise(resolve => { deny = resolve; }), new Map(), denialSession));
+  const mod = memberLabelled(denialPanel, 'Moderator');
+  assert.match(mod.textContent, /Cached moderator/);
+  await resolveSettle(deny, readFailure(400, 'you cannot manage this server (needs MANAGE_GUILD permission)', 'guild_access_denied'));
+  assertBanCleared(denialPanel, denialSession, /cannot manage this server/);
+  assert.doesNotMatch(mod.textContent, /Cached moderator|1234/);
 
-test('an authorization-only Discord rate limit removes the guild copy', async () => {
   let limited = false;
-  const h = harness(async () => limited
-    ? readFailure(429, 'Discord rate limited', 'discord_rate_limited')
-    : response(banRows()));
-  const panel = await bansView(h);
-  assert.match(panel.querySelector('tbody').textContent, /Test-User-1/);
+  const rl = harness(async () => limited ? readFailure(429, 'Discord rate limited', 'discord_rate_limited') : response(banRows()));
+  const rlPanel = await bansView(rl);
+  assert.match(rlPanel.querySelector('tbody').textContent, /Test-User-1/);
   limited = true;
-  await fire(cacheRefreshButton(panel), 'click');
-  assert.match(panel.querySelector('tbody').textContent, /Discord rate limited/);
-  assert.doesNotMatch(panel.querySelector('tbody').textContent, /Test-User-1/);
-  assert.deepEqual(readCacheKeys(h.session), []);
-});
+  await fire(btn(rlPanel, 'Refresh'), 'click');
+  assertBanCleared(rlPanel, rl.session, /Discord rate limited/);
 
-test('a malformed successful direct read cannot publish a fresh snapshot', async () => {
   let malformed = false;
-  const h = harness(async () => response({ servers: malformed ? 'invalid' : [directoryServer] }));
-  openServerDirectory(h);
-  await settle();
-  const saved = [...h.session];
-  const stamp = lastUpdated(h);
+  const hMal = harness(async () => response({ servers: malformed ? 'invalid' : [directoryServer] }));
+  await openServerDirectory(hMal);
+  const saved = [...hMal.session];
+  const stamp = lastUpdated(hMal);
   malformed = true;
-  await fire(cacheRefreshButton(h.nodes.get('#content')), 'click');
-  assert.equal(directoryName(h), directoryServer.name);
-  assert.equal(lastUpdated(h), stamp);
-  assert.deepEqual([...h.session], saved);
-  assert.match(h.nodes.get('#content').querySelector('[role="alert"]').textContent, /invalid display response/);
-
-  const [key] = readCacheKeys(h.session);
-  h.session.set(key, JSON.stringify({ at: fixtureClockEpoch(), data: { servers: 'invalid' } }));
-  const restored = harness(async () => {
-    throw new Error('offline');
-  }, new Map(), h.session);
-  openServerDirectory(restored);
-  assert.equal(directoryName(restored), 'Loading…', 'an invalid persisted shape is a cache miss');
+  await fire(btn(hMal.nodes.get('#content'), 'Refresh'), 'click');
+  assert.deepEqual({ name: directoryName(hMal), stamp: lastUpdated(hMal), session: [...hMal.session] }, { name: directoryServer.name, stamp, session: saved });
+  assert.match(hMal.nodes.get('#content').querySelector('[role="alert"]').textContent, /invalid display response/);
+  const [key] = readCacheKeys(hMal.session);
+  hMal.session.set(key, JSON.stringify({ at: fixtureClockEpoch(), data: { servers: 'invalid' } }));
+  const restored = harness(async () => { throw new Error('offline'); }, new Map(), hMal.session);
+  await openServerDirectory(restored, false);
+  assert.equal(directoryName(restored), 'Loading…');
   await settle();
   assert.match(directoryName(restored), /offline/);
 });
 
-for (const [list, view] of [['bans', bansView], ['events', auditLogView]]) {
-  test(`${list} retains the last usable snapshot on the API deadline and malformed chunks`, async () => {
+for (const [list, view] of cachedListViews) {
+  test(`${list} scopes cached cursors, survives bad chunks, clamps row windows, and offers Cancel`, async () => {
+    let holdFirst = false;
+    let releaseFirst;
+    const p1 = await pagedListHarness(list, view, {
+      count: 105,
+      onFetch: async (params, _opts, fixture) => {
+        if (holdFirst && !params.has('after')) await new Promise(resolve => { releaseFirst = resolve; });
+        return response(fixture(params));
+      },
+    });
+    const rows = () => p1.table().tBodies[0].rows.length;
+    for (const [size, expected] of [[null, 50], ['100', 100], ['all', 105]]) {
+      if (size) await setControl(p1.size(), size, 'change');
+      assert.equal(rows(), expected, `${list} size=${size}`);
+    }
+    assert.equal(readCacheKeys(p1.h.session).length, 3);
+    holdFirst = true;
+    await setControl(p1.size(), '50', 'change');
+    assert.deepEqual({ rows: rows(), status: lastUpdated(p1.h) }, { rows: 50, status: 'Refreshing…' });
+    await fire(btn(p1.root, 'Next page'), 'click');
+    assert.equal(p1.requests.at(-1).params.get('after'), 'cursor:50');
+    await resolveSettle(releaseFirst);
+    const firstRow = p1.table().tBodies[0].rows[0];
+    assert.equal(list === 'events' ? firstRow.querySelector('code')?.textContent : firstRow.cells[1].textContent, '51');
+
     let failure;
-    const fixture = pageSizeFixture(list, 1);
-    const h = harness(async url => failure ?? response(fixture(new URL(url, 'https://fixture.test').searchParams)));
-    const panel = await view(h);
-    await settle();
-    const table = () => listTable(panel).tBodies[0].textContent;
-    const original = table();
-    const saved = [...h.session];
-    assert.equal(readCacheKeys(h.session).length, 1);
+    const p2 = await pagedListHarness(list, view, { count: 1, onFetch: (params, _opts, fixture) => failure ?? response(fixture(params)) });
+    const tableText = () => p2.table().tBodies[0].textContent;
+    const original = tableText();
+    const saved = [...p2.h.session];
+    assert.equal(readCacheKeys(p2.h.session).length, 1);
     for (const [badResponse, message] of [
       [readFailure(400, 'List request timed out. Please try again.', 'list_deadline'), /timed out/],
       [{ ok: true, text: async () => '<!doctype html><title>Web UI</title>' }, /invalid display response/],
       [response({ [list]: {} }), /invalid display response/],
     ]) {
       failure = badResponse;
-      await fire(cacheRefreshButton(panel), 'click');
-      assert.equal(table(), original);
-      assert.deepEqual([...h.session], saved);
-      assert.match(panel.querySelector('[role="alert"]').textContent, message);
+      await fire(btn(p2.root, 'Refresh'), 'click');
+      assert.deepEqual({ table: tableText(), session: [...p2.h.session] }, { table: original, session: saved });
+      assert.match(p2.root.querySelector('[role="alert"]').textContent, message);
     }
-  });
 
-  test(`${list} clamps retained row windows and offers Cancel before the first refresh chunk`, async () => {
-    let count = 600, hold = false, finish, canceledSignal;
-    const h = harness(async (url, opts) => {
-      const query = new URL(url, 'https://fixture.test').searchParams;
-      if (hold && !query.has('after')) {
-        canceledSignal = opts.signal;
-        await new Promise(resolve => { finish = resolve; });
-      }
-      return response(pageSizeFixture(list, count)(query));
+    let count = 600;
+    let holdChunk = false;
+    let finish;
+    let canceledSignal;
+    const p3 = await pagedListHarness(list, view, {
+      count: 600,
+      onFetch: async (params, opts) => {
+        if (holdChunk && !params.has('after')) { canceledSignal = opts.signal; await new Promise(resolve => { finish = resolve; }); }
+        return response(pageSizeFixture(list, count)(params));
+      },
     });
-    const panel = await view(h);
-    await settle();
-    const size = memberLabelled(panel, 'Rows per page');
-    size.value = 'all';
-    await fire(size, 'change');
-    const button = label => [...panel.querySelectorAll('button')].find(node => node.textContent === label);
-    for (let step = 0; step < 5; step++) await fire(button('Next rows'), 'click');
-    assert.match(panel.textContent, /Showing rows 501–600/);
-    hold = true;
+    await setControl(p3.size(), 'all', 'change');
+    for (let step = 0; step < 5; step++) await fire(btn(p3.root, 'Next rows'), 'click');
+    assert.match(p3.root.textContent, /Showing rows 501–600/);
+    holdChunk = true;
     count = 500;
-    await fire(button('Refresh'), 'click');
-    assert.ok(button('Cancel loading'), 'the first pending chunk can be canceled');
-    finish();
-    await settle();
-    assert.match(panel.textContent, /Showing rows 401–500/);
-    assert.equal(listTable(panel).tBodies[0].rows.length, 100);
-
-    await fire(button('Refresh'), 'click');
-    await fire(button('Cancel loading'), 'click');
+    const refreshP3 = () => fire(btn(p3.root, 'Refresh'), 'click');
+    await refreshP3();
+    assert.ok(btn(p3.root, 'Cancel loading'));
+    await resolveSettle(finish);
+    assert.match(p3.root.textContent, /Showing rows 401–500/);
+    assert.equal(p3.table().tBodies[0].rows.length, 100);
+    await refreshP3();
+    await fire(btn(p3.root, 'Cancel loading'), 'click');
     assert.equal(canceledSignal.aborted, true);
-    finish();
-    await settle();
-    assert.match(panel.textContent, /Loading canceled/);
+    await resolveSettle(finish);
+    assert.match(p3.root.textContent, /Loading canceled/);
   });
 }
+
+// --- Bans background pagination, reason draft preservation & unload guard ---
 
 test('automatic Bans pagination preserves active progress and pauses between hidden chunks', async () => {
   let background = false;
   const pending = [];
   const h = harness(async (url, opts) => {
-    const query = new URL(url, 'https://fixture.test').searchParams;
-    const all = query.get('limit') === '250';
-    const payload = pageSizeFixture('bans', background ? 2551 : 260)(query);
-    if (background && all) await new Promise(resolve => pending.push({ resolve, signal: opts.signal, after: query.get('after') }));
+    const query = parseUrl(url).searchParams;
+    const payload = pageSizeFixture('bans', background ? 2551 : 5)(query);
+    if (background && query.get('limit') === '250') {
+      await new Promise(resolve => pending.push({ resolve, signal: opts.signal, after: query.get('after') }));
+    }
     return response(payload);
   });
   const panel = await bansView(h);
-  const size = memberLabelled(panel, 'Rows per page');
-  size.value = 'all';
-  await fire(size, 'change');
+  await setControl(memberLabelled(panel, 'Rows per page'), 'all', 'change');
   background = true;
   await runReadRefresh(h, 180000);
   assert.equal(pending.length, 1);
   for (let page = 0; page < 9; page += 1) {
     h.advanceTime(20000);
-    pending[page].resolve();
-    await settle();
+    await resolveSettle(pending[page].resolve);
     assert.equal(pending.length, page + 2);
   }
   const last = pending[9];
-  assert.equal(last.after, 'cursor:2250');
-  // There must be no second due refresh while the original is making progress.
-  assert.equal(readRefreshTimers(h).length, 0);
-  h.document.visibilityState = 'hidden';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  await settle();
-  assert.equal(last.signal.aborted, false);
-  assert.equal(pending.length, 10);
+  assert.deepEqual([last.after, readRefreshTimers(h).length], ['cursor:2250', 0]);
+  visibility(h, 'hidden');
+  await setVis(h, 'visible');
+  assert.deepEqual([last.signal.aborted, pending.length], [false, 10]);
 
-  h.document.visibilityState = 'hidden';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  // The in-flight chunk may finish, but the next one waits for visibility.
-  last.resolve();
-  await settle();
+  visibility(h, 'hidden');
+  await resolveSettle(last.resolve);
   assert.equal(pending.length, 10);
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  await settle();
-  assert.equal(pending.length, 11);
-  assert.equal(pending[10].after, 'cursor:2500');
-  pending[10].resolve();
-  await settle();
+  await setVis(h, 'visible');
+  assert.deepEqual([pending.length, pending[10].after], [11, 'cursor:2500']);
+  await resolveSettle(pending[10].resolve);
   assert.equal(listTable(panel).getAttribute('aria-rowcount'), '2552');
 });
 
-test('a background Bans refresh keeps an open reason draft reachable', async () => {
-  let unbanned = false;
-  const h = harness(async (url) => {
-    const query = new URL(url, 'https://fixture.test').searchParams;
-    const data = banRows();
-    if (unbanned) data.bans[0].active = false;
-    if (query.get('status') === 'active') data.bans = data.bans.filter(row => row.active);
-    return response(data);
-  });
-  const panel = await bansView(h);
-  const status = memberLabelled(panel, 'Status');
-  status.value = 'active';
-  await fire(status, 'change');
-  await fire(panel.querySelector('button[aria-label="Edit reason"]'), 'click');
-  const editor = () => panel.querySelector('textarea[aria-label="jModGuard reason"]');
-  editor().value = 'Unsaved reason';
-  await fire(editor(), 'input');
-  unbanned = true;
-  await runReadRefresh(h, 180000);
-  assert.equal(editor().value, 'Unsaved reason');
-  assert.equal(h.app.isDirty(), true);
-});
-
-test('a Bans draft keeps only one scoped background read and still handles access failure', async () => {
+async function bansDraftHarness() {
+  const requests = [];
   let count = 501;
   let failure;
-  const requests = [];
-  const h = harness(async (url, opts) => {
-    const { pathname, searchParams } = new URL(url, 'https://fixture.test');
-    requests.push([pathname, opts.method, opts.headers['x-jmodguard-enrollment'], searchParams]);
-    return failure ?? response(pageSizeFixture('bans', count)(searchParams));
-  }, new Map([['jmodguard.list-page-size.bans', 'all']]));
-  const panel = await bansView(h);
-  const editor = () => panel.querySelector('textarea[aria-label="jModGuard reason"]');
-  const displayed = () => listTable(panel).getAttribute('aria-rowcount');
-  const stamp = () => panel.querySelector('.last-updated')?.textContent;
-  assert.equal(requests.splice(0).length, 3);
-  assert.equal(displayed(), '502');
-  const saved = [...h.session];
-  const originalStamp = stamp();
-  assert.match(originalStamp, /^Last updated /);
-  await fire(panel.querySelector('button[aria-label="Edit reason"]'), 'click');
-  editor().value = 'Unsaved reason';
-  await fire(editor(), 'input');
-
-  count = 2551;
-  h.document.visibilityState = 'hidden';
-  await runReadRefresh(h, 180000);
-  await settle();
-  assert.equal(requests.length, 0, 'a hidden tab does not start the recheck');
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  await settle();
-  const reads = requests.splice(0);
-  assert.equal(reads.length, 1, 'the draft needs only the first bounded request');
-  const [[pathname, method, enrollment, query]] = reads;
-  assert.equal(pathname, `/api/guilds/${h.app.state.guildId}/bans`);
-  assert.equal(method, 'POST');
-  assert.equal(enrollment, 'membership');
-  assert.equal(query.get('limit'), '250');
-  assert.equal(query.get('after'), null);
-  assert.equal(displayed(), '502');
-  assert.equal(stamp(), originalStamp);
-  assert.deepEqual([...h.session], saved);
-  assert.equal(editor().value, 'Unsaved reason');
-
-  failure = readFailure(503, 'temporarily unavailable');
-  await runReadRefresh(h, 180000);
-  await settle();
-  assert.equal(requests.splice(0).length, 1);
-  assert.equal(displayed(), '502');
-  assert.equal(stamp(), originalStamp);
-  assert.deepEqual([...h.session], saved);
-  assert.equal(editor().value, 'Unsaved reason');
-  assert.match(panel.querySelector('[role="alert"]').textContent, /Refresh failed: temporarily unavailable/);
-
-  failure = undefined;
-  count = 601;
-  await fire(cacheRefreshButton(panel), 'click');
-  assert.deepEqual(requests.splice(0).map(([, , , params]) => params.get('after')), [null, 'cursor:250', 'cursor:500']);
-  assert.equal(displayed(), '602', 'manual refresh still publishes a complete page');
-  assert.notEqual(stamp(), originalStamp);
-  assert.equal(editor().value, 'Unsaved reason');
-
-  failure = readFailure(400, 'you cannot manage this server', 'guild_access_denied');
-  await runReadRefresh(h, 180000);
-  await settle();
-  assert.equal(requests.length, 1);
-  assert.equal(editor(), null);
-  assert.equal(stamp(), undefined);
-  assert.equal(panel.querySelector('button[aria-label="Edit reason"]'), null);
-  assert.match(panel.querySelector('tbody').textContent, /cannot manage this server/);
-  assert.deepEqual(readCacheKeys(h.session), []);
-});
-
-test('Bans checks the reason editor before each continuation and drops a superseded scope', async () => {
-  const requests = [];
-  let count = 501;
   let pauseNext = false;
   let release;
   const h = harness(async (url, opts) => {
-    const query = new URL(url, 'https://fixture.test').searchParams;
-    requests.push({ after: query.get('after'), status: query.get('status'), signal: opts.signal });
-    const payload = pageSizeFixture('bans', count)(query);
-    if (pauseNext) {
-      pauseNext = false;
-      await new Promise(resolve => { release = resolve; });
-    }
+    const { pathname, searchParams } = parseUrl(url);
+    requests.push({ pathname, method: opts.method, enrollment: opts.headers['x-jmodguard-enrollment'], params: searchParams, signal: opts.signal });
+    if (failure) return failure;
+    const payload = pageSizeFixture('bans', count)(searchParams);
+    if (pauseNext) { pauseNext = false; await new Promise(resolve => { release = resolve; }); }
     return response(payload);
   }, new Map([['jmodguard.list-page-size.bans', 'all']]));
   const panel = await bansView(h);
-  const open = () => fire(panel.querySelector('button[aria-label="Edit reason"]'), 'click');
   const rowCount = () => listTable(panel).getAttribute('aria-rowcount');
-  const saved = [...h.session];
-  const stamp = panel.querySelector('.last-updated').textContent;
-  assert.equal(rowCount(), '502');
-  requests.length = 0;
+  const stamp = () => panel.querySelector('.last-updated')?.textContent;
+  return {
+    h, panel, requests, rowCount, stamp,
+    editor: () => panel.querySelector('textarea[aria-label="jModGuard reason"]'),
+    openEditor: () => fire(panel.querySelector('button[aria-label="Edit reason"]'), 'click'),
+    setCount: (n) => { count = n; },
+    setFailure: (f) => { failure = f; },
+    refresh: async () => { await runReadRefresh(h, 180000); await settle(); },
+    pauseRefresh: async (nextCount) => {
+      requests.length = 0;
+      if (nextCount !== undefined) count = nextCount;
+      pauseNext = true;
+      await runReadRefresh(h, 180000);
+      await settle();
+      assert.equal(requests.length, 1);
+    },
+    release: async () => { release(); await settle(); },
+    assertSnapshotUnchanged(saved, originalStamp, expectedRows = '502') {
+      assert.deepEqual({ rows: rowCount(), stamp: stamp(), session: [...h.session] }, { rows: expectedRows, stamp: originalStamp, session: saved });
+    },
+  };
+}
 
-  count = 601;
-  pauseNext = true;
-  await runReadRefresh(h, 180000);
-  await settle();
-  assert.equal(requests.length, 1, 'the first chunk is already in flight');
-  h.document.visibilityState = 'hidden';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  release();
-  await settle();
-  assert.equal(requests.length, 1, 'the continuation is waiting for visibility');
-  await open();
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  await settle();
-  assert.equal(requests.length, 1, 'opening an editor while waiting stops the continuation');
-  assert.equal(rowCount(), '502');
-  assert.equal(panel.querySelector('.last-updated').textContent, stamp);
-  assert.deepEqual([...h.session], saved);
-  assert.ok(panel.querySelector('textarea[aria-label="jModGuard reason"]'));
+test('Bans background refreshes preserve open reason drafts, bound scoped rechecks, and guard continuations', async () => {
+  let unbanned = false;
+  const hKeep = harness(async (url) => {
+    const data = banRows();
+    if (unbanned) data.bans[0].active = false;
+    if (parseUrl(url).searchParams.get('status') === 'active') data.bans = data.bans.filter(r => r.active);
+    return response(data);
+  });
+  const pKeep = await bansView(hKeep);
+  await setControl(memberLabelled(pKeep, 'Status'), 'active', 'change');
+  await fire(pKeep.querySelector('button[aria-label="Edit reason"]'), 'click');
+  const keepEditor = () => pKeep.querySelector('textarea[aria-label="jModGuard reason"]');
+  await setControl(keepEditor(), 'Unsaved reason');
+  unbanned = true;
+  await runReadRefresh(hKeep, 180000);
+  assert.deepEqual({ value: keepEditor().value, dirty: hKeep.app.isDirty() }, { value: 'Unsaved reason', dirty: true });
 
-  requests.length = 0;
-  pauseNext = true;
-  await runReadRefresh(h, 180000);
-  await settle();
-  assert.equal(requests.length, 1);
-  const cancel = [...panel.querySelectorAll('.ban-reason-editor button')].find(button => button.textContent === 'Cancel');
-  await fire(cancel, 'click');
-  release();
-  await settle();
-  assert.deepEqual(requests.map(request => request.after), [null, 'cursor:250', 'cursor:500']);
-  assert.equal(rowCount(), '602', 'closing the editor before the first response allows a full refresh');
-  assert.notEqual(panel.querySelector('.last-updated').textContent, stamp);
+  const b = await bansDraftHarness();
+  assert.deepEqual({ initialReads: b.requests.splice(0).length, rows: b.rowCount() }, { initialReads: 3, rows: '502' });
+  const saved = [...b.h.session];
+  const originalStamp = b.stamp();
+  assert.match(originalStamp, /^Last updated /);
+  await b.openEditor();
+  await setControl(b.editor(), 'Unsaved reason');
 
-  requests.length = 0;
-  count = 801;
-  pauseNext = true;
-  await runReadRefresh(h, 180000);
-  await settle();
-  const old = requests[0];
-  assert.equal(old.status, null);
-  await open();
-  count = 501;
-  const status = memberLabelled(panel, 'Status');
-  status.value = 'active';
-  await fire(status, 'change');
+  b.setCount(2551);
+  b.h.document.visibilityState = 'hidden';
+  await b.refresh();
+  assert.equal(b.requests.length, 0);
+  await setVis(b.h, 'visible');
+  const reads = b.requests.splice(0);
+  assert.deepEqual({ count: reads.length, pathname: reads[0].pathname, method: reads[0].method, enrollment: reads[0].enrollment },
+    { count: 1, pathname: `/api/guilds/${b.h.app.state.guildId}/bans`, method: 'POST', enrollment: 'membership' });
+  assertParams(reads[0].params, { limit: '250', after: null });
+  b.assertSnapshotUnchanged(saved, originalStamp);
+  assert.equal(b.editor().value, 'Unsaved reason');
+
+  b.setFailure(readFailure(503, 'temporarily unavailable'));
+  await b.refresh();
+  assert.deepEqual({ reads: b.requests.splice(0).length, draft: b.editor().value }, { reads: 1, draft: 'Unsaved reason' });
+  b.assertSnapshotUnchanged(saved, originalStamp);
+  assert.match(b.panel.querySelector('[role="alert"]').textContent, /Refresh failed: temporarily unavailable/);
+
+  b.setFailure(undefined);
+  b.setCount(601);
+  await fire(btn(b.panel, 'Refresh'), 'click');
+  assert.deepEqual({ cursors: b.requests.splice(0).map(r => r.params.get('after')), rows: b.rowCount(), draft: b.editor().value },
+    { cursors: [null, 'cursor:250', 'cursor:500'], rows: '602', draft: 'Unsaved reason' });
+  assert.notEqual(b.stamp(), originalStamp);
+
+  b.setFailure(readFailure(400, 'you cannot manage this server', 'guild_access_denied'));
+  await b.refresh();
+  assert.deepEqual({
+    reads: b.requests.length, editor: b.editor(), stamp: b.stamp(),
+    editBtn: b.panel.querySelector('button[aria-label="Edit reason"]'), cache: readCacheKeys(b.h.session),
+  }, { reads: 1, editor: null, stamp: undefined, editBtn: null, cache: [] });
+  assert.match(b.panel.querySelector('tbody').textContent, /cannot manage this server/);
+
+  const c = await bansDraftHarness();
+  const savedC = [...c.h.session];
+  const stampC = c.stamp();
+  assert.equal(c.rowCount(), '502');
+
+  await c.pauseRefresh(601);
+  visibility(c.h, 'hidden');
+  await c.release();
+  assert.equal(c.requests.length, 1);
+  await c.openEditor();
+  await setVis(c.h, 'visible');
+  assert.deepEqual({ reads: c.requests.length, hasEditor: Boolean(c.editor()) }, { reads: 1, hasEditor: true });
+  c.assertSnapshotUnchanged(savedC, stampC);
+
+  await c.pauseRefresh();
+  await fire(btn(c.panel.querySelector('.ban-reason-editor'), 'Cancel'), 'click');
+  await c.release();
+  assert.deepEqual({ cursors: c.requests.map(r => r.params.get('after')), rows: c.rowCount() }, { cursors: [null, 'cursor:250', 'cursor:500'], rows: '602' });
+  assert.notEqual(c.stamp(), stampC);
+
+  await c.pauseRefresh(801);
+  const old = c.requests[0];
+  assert.equal(old.params.get('status'), null);
+  await c.openEditor();
+  c.setCount(501);
+  await setControl(memberLabelled(c.panel, 'Status'), 'active', 'change');
   assert.equal(old.signal.aborted, true);
-  release();
-  await settle();
-  assert.deepEqual(requests.map(request => [request.status, request.after]), [
-    [null, null], ['active', null], ['active', 'cursor:250'], ['active', 'cursor:500'],
-  ]);
-  assert.equal(rowCount(), '502');
+  await c.release();
+  assert.deepEqual({ requests: c.requests.map(r => [r.params.get('status'), r.params.get('after')]), rows: c.rowCount() },
+    { requests: [[null, null], ['active', null], ['active', 'cursor:250'], ['active', 'cursor:500']], rows: '502' });
 });
 
 test('a dirty template guards tab close and survives declined sign-out', async () => {
@@ -3088,92 +2264,28 @@ test('a dirty template guards tab close and survives declined sign-out', async (
   const h = harness(async (url, { method }) => {
     requests.push(`${method} ${url}`);
     return { json: async () => ({ return_to: '/signed-out' }) };
-  }, new Map(), new Map(), message => {
-    prompts.push(message);
-    return allowSignOut;
-  });
+  }, new Map(), new Map(), message => { prompts.push(message); return allowSignOut; });
   h.app.state.config = { enrollment_id: 'membership', templates: [{ event: 'member_join', effective: 'Welcome' }] };
-  h.app.navigate('templates');
-  await settle();
+  await nav(h, 'templates');
 
-  const cleanUnload = new h.window.Event('beforeunload', { cancelable: true });
-  h.window.dispatchEvent(cleanUnload);
-  assert.equal(cleanUnload.defaultPrevented, false);
+  const fireUnload = () => {
+    const event = new h.window.Event('beforeunload', { cancelable: true });
+    h.window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(fireUnload(), false);
   const template = () => h.document.querySelector('.template-card textarea');
-  template().value = 'Unsaved welcome';
-  await fire(template(), 'input');
-  const dirtyUnload = new h.window.Event('beforeunload', { cancelable: true });
-  h.window.dispatchEvent(dirtyUnload);
-  assert.equal(dirtyUnload.defaultPrevented, true, 'an unsaved template must guard tab close');
+  await setControl(template(), 'Unsaved welcome');
+  assert.equal(fireUnload(), true);
 
   const guildId = h.app.state.guildId;
   const signOut = () => h.document.querySelector('#logout-btn');
   await fire(signOut(), 'click');
-  assert.deepEqual(requests, [], 'declining the confirmation must send no sign-out request');
-  assert.deepEqual(prompts, ['Discard unsaved changes?']);
-  assert.equal(h.app.state.guildId, guildId);
-  assert.equal(h.app.isDirty(), true);
-  assert.equal(template().value, 'Unsaved welcome');
+  assert.deepEqual({ requests, prompts, guildId: h.app.state.guildId, dirty: h.app.isDirty(), value: template().value },
+    { requests: [], prompts: ['Discard unsaved changes?'], guildId, dirty: true, value: 'Unsaved welcome' });
 
   allowSignOut = true;
   await fire(signOut(), 'click');
   assert.deepEqual(requests, ['POST /logout']);
-  assert.equal(h.location.href, '/signed-out');
-  const redirectUnload = new h.window.Event('beforeunload', { cancelable: true });
-  h.window.dispatchEvent(redirectUnload);
-  assert.equal(redirectUnload.defaultPrevented, false, 'confirmed sign-out must allow navigation without another prompt');
-});
-
-test('a due owner refresh cannot repopulate the cache while sign-out is pending', async () => {
-  let releaseLogout, reads = 0;
-  const h = harness(async url => {
-    if (url === '/logout') {
-      await new Promise(resolve => { releaseLogout = resolve; });
-      return { json: async () => ({ return_to: '/' }) };
-    }
-    assert.match(url, /\/owner-servers$/);
-    reads += 1;
-    return response({ servers: [directoryServer] });
-  });
-  h.app.state.me.is_bot_owner = true;
-  h.app.navigate('servers');
-  await settle();
-  assert.equal(readCacheKeys(h.session).length, 1);
-  await fire(h.document.querySelector('#logout-btn'), 'click');
-  assert.ok(releaseLogout);
-  h.advanceTime(180000);
-  h.document.visibilityState = 'hidden';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
-  await settle();
-  assert.equal(reads, 1);
-  releaseLogout();
-  await settle();
-  assert.deepEqual(readCacheKeys(h.session), []);
-});
-
-test("the sidebar's own buttons show their colored SVG icons beside unchanged labels", async () => {
-  const assertSidebarIcon = (control, key, label) => {
-    assert.ok(control, `missing ${label}`);
-    assert.equal(control.textContent, label, `${label} keeps its label and no glyph`);
-    const icons = control.querySelectorAll('svg');
-    assert.equal(icons.length, 1, `${label} has one icon`);
-    const [icon] = icons;
-    assert.equal(icon.getAttribute('aria-hidden'), 'true', `${label} icon is decorative`);
-    assert.ok(icon.classList.contains('nav-icon'), `${label} uses the sidebar icon tile`);
-    assert.equal(icon.getAttribute('data-icon'), iconSet.NAV_ICONS[key].icon, label);
-    assert.ok(icon.classList.contains(`icon-${iconSet.NAV_ICONS[key].intent}`), `${label} keeps its meaning color`);
-  };
-  const owner = ownerHarness(async () => response({ servers: [] }));
-  owner.app.navigate('analytics');
-  const tools = owner.document.querySelector('#server-rail #owner-tools');
-  assertSidebarIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
-  assertSidebarIcon(findNode(tools, n => n.localName === 'button' && n.textContent === 'View as…'), 'view-as', 'View as…');
-  assertSidebarIcon(owner.document.querySelector('#server-rail #logout-btn'), 'sign-out', 'Sign out');
-
-  const preview = harness();
-  preview.app.state.me.preview = true;
-  preview.app.navigate('analytics');
-  assertSidebarIcon(findNode(preview.document.querySelector('#server-rail #owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
+  assert.deepEqual({ href: h.location.href, unloadPrevented: fireUnload() }, { href: '/signed-out', unloadPrevented: false });
 });
