@@ -62,13 +62,13 @@ async function runTimer(h, delay, advanceMs = delay, message = `expected timer $
 const runDirectoryPoll = async (h, delay) => { await runTimer(h, delay, delay, 'expected a queued directory receipt poll'); await settle(); };
 const runReadRefresh = (h, advanceMs) => runTimer(h, 180000, advanceMs, 'expected an armed display refresh');
 
-async function ownerDirectoryHarness({ servers = () => [directoryServer], onLeave, onAction, failDirectory, installUrl, session = new Map(), confirm } = {}) {
+async function ownerDirectoryHarness({ servers = () => [directoryServer], onLeave, actionPath, onAction, failDirectory, installUrl, session = new Map(), confirm } = {}) {
   const calls = [];
   const h = harness(async (url, opts = {}) => {
     calls.push({ url, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers });
     if (url.endsWith('/api/owner-servers')) return failDirectory ? failDirectory(url, opts) : response({ servers: typeof servers === 'function' ? servers() : servers });
     if (url.endsWith('/leave') && onLeave) return onLeave(url, opts);
-    if (url.includes('/actions/') && onAction) return onAction(url, opts);
+    if (actionPath && url.endsWith(actionPath) && onAction) return onAction(url, opts);
     throw new Error(`unexpected fetch ${url}`);
   }, new Map(), session, confirm);
   h.app.state.me.is_bot_owner = true;
@@ -344,6 +344,7 @@ test('Bot servers directory renders facts, leave icon, and repeat enrollment acr
 test('Bot servers removal requires confirmation, follows receipt, and manages request identity', async () => {
   const leaveKeys = (s) => [...s.keys()].filter(key => key.includes(':owner-leave:'));
   const job = { id: 'job-1', guild_id: '111111111111111111', actor_id: '123456789012345678', state: 'pending', outcome: null };
+  const actionPath = `/api/owner-servers/${job.guild_id}/actions/${job.id}`;
   const clickRemove = (panel) => fire(iconAction(panel, 'Remove'), 'click', {});
 
   const declined = await ownerDirectoryHarness({ confirm: () => false });
@@ -354,6 +355,7 @@ test('Bot servers removal requires confirmation, follows receipt, and manages re
   const confirmed = await ownerDirectoryHarness({
     servers: () => servers,
     onLeave: () => { servers = [{ ...directoryServer, active: false }]; return response(job); },
+    actionPath,
     onAction: () => response({ ...job, state: 'succeeded', outcome: 'left_guild' }),
   });
   await clickRemove(confirmed.panel);
@@ -373,6 +375,7 @@ test('Bot servers removal requires confirmation, follows receipt, and manages re
       if (!admitted) { admitted = true; throw new TypeError('Failed to fetch'); }
       return response(job);
     },
+    actionPath,
     onAction: () => response({ ...job, state: 'succeeded', outcome: 'left_guild' }),
   };
   await clickRemove((await ownerDirectoryHarness(lostOpts)).panel);
@@ -1419,6 +1422,8 @@ test('Audit Log filters, sorts, bookmarks, and migrates legacy user links', asyn
   const reopened = await auditLogView(bookmarked);
   assert.deepEqual(['User', 'Actor', 'Search', 'Event'].map(l => memberLabelled(reopened, l).value), ['spammer', '43', 'phishing', 'member_ban']);
   assertParams(latest(), { sort: 'actor', dir: 'desc' });
+  await fire(btn(reopened, 'Clear filters'), 'click');
+  assertParams(latest(), { event: null, subject: null, user: null, actor: null, q: null, from: null, after: null });
 
   const old = (guild) => new URLSearchParams({ list: 'events', guild, sort: 'date', dir: 'desc', event: 'member_ban', user: '42' });
   for (const viaSession of [false, true]) {
@@ -1606,8 +1611,10 @@ for (const [list, view] of allListViews) {
     const p = await pagedListHarness(list, view, { count: 105, storage });
     const latest = () => p.requests.at(-1).params;
     assert.deepEqual([[...p.size().options].map(o => o.textContent), latest().get('limit')], [['50', '100', '250', '500', '1000', 'All'], '50']);
+    await fire(btn(p.root, 'Next page'), 'click');
+    assert.equal(latest().get('after'), 'cursor:50');
     await setControl(p.size(), '100', 'change');
-    assert.deepEqual([latest().get('limit'), p.table().tBodies[0].rows.length, locationQuery(p.h).get('page_size')], ['100', 100, '100']);
+    assert.deepEqual([latest().get('limit'), latest().get('after'), p.table().tBodies[0].rows.length, locationQuery(p.h).get('page_size')], ['100', null, 100, '100']);
     await fire(btn(p.root, 'Next page'), 'click');
     assert.deepEqual([latest().get('after'), p.table().tBodies[0].rows.length, p.size().value], ['cursor:100', 5, '100']);
 
