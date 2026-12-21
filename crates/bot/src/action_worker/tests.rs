@@ -902,7 +902,7 @@ async fn completed_member_sync_actions_keep_seed_and_requeue_stalled_audit() {
     ] {
         let job = f.enqueue(10, label, Action::MemberSync { operation }).await;
         f.drain_state(&app, &discord).await;
-        f.assert_persisted(
+        f.assert_status(
             &job,
             "succeeded",
             Some("member_sync_already_completed"),
@@ -952,7 +952,7 @@ async fn completed_member_sync_actions_keep_seed_and_requeue_stalled_audit() {
         },
     )
     .await;
-    f.assert_persisted(
+    f.assert_status(
         &job,
         "succeeded",
         Some("member_sync_updated"),
@@ -1092,7 +1092,7 @@ async fn cancelled_and_expired_work_never_dispatches() {
     let mock = MockDiscord::default();
     f.execute(&mock, &claim).await;
     assert_eq!((mock.calls(), mock.checks()), (0, 0));
-    f.assert_persisted(
+    f.assert_status(
         &claimed,
         "cancelled",
         Some("cancelled_before_execution"),
@@ -1232,7 +1232,7 @@ async fn system_log_actions_saved_by_older_versions_cannot_restore_delivery() {
         } else {
             f.drain(&MockDiscord::default()).await;
         }
-        f.assert_persisted(
+        f.assert_status(
             &job,
             "failed",
             Some("system_log_requires_approval"),
@@ -1308,7 +1308,7 @@ async fn timeout_before_or_after_unban_dispatch_never_resends() {
         let start = tokio::time::Instant::now();
         drain(&f.db, &mock, &limits).await.unwrap();
         assert_eq!(start.elapsed().as_secs(), 1, "{code}");
-        f.assert_persisted(&job, state, Some(code), code).await;
+        f.assert_status(&job, state, Some(code), code).await;
         drain(&f.db, &mock, &limits).await.unwrap();
         assert_eq!((mock.checks(), mock.calls()), (1, calls), "{code}");
     }
@@ -1333,7 +1333,7 @@ async fn membership_skew_rejoin_repair_and_departure_during_auth() {
     };
     f.drain(&discord).await;
     assert_eq!(discord.calls(), 0);
-    f.assert_persisted(&job, "succeeded", Some("log_channel_set"), "precision-skew")
+    f.assert_status(&job, "succeeded", Some("log_channel_set"), "precision-skew")
         .await;
     assert_eq!(f.log_channels(10).await, vec![("message_edit".into(), 123)]);
 
@@ -1527,10 +1527,10 @@ async fn local_completion_deadline_does_not_discard_a_known_remote_outcome() {
                 .unwrap()
         );
         if matches!(action, Action::Unban { .. }) {
-            f.assert_persisted(&claim, "succeeded", Some("confirmed"), "remote")
+            f.assert_status(&claim, "succeeded", Some("confirmed"), "remote")
                 .await;
         } else {
-            f.assert_persisted(&claim, "failed", Some("expired_before_execution"), "local")
+            f.assert_status(&claim, "failed", Some("expired_before_execution"), "local")
                 .await;
             assert!(f.log_channels(10).await.is_empty());
         }
@@ -1824,11 +1824,11 @@ async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regr
     .unwrap();
     assert!(!began_after_revocation);
     for job in [&claimed, &pending] {
-        f.assert_persisted(job, "failed", Some("permission_revoked"), "revoked")
+        f.assert_status(job, "failed", Some("permission_revoked"), "revoked")
             .await;
     }
     assert!(!db::begin_bot_action(&f.db, &claimed, now()).await.unwrap());
-    f.assert_persisted(
+    f.assert_status(
         &running,
         "uncertain",
         Some("worker_outcome_unknown"),
@@ -1978,7 +1978,7 @@ async fn scheduler_combines_idle_checks_and_runs_actions_before_expiries() {
             "action={action_due}, expiry={expiry_due}"
         );
         if let Some(action) = action {
-            f.assert_persisted(&action, "succeeded", Some("unbanned"), "queued")
+            f.assert_status(&action, "succeeded", Some("unbanned"), "queued")
                 .await;
         }
         if !action_due && !expiry_due {
@@ -2007,7 +2007,7 @@ async fn scheduler_handles_advised_claim_timeouts() {
         drain_actions_then_expire_bans(&app, &discord, &WorkerLimits::default(), Some(Err(error)))
             .await
             .unwrap();
-        f.assert_persisted(&action, "pending", None, "timeout-fallback")
+        f.assert_status(&action, "pending", None, "timeout-fallback")
             .await;
         assert_eq!(
             *discord.unbans.lock(),
@@ -2094,8 +2094,7 @@ async fn advised_action_wake_reconciles_overdue_work_without_dispatch() {
         .await
         .unwrap();
         assert_eq!(discord.calls(), 0, "{state}");
-        f.assert_persisted(&action, state, Some(outcome), state)
-            .await;
+        f.assert_status(&action, state, Some(outcome), state).await;
     }
 }
 
@@ -3498,7 +3497,7 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
     f.drain_state(&app, &discord).await;
     drop(command);
     assert!(discord.1.lock().is_empty());
-    f.assert_persisted(&refused, "failed", Some("ban_in_progress"), "slot-busy")
+    f.assert_status(&refused, "failed", Some("ban_in_progress"), "slot-busy")
         .await;
     assert!(f.bans(10).await.is_empty());
 
@@ -3933,7 +3932,7 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
         };
         let job = f.enqueue_at(10, &f.request_key(label), action, now()).await;
         f.drain(&discord).await;
-        f.assert_persisted(&job, exp_state, Some(exp_code), label)
+        f.assert_status(&job, exp_state, Some(exp_code), label)
             .await;
         let recorded = std::mem::take(&mut *state.requests.lock());
         for path in ["/api/v10/guilds/10", "/api/v10/guilds/10/members/42"] {
