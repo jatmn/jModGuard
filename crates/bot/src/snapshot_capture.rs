@@ -4952,7 +4952,9 @@ mod tests {
             &rem,
         )
         .await;
-        assert_eq!(sink.messages.lock().len(), 1, "{:?}", sink.messages.lock());
+        let messages = sink.messages.lock();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        drop(messages);
         drop((held, ctx));
         assert!(acquire_report_slot(&app).is_some());
     }
@@ -5064,7 +5066,8 @@ mod tests {
                 &rem,
             )
             .await;
-            assert_eq!(sink.messages.lock().len(), 1, "{:?}", sink.messages.lock());
+            let messages = sink.messages.lock();
+            assert_eq!(messages.len(), 1, "{messages:?}");
         }
 
         // 2. Settled ambiguous rows retain suppression capacity until pruned, then accept new reservations.
@@ -5114,11 +5117,9 @@ mod tests {
                 s.fallback_to_bulk,
             )
             .await;
-            assert!(
-                sink.messages.lock().is_empty(),
-                "{:?}",
-                sink.messages.lock()
-            );
+            let messages = sink.messages.lock();
+            assert!(messages.is_empty(), "{messages:?}");
+            drop(messages);
 
             let still = blocked + 1;
             prep_mark(&app, still);
