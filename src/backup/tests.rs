@@ -2016,33 +2016,39 @@ async fn restore_refuses_when_existing_evidence_cannot_be_listed() {
     let base = BackupFixture::open("ev-list-base", true);
     base.add_event("archived").await;
     assert!(base.export("with-ev.jmgbak").await.1.evidence_included);
-    let no_ev = ExportOptions {
-        include_evidence: false,
-        password: None,
-    };
-    let without = export_deployment_to_file(
-        &base.core,
-        &base.tenant,
-        &base.join("without-ev.jmgbak"),
-        no_ev,
-    )
-    .await
-    .unwrap();
-    assert!(!without.evidence_included);
     base.add_event("live-only").await;
     let template = base.into_template();
 
-    for (label, archive_name, evidence_here, expect_refusal) in [
-        ("with_ev_on_ev_dest", "with-ev.jmgbak", true, true),
-        ("no_ev_on_no_ev_dest", "without-ev.jmgbak", false, false),
-        ("with_ev_on_no_ev_dest", "with-ev.jmgbak", false, false),
-    ] {
-        let f = BackupFixture::open_dir(
-            template.clone_dir(label),
-            evidence_here,
+    let no_ev = BackupFixture::open("ev-list-no-ev", false);
+    no_ev.add_event("archived").await;
+    assert!(!no_ev.export("without-ev.jmgbak").await.1.evidence_included);
+    no_ev.add_event("live-only").await;
+
+    for (label, f, archive_name, expect_refusal) in [
+        (
+            "with_ev_on_ev_dest",
+            BackupFixture::open_dir(
+                template.clone_dir("with_ev_on_ev_dest"),
+                true,
+                false,
+                String::new(),
+            ),
+            "with-ev.jmgbak",
+            true,
+        ),
+        ("no_ev_on_no_ev_dest", no_ev, "without-ev.jmgbak", false),
+        (
+            "with_ev_on_no_ev_dest",
+            BackupFixture::open_dir(
+                template.clone_dir("with_ev_on_no_ev_dest"),
+                false,
+                false,
+                String::new(),
+            ),
+            "with-ev.jmgbak",
             false,
-            String::new(),
-        );
+        ),
+    ] {
         f.exec_guild(
             "ALTER TABLE guild_case_evidence RENAME TO guild_case_evidence_moved;
              CREATE TABLE guild_case_evidence (unrelated INTEGER);",
