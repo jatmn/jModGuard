@@ -88,6 +88,8 @@ const BUILTIN_FIELD_SHAPES = [
   ],
   ['timeout', { kind: 'timeout', params: { default_minutes: 60 } }, [['Default length', 'text', '30']], { default_minutes: 30 }],
   ['purge', { kind: 'purge', params: { default_count: 50 } }, [['Default count', 'text', '25']], { default_count: 25 }],
+  ['slowmode', { kind: 'slowmode', params: { default_seconds: 5 } }, [['Default slowmode', 'text', '10']], { default_seconds: 10 }],
+  ['warnclear', { kind: 'warn_clear' }],
   ['help', { kind: 'help' }],
 ];
 
@@ -1222,7 +1224,7 @@ test('known-bad image add and remove apply canonical rows, clear drafts, and kee
     [[later.hash], 3, 'fixture-membership', true]);
 });
 
-for (const scenario of ['concurrent write', 'recovered save']) {
+for (const scenario of ['concurrent write', 'recovered save', 'bare acknowledgement']) {
   test(`known-bad image add reloads the authoritative list after a ${scenario}`, async () => {
     const before = '1'.repeat(32), observed = '2'.repeat(32), current = '3'.repeat(32);
     const hash = 'ab'.repeat(32), newer = 'cd'.repeat(32);
@@ -1235,6 +1237,7 @@ for (const scenario of ['concurrent write', 'recovered save']) {
             known_bad_images: [knownBadRow(newer, { note: 'newer listing' })], log_channels: [],
           });
         }
+        if (scenario === 'bare acknowledgement') return response({ ok: true, changed: true });
         if (scenario === 'recovered save' && requests.length === 1) return response({ code: 'save_pending' });
         return response({
           ok: true, changed: true,
