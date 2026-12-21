@@ -2188,33 +2188,468 @@ fn message_mention_counts(msg: &Message) -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_member_actions_that_enter_the_live_path_stop_prefix_commands() {
-        use super::automod_stops_prefix_commands;
-        for action in ["timeout", "kick", "ban"] {
-            assert!(!automod_stops_prefix_commands(false, action));
-            assert!(automod_stops_prefix_commands(true, action));
+    use super::{
+        Handler, audit_case_action, automod_stops_prefix_commands,
+        clear_remembered_if_bot_roles_changed, clear_remembered_if_subject_roles_changed,
+        departure_joined_at_ms, gateway_ban_directory_precheck_then_observe,
+        gateway_ban_row_to_attribute, log_message_diagnostic, member_roles_may_have_changed,
+        persist_gateway_ban_observation, reconcile_pending_gateway_ban_audits,
+        reconcile_received_gateway_ban_audit, record_unresolved_gateway_observation,
+        select_update_authors, warn_empty_content_once,
+    };
+    use crate::db::guild_data::{
+        CaseAction, CaseEvidence, CaseId, CaseOutcome, CaseSource, MemberDeparture,
+        MemberDepartureDecision, MemberObservation,
+    };
+    use crate::discord::{AutomodRestAction, DiscordRestTarget};
+    use crate::logging::{self, persistence_log_tests::CapturedLog};
+    use crate::state::{BotState, CachedGuildConfig, ConfigCacheGateway, GatewayCaseAction};
+    use crate::{config::BotProcessConfig, db, db::Db};
+    use jmodguard::db::SqlExecutor;
+    use serenity::client::EventHandler;
+    use serenity::model::channel::{Message, MessageType};
+    use serenity::model::event::{Event, GuildCreateEvent, GuildDeleteEvent, MessageUpdateEvent};
+    use serenity::model::guild::audit_log::{Action, MemberAction};
+    use serenity::model::guild::{Guild, Member, UnavailableGuild};
+    use serenity::model::id::{ApplicationId, ChannelId, GuildId, MessageId, RoleId, UserId};
+    use serenity::model::user::User;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    const AUDIT_1: i64 = 1_212_912_186_163_200_001;
+    const AUDIT_2: i64 = 1_212_912_311_992_320_001;
+    const T0: &str = "2024-03-01T00:00:00Z";
+    const T30: &str = "2024-03-01T00:00:30Z";
+
+    pub(super) struct TempDb(PathBuf);
+
+    impl TempDb {
+        pub(super) fn unique(prefix: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>())))
         }
-        for action in ["delete", "warn", "log"] {
-            assert!(!automod_stops_prefix_commands(true, action));
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
         }
     }
 
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            crate::tenant::remove_sidecars(&self.0);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    fn copy_db_file(src: &Path, dst: &Path) {
+        std::fs::copy(src, dst).unwrap();
+        let wal = format!("{}-wal", src.display());
+        if Path::new(&wal).exists() {
+            std::fs::copy(wal, format!("{}-wal", dst.display())).unwrap();
+        }
+    }
+
+    fn copy_dir_with_perms(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        std::fs::set_permissions(dst, std::fs::metadata(src).unwrap().permissions()).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_with_perms(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+                std::fs::set_permissions(&target, entry.metadata().unwrap().permissions()).unwrap();
+            }
+        }
+    }
+
+    pub(super) fn open_state(path: &Path) -> Arc<BotState> {
+        let mut cfg = BotProcessConfig::default();
+        cfg.db.path = path.to_path_buf();
+        BotState::new(cfg, Db::open(path, 2).unwrap()).unwrap()
+    }
+
+    struct EnrolledTemplate {
+        db: TempDb,
+        scope: db::GuildEnrollment,
+    }
+
+    impl EnrolledTemplate {
+        async fn new(activate_tenant: bool) -> Self {
+            let db = TempDb::unique("handlers_enrolled_tpl");
+            let scope = {
+                let app = open_state(db.path());
+                app.activation.mark_lock_held(true);
+                let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+                if activate_tenant {
+                    app.tenant.activate(scope.clone()).await.unwrap();
+                }
+                scope
+            };
+            Self { db, scope }
+        }
+
+        fn open(&self, prefix: &str) -> TestApp {
+            let db = TempDb::unique(prefix);
+            copy_db_file(self.db.path(), db.path());
+            let src_guild = PathBuf::from(format!("{}.guild.db", self.db.path().display()));
+            if src_guild.exists() {
+                copy_db_file(
+                    &src_guild,
+                    &PathBuf::from(format!("{}.guild.db", db.path().display())),
+                );
+            }
+            let src_evidence = PathBuf::from(format!("{}.evidence", self.db.path().display()));
+            if src_evidence.exists() {
+                copy_dir_with_perms(
+                    &src_evidence,
+                    &PathBuf::from(format!("{}.evidence", db.path().display())),
+                );
+            }
+            let app = open_state(db.path());
+            TestApp {
+                app,
+                scope: self.scope.clone(),
+                db,
+            }
+        }
+    }
+
+    struct TestApp {
+        // Drop BotState before TempDb unlinks SQLite files and sidecars.
+        app: Arc<BotState>,
+        scope: db::GuildEnrollment,
+        db: TempDb,
+    }
+
+    impl TestApp {
+        async fn enrolled(prefix: &str) -> Self {
+            let db = TempDb::unique(prefix);
+            let app = open_state(db.path());
+            let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+            Self { app, scope, db }
+        }
+
+        fn bare(prefix: &str) -> (Arc<BotState>, TempDb) {
+            let db = TempDb::unique(prefix);
+            (open_state(db.path()), db)
+        }
+
+        fn path(&self) -> &Path {
+            self.db.path()
+        }
+
+        fn reopen(self) -> Self {
+            let Self { app, scope, db } = self;
+            drop(app);
+            let app = open_state(db.path());
+            Self { app, scope, db }
+        }
+
+        async fn claim_active(&self) {
+            assert!(
+                db::claim_active_bot(
+                    &self.app.db,
+                    self.app.activation.instance(),
+                    jmodguard::control::now_ms(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .unwrap()
+            );
+            self.app.activation.mark_lock_held(true);
+            self.app.activation.note_discord_connected();
+        }
+
+        async fn init_member_directory(&self) {
+            self.app.tenant.activate(self.scope.clone()).await.unwrap();
+            let (store, scope) = self.app.tenant.live(self.scope.clone()).await.unwrap();
+            store
+                .initialize_member_directory(scope, 42, 1_000)
+                .await
+                .unwrap();
+        }
+
+        async fn record_ban(
+            &self,
+            user_id: i64,
+            at: Option<&str>,
+            was_banned: bool,
+        ) -> db::GatewayBanWrite {
+            self.record_ban_input(ban_input(user_id, at, was_banned))
+                .await
+        }
+
+        async fn record_ban_input(&self, input: db::GatewayBanInput<'_>) -> db::GatewayBanWrite {
+            db::record_gateway_ban(&self.app.db, Some(self.scope.clone()), input)
+                .await
+                .unwrap()
+        }
+
+        async fn record_echo_ban(
+            &self,
+            user_id: i64,
+            echo: &crate::state::GatewayBanEcho,
+        ) -> db::GatewayBanWrite {
+            self.record_ban_input(db::GatewayBanInput {
+                user_name: Some("member"),
+                owned_by_bot: echo.owned_by_bot,
+                operation_id: echo.operation_id.as_deref(),
+                ..ban_input(user_id, None, true)
+            })
+            .await
+        }
+
+        fn queue_audit(&self, user_id: u64, entry_id: i64) {
+            self.app
+                .queue_gateway_manual_ban_audit_entry(10, user_id, entry_id);
+        }
+
+        fn queue_attr_audit(&self, entry_id: i64, mod_id: i64, reason: &str) {
+            self.app.queue_attributed_gateway_manual_ban_audit_entry(
+                10,
+                55,
+                entry_id,
+                audit_attr(mod_id, None, reason),
+            );
+        }
+
+        async fn get_config(&self, guild: u64) -> Arc<CachedGuildConfig> {
+            self.app.configs.get(&self.app.db, guild).await.unwrap()
+        }
+
+        async fn attribute_ban(
+            &self,
+            row_id: i64,
+            user_id: i64,
+            mod_id: i64,
+            mod_name: Option<&str>,
+            reason: &str,
+        ) {
+            db::attribute_enrolled_ban(
+                &self.app.db,
+                Some(self.scope.clone()),
+                row_id,
+                user_id,
+                mod_id,
+                mod_name,
+                reason,
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn unban(&self, user_id: i64) {
+            db::mark_enrolled_unbanned(&self.app.db, Some(self.scope.clone()), user_id)
+                .await
+                .unwrap();
+        }
+
+        async fn bans(&self) -> Vec<db::BanRow> {
+            db::list_enrolled_bans(&self.app.db, self.scope.clone(), 10)
+                .await
+                .unwrap()
+        }
+
+        async fn ban_events(&self, user_id: i64) -> Vec<db::EventRow> {
+            db::query_enrolled_events(
+                &self.app.db,
+                self.scope.clone(),
+                Some("member_ban"),
+                Some(user_id),
+                50,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn reconcile_audits(&self, user_id: u64) {
+            reconcile_pending_gateway_ban_audits(&self.app, Some(self.scope.clone()), 10, user_id)
+                .await;
+        }
+
+        fn pending_audits(&self, user_id: u64) -> Vec<i64> {
+            self.app
+                .pending_gateway_manual_ban_audit_entries(10, user_id)
+        }
+
+        async fn exec_sql(&self, sql: &'static str) {
+            exec_db_sql(&self.app.db, sql).await;
+        }
+
+        async fn receive_ban(&self, obs: crate::state::GatewayBanObservation, user: User) {
+            crate::gateway_ban_persistence::receive_ban(
+                Arc::clone(&self.app),
+                obs,
+                10,
+                user,
+                self.app.consume_gateway_ban_echo(10, 55),
+                Some(100),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        fn last_known_is(&self, guild: u64, expected: &Arc<CachedGuildConfig>) -> bool {
+            self.app
+                .configs
+                .last_known(guild)
+                .is_some_and(|cfg| Arc::ptr_eq(&cfg, expected))
+        }
+
+        async fn patch_prefix(&self, guild: i64, prefix: &str) {
+            db::patch_settings(&self.app.db, guild, Some(Some(prefix.into())), None, None)
+                .await
+                .unwrap();
+        }
+
+        async fn config_session(
+            &self,
+        ) -> (
+            serenity::client::Context,
+            impl Fn(u64, i64) -> Guild + use<>,
+            impl Fn(u64, bool) -> UnavailableGuild + use<>,
+        ) {
+            self.claim_active().await;
+            let (ctx, _) = stub_discord_context(&self.app, false).await;
+            let (create, delete) = gateway_config_events(&self.app, &ctx);
+            (ctx, create, delete)
+        }
+    }
+
+    async fn exec_db_sql(db: &Db, sql: &'static str) {
+        db.with_conn(move |conn| conn.execute_batch_bounded(sql, 4096))
+            .await
+            .unwrap();
+    }
+
+    fn ban_input(
+        user_id: i64,
+        occurred_at: Option<&str>,
+        member_was_banned: bool,
+    ) -> db::GatewayBanInput<'_> {
+        db::GatewayBanInput {
+            user_id,
+            user_name: None,
+            user_display_name: None,
+            occurred_at,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned,
+        }
+    }
+
+    fn enrolled_ban_input<'a>(
+        user_id: i64,
+        moderator_id: i64,
+        moderator_name: &'a str,
+        reason: &'a str,
+    ) -> db::EnrolledBanInput<'a> {
+        db::EnrolledBanInput {
+            user_id,
+            user_name: Some("member"),
+            user_display_name: None,
+            moderator_id: Some(moderator_id),
+            moderator_name: Some(moderator_name),
+            reason,
+            occurred_at: None,
+        }
+    }
+
+    fn audit_attr(
+        moderator_id: i64,
+        moderator_name: Option<&str>,
+        reason: &str,
+    ) -> db::GatewayBanAuditAttribution {
+        db::GatewayBanAuditAttribution {
+            moderator_id,
+            moderator_name: moderator_name.map(str::to_owned),
+            reason: reason.into(),
+        }
+    }
+
+    fn utc(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .to_utc()
+    }
+
+    fn test_user(id: u64, name: &str) -> User {
+        let mut user = User::default();
+        user.id = UserId::new(id);
+        user.name = name.into();
+        user
+    }
+
+    fn event_audit_id(event: &db::EventRow) -> Option<String> {
+        let data: serde_json::Value = serde_json::from_str(event.data.as_deref().unwrap()).unwrap();
+        data.get("audit_entry_id").map(|v| {
+            v.as_str()
+                .unwrap_or_else(|| panic!("audit_entry_id must be a string, got {v}"))
+                .to_owned()
+        })
+    }
+
     #[test]
-    fn only_role_set_changes_or_unknown_roles_mark_webui_access() {
-        use super::{Member, RoleId, member_roles_may_have_changed};
+    fn pure_handler_routing_and_attribution_guards() {
+        for action in ["timeout", "kick", "ban"] {
+            assert!(!automod_stops_prefix_commands(false, action), "{action}");
+            assert!(automod_stops_prefix_commands(true, action), "{action}");
+        }
+        for action in ["delete", "warn", "log"] {
+            assert!(!automod_stops_prefix_commands(true, action), "{action}");
+        }
+
         let mut old = Member::default();
         old.roles = vec![RoleId::new(1), RoleId::new(2)];
-        assert!(!member_roles_may_have_changed(
-            Some(&old),
-            &[RoleId::new(2), RoleId::new(1)]
-        ));
-        assert!(member_roles_may_have_changed(Some(&old), &[RoleId::new(1)]));
-        assert!(member_roles_may_have_changed(
-            Some(&old),
-            &[RoleId::new(1), RoleId::new(2), RoleId::new(3)]
-        ));
-        assert!(member_roles_may_have_changed(None, &[RoleId::new(1)]));
+        let (r1, r2, r3) = (RoleId::new(1), RoleId::new(2), RoleId::new(3));
+        for (label, prev, next, expected) in [
+            ("reordered", Some(&old), &[r2, r1][..], false),
+            ("removed", Some(&old), &[r1][..], true),
+            ("added", Some(&old), &[r1, r2, r3][..], true),
+            ("unknown", None, &[r1][..], true),
+        ] {
+            assert_eq!(
+                member_roles_may_have_changed(prev, next),
+                expected,
+                "{label}"
+            );
+        }
+
+        assert!(record_unresolved_gateway_observation(false));
+        assert!(!record_unresolved_gateway_observation(true));
+
+        assert_eq!(
+            gateway_ban_row_to_attribute(db::GatewayBanWrite::Recorded { row_id: 4 }),
+            Some(4)
+        );
+        assert_eq!(
+            gateway_ban_row_to_attribute(db::GatewayBanWrite::Existing { row_id: 4 }),
+            None
+        );
+        assert_eq!(
+            gateway_ban_row_to_attribute(db::GatewayBanWrite::OwnedByBot { row_id: 4 }),
+            None
+        );
+
+        for (action, expected) in [
+            (Action::Member(MemberAction::Kick), Some(CaseAction::Kick)),
+            (Action::Member(MemberAction::BanAdd), Some(CaseAction::Ban)),
+            (
+                Action::Member(MemberAction::BanRemove),
+                Some(CaseAction::Unban),
+            ),
+            (Action::Member(MemberAction::Update), None),
+            (Action::GuildUpdate, None),
+        ] {
+            assert_eq!(audit_case_action(action), expected, "{action:?}");
+        }
     }
 
     #[test]
@@ -2230,7 +2665,7 @@ mod tests {
             let mut msg = Message::default();
             msg.id = MessageId::new(111111111111111111);
             msg.channel_id = ChannelId::new(222222222222222222);
-            msg.author.id = serenity::model::id::UserId::new(333333333333333333);
+            msg.author.id = UserId::new(333333333333333333);
             msg.content = "private message text".into();
             log_message_diagnostic(&msg, GuildId::new(444444444444444444));
             tracing::info!("startup log probe");
@@ -2238,8 +2673,7 @@ mod tests {
             return;
         }
 
-        // Each subprocess has its own global subscriber and environment. Exercise
-        // the production initializer and the diagnostic used by the handler.
+        // Each subprocess has its own global subscriber and environment.
         for (level, rust_log, diagnostic, info) in [
             ("default", None, false, true),
             ("info", None, false, true),
@@ -2274,651 +2708,304 @@ mod tests {
         }
     }
 
-    use super::{
-        audit_case_action, clear_remembered_if_bot_roles_changed,
-        clear_remembered_if_subject_roles_changed, departure_joined_at_ms,
-        gateway_ban_row_to_attribute, log_message_diagnostic,
-        record_unresolved_gateway_observation, select_update_authors,
-    };
-    use crate::{
-        db::{self, Db},
-        logging,
-        state::BotState,
-    };
-    use serenity::model::channel::Message;
-    use serenity::model::event::MessageUpdateEvent;
-    use serenity::model::guild::audit_log::{Action, MemberAction};
-    use serenity::model::guild::{Guild, UnavailableGuild};
-    use serenity::model::id::{ChannelId, GuildId, MessageId};
-
     #[test]
     fn empty_content_warning_skips_legitimately_empty_messages() {
-        use crate::logging::persistence_log_tests::CapturedLog;
-        use serenity::model::channel::MessageType;
-
         const HINT: &str = "received messages with empty content";
-        let user_message = || {
+        let make = |f: fn(&mut Message)| {
             let mut msg = Message::default();
             msg.guild_id = Some(GuildId::new(444444444444444444));
+            f(&mut msg);
             msg
         };
-        let attachment_only = {
-            let mut msg = user_message();
-            msg.attachments.push(
-                serde_json::from_value(serde_json::json!({
-                    "id": "1", "filename": "a.png", "size": 1,
-                    "url": "https://cdn.example/a.png",
-                    "proxy_url": "https://cdn.example/a.png"
-                }))
-                .unwrap(),
-            );
-            msg
-        };
-        let sticker_only = {
-            let mut msg = user_message();
-            msg.sticker_items.push(
-                serde_json::from_value(
-                    serde_json::json!({"id": "2", "name": "wave", "format_type": 1}),
-                )
-                .unwrap(),
-            );
-            msg
-        };
-        let embed_only = {
-            let mut msg = user_message();
-            msg.embeds.push(Default::default());
-            msg
-        };
-        let system = {
-            let mut msg = user_message();
-            msg.kind = MessageType::MemberJoin;
-            msg
-        };
-        let bot = {
-            let mut msg = user_message();
-            msg.author.bot = true;
-            msg
-        };
-        let webhook = {
-            let mut msg = user_message();
-            msg.webhook_id = Some(serenity::model::id::WebhookId::new(3));
-            msg
-        };
+        let ignored = [
+            make(|m| {
+                m.attachments.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "1", "filename": "a.png", "size": 1,
+                        "url": "https://cdn.example/a.png", "proxy_url": "https://cdn.example/a.png"
+                    }))
+                    .unwrap(),
+                );
+            }),
+            make(|m| {
+                m.sticker_items.push(
+                    serde_json::from_value(
+                        serde_json::json!({"id": "2", "name": "wave", "format_type": 1}),
+                    )
+                    .unwrap(),
+                );
+            }),
+            make(|m| m.embeds.push(Default::default())),
+            make(|m| m.kind = MessageType::MemberJoin),
+            make(|m| m.author.bot = true),
+            make(|m| m.webhook_id = Some(serenity::model::id::WebhookId::new(3))),
+        ];
 
         let log = CapturedLog::default();
         let last_warn = parking_lot::Mutex::new(None);
         tracing::dispatcher::with_default(&log.dispatch(), || {
-            for msg in [
-                &attachment_only,
-                &sticker_only,
-                &embed_only,
-                &system,
-                &bot,
-                &webhook,
-            ] {
-                super::warn_empty_content_once(msg, &last_warn);
+            for msg in &ignored {
+                warn_empty_content_once(msg, &last_warn);
             }
         });
         assert_eq!(log.text().matches(HINT).count(), 0, "{}", log.text());
 
-        // A normal user message with every content field blanked is what a
-        // missing Message Content intent delivers; it still warns, once.
+        let plain = make(|_| {});
         tracing::dispatcher::with_default(&log.dispatch(), || {
-            super::warn_empty_content_once(&user_message(), &last_warn);
-            super::warn_empty_content_once(&user_message(), &last_warn);
+            warn_empty_content_once(&plain, &last_warn);
+            warn_empty_content_once(&plain, &last_warn);
         });
         let text = log.text();
         assert_eq!(text.matches(HINT).count(), 1, "{text}");
         assert!(text.contains("Message Content intents"), "{text}");
     }
 
-    #[test]
-    fn unsuppressed_gateway_actions_survive_equal_saved_state() {
-        assert!(record_unresolved_gateway_observation(false));
-        assert!(!record_unresolved_gateway_observation(true));
-    }
-
     #[tokio::test]
-    async fn exact_audit_replaces_inferred_attribution_but_not_confirmed_facts() {
-        let directory =
-            std::env::temp_dir().join(format!("exact_attribution_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let audit = 1_212_912_186_163_200_001;
-        let write = db::record_gateway_ban(
-            &app.db,
-            Some(scope.clone()),
-            db::GatewayBanInput {
-                user_id: 55,
-                user_name: None,
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:00Z"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: false,
-            },
-        )
-        .await
-        .unwrap();
-        let row_id = gateway_ban_row_to_attribute(write).unwrap();
-        db::attribute_enrolled_ban(
-            &app.db,
-            Some(scope.clone()),
-            row_id,
-            55,
-            88,
-            Some("inferred actor"),
-            "inferred reason",
-        )
-        .await
-        .unwrap();
-        db::mark_enrolled_unbanned(&app.db, Some(scope.clone()), 55)
-            .await
-            .unwrap();
-        super::reconcile_received_gateway_ban_audit(
-            &app,
-            Some(scope.clone()),
-            10,
-            55,
-            audit,
-            db::GatewayBanAuditAttribution {
-                moderator_id: 77,
-                moderator_name: None,
-                reason: "exact reason".into(),
-            },
-        )
-        .await;
-        let rows = db::list_enrolled_bans(&app.db, scope.clone(), 10)
-            .await
-            .unwrap();
-        assert_eq!(
-            rows[0].moderator_id,
-            Some(77),
-            "exact audit must replace inferred actor"
-        );
-        assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
-        assert!(
-            rows[0].moderator_name.is_none(),
-            "old actor's name must not follow the new actor"
-        );
-        assert!(!rows[0].active, "attribution must not undo unban");
-        // Neither a conflicting replay nor a later heuristic may replace confirmed facts.
-        super::reconcile_received_gateway_ban_audit(
-            &app,
-            Some(scope.clone()),
-            10,
-            55,
-            audit,
-            db::GatewayBanAuditAttribution {
-                moderator_id: 99,
-                moderator_name: Some("replay".into()),
-                reason: "changed replay".into(),
-            },
-        )
-        .await;
-        db::attribute_enrolled_ban(
-            &app.db,
-            Some(scope.clone()),
-            row_id,
-            55,
-            88,
-            Some("late inferred actor"),
-            "late inferred reason",
-        )
-        .await
-        .unwrap();
-        db::attribute_enrolled_ban(
-            &app.db,
-            Some(scope.clone()),
-            row_id,
-            55,
-            77,
-            Some("confirmed name"),
-            "display reason",
-        )
-        .await
-        .unwrap();
-        let rows = db::list_enrolled_bans(&app.db, scope.clone(), 10)
-            .await
-            .unwrap();
-        assert_eq!(rows[0].moderator_id, Some(77));
-        assert_eq!(rows[0].moderator_name.as_deref(), Some("confirmed name"));
-        assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
-        let events = db::query_enrolled_events(&app.db, scope, Some("member_ban"), Some(55), 10)
-            .await
-            .unwrap();
-        assert_eq!(events[0].actor_id, Some(77));
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
+    async fn gateway_ban_audit_attribution_snapshot_and_cancellation() {
+        let tpl = EnrolledTemplate::new(false).await;
 
-    #[tokio::test]
-    async fn cancelled_callback_keeps_write_result_and_observation_together() {
-        let directory =
-            std::env::temp_dir().join(format!("cancelled_write_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let audit = 1_212_912_186_163_200_001;
-        let mut observation = app.begin_gateway_ban_observation(10, 55).await;
-        observation.observed = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:00Z")
-            .unwrap()
-            .to_utc();
-        app.queue_attributed_gateway_manual_ban_audit_entry(
-            10,
-            55,
-            audit,
-            db::GatewayBanAuditAttribution {
-                moderator_id: 77,
-                moderator_name: None,
-                reason: "committed reason".into(),
-            },
-        );
-        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let callback = {
-            let app = std::sync::Arc::clone(&app);
-            let scope = scope.clone();
-            tokio::spawn(async move {
-                let write_app = std::sync::Arc::clone(&app);
-                let write_scope = scope.clone();
-                super::persist_gateway_ban_observation(
-                    &app,
-                    Some(scope),
+        // 1. Exact audit replaces inferred attribution but resists replay and late heuristics.
+        let exact = async {
+            let env = tpl.open("exact_attribution");
+            let row_id =
+                gateway_ban_row_to_attribute(env.record_ban(55, Some(T0), false).await).unwrap();
+            env.attribute_ban(row_id, 55, 88, Some("inferred actor"), "inferred reason")
+                .await;
+            env.unban(55).await;
+            reconcile_received_gateway_ban_audit(
+                &env.app,
+                Some(env.scope.clone()),
+                10,
+                55,
+                AUDIT_1,
+                audit_attr(77, None, "exact reason"),
+            )
+            .await;
+            let rows = env.bans().await;
+            assert_eq!(rows[0].moderator_id, Some(77));
+            assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
+            assert!(rows[0].moderator_name.is_none());
+            assert!(!rows[0].active, "attribution must not undo unban");
+
+            reconcile_received_gateway_ban_audit(
+                &env.app,
+                Some(env.scope.clone()),
+                10,
+                55,
+                AUDIT_1,
+                audit_attr(99, Some("replay"), "changed replay"),
+            )
+            .await;
+            env.attribute_ban(
+                row_id,
+                55,
+                88,
+                Some("late inferred actor"),
+                "late inferred reason",
+            )
+            .await;
+            env.attribute_ban(row_id, 55, 77, Some("confirmed name"), "display reason")
+                .await;
+            let rows = env.bans().await;
+            assert_eq!(rows[0].moderator_id, Some(77));
+            assert_eq!(rows[0].moderator_name.as_deref(), Some("confirmed name"));
+            assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
+            assert_eq!(env.ban_events(55).await[0].actor_id, Some(77));
+        };
+
+        // 2. Existing ban observation survives audit arriving either side of SQL commit.
+        let existing = |after_write: bool| {
+            let tpl = &tpl;
+            async move {
+                let env = tpl.open("existing_audit");
+                env.record_ban(55, Some(T0), false).await;
+                let pending = env.pending_audits(55);
+                assert!(pending.is_empty());
+                let mut in_flight = env.app.begin_gateway_ban_observation(10, 55).await;
+                in_flight.observed = utc(T30);
+                let result = persist_gateway_ban_observation(
+                    &env.app,
+                    Some(env.scope.clone()),
                     55,
-                    observation,
+                    in_flight,
                     false,
-                    async move {
-                        let result = db::record_gateway_ban(
-                            &write_app.db,
-                            Some(write_scope),
-                            db::GatewayBanInput {
-                                user_id: 55,
-                                user_name: None,
-                                user_display_name: None,
-                                occurred_at: Some("2024-03-01T00:00:00Z"),
-                                owned_by_bot: false,
-                                operation_id: None,
-                                member_was_banned: false,
-                            },
-                        )
-                        .await;
-                        let _ = committed_tx.send(());
-                        let _ = release_rx.await;
-                        result
+                    {
+                        let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
+                        async move {
+                            if !after_write {
+                                app.queue_attributed_gateway_manual_ban_audit_entry(
+                                    10,
+                                    55,
+                                    AUDIT_2,
+                                    audit_attr(77, None, "second ban reason"),
+                                );
+                                reconcile_pending_gateway_ban_audits(
+                                    &app,
+                                    Some(scope.clone()),
+                                    10,
+                                    55,
+                                )
+                                .await;
+                                assert_eq!(
+                                    app.pending_gateway_manual_ban_audit_entries(10, 55),
+                                    vec![AUDIT_2]
+                                );
+                            }
+                            db::record_gateway_ban_with_audit(
+                                &app.db,
+                                Some(scope),
+                                ban_input(55, Some(T30), true),
+                                db::GatewayBanAuditEntries::Pending(pending),
+                            )
+                            .await
+                        }
                     },
                 )
                 .await
-            })
-        };
-        committed_rx.await.unwrap();
-        callback.abort();
-        assert!(callback.await.unwrap_err().is_cancelled());
-        let _ = release_tx.send(());
-        // On paused time each poll waits until the detached owner is idle.
-        tokio::time::pause();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while !app
-                .pending_gateway_manual_ban_audit_entries(10, 55)
-                .is_empty()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("caller cancellation must not discard a committed write result");
-        let rows = db::list_enrolled_bans(&app.db, scope, 10).await.unwrap();
-        assert_eq!(rows[0].moderator_id, Some(77));
-        assert_eq!(rows[0].reason.as_deref(), Some("committed reason"));
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test]
-    async fn existing_ban_observation_survives_audit_after_snapshot_or_write() {
-        for after_write in [false, true] {
-            let directory = std::env::temp_dir()
-                .join(format!("existing_audit_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir_all(&directory).unwrap();
-            let app = BotState::new(
-                Default::default(),
-                Db::open(&directory.join("core.db"), 2).unwrap(),
-            )
-            .unwrap();
-            let scope = crate::db::enroll_guild(&app.db, 10, 100)
-                .await
-                .unwrap()
                 .unwrap();
-            crate::db::record_gateway_ban(
-                &app.db,
-                Some(scope.clone()),
-                crate::db::GatewayBanInput {
-                    user_id: 55,
-                    user_name: None,
-                    user_display_name: None,
-                    occurred_at: Some("2024-03-01T00:00:00Z"),
-                    owned_by_bot: false,
-                    operation_id: None,
-                    member_was_banned: false,
-                },
-            )
-            .await
-            .unwrap();
-            // No unban: the old active mirror and empty pending snapshot are
-            // exactly the stale-mirror case. Audit arrives on either side of SQL.
-            let pending = app.pending_gateway_manual_ban_audit_entries(10, 55);
-            assert!(pending.is_empty());
-            let audit = 1_212_912_311_992_320_001;
-            let mut in_flight = app.begin_gateway_ban_observation(10, 55).await;
-            in_flight.observed = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:30Z")
-                .unwrap()
-                .to_utc();
-            let result = super::persist_gateway_ban_observation(
-                &app,
-                Some(scope.clone()),
-                55,
-                in_flight,
-                false,
-                {
-                    let app = std::sync::Arc::clone(&app);
-                    let scope = scope.clone();
-                    async move {
-                        if !after_write {
-                            app.queue_attributed_gateway_manual_ban_audit_entry(
-                                10,
-                                55,
-                                audit,
-                                crate::db::GatewayBanAuditAttribution {
-                                    moderator_id: 77,
-                                    moderator_name: None,
-                                    reason: "second ban reason".into(),
-                                },
-                            );
-                            super::reconcile_pending_gateway_ban_audits(
-                                &app,
-                                Some(scope.clone()),
-                                10,
-                                55,
-                            )
-                            .await;
-                            assert_eq!(
-                                app.pending_gateway_manual_ban_audit_entries(10, 55),
-                                vec![audit]
-                            );
-                        }
-                        crate::db::record_gateway_ban_with_audit(
-                            &app.db,
-                            Some(scope.clone()),
-                            crate::db::GatewayBanInput {
-                                user_id: 55,
-                                user_name: None,
-                                user_display_name: None,
-                                occurred_at: Some("2024-03-01T00:00:30Z"),
-                                owned_by_bot: false,
-                                operation_id: None,
-                                member_was_banned: true,
-                            },
-                            crate::db::GatewayBanAuditEntries::Pending(pending),
-                        )
-                        .await
-                    }
-                },
-            )
-            .await
-            .unwrap();
-            if !after_write {
-                gateway_ban_row_to_attribute(result)
-                    .expect("post-write split must hand its row to attribution");
-            } else {
-                assert!(matches!(
-                    result,
-                    crate::db::GatewayBanWrite::Existing { .. }
-                ));
-            }
-            if after_write {
-                app.queue_attributed_gateway_manual_ban_audit_entry(
-                    10,
-                    55,
-                    audit,
-                    crate::db::GatewayBanAuditAttribution {
-                        moderator_id: 77,
-                        moderator_name: None,
-                        reason: "second ban reason".into(),
-                    },
+                if !after_write {
+                    gateway_ban_row_to_attribute(result)
+                        .expect("post-write split must hand its row to attribution");
+                } else {
+                    assert!(matches!(result, db::GatewayBanWrite::Existing { .. }));
+                    env.queue_attr_audit(AUDIT_2, 77, "second ban reason");
+                    env.reconcile_audits(55).await;
+                }
+                assert!(
+                    env.pending_audits(55).is_empty(),
+                    "after_write={after_write}"
                 );
-                super::reconcile_pending_gateway_ban_audits(&app, Some(scope.clone()), 10, 55)
-                    .await;
-            }
-            assert!(
-                app.pending_gateway_manual_ban_audit_entries(10, 55)
-                    .is_empty()
-            );
-            let rows = crate::db::list_enrolled_bans(&app.db, scope.clone(), 10)
-                .await
-                .unwrap();
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
-            {
-                let active = rows.iter().find(|row| row.active).unwrap();
+                let rows = env.bans().await;
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
+                let active = rows.iter().find(|r| r.active).unwrap();
                 assert_eq!(active.moderator_id, Some(77));
                 assert_eq!(active.reason.as_deref(), Some("second ban reason"));
                 assert!(active.moderator_name.is_none());
-                // The later HTTP lookup can enrich the same actor's name,
-                // without replacing the reason supplied by the exact audit.
-                crate::db::attribute_enrolled_ban(
-                    &app.db,
-                    Some(scope.clone()),
-                    active.id,
-                    55,
-                    77,
-                    Some("moderator"),
-                    "later display reason",
-                )
-                .await
-                .unwrap();
-                crate::db::attribute_enrolled_ban(
-                    &app.db,
-                    Some(scope.clone()),
-                    active.id,
-                    55,
-                    88,
-                    Some("other actor"),
-                    "unrelated reason",
-                )
-                .await
-                .unwrap();
-                let enriched = crate::db::list_enrolled_bans(&app.db, scope.clone(), 10)
+                assert!(
+                    rows.iter()
+                        .filter(|r| !r.active)
+                        .all(|r| r.moderator_id.is_none())
+                );
+
+                env.attribute_ban(active.id, 55, 77, Some("moderator"), "later display reason")
+                    .await;
+                env.attribute_ban(active.id, 55, 88, Some("other actor"), "unrelated reason")
+                    .await;
+                let enriched = env
+                    .bans()
                     .await
+                    .into_iter()
+                    .find(|r| r.id == active.id)
                     .unwrap();
-                let enriched = enriched.iter().find(|row| row.id == active.id).unwrap();
                 assert_eq!(enriched.moderator_id, Some(77));
                 assert_eq!(enriched.moderator_name.as_deref(), Some("moderator"));
                 assert_eq!(enriched.reason.as_deref(), Some("second ban reason"));
-                assert!(
-                    rows.iter()
-                        .filter(|row| !row.active)
-                        .all(|row| row.moderator_id.is_none())
-                );
-            }
-            let events =
-                crate::db::query_enrolled_events(&app.db, scope, Some("member_ban"), Some(55), 50)
-                    .await
-                    .unwrap();
-            assert_eq!(events.len(), 2);
-            let audit_text = audit.to_string();
-            let matched: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    let data: serde_json::Value =
-                        serde_json::from_str(e.data.as_deref().unwrap()).unwrap();
-                    data["audit_entry_id"] == audit_text
-                })
-                .collect();
-            assert_eq!(matched.len(), 1);
-            assert!(matched[0].created_at.starts_with("2024-03-01T00:00:30"));
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
-        }
-    }
 
-    #[tokio::test]
-    async fn callback_starting_after_fence_sample_keeps_its_audit_pending() {
-        let directory =
-            std::env::temp_dir().join(format!("late_flight_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        let scope = crate::db::enroll_guild(&app.db, 10, 100)
+                let events = env.ban_events(55).await;
+                assert_eq!(events.len(), 2);
+                let audit_text = AUDIT_2.to_string();
+                let matched: Vec<_> = events
+                    .iter()
+                    .filter(|e| event_audit_id(e).as_deref() == Some(audit_text.as_str()))
+                    .collect();
+                assert_eq!(matched.len(), 1);
+                assert!(matched[0].created_at.starts_with("2024-03-01T00:00:30"));
+            }
+        };
+        tokio::join!(exact, existing(false), existing(true));
+
+        // 3. Caller cancellation after commit still reconciles queued attribution.
+        {
+            let env = tpl.open("cancelled_write");
+            let mut observation = env.app.begin_gateway_ban_observation(10, 55).await;
+            observation.observed = utc(T0);
+            env.queue_attr_audit(AUDIT_1, 77, "committed reason");
+            let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let callback = {
+                let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
+                tokio::spawn(async move {
+                    let (w_app, w_scope) = (Arc::clone(&app), scope.clone());
+                    persist_gateway_ban_observation(
+                        &app,
+                        Some(scope),
+                        55,
+                        observation,
+                        false,
+                        async move {
+                            let result = db::record_gateway_ban(
+                                &w_app.db,
+                                Some(w_scope),
+                                ban_input(55, Some(T0), false),
+                            )
+                            .await;
+                            let _ = committed_tx.send(());
+                            let _ = release_rx.await;
+                            result
+                        },
+                    )
+                    .await
+                })
+            };
+            committed_rx.await.unwrap();
+            callback.abort();
+            assert!(callback.await.unwrap_err().is_cancelled());
+            let _ = release_tx.send(());
+            tokio::time::pause();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !env.pending_audits(55).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
             .await
-            .unwrap()
-            .unwrap();
-        let mut first = app.begin_gateway_ban_observation(10, 55).await;
-        let at = first.observed + chrono::Duration::seconds(2);
-        first.observed = at;
-        // A has already sampled the fence for its asynchronous write.
-        let cutoff = first.audit_after_ms();
-        // B's action precedes A's delayed observation, but B's callback
-        // starts while A's write is outstanding and remains unpersisted.
-        let mut second = app.begin_gateway_ban_observation(10, 55).await;
-        second.observed = at + chrono::Duration::seconds(1);
-        let audit = (((at - chrono::Duration::seconds(1)).timestamp_millis() - 1_420_070_400_000)
-            << 22)
-            + 1;
-        crate::db::record_gateway_ban_with_audit(
-            &app.db,
-            Some(scope.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: None,
-                user_display_name: None,
-                occurred_at: Some(&at.to_rfc3339()),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: false,
-            },
-            crate::db::GatewayBanAuditEntries::Observed {
-                pending: vec![],
-                audit_after_ms: cutoff,
-            },
-        )
-        .await
-        .unwrap();
-        first.finish().await;
-        app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-        super::reconcile_pending_gateway_ban_audits(&app, Some(scope.clone()), 10, 55).await;
-        assert_eq!(
-            app.pending_gateway_manual_ban_audit_entries(10, 55),
-            vec![audit]
-        );
-        let events =
-            crate::db::query_enrolled_events(&app.db, scope, Some("member_ban"), Some(55), 50)
-                .await
-                .unwrap();
-        assert_eq!(events.len(), 1);
-        let data: serde_json::Value =
-            serde_json::from_str(events[0].data.as_deref().unwrap()).unwrap();
-        assert!(data.get("audit_entry_id").is_none());
-        drop(second);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+            .expect("caller cancellation must not discard a committed write result");
+            let rows = env.bans().await;
+            assert_eq!(rows[0].moderator_id, Some(77));
+            assert_eq!(rows[0].reason.as_deref(), Some("committed reason"));
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn in_flight_same_subject_audit_never_binds_to_the_younger_commit() {
-        // Every case owns its database and state and advances through the audit
-        // match window on paused Tokio time.
-        let case = |completion: &'static str| async move {
-            let directory = std::env::temp_dir()
-                .join(format!("in_flight_audit_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir_all(&directory).unwrap();
-            let path = directory.join("core.db");
-            let mut app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-            let scope = crate::db::enroll_guild(&app.db, 10, 100)
-                .await
-                .unwrap()
+        let tpl = EnrolledTemplate::new(false).await;
+        let case = |completion: &'static str| {
+            let tpl = &tpl;
+            async move {
+                let mut env = tpl.open("in_flight_audit");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let first = env.app.begin_gateway_ban_observation(10, 55).await;
+                let audit = ((first.observed.timestamp_millis() - 1_420_070_400_000) << 22) + 1;
+                let user: User = serde_json::from_value(serde_json::json!({
+                    "id": "55", "username": "received-name", "discriminator": "0", "avatar": null
+                }))
                 .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            let first = app.begin_gateway_ban_observation(10, 55).await;
-            let at = first.observed;
-            let user: serenity::model::user::User = serde_json::from_value(serde_json::json!({"id":"55","username":"received-name","discriminator":"0","avatar":null})).unwrap();
-            let audit = ((at.timestamp_millis() - 1_420_070_400_000) << 22) + 1;
-            crate::db::mark_enrolled_unbanned(&app.db, Some(scope.clone()), 55)
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let second = app.begin_gateway_ban_observation(10, 55).await;
-            crate::gateway_ban_persistence::receive_ban(
-                std::sync::Arc::clone(&app),
-                second,
-                10,
-                user.clone(),
-                app.consume_gateway_ban_echo(10, 55),
-                Some(100),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            // A remains paused before persistence; B is the sole committed row.
-            app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-            super::reconcile_pending_gateway_ban_audits(&app, Some(scope.clone()), 10, 55).await;
-            assert_eq!(
-                app.pending_gateway_manual_ban_audit_entries(10, 55),
-                vec![audit]
-            );
-            if completion == "saved" {
-                crate::gateway_ban_persistence::receive_ban(
-                    std::sync::Arc::clone(&app),
-                    first,
-                    10,
-                    user,
-                    app.consume_gateway_ban_echo(10, 55),
-                    Some(100),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            } else if completion == "cancelled" {
-                drop(first);
-            } else {
-                first.finish().await;
+                env.unban(55).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let second = env.app.begin_gateway_ban_observation(10, 55).await;
+                env.receive_ban(second, user.clone()).await;
+                env.queue_audit(55, audit);
+                env.reconcile_audits(55).await;
+                assert_eq!(env.pending_audits(55), vec![audit]);
+                match completion {
+                    "saved" => env.receive_ban(first, user).await,
+                    "cancelled" => drop(first),
+                    _ => first.finish().await,
+                }
+                if completion == "restart" {
+                    env = env.reopen();
+                    env.queue_audit(55, audit);
+                }
+                env.reconcile_audits(55).await;
+                assert_eq!(env.pending_audits(55), vec![audit], "{completion}");
+                assert!(
+                    env.ban_events(55)
+                        .await
+                        .iter()
+                        .all(|e| event_audit_id(e).is_none()),
+                    "{completion}"
+                );
             }
-            if completion == "restart" {
-                drop(app);
-                app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-                app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-            }
-            super::reconcile_pending_gateway_ban_audits(&app, Some(scope.clone()), 10, 55).await;
-            assert_eq!(
-                app.pending_gateway_manual_ban_audit_entries(10, 55),
-                vec![audit],
-                "{completion}"
-            );
-            let events =
-                crate::db::query_enrolled_events(&app.db, scope, Some("member_ban"), Some(55), 50)
-                    .await
-                    .unwrap();
-            assert!(
-                events.iter().all(|event| {
-                    let data: serde_json::Value =
-                        serde_json::from_str(event.data.as_deref().unwrap()).unwrap();
-                    data.get("audit_entry_id").is_none()
-                }),
-                "{completion}"
-            );
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
         };
         tokio::join!(
             case("saved"),
@@ -2929,583 +3016,312 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_ban_audits_cover_delivery_interleavings_and_errors() {
-        // These steps use the same pending reconciliation passes and SQL write
-        // as the handlers, with deterministic scheduling at the former consume
-        // boundary. No Discord client supplies the persistence effect.
-        for arrival in [
-            "before_gateway",
-            "before_commit",
-            "after_commit",
-            "read_error",
-            "restart",
-        ] {
-            let directory = std::env::temp_dir().join(format!(
-                "audit_interleaving_{:032x}",
-                rand::random::<u128>()
-            ));
-            std::fs::create_dir_all(&directory).unwrap();
-            let path = directory.join("core.db");
-            let mut app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-            let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-                .await
-                .unwrap()
-                .unwrap();
-            let audit = 1_212_912_186_163_200_001;
-            if arrival == "before_gateway" {
-                app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-                super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55)
-                    .await;
-            }
-            super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55)
-                .await;
-            let mut observation = app.begin_gateway_ban_observation(10, 55).await;
-            observation.observed = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:00Z")
-                .unwrap()
-                .to_utc();
-            let first = super::persist_gateway_ban_observation(
-                &app,
-                Some(enrollment.clone()),
-                55,
-                observation,
-                false,
-                {
-                    let app = std::sync::Arc::clone(&app);
-                    let enrollment = enrollment.clone();
-                    async move {
-                        if matches!(arrival, "before_commit" | "read_error") {
-                            if arrival == "read_error" {
-                                app.db
-                                    .with_conn(|conn| {
-                                        conn.execute_batch_bounded(
-                                            "ALTER TABLE events RENAME TO unavailable_events",
-                                            4096,
-                                        )?;
-                                        Ok(())
-                                    })
-                                    .await
-                                    .unwrap();
-                            }
-                            app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-                            super::reconcile_pending_gateway_ban_audits(
-                                &app,
-                                Some(enrollment.clone()),
-                                10,
-                                55,
-                            )
-                            .await;
-                            assert_eq!(
-                                app.pending_gateway_manual_ban_audit_entries(10, 55),
-                                vec![audit]
-                            );
-                            if arrival == "read_error" {
-                                app.db
-                                    .with_conn(|conn| {
-                                        conn.execute_batch_bounded(
-                                            "ALTER TABLE unavailable_events RENAME TO events",
-                                            4096,
-                                        )?;
-                                        Ok(())
-                                    })
-                                    .await
-                                    .unwrap();
-                            }
-                        }
-                        crate::db::record_gateway_ban(
-                            &app.db,
-                            Some(enrollment.clone()),
-                            crate::db::GatewayBanInput {
-                                user_id: 55,
-                                user_name: None,
-                                user_display_name: None,
-                                occurred_at: Some("2024-03-01T00:00:00Z"),
-                                owned_by_bot: false,
-                                operation_id: None,
-                                member_was_banned: false,
-                            },
-                        )
-                        .await
-                    }
-                },
-            )
-            .await
-            .unwrap();
-            if arrival == "restart" {
-                // Crash after queueing but before reconciliation loses the queue.
-                // A replay must recover from persisted observations alone.
-                app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-                drop(app);
-                app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-                assert!(
-                    app.pending_gateway_manual_ban_audit_entries(10, 55)
-                        .is_empty()
-                );
-            }
-            if matches!(arrival, "after_commit" | "restart") {
-                app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-                super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55)
-                    .await;
-            }
-            assert!(
-                app.pending_gateway_manual_ban_audit_entries(10, 55)
-                    .is_empty(),
-                "{arrival}"
-            );
-            // A replay after persistence is acknowledged, not offered to the next ban.
-            app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-            app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-            assert_eq!(
-                app.pending_gateway_manual_ban_audit_entries(10, 55),
-                vec![audit]
-            );
-            super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55)
-                .await;
-            crate::db::mark_enrolled_unbanned(&app.db, Some(enrollment.clone()), 55)
-                .await
-                .unwrap();
-            let second = crate::db::record_gateway_ban(
-                &app.db,
-                Some(enrollment.clone()),
-                crate::db::GatewayBanInput {
-                    user_id: 55,
-                    user_name: None,
-                    user_display_name: None,
-                    occurred_at: Some("2024-03-01T00:00:30Z"),
-                    owned_by_bot: false,
-                    operation_id: None,
-                    member_was_banned: true,
-                },
-            )
-            .await
-            .unwrap();
-            assert_ne!(
-                first, second,
-                "{arrival}: the next ban must get its own row"
-            );
-            let events = crate::db::query_enrolled_events(
-                &app.db,
-                enrollment,
-                Some("member_ban"),
-                Some(55),
-                50,
-            )
-            .await
-            .unwrap();
-            assert_eq!(events.len(), 2);
-            for event in events {
-                let data: serde_json::Value =
-                    serde_json::from_str(event.data.as_deref().unwrap()).unwrap();
-                if event.created_at == "2024-03-01T00:00:00Z" {
-                    assert_eq!(data["audit_entry_id"], audit.to_string(), "{arrival}");
-                } else {
-                    assert!(data.get("audit_entry_id").is_none(), "{arrival}");
-                }
-            }
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
-        }
-    }
+    async fn gateway_ban_audit_fencing_interleavings_and_write_failures() {
+        let tpl = EnrolledTemplate::new(false).await;
 
-    #[tokio::test]
-    async fn pending_ban_audits_survive_failed_row_commit_and_isolate_concurrent_users() {
-        let directory =
-            std::env::temp_dir().join(format!("audit_retry_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("core.db");
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        let audit = 1_212_912_186_163_200_001;
-        app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-        app.queue_gateway_manual_ban_audit_entry(10, 56, audit + 1);
-        app.db.with_conn(|conn| {
-            conn.execute_batch_bounded("CREATE TRIGGER fail_ban_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'injected ban write failure'); END;", 4096)?;
-            Ok(())
-        }).await.unwrap();
-        let error = crate::db::record_gateway_ban(
-            &app.db,
-            Some(enrollment.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: None,
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:00Z"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: false,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("injected ban write failure"));
-        super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55).await;
-        assert_eq!(
-            app.pending_gateway_manual_ban_audit_entries(10, 55),
-            vec![audit]
-        );
-        assert!(
-            crate::db::list_enrolled_bans(&app.db, enrollment.clone(), 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded("DROP TRIGGER fail_ban_event", 4096)?;
-                Ok(())
-            })
+        // 1. Callback starting after fence sample keeps an earlier audit pending.
+        let late_flight = async {
+            let env = tpl.open("late_flight");
+            let mut first = env.app.begin_gateway_ban_observation(10, 55).await;
+            let at = first.observed + chrono::Duration::seconds(2);
+            first.observed = at;
+            let cutoff = first.audit_after_ms();
+            let mut second = env.app.begin_gateway_ban_observation(10, 55).await;
+            second.observed = at + chrono::Duration::seconds(1);
+            let audit = (((at - chrono::Duration::seconds(1)).timestamp_millis()
+                - 1_420_070_400_000)
+                << 22)
+                + 1;
+            let at_str = at.to_rfc3339();
+            db::record_gateway_ban_with_audit(
+                &env.app.db,
+                Some(env.scope.clone()),
+                ban_input(55, Some(&at_str), false),
+                db::GatewayBanAuditEntries::Observed {
+                    pending: vec![],
+                    audit_after_ms: cutoff,
+                },
+            )
             .await
             .unwrap();
-        let save = |user| {
-            let app = &app;
-            let enrollment = enrollment.clone();
+            first.finish().await;
+            env.queue_audit(55, audit);
+            env.reconcile_audits(55).await;
+            assert_eq!(env.pending_audits(55), vec![audit]);
+            let events = env.ban_events(55).await;
+            assert_eq!(events.len(), 1);
+            assert!(event_audit_id(&events[0]).is_none());
+            drop(second);
+        };
+
+        // 2. Pending ban audits cover delivery interleavings, read errors, restarts, and replays.
+        let interleaving = |arrival: &'static str| {
+            let tpl = &tpl;
             async move {
-                crate::db::record_gateway_ban(
-                    &app.db,
-                    Some(enrollment.clone()),
-                    crate::db::GatewayBanInput {
-                        user_id: user,
-                        user_name: None,
-                        user_display_name: None,
-                        occurred_at: Some("2024-03-01T00:00:00Z"),
-                        owned_by_bot: false,
-                        operation_id: None,
-                        member_was_banned: false,
+                let mut env = tpl.open("audit_interleaving");
+                if arrival == "before_gateway" {
+                    env.queue_audit(55, AUDIT_1);
+                    env.reconcile_audits(55).await;
+                }
+                env.reconcile_audits(55).await;
+                let mut observation = env.app.begin_gateway_ban_observation(10, 55).await;
+                observation.observed = utc(T0);
+                let first = persist_gateway_ban_observation(
+                    &env.app,
+                    Some(env.scope.clone()),
+                    55,
+                    observation,
+                    false,
+                    {
+                        let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
+                        async move {
+                            if matches!(arrival, "before_commit" | "read_error") {
+                                if arrival == "read_error" {
+                                    exec_db_sql(
+                                        &app.db,
+                                        "ALTER TABLE events RENAME TO unavailable_events",
+                                    )
+                                    .await;
+                                }
+                                app.queue_gateway_manual_ban_audit_entry(10, 55, AUDIT_1);
+                                reconcile_pending_gateway_ban_audits(
+                                    &app,
+                                    Some(scope.clone()),
+                                    10,
+                                    55,
+                                )
+                                .await;
+                                assert_eq!(
+                                    app.pending_gateway_manual_ban_audit_entries(10, 55),
+                                    vec![AUDIT_1]
+                                );
+                                if arrival == "read_error" {
+                                    exec_db_sql(
+                                        &app.db,
+                                        "ALTER TABLE unavailable_events RENAME TO events",
+                                    )
+                                    .await;
+                                }
+                            }
+                            db::record_gateway_ban(
+                                &app.db,
+                                Some(scope),
+                                ban_input(55, Some(T0), false),
+                            )
+                            .await
+                        }
                     },
                 )
                 .await
                 .unwrap();
-                super::reconcile_pending_gateway_ban_audits(app, Some(enrollment), 10, user as u64)
-                    .await;
+                if arrival == "restart" {
+                    env.queue_audit(55, AUDIT_1);
+                    env = env.reopen();
+                    assert!(env.pending_audits(55).is_empty());
+                }
+                if matches!(arrival, "after_commit" | "restart") {
+                    env.queue_audit(55, AUDIT_1);
+                    env.reconcile_audits(55).await;
+                }
+                assert!(env.pending_audits(55).is_empty(), "{arrival}");
+                env.queue_audit(55, AUDIT_1);
+                env.queue_audit(55, AUDIT_1);
+                assert_eq!(env.pending_audits(55), vec![AUDIT_1]);
+                env.reconcile_audits(55).await;
+                env.unban(55).await;
+                let second = env.record_ban(55, Some(T30), true).await;
+                assert_ne!(
+                    first, second,
+                    "{arrival}: the next ban must get its own row"
+                );
+                let events = env.ban_events(55).await;
+                assert_eq!(events.len(), 2);
+                for event in events {
+                    let expected = (event.created_at == T0).then(|| AUDIT_1.to_string());
+                    assert_eq!(event_audit_id(&event), expected, "{arrival}");
+                }
             }
         };
-        tokio::join!(save(55), save(56));
-        for (user, expected) in [(55, audit), (56, audit + 1)] {
-            assert!(
-                app.pending_gateway_manual_ban_audit_entries(10, user)
-                    .is_empty()
-            );
-            let events = crate::db::query_enrolled_events(
-                &app.db,
-                enrollment.clone(),
-                Some("member_ban"),
-                Some(user as i64),
-                50,
+
+        // 3. Pending audits survive failed row commit and isolate concurrent users.
+        let write_failure = async {
+            let env = tpl.open("audit_retry");
+            env.queue_audit(55, AUDIT_1);
+            env.queue_audit(56, AUDIT_1 + 1);
+            env.exec_sql("CREATE TRIGGER fail_ban_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'injected ban write failure'); END;").await;
+            let error = db::record_gateway_ban(
+                &env.app.db,
+                Some(env.scope.clone()),
+                ban_input(55, Some(T0), false),
             )
             .await
-            .unwrap();
-            assert_eq!(events.len(), 1);
-            let data: serde_json::Value =
-                serde_json::from_str(events[0].data.as_deref().unwrap()).unwrap();
-            assert_eq!(data["audit_entry_id"], expected.to_string());
-        }
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("injected ban write failure"));
+            env.reconcile_audits(55).await;
+            assert_eq!(env.pending_audits(55), vec![AUDIT_1]);
+            assert!(env.bans().await.is_empty());
+            env.exec_sql("DROP TRIGGER fail_ban_event").await;
+
+            let save = |user| {
+                let env = &env;
+                async move {
+                    env.record_ban(user, Some(T0), false).await;
+                    env.reconcile_audits(user as u64).await;
+                }
+            };
+            tokio::join!(save(55), save(56));
+            for (user, expected) in [(55, AUDIT_1), (56, AUDIT_1 + 1)] {
+                assert!(env.pending_audits(user).is_empty());
+                let events = env.ban_events(user as i64).await;
+                assert_eq!(events.len(), 1);
+                assert_eq!(
+                    event_audit_id(&events[0]).as_deref(),
+                    Some(expected.to_string().as_str())
+                );
+            }
+        };
+
+        tokio::join!(
+            late_flight,
+            interleaving("before_gateway"),
+            interleaving("before_commit"),
+            interleaving("after_commit"),
+            interleaving("read_error"),
+            interleaving("restart"),
+            write_failure,
+        );
     }
 
     #[tokio::test]
-    async fn gateway_ban_live_path_records_distinct_manual_bans_when_audit_arrives_late() {
-        use serenity::all::{User, UserId};
+    async fn gateway_ban_live_path_precheck_and_distinct_manual_bans() {
+        let tpl = EnrolledTemplate::new(true).await;
+        let run = |late_audit: bool| {
+            let tpl = &tpl;
+            async move {
+                let env = tpl.open("gateway_ban_live");
+                env.app.reset_gateway_ban_path_test_phases();
+                env.init_member_directory().await;
+                let user = test_user(55, "member");
+                let record_step = |occurred_at: &'static str, precheck: bool| {
+                    let env = &env;
+                    async move {
+                        if !late_audit {
+                            env.reconcile_audits(55).await;
+                        }
+                        let entries = if late_audit {
+                            db::GatewayBanAuditEntries::from(None)
+                        } else {
+                            db::GatewayBanAuditEntries::Pending(env.pending_audits(55))
+                        };
+                        let input = db::GatewayBanInput {
+                            user_name: Some("member"),
+                            ..ban_input(55, Some(occurred_at), precheck)
+                        };
+                        let write = db::record_gateway_ban_with_audit(
+                            &env.app.db,
+                            Some(env.scope.clone()),
+                            input,
+                            entries,
+                        )
+                        .await
+                        .unwrap();
+                        if !late_audit {
+                            env.reconcile_audits(55).await;
+                        }
+                        let db::GatewayBanWrite::Recorded { row_id } = write else {
+                            panic!(
+                                "live-path ban must insert, got {write:?} (late_audit={late_audit})"
+                            );
+                        };
+                        row_id
+                    }
+                };
 
-        let directory = std::env::temp_dir().join(format!(
-            "gateway_ban_late_audit_{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let db_path = directory.join("core.db");
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = db_path.clone();
-        let app = BotState::new(cfg, Db::open(&db_path, 2).unwrap()).unwrap();
-        app.reset_gateway_ban_path_test_phases();
-        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_000)
-            .await
-            .unwrap();
-        drop(store);
-        let mut user = User::default();
-        user.id = UserId::new(55);
-        user.name = "member".into();
+                if !late_audit {
+                    env.queue_audit(55, AUDIT_1);
+                }
+                let precheck =
+                    gateway_ban_directory_precheck_then_observe(&env.app, 10, &user, 5_000).await;
+                assert!(!precheck, "late_audit={late_audit}");
+                assert_eq!(
+                    env.app.gateway_ban_path_test_phases(),
+                    ["precheck", "observe"],
+                    "late_audit={late_audit}"
+                );
+                let first_id = record_step("2024-03-01T00:00:00+00:00", precheck).await;
 
-        let precheck =
-            super::gateway_ban_directory_precheck_then_observe(&app, 10, &user, 5_000).await;
-        assert!(!precheck);
-        let first = crate::db::record_gateway_ban_with_audit(
-            &app.db,
-            Some(enrollment.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:00+00:00"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: precheck,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        let crate::db::GatewayBanWrite::Recorded { row_id: first_id } = first else {
-            panic!("first live-path ban must insert, got {first:?}");
+                if late_audit {
+                    assert!(
+                        db::reconcile_gateway_manual_ban_audit_entry(
+                            &env.app.db,
+                            Some(env.scope.clone()),
+                            10,
+                            55,
+                            AUDIT_1,
+                        )
+                        .await
+                        .unwrap()
+                    );
+                    env.app.drop_gateway_manual_ban_audit_entry(10, 55, AUDIT_1);
+                } else {
+                    env.queue_audit(55, AUDIT_2);
+                }
+
+                let precheck =
+                    gateway_ban_directory_precheck_then_observe(&env.app, 10, &user, 35_000).await;
+                assert!(precheck, "late_audit={late_audit}");
+                if late_audit {
+                    assert!(env.pending_audits(55).is_empty());
+                    env.unban(55).await;
+                }
+                let second_id = record_step("2024-03-01T00:00:30+00:00", precheck).await;
+                assert_ne!(first_id, second_id, "late_audit={late_audit}");
+                let rows = env.bans().await;
+                assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
+                assert_eq!(rows.iter().find(|r| r.active).unwrap().id, second_id);
+            }
         };
-        assert!(
-            crate::db::reconcile_gateway_manual_ban_audit_entry(
-                &app.db,
-                Some(enrollment.clone()),
-                10,
-                55,
-                1_212_912_186_163_200_001,
-            )
-            .await
-            .unwrap()
-        );
-        app.drop_gateway_manual_ban_audit_entry(10, 55, 1_212_912_186_163_200_001);
-
-        let precheck =
-            super::gateway_ban_directory_precheck_then_observe(&app, 10, &user, 35_000).await;
-        assert!(precheck);
-        assert!(
-            app.pending_gateway_manual_ban_audit_entries(10, 55)
-                .is_empty()
-        );
-        crate::db::mark_enrolled_unbanned(&app.db, Some(enrollment.clone()), 55)
-            .await
-            .unwrap();
-        let second = crate::db::record_gateway_ban_with_audit(
-            &app.db,
-            Some(enrollment.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:30+00:00"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: precheck,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        let crate::db::GatewayBanWrite::Recorded { row_id: second_id } = second else {
-            panic!("second live-path ban must insert after late audit reconcile, got {second:?}");
-        };
-        assert_ne!(first_id, second_id);
-        let rows = crate::db::list_enrolled_bans(&app.db, enrollment, 10)
-            .await
-            .unwrap();
-        assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-        assert_eq!(rows.iter().find(|row| row.active).unwrap().id, second_id);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test]
-    async fn gateway_ban_live_path_records_distinct_manual_bans_within_sixty_seconds() {
-        use serenity::all::{User, UserId};
-
-        let directory = std::env::temp_dir().join(format!(
-            "gateway_ban_distinct_{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let db_path = directory.join("core.db");
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = db_path.clone();
-        let app = BotState::new(cfg, Db::open(&db_path, 2).unwrap()).unwrap();
-        app.reset_gateway_ban_path_test_phases();
-        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_000)
-            .await
-            .unwrap();
-        drop(store);
-        let mut user = User::default();
-        user.id = UserId::new(55);
-        user.name = "member".into();
-
-        app.queue_gateway_manual_ban_audit_entry(10, 55, 1_212_912_186_163_200_001);
-        let precheck =
-            super::gateway_ban_directory_precheck_then_observe(&app, 10, &user, 5_000).await;
-        assert!(!precheck);
-        super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55).await;
-        let first = crate::db::record_gateway_ban_with_audit(
-            &app.db,
-            Some(enrollment.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:00+00:00"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: precheck,
-            },
-            crate::db::GatewayBanAuditEntries::Pending(
-                app.pending_gateway_manual_ban_audit_entries(10, 55),
-            ),
-        )
-        .await
-        .unwrap();
-        super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55).await;
-        let crate::db::GatewayBanWrite::Recorded { row_id: first_id } = first else {
-            panic!("first live-path ban must insert, got {first:?}");
-        };
-
-        app.queue_gateway_manual_ban_audit_entry(10, 55, 1_212_912_311_992_320_001);
-        let precheck =
-            super::gateway_ban_directory_precheck_then_observe(&app, 10, &user, 35_000).await;
-        assert!(
-            precheck,
-            "directory must show banned after the first observe"
-        );
-        super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55).await;
-        let second = crate::db::record_gateway_ban_with_audit(
-            &app.db,
-            Some(enrollment.clone()),
-            crate::db::GatewayBanInput {
-                user_id: 55,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: Some("2024-03-01T00:00:30+00:00"),
-                owned_by_bot: false,
-                operation_id: None,
-                member_was_banned: precheck,
-            },
-            crate::db::GatewayBanAuditEntries::Pending(
-                app.pending_gateway_manual_ban_audit_entries(10, 55),
-            ),
-        )
-        .await
-        .unwrap();
-        super::reconcile_pending_gateway_ban_audits(&app, Some(enrollment.clone()), 10, 55).await;
-        let crate::db::GatewayBanWrite::Recorded { row_id: second_id } = second else {
-            panic!("second live-path ban must insert, got {second:?}");
-        };
-        assert_ne!(first_id, second_id);
-        let rows = crate::db::list_enrolled_bans(&app.db, enrollment, 10)
-            .await
-            .unwrap();
-        assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-        assert_eq!(rows.iter().find(|row| row.active).unwrap().id, second_id);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test]
-    async fn gateway_ban_live_path_precheck_runs_before_observe_ban() {
-        use serenity::all::{User, UserId};
-
-        let directory = std::env::temp_dir().join(format!(
-            "gateway_ban_precheck_order_{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let db_path = directory.join("core.db");
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = db_path.clone();
-        let app = BotState::new(cfg, Db::open(&db_path, 2).unwrap()).unwrap();
-        app.reset_gateway_ban_path_test_phases();
-        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        store
-            .initialize_member_directory(scope.clone(), 42, 1_000)
-            .await
-            .unwrap();
-        drop(store);
-        let mut user = User::default();
-        user.id = UserId::new(55);
-        user.name = "member".into();
-        super::gateway_ban_directory_precheck_then_observe(&app, 10, &user, 5_000).await;
-        assert_eq!(app.gateway_ban_path_test_phases(), ["precheck", "observe"]);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+        tokio::join!(run(true), run(false));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bot_role_change_clears_remembered_discord_targets_for_guild() {
-        use crate::discord::DiscordRestTarget;
-        use serenity::model::id::{RoleId, UserId};
-
-        let path = std::env::temp_dir().join(format!(
-            "jmg-bot-role-clear-{:032x}",
-            rand::random::<u128>()
-        ));
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
+    async fn role_changes_clear_remembered_discord_targets() {
+        let (app, _db) = TestApp::bare("jmg-role-clear");
         let now = tokio::time::Instant::now().into_std();
-        let guild = 42_u64;
+        let (guild, user) = (42_u64, 99_u64);
+        let (bot, other) = (UserId::new(1), UserId::new(2));
+        let (role_a, role_b) = (RoleId::new(10), RoleId::new(11));
+
         let channel = DiscordRestTarget::GuildChannel { guild, channel: 99 };
         app.remembered_discord_targets
             .remember_permanent_for_test(channel, now);
         assert!(app.remembered_discord_targets.blocked(channel, now));
-        let bot = UserId::new(1);
-        let other = UserId::new(2);
-        let role_a = RoleId::new(10);
-        let role_b = RoleId::new(11);
         clear_remembered_if_bot_roles_changed(&app, guild, bot, other, Some(&[role_a]), &[role_a]);
         assert!(app.remembered_discord_targets.blocked(channel, now));
         clear_remembered_if_bot_roles_changed(&app, guild, bot, bot, Some(&[role_a]), &[role_b]);
         assert!(!app.remembered_discord_targets.blocked(channel, now));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&path);
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn subject_role_change_clears_remembered_kick_ban_and_timeout_only() {
-        use crate::discord::{AutomodRestAction, DiscordRestTarget};
-        use serenity::model::id::RoleId;
-
-        let path = std::env::temp_dir().join(format!(
-            "jmg-subject-role-clear-{:032x}",
-            rand::random::<u128>()
-        ));
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let now = tokio::time::Instant::now().into_std();
-        let guild = 42_u64;
-        let user = 99_u64;
-        let kick = DiscordRestTarget::AutomodMember {
+        let member = |action| DiscordRestTarget::AutomodMember {
             guild,
             user,
-            action: AutomodRestAction::Kick,
+            action,
         };
-        let ban = DiscordRestTarget::AutomodMember {
-            guild,
-            user,
-            action: AutomodRestAction::Ban,
-        };
-        let timeout = DiscordRestTarget::AutomodMember {
-            guild,
-            user,
-            action: AutomodRestAction::Timeout,
-        };
+        let mod_targets = [
+            member(AutomodRestAction::Kick),
+            member(AutomodRestAction::Ban),
+            member(AutomodRestAction::Timeout),
+        ];
         let delete = DiscordRestTarget::AutomodDelete { guild, channel: 5 };
-        for target in [kick, ban, timeout, delete] {
+        for target in mod_targets.into_iter().chain([delete]) {
             app.remembered_discord_targets
                 .remember_permanent_for_test(target, now);
         }
-        let role_a = RoleId::new(10);
-        let role_b = RoleId::new(11);
         clear_remembered_if_subject_roles_changed(&app, guild, user, Some(&[role_a]), &[role_a]);
-        assert!(app.remembered_discord_targets.blocked(kick, now));
-        assert!(app.remembered_discord_targets.blocked(ban, now));
-        assert!(app.remembered_discord_targets.blocked(timeout, now));
+        assert!(
+            mod_targets
+                .iter()
+                .all(|&t| app.remembered_discord_targets.blocked(t, now))
+        );
         clear_remembered_if_subject_roles_changed(
             &app,
             guild,
@@ -3513,391 +3329,246 @@ mod tests {
             Some(&[role_a]),
             &[role_a, role_b],
         );
-        assert!(!app.remembered_discord_targets.blocked(kick, now));
-        assert!(!app.remembered_discord_targets.blocked(ban, now));
-        assert!(!app.remembered_discord_targets.blocked(timeout, now));
-        assert!(app.remembered_discord_targets.blocked(delete, now));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&path);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn subject_role_cache_miss_clears_remembered_moderation_actions() {
-        use crate::discord::{AutomodRestAction, DiscordRestTarget};
-        use serenity::model::id::RoleId;
-
-        let path = std::env::temp_dir().join(format!(
-            "jmg-subject-role-miss-{:032x}",
-            rand::random::<u128>()
-        ));
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let now = tokio::time::Instant::now().into_std();
-        let guild = 42_u64;
-        let user = 99_u64;
-        let kick = DiscordRestTarget::AutomodMember {
-            guild,
-            user,
-            action: AutomodRestAction::Kick,
-        };
-        app.remembered_discord_targets
-            .remember_permanent_for_test(kick, now);
-        assert!(app.remembered_discord_targets.blocked(kick, now));
-        let role_a = RoleId::new(10);
-        clear_remembered_if_subject_roles_changed(&app, guild, user, None, &[role_a]);
-        assert!(!app.remembered_discord_targets.blocked(kick, now));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn only_a_newly_recorded_manual_ban_is_attributed() {
-        assert_eq!(
-            gateway_ban_row_to_attribute(crate::db::GatewayBanWrite::Recorded { row_id: 4 }),
-            Some(4)
-        );
-        assert_eq!(
-            gateway_ban_row_to_attribute(crate::db::GatewayBanWrite::Existing { row_id: 4 }),
-            None
-        );
-        assert_eq!(
-            gateway_ban_row_to_attribute(crate::db::GatewayBanWrite::OwnedByBot { row_id: 4 }),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_dispatch_after_ban_capture_preserves_the_manual_record() {
-        use crate::{db, state::GatewayCaseAction};
-
-        // Production state, enrolled SQLite, case routing and attribution.
-        // Schedule the REST completion during the handler's initial awaits;
-        // no live Discord Gateway or audit lookup is used.
-        let directory =
-            std::env::temp_dir().join(format!("released_ban_echo_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
         assert!(
-            db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
+            mod_targets
+                .iter()
+                .all(|&t| !app.remembered_discord_targets.blocked(t, now))
         );
-        app.activation.mark_lock_held(true);
-        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let operation = db::guild_data::CaseId::new();
-        let token = app.suppress_next_gateway_case(
-            GatewayCaseAction::Ban,
-            10,
-            20,
-            Some(operation.as_str()),
-        );
-        let captured = app.consume_gateway_ban_echo(10, 20);
-        // The pending bot request definitively fails, so its production
-        // dispatch path releases this exact token before the mirror write.
-        app.release_gateway_case_suppression(token);
-        let echo = captured.resolve();
-        let write = db::record_gateway_ban(
-            &app.db,
-            Some(enrollment.clone()),
-            db::GatewayBanInput {
-                user_id: 20,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: None,
-                owned_by_bot: echo.owned_by_bot,
-                operation_id: echo.operation_id.as_deref(),
-                member_was_banned: true,
-            },
-        )
-        .await
-        .unwrap();
-        let recorded_case = if record_unresolved_gateway_observation(echo.suppress_case) {
-            crate::cases::record(
-                &app,
-                Some(enrollment.clone()),
-                crate::cases::CaseEntry {
-                    action: db::guild_data::CaseAction::Ban,
-                    outcome: db::guild_data::CaseOutcome::Succeeded,
-                    subject: 20,
-                    actor: None,
-                    reason: None,
-                    evidence: db::guild_data::CaseEvidence::Unavailable,
-                },
-                db::guild_data::CaseSource::GatewayObservation {
-                    observation_id: db::guild_data::CaseId::new(),
-                },
-            )
-            .await
-        } else {
-            None
-        };
-        let events = db::query_enrolled_events(
-            &app.db,
-            enrollment.clone(),
-            Some("member_ban"),
-            Some(20),
-            10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(events.len(), 1, "the manual ban needs its event");
-        let case_id = recorded_case.expect("the manual ban needs its Gateway case");
-        let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-        let case = store
-            .case(scope, case_id, crate::tenant::case_limits())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            case.source,
-            db::guild_data::CaseSource::GatewayObservation { .. }
-        ));
-        let row_id = gateway_ban_row_to_attribute(write).expect("manual row permits attribution");
-        db::attribute_enrolled_ban(
-            &app.db,
-            Some(enrollment.clone()),
-            row_id,
-            20,
-            77,
-            Some("moderator"),
-            "manual reason",
-        )
-        .await
-        .unwrap();
-        let rows = db::list_enrolled_bans(&app.db, enrollment, 10)
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].moderator_id, Some(77));
-        assert_eq!(rows[0].reason.as_deref(), Some("manual reason"));
-        assert!(!echo.owned_by_bot);
-        assert!(echo.operation_id.is_none());
-        assert!(app.gateway_ban_echo_operation(10, 20).is_none());
-        drop(store);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+        assert!(app.remembered_discord_targets.blocked(delete, now));
+
+        // Cache miss (`None`) conservatively clears remembered moderation actions.
+        app.remembered_discord_targets
+            .remember_permanent_for_test(mod_targets[0], now);
+        assert!(app.remembered_discord_targets.blocked(mod_targets[0], now));
+        clear_remembered_if_subject_roles_changed(&app, guild, user, None, &[role_a]);
+        assert!(!app.remembered_discord_targets.blocked(mod_targets[0], now));
     }
 
     #[tokio::test]
-    async fn delayed_ban_echo_preserves_manual_and_bot_rebans_after_unban() {
-        use crate::{db, state::GatewayCaseAction};
+    async fn gateway_ban_and_unban_echo_suppression() {
+        let tpl = EnrolledTemplate::new(false).await;
 
-        // Real suppression state, enrolled SQLite writes, and attribution.
-        // Schedule the two handler phases explicitly; no live Discord Gateway.
-        for (next_operation, application_writes_first) in [
-            (None, false),
-            (Some("new-attempt"), false),
-            (Some("new-attempt"), true),
-        ] {
-            let directory = std::env::temp_dir()
-                .join(format!("delayed_ban_echo_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir_all(&directory).unwrap();
-            let path = directory.join("core.db");
-            let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-            let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-            db::record_enrolled_ban_with_identity(
-                &app.db,
-                Some(enrollment.clone()),
-                db::EnrolledBanInput {
-                    user_id: 20,
-                    user_name: Some("member"),
-                    user_display_name: None,
-                    moderator_id: Some(42),
-                    moderator_name: Some("bot"),
-                    reason: "bot reason",
-                    occurred_at: None,
-                },
-            )
-            .await
-            .unwrap();
-            app.suppress_next_gateway_case(GatewayCaseAction::Ban, 10, 20, Some("old-attempt"));
-            let delayed = app.consume_gateway_ban_echo(10, 20);
-            if let Some(operation) = next_operation {
-                // The next REST dispatch registers before the preceding
-                // unban callback starts; its Gateway echo has not started yet.
-                app.suppress_next_gateway_case(GatewayCaseAction::Ban, 10, 20, Some(operation));
-            }
-            app.clear_gateway_ban_echo(10, 20);
-            let delayed = delayed.resolve();
-            assert!(delayed.suppress_case);
-            assert!(delayed.owned_by_bot);
-            assert_eq!(delayed.operation_id.as_deref(), Some("old-attempt"));
-            let old_write = db::record_gateway_ban(
-                &app.db,
-                Some(enrollment.clone()),
-                db::GatewayBanInput {
-                    user_id: 20,
-                    user_name: Some("member"),
-                    user_display_name: None,
-                    occurred_at: None,
-                    owned_by_bot: delayed.owned_by_bot,
-                    operation_id: delayed.operation_id.as_deref(),
-                    member_was_banned: true,
-                },
-            )
-            .await
-            .unwrap();
-            assert!(matches!(old_write, db::GatewayBanWrite::Existing { .. }));
-            // Complete the observed unban, then deliver the next ban inside TTL.
-            db::mark_enrolled_unbanned(&app.db, Some(enrollment.clone()), 20)
-                .await
-                .unwrap();
-            let application_row = if application_writes_first {
-                db::record_enrolled_ban_if_absent(
-                    &app.db,
-                    Some(enrollment.clone()),
-                    db::EnrolledBanInput {
-                        user_id: 20,
-                        user_name: Some("member"),
-                        user_display_name: None,
-                        moderator_id: Some(42),
-                        moderator_name: Some("bot"),
-                        reason: "new bot reason",
-                        occurred_at: None,
+        // 1. Failed dispatch releasing ban suppression preserves the manual record & Gateway case.
+        let released = async {
+            let env = tpl.open("released_ban_echo");
+            env.claim_active().await;
+            env.app.tenant.activate(env.scope.clone()).await.unwrap();
+            let operation = CaseId::new();
+            let token = env.app.suppress_next_gateway_case(
+                GatewayCaseAction::Ban,
+                10,
+                20,
+                Some(operation.as_str()),
+            );
+            let captured = env.app.consume_gateway_ban_echo(10, 20);
+            env.app.release_gateway_case_suppression(token);
+            let echo = captured.resolve();
+            let write = env.record_echo_ban(20, &echo).await;
+            let recorded_case = if record_unresolved_gateway_observation(echo.suppress_case) {
+                crate::cases::record(
+                    &env.app,
+                    Some(env.scope.clone()),
+                    crate::cases::CaseEntry {
+                        action: CaseAction::Ban,
+                        outcome: CaseOutcome::Succeeded,
+                        subject: 20,
+                        actor: None,
+                        reason: None,
+                        evidence: CaseEvidence::Unavailable,
                     },
-                    db::BanRecord::Fresh,
-                    next_operation,
+                    CaseSource::GatewayObservation {
+                        observation_id: CaseId::new(),
+                    },
                 )
                 .await
-                .unwrap()
             } else {
                 None
             };
-            let next = app.consume_gateway_ban_echo(10, 20).resolve();
-            assert_eq!(
-                record_unresolved_gateway_observation(next.suppress_case),
-                next_operation.is_none(),
-                "only a manual reban creates an unresolved Gateway case"
-            );
-            assert_eq!(next.owned_by_bot, next_operation.is_some());
-            assert_eq!(next.operation_id.as_deref(), next_operation);
-            let write = db::record_gateway_ban(
-                &app.db,
-                Some(enrollment.clone()),
-                db::GatewayBanInput {
-                    user_id: 20,
-                    user_name: Some("member"),
-                    user_display_name: None,
-                    occurred_at: None,
-                    owned_by_bot: next.owned_by_bot,
-                    operation_id: next.operation_id.as_deref(),
-                    member_was_banned: true,
-                },
-            )
-            .await
-            .unwrap();
-            let events = db::query_enrolled_events(
-                &app.db,
-                enrollment.clone(),
-                Some("member_ban"),
-                Some(20),
-                10,
-            )
-            .await
-            .unwrap();
-            if let Some(operation) = next_operation {
-                assert!(
-                    events.is_empty(),
-                    "bot reban must not create a manual event"
-                );
-                assert!(gateway_ban_row_to_attribute(write).is_none());
-                let row_id = match (write, application_row) {
-                    (db::GatewayBanWrite::Existing { row_id }, Some(saved)) => {
-                        assert_eq!(row_id, saved);
-                        row_id
-                    }
-                    (db::GatewayBanWrite::OwnedByBot { row_id }, None) => {
-                        let completed = db::record_enrolled_ban_if_absent(
-                            &app.db,
-                            Some(enrollment.clone()),
-                            db::EnrolledBanInput {
-                                user_id: 20,
-                                user_name: Some("member"),
-                                user_display_name: None,
-                                moderator_id: Some(42),
-                                moderator_name: Some("bot"),
-                                reason: "new bot reason",
-                                occurred_at: None,
-                            },
-                            db::BanRecord::Fresh,
-                            Some(operation),
-                        )
-                        .await
-                        .unwrap();
-                        assert_eq!(completed, Some(row_id), "dispatch fills its own echo row");
-                        row_id
-                    }
-                    other => panic!("unexpected bot reban writes: {other:?}"),
-                };
-                let rows = db::list_enrolled_bans(&app.db, enrollment, 10)
-                    .await
-                    .unwrap();
-                assert_eq!(rows.len(), 2, "no extra mirror row for the same bot action");
-                assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-                let row = rows.iter().find(|row| row.id == row_id).unwrap();
-                assert!(row.active);
-                assert_eq!(row.moderator_id, Some(42));
-                assert_eq!(row.reason.as_deref(), Some("new bot reason"));
-            } else {
-                assert_eq!(events.len(), 1, "manual reban must have one event");
-                let row_id =
-                    gateway_ban_row_to_attribute(write).expect("manual reban can be attributed");
-                db::attribute_enrolled_ban(
-                    &app.db,
-                    Some(enrollment.clone()),
-                    row_id,
-                    20,
-                    77,
-                    Some("moderator"),
-                    "manual reason",
+            assert_eq!(env.ban_events(20).await.len(), 1);
+            let case_id = recorded_case.expect("manual ban needs its Gateway case");
+            let (store, scope) = env.app.tenant.live(env.scope.clone()).await.unwrap();
+            let case = store
+                .case(scope, case_id, crate::tenant::case_limits())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(case.source, CaseSource::GatewayObservation { .. }));
+            let row_id = gateway_ban_row_to_attribute(write).unwrap();
+            env.attribute_ban(row_id, 20, 77, Some("moderator"), "manual reason")
+                .await;
+            let rows = env.bans().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].moderator_id, Some(77));
+            assert_eq!(rows[0].reason.as_deref(), Some("manual reason"));
+            assert!(!echo.owned_by_bot && echo.operation_id.is_none());
+            assert!(env.app.gateway_ban_echo_operation(10, 20).is_none());
+        };
+
+        // 2. Delayed ban echo preserves subsequent manual and bot rebans after unban.
+        let delayed = |next_operation: Option<&'static str>, application_writes_first: bool| {
+            let tpl = &tpl;
+            async move {
+                let env = tpl.open("delayed_ban_echo");
+                db::record_enrolled_ban_with_identity(
+                    &env.app.db,
+                    Some(env.scope.clone()),
+                    enrolled_ban_input(20, 42, "bot", "bot reason"),
                 )
                 .await
                 .unwrap();
-                let rows = db::list_enrolled_bans(&app.db, enrollment, 10)
+                env.app.suppress_next_gateway_case(
+                    GatewayCaseAction::Ban,
+                    10,
+                    20,
+                    Some("old-attempt"),
+                );
+                let delayed = env.app.consume_gateway_ban_echo(10, 20);
+                if let Some(op) = next_operation {
+                    env.app
+                        .suppress_next_gateway_case(GatewayCaseAction::Ban, 10, 20, Some(op));
+                }
+                env.app.clear_gateway_ban_echo(10, 20);
+                let delayed = delayed.resolve();
+                assert!(delayed.suppress_case && delayed.owned_by_bot);
+                assert_eq!(delayed.operation_id.as_deref(), Some("old-attempt"));
+                let old_write = env.record_echo_ban(20, &delayed).await;
+                assert!(matches!(old_write, db::GatewayBanWrite::Existing { .. }));
+
+                env.unban(20).await;
+                let application_row = if application_writes_first {
+                    db::record_enrolled_ban_if_absent(
+                        &env.app.db,
+                        Some(env.scope.clone()),
+                        enrolled_ban_input(20, 42, "bot", "new bot reason"),
+                        db::BanRecord::Fresh,
+                        next_operation,
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    None
+                };
+                let next = env.app.consume_gateway_ban_echo(10, 20).resolve();
+                assert_eq!(
+                    record_unresolved_gateway_observation(next.suppress_case),
+                    next_operation.is_none()
+                );
+                assert_eq!(next.owned_by_bot, next_operation.is_some());
+                assert_eq!(next.operation_id.as_deref(), next_operation);
+                let write = env.record_echo_ban(20, &next).await;
+                let events = env.ban_events(20).await;
+                let (row_id, expected_mod, expected_reason) =
+                    if let Some(operation) = next_operation {
+                        assert!(events.is_empty());
+                        assert!(gateway_ban_row_to_attribute(write).is_none());
+                        let row_id = match (write, application_row) {
+                            (db::GatewayBanWrite::Existing { row_id }, Some(saved)) => {
+                                assert_eq!(row_id, saved);
+                                row_id
+                            }
+                            (db::GatewayBanWrite::OwnedByBot { row_id }, None) => {
+                                let completed = db::record_enrolled_ban_if_absent(
+                                    &env.app.db,
+                                    Some(env.scope.clone()),
+                                    enrolled_ban_input(20, 42, "bot", "new bot reason"),
+                                    db::BanRecord::Fresh,
+                                    Some(operation),
+                                )
+                                .await
+                                .unwrap();
+                                assert_eq!(completed, Some(row_id));
+                                row_id
+                            }
+                            other => panic!("unexpected bot reban writes: {other:?}"),
+                        };
+                        (row_id, 42, "new bot reason")
+                    } else {
+                        assert_eq!(events.len(), 1);
+                        let row_id = gateway_ban_row_to_attribute(write).unwrap();
+                        env.attribute_ban(row_id, 20, 77, Some("moderator"), "manual reason")
+                            .await;
+                        (row_id, 77, "manual reason")
+                    };
+                let rows = env.bans().await;
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
+                let row = rows.iter().find(|r| r.id == row_id).unwrap();
+                assert!(row.active);
+                assert_eq!(row.moderator_id, Some(expected_mod));
+                assert_eq!(row.reason.as_deref(), Some(expected_reason));
+            }
+        };
+
+        // 3. Dashboard unban echo suppresses gateway unban so one event records the dashboard actor.
+        let dashboard_unban = async {
+            let env = tpl.open("dashboard_unban_echo");
+            env.app.activation.mark_lock_held(true);
+            env.app.tenant.activate(env.scope.clone()).await.unwrap();
+            db::record_enrolled_ban_with_identity(
+                &env.app.db,
+                Some(env.scope.clone()),
+                enrolled_ban_input(99, 1, "mod", "spam"),
+            )
+            .await
+            .unwrap();
+            let _token = env
+                .app
+                .suppress_next_gateway_case(GatewayCaseAction::Unban, 10, 99, None);
+            env.unban(99).await;
+            let suppressed =
+                env.app
+                    .consume_gateway_case_suppression(GatewayCaseAction::Unban, 10, 99);
+            assert!(suppressed);
+            if !suppressed {
+                db::record_gateway_unban_event(&env.app.db, Some(env.scope.clone()), 99, None)
                     .await
                     .unwrap();
-                assert_eq!(rows.len(), 2);
-                assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-                let manual_row = rows.iter().find(|row| row.id == row_id).unwrap();
-                assert!(manual_row.active);
-                assert_eq!(manual_row.moderator_id, Some(77));
-                assert_eq!(manual_row.reason.as_deref(), Some("manual reason"));
             }
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
-        }
+            db::insert_event(
+                &env.app.db,
+                10,
+                "member_unban",
+                Some(99),
+                Some(42),
+                &serde_json::json!({"source": "dashboard"}),
+            )
+            .await
+            .unwrap();
+            let (count, actor): (i64, Option<i64>) = env
+                .app
+                .db
+                .with_conn(|conn| {
+                    let count = conn.query_row(
+                        "SELECT COUNT(*) FROM events WHERE guild_id=10 AND event_type='member_unban'",
+                        (),
+                        |r| Ok(r.get(0)?),
+                    )?;
+                    let actor = conn.query_row(
+                        "SELECT actor_id FROM events WHERE guild_id=10 AND event_type='member_unban' LIMIT 1",
+                        (),
+                        |r| Ok(r.get(0)?),
+                    )?;
+                    Ok((count, actor))
+                })
+                .await
+                .unwrap();
+            assert_eq!((count, actor), (1, Some(42)));
+        };
+
+        tokio::join!(
+            released,
+            delayed(None, false),
+            delayed(Some("new-attempt"), false),
+            delayed(Some("new-attempt"), true),
+            dashboard_unban,
+        );
     }
 
     #[tokio::test]
-    async fn committed_unknown_departure_keeps_leave_duration_unavailable() {
-        use crate::db::guild_data::{MemberDepartureDecision, MemberObservation};
-        use serenity::all::{Timestamp, User, UserId};
-
-        let directory =
-            std::env::temp_dir().join(format!("departure_unknown_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut cfg = crate::config::BotProcessConfig::default();
-        cfg.db.path = directory.join("core.db");
-        let app = BotState::new(cfg.clone(), Db::open(&cfg.db.path, 2).unwrap()).unwrap();
-        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
-            .await
-            .unwrap()
-            .unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        store
-            .initialize_member_directory(scope.clone(), 42, 1000)
-            .await
-            .unwrap();
+    async fn departure_duration_respects_directory_decision_and_fallbacks() {
+        let env = TestApp::enrolled("departure_unknown").await;
+        env.init_member_directory().await;
+        let (store, scope) = env.app.tenant.live(env.scope.clone()).await.unwrap();
         store
             .observe_member(
                 scope,
@@ -3907,173 +3578,146 @@ mod tests {
                     global_name: None,
                     nickname: None,
                     joined_at_ms: None,
-                    observed_at_ms: 2000,
+                    observed_at_ms: 2_000,
                     is_join: false,
                 },
             )
             .await
             .unwrap();
-        let mut user = User::default();
-        user.id = UserId::new(7);
-        let saved = crate::member_directory::observe_departure(&app, 10, &user, 5000, None)
+        let user = test_user(7, "");
+        let saved = crate::member_directory::observe_departure(&env.app, 10, &user, 5_000, None)
             .await
             .unwrap();
         assert!(
             matches!(&saved, MemberDepartureDecision::Applied(Some(d)) if d.joined_at_ms.is_none())
         );
-        let no_stay = crate::member_directory::observe_departure(&app, 10, &user, 5000, Some(1000))
-            .await
-            .unwrap();
+        let no_stay =
+            crate::member_directory::observe_departure(&env.app, 10, &user, 5_000, Some(1_000))
+                .await
+                .unwrap();
         assert!(matches!(no_stay, MemberDepartureDecision::Applied(None)));
-        let departed_at = chrono::DateTime::from_timestamp_millis(5000).unwrap();
-        let mut rendered = Vec::new();
-        for decision in [&no_stay, &saved] {
-            app.member_joins
-                .remember(10, 7, Some(Timestamp::from_unix_timestamp(1).unwrap()));
-            let cached = app
+
+        let departed_at = chrono::DateTime::from_timestamp_millis(5_000).unwrap();
+        for (decision, payload) in [(&no_stay, Some(1_000)), (&saved, None)] {
+            env.app.member_joins.remember(
+                10,
+                7,
+                Some(serenity::all::Timestamp::from_unix_timestamp(1).unwrap()),
+            );
+            let cached = env
+                .app
                 .member_joins
                 .take(10, 7)
-                .map(|joined| joined.timestamp_millis());
-            // A payload can accompany Applied(None); an unknown saved stay
-            // reaches this path without a payload, but can have cached context.
-            let payload = if matches!(decision, MemberDepartureDecision::Applied(None)) {
-                Some(1000)
-            } else {
-                None
-            };
-            rendered.push(logging::member_join_vars_ms(
+                .map(|j| j.timestamp_millis());
+            let vars = logging::member_join_vars_ms(
                 departure_joined_at_ms(Some(decision), payload, cached),
                 departed_at,
-            ));
-        }
-        drop((store, app));
-        std::fs::remove_dir_all(directory).unwrap();
-        for vars in rendered {
+            );
             assert_eq!(vars["joined"], "Unavailable");
             assert_eq!(vars["duration"], "Unavailable");
         }
-        assert_eq!(
-            departure_joined_at_ms(None, Some(1000), Some(2000)),
-            Some(1000)
-        );
-        assert_eq!(departure_joined_at_ms(None, None, Some(2000)), Some(2000));
-    }
 
-    #[test]
-    fn ambiguous_departure_does_not_log_a_new_stays_duration() {
-        use crate::db::guild_data::{MemberDeparture, MemberDepartureDecision};
-        assert_eq!(
-            departure_joined_at_ms(
-                Some(&MemberDepartureDecision::NeedsVerification),
-                Some(200),
-                Some(100)
-            ),
-            None,
-        );
-        let saved = MemberDepartureDecision::Applied(Some(MemberDeparture {
+        let known_stay = MemberDepartureDecision::Applied(Some(MemberDeparture {
             user_id: 7,
             joined_at_ms: Some(100),
             departed_at_ms: 300,
             completed_stay_ms: Some(200),
         }));
-        // A normal seeded stay still supplies the duration when Serenity did
-        // not include the optional member payload or a recent cache entry.
-        assert_eq!(departure_joined_at_ms(Some(&saved), None, None), Some(100));
+        let ambiguous = MemberDepartureDecision::NeedsVerification;
         assert_eq!(
-            departure_joined_at_ms(Some(&saved), Some(200), None),
+            departure_joined_at_ms(None, Some(1_000), Some(2_000)),
+            Some(1_000)
+        );
+        assert_eq!(departure_joined_at_ms(None, None, Some(2_000)), Some(2_000));
+        assert_eq!(
+            departure_joined_at_ms(Some(&ambiguous), Some(200), Some(100)),
+            None
+        );
+        assert_eq!(
+            departure_joined_at_ms(Some(&known_stay), None, None),
+            Some(100)
+        );
+        assert_eq!(
+            departure_joined_at_ms(Some(&known_stay), Some(200), None),
             Some(100)
         );
     }
 
     #[test]
     fn gateway_update_looks_up_only_the_author_fallbacks_it_needs() {
-        use std::cell::RefCell;
-
         let mut event: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-            "id":"123", "channel_id":"456", "guild_id":"789"
+            "id": "123", "channel_id": "456", "guild_id": "789"
         }))
         .unwrap();
-        let mut author = serenity::model::user::User::default();
-        author.id = serenity::model::id::UserId::new(1);
-        let resolve = |event: &MessageUpdateEvent, text, image, snippet, visited: &[&str]| {
+        let resolve = |event: &MessageUpdateEvent, text, image, snip, visited: &[&str]| {
             let lookups = RefCell::new(Vec::new());
-            let observe = |source, guild, channel, message| {
-                assert_eq!((guild, channel, message), (789, 456, 123));
-                lookups.borrow_mut().push(source);
+            let observe = |src, g, c, m| {
+                assert_eq!((g, c, m), (789, 456, 123));
+                lookups.borrow_mut().push(src);
             };
             let authors = select_update_authors(
                 event,
-                |guild, channel, message| {
-                    observe("text", guild, channel, message);
+                |g, c, m| {
+                    observe("text", g, c, m);
                     text
                 },
-                |guild, channel, message| {
-                    observe("image", guild, channel, message);
+                |g, c, m| {
+                    observe("image", g, c, m);
                     image
                 },
-                |guild, channel, message| {
-                    observe("snippet", guild, channel, message);
-                    snippet
+                |g, c, m| {
+                    observe("snippet", g, c, m);
+                    snip
                 },
             );
             assert_eq!(lookups.into_inner(), visited);
             authors
         };
 
-        let snippet = Some((4, false));
-        event.author = Some(author);
+        let (snip, all) = (Some((4, false)), &["text", "image", "snippet"][..]);
+        event.author = Some(test_user(1, ""));
         assert_eq!(
-            resolve(&event, Some(2), Some(3), snippet, &[]),
+            resolve(&event, Some(2), Some(3), snip, &[]),
             (Some(1), Some(1))
         );
         event.author = None;
         assert_eq!(
-            resolve(&event, Some(2), Some(3), snippet, &["text"]),
+            resolve(&event, Some(2), Some(3), snip, &["text"]),
             (Some(2), Some(2))
         );
         assert_eq!(
-            resolve(&event, None, Some(3), snippet, &["text", "image"]),
+            resolve(&event, None, Some(3), snip, &["text", "image"]),
             (Some(3), Some(3))
         );
-        let all = ["text", "image", "snippet"];
-        assert_eq!(resolve(&event, None, None, snippet, &all), (Some(4), None));
+        assert_eq!(resolve(&event, None, None, snip, all), (Some(4), None));
         event.edited_timestamp = Some(serenity::model::Timestamp::from_unix_timestamp(1).unwrap());
-        assert_eq!(
-            resolve(&event, None, None, snippet, &all),
-            (Some(4), Some(4))
-        );
-        assert_eq!(resolve(&event, None, None, None, &all), (None, None));
+        assert_eq!(resolve(&event, None, None, snip, all), (Some(4), Some(4)));
+        assert_eq!(resolve(&event, None, None, None, all), (None, None));
         event.guild_id = None;
-        assert_eq!(
-            resolve(&event, Some(2), Some(3), snippet, &[]),
-            (None, None)
-        );
+        assert_eq!(resolve(&event, Some(2), Some(3), snip, &[]), (None, None));
     }
 
     #[test]
     fn webhook_snippet_author_stays_available_to_logging_but_not_detectors() {
-        let path =
-            std::env::temp_dir().join(format!("webhook_snip_{:032x}.db", rand::random::<u128>()));
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
+        let (app, _db) = TestApp::bare("webhook_snip");
         logging::remember_message_create(&app, 789, 456, 123, Some(42), true);
-        // A partial edit can omit webhook_id, including while changing attachments.
         let mut update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
-            "id":"123", "channel_id":"456", "guild_id":"789",
-            "edited_timestamp":"2026-09-21T00:00:01.000Z",
-            "attachments":[{
-                "id":"1", "filename":"image.jpg", "url":"https://cdn.discordapp.com/attachments/456/1/image.jpg",
-                "proxy_url":"https://cdn.discordapp.com/attachments/456/1/image.jpg", "size":100
+            "id": "123", "channel_id": "456", "guild_id": "789",
+            "edited_timestamp": "2026-09-21T00:00:01.000Z",
+            "attachments": [{
+                "id": "1", "filename": "image.jpg", "size": 100,
+                "url": "https://cdn.discordapp.com/attachments/456/1/image.jpg",
+                "proxy_url": "https://cdn.discordapp.com/attachments/456/1/image.jpg"
             }]
-        })).unwrap();
+        }))
+        .unwrap();
         logging::remember_message_update(&app, &update, Some(42));
         let resolve = |event: &MessageUpdateEvent| {
             select_update_authors(
                 event,
-                |guild, channel, message| app.text_spam.author_of(guild, channel, message),
-                |guild, channel, message| app.image_spam.author_of(guild, channel, message),
-                |guild, channel, message| {
-                    logging::known_message_identity(&app, guild, channel, message)
-                },
+                |g, c, m| app.text_spam.author_of(g, c, m),
+                |g, c, m| app.image_spam.author_of(g, c, m),
+                |g, c, m| logging::known_message_identity(&app, g, c, m),
             )
         };
         assert_eq!(resolve(&update), (Some(42), None));
@@ -4081,146 +3725,10 @@ mod tests {
         assert_eq!(resolve(&update), (Some(42), None));
         update.channel_id = ChannelId::new(457);
         assert_eq!(resolve(&update), (None, None));
-        let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn audit_case_action_maps_bot_owned_member_events_only() {
-        assert_eq!(
-            audit_case_action(Action::Member(MemberAction::Kick)),
-            Some(crate::db::guild_data::CaseAction::Kick)
-        );
-        assert_eq!(
-            audit_case_action(Action::Member(MemberAction::BanAdd)),
-            Some(crate::db::guild_data::CaseAction::Ban)
-        );
-        assert_eq!(
-            audit_case_action(Action::Member(MemberAction::BanRemove)),
-            Some(crate::db::guild_data::CaseAction::Unban)
-        );
-        assert_eq!(
-            audit_case_action(Action::Member(MemberAction::Update)),
-            None
-        );
-        assert_eq!(audit_case_action(Action::GuildUpdate), None);
-    }
-
-    #[tokio::test]
-    async fn dashboard_unban_echo_records_one_member_unban_with_dashboard_actor() {
-        use crate::db;
-        use crate::state::GatewayCaseAction;
-        use jmodguard::db::SqlExecutor;
-
-        let directory = std::env::temp_dir().join(format!(
-            "dashboard_unban_echo_{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        app.activation.mark_lock_held(true);
-        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        db::record_enrolled_ban_with_identity(
-            &app.db,
-            Some(enrollment.clone()),
-            db::EnrolledBanInput {
-                user_id: 99,
-                user_name: Some("member"),
-                user_display_name: None,
-                moderator_id: Some(1),
-                moderator_name: Some("mod"),
-                reason: "spam",
-                occurred_at: None,
-            },
-        )
-        .await
-        .unwrap();
-        let _token = app.suppress_next_gateway_case(GatewayCaseAction::Unban, 10, 99, None);
-        db::mark_enrolled_unbanned(&app.db, Some(enrollment.clone()), 99)
-            .await
-            .unwrap();
-        let suppressed = app.consume_gateway_case_suppression(GatewayCaseAction::Unban, 10, 99);
-        assert!(suppressed);
-        if !suppressed {
-            db::record_gateway_unban_event(&app.db, Some(enrollment.clone()), 99, None)
-                .await
-                .unwrap();
-        }
-        db::insert_event(
-            &app.db,
-            10,
-            "member_unban",
-            Some(99),
-            Some(42),
-            &serde_json::json!({"source": "dashboard"}),
-        )
-        .await
-        .unwrap();
-        let (count, actor): (i64, Option<i64>) = app
-            .db
-            .with_conn(|conn| {
-                let count = conn.query_row(
-                    "SELECT COUNT(*) FROM events WHERE guild_id=10 AND event_type='member_unban'",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )?;
-                let actor = conn.query_row(
-                    "SELECT actor_id FROM events WHERE guild_id=10 AND event_type='member_unban' LIMIT 1",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )?;
-                Ok((count, actor))
-            })
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(actor, Some(42));
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// A bot that may record, with guild 10 enrolled and no tenant store, so
-    /// the member directory cannot persist Gateway member events.
-    async fn counter_fixture(
-        label: &str,
-    ) -> (
-        std::path::PathBuf,
-        std::sync::Arc<BotState>,
-        db::GuildEnrollment,
-    ) {
-        let directory =
-            std::env::temp_dir().join(format!("{label}_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
-        app.activation.note_discord_connected();
-        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        (directory, app, enrollment)
-    }
-
-    /// Discord stub for the member log channel. With `replace`, the first log
-    /// delivery retires and re-enrolls guild 10 before answering, so the
-    /// handler resumes under a replacement membership.
-    async fn counter_context(
-        app: &std::sync::Arc<BotState>,
+    async fn stub_discord_context(
+        app: &Arc<BotState>,
         replace: bool,
     ) -> (
         serenity::client::Context,
@@ -4232,7 +3740,7 @@ mod tests {
             .unwrap();
         let address = listener.local_addr().unwrap();
         let (replaced, replacement) = tokio::sync::oneshot::channel();
-        let app = std::sync::Arc::clone(app);
+        let app = Arc::clone(app);
         tokio::spawn(async move {
             let mut replaced = Some(replaced);
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -4258,26 +3766,19 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes()).await;
             }
         });
-        let http = std::sync::Arc::new(
+        let http = Arc::new(
             serenity::http::HttpBuilder::new("fixture")
                 .proxy(format!("http://{address}"))
-                .application_id(serenity::model::id::ApplicationId::new(1))
+                .application_id(ApplicationId::new(1))
                 .ratelimiter_disabled(true)
                 .build(),
         );
         let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
             http,
-            std::sync::Arc::new(serenity::cache::Cache::new()),
+            Arc::new(serenity::cache::Cache::new()),
         )
         .await;
         (ctx, replacement)
-    }
-
-    fn counter_user() -> serenity::model::user::User {
-        serde_json::from_value(serde_json::json!({
-            "id": "99", "username": "member", "discriminator": "0001", "avatar": null
-        }))
-        .unwrap()
     }
 
     async fn member_counts(app: &BotState, enrollment: db::GuildEnrollment) -> (i64, i64) {
@@ -4288,129 +3789,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_leave_counts_when_the_directory_cannot_persist_it() {
-        use serenity::client::EventHandler;
-        let (directory, app, enrollment) = counter_fixture("leave_counter").await;
-        let (ctx, _) = counter_context(&app, false).await;
-        let handler = super::Handler {
-            app: std::sync::Arc::clone(&app),
-        };
-        handler
-            .guild_member_removal(ctx, GuildId::new(10), counter_user(), None)
-            .await;
-        assert_eq!(member_counts(&app, enrollment).await, (0, 1));
-        drop(handler);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
+    async fn member_counters_track_fallback_leaves_and_stay_with_observing_enrollment() {
+        let tpl = EnrolledTemplate::new(false).await;
+        let user: User = serde_json::from_value(serde_json::json!({
+            "id": "99", "username": "member", "discriminator": "0001", "avatar": null
+        }))
+        .unwrap();
 
-    #[tokio::test]
-    async fn member_counters_stay_with_the_enrollment_that_observed_the_event() {
-        use serenity::client::EventHandler;
-        for event in ["member_join", "member_leave"] {
-            let (directory, app, _) = counter_fixture("counter_rebind").await;
-            db::upsert_log_channel(&app.db, 10, event, 999)
-                .await
-                .unwrap();
-            let (ctx, replacement) = counter_context(&app, true).await;
-            let handler = super::Handler {
-                app: std::sync::Arc::clone(&app),
-            };
-            if event == "member_join" {
-                let member = serde_json::from_value(serde_json::json!({
-                    "guild_id": "10",
-                    "user": {"id": "99", "username": "member", "discriminator": "0001", "avatar": null},
-                    "roles": [],
-                    "joined_at": "2026-01-01T00:00:00Z",
-                    "deaf": false,
-                    "mute": false,
-                    "flags": 0
-                }))
-                .unwrap();
-                handler.guild_member_addition(ctx, member).await;
-            } else {
-                handler
-                    .guild_member_removal(ctx, GuildId::new(10), counter_user(), None)
-                    .await;
+        let fallback_leave = async {
+            let env = tpl.open("leave_counter");
+            env.claim_active().await;
+            let (ctx, _) = stub_discord_context(&env.app, false).await;
+            Handler {
+                app: Arc::clone(&env.app),
             }
-            // Log delivery replaced the membership while the handler waited;
-            // the old event must not count in the new installation.
-            let replacement = replacement.await.expect("log delivery reached Discord");
-            assert_eq!(member_counts(&app, replacement).await, (0, 0), "{event}");
-            drop(handler);
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
-        }
+            .guild_member_removal(ctx, GuildId::new(10), user.clone(), None)
+            .await;
+            assert_eq!(member_counts(&env.app, env.scope.clone()).await, (0, 1));
+        };
+        let rebind = |event: &'static str| {
+            let (tpl, user) = (&tpl, user.clone());
+            async move {
+                let env = tpl.open("counter_rebind");
+                env.claim_active().await;
+                db::upsert_log_channel(&env.app.db, 10, event, 999)
+                    .await
+                    .unwrap();
+                let (ctx, replacement) = stub_discord_context(&env.app, true).await;
+                let handler = Handler {
+                    app: Arc::clone(&env.app),
+                };
+                if event == "member_join" {
+                    let member = serde_json::from_value(serde_json::json!({
+                        "guild_id": "10",
+                        "user": {"id": "99", "username": "member", "discriminator": "0001", "avatar": null},
+                        "roles": [], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0
+                    }))
+                    .unwrap();
+                    handler.guild_member_addition(ctx, member).await;
+                } else {
+                    handler
+                        .guild_member_removal(ctx, GuildId::new(10), user, None)
+                        .await;
+                }
+                let replacement = replacement.await.expect("log delivery reached Discord");
+                assert_eq!(
+                    member_counts(&env.app, replacement).await,
+                    (0, 0),
+                    "{event}"
+                );
+            }
+        };
+        tokio::join!(
+            fallback_leave,
+            rebind("member_join"),
+            rebind("member_leave")
+        );
     }
 
-    /// Passes events through the production collector and the Serenity cache
-    /// in dispatch order. Tests can delay the matching async callbacks.
     fn gateway_config_events(
-        app: &std::sync::Arc<BotState>,
+        app: &Arc<BotState>,
         ctx: &serenity::client::Context,
     ) -> (
         impl Fn(u64, i64) -> Guild + use<>,
         impl Fn(u64, bool) -> UnavailableGuild + use<>,
     ) {
-        use crate::state::ConfigCacheGateway;
-        use serenity::model::event::{Event, GuildCreateEvent, GuildDeleteEvent};
-
         let _gateway = ConfigCacheGateway::new(app);
-        let collector = std::sync::Arc::new(ConfigCacheGateway::collector(
-            std::sync::Arc::downgrade(app),
+        let collector = Arc::new(ConfigCacheGateway::collector(
+            Arc::downgrade(app),
             ctx.shard_id,
         ));
-        let creates = std::sync::Arc::clone(&collector);
-        let cache = std::sync::Arc::clone(&ctx.cache);
+        let (creates, cache_c, cache_d) = (
+            Arc::clone(&collector),
+            Arc::clone(&ctx.cache),
+            Arc::clone(&ctx.cache),
+        );
         let create = move |guild, joined_at_ns| {
             let mut cached = Guild::default();
-            cached.id = serenity::model::id::GuildId::new(guild);
+            cached.id = GuildId::new(guild);
             cached.joined_at = chrono::DateTime::from_timestamp_nanos(joined_at_ns).into();
             let mut event: GuildCreateEvent =
                 serde_json::from_value(serde_json::to_value(cached).unwrap()).unwrap();
             assert!((creates.0)(&Event::GuildCreate(event.clone())));
-            cache.update(&mut event);
+            cache_c.update(&mut event);
             event.guild
         };
-        let cache = std::sync::Arc::clone(&ctx.cache);
         let delete = move |guild: u64, unavailable| {
             let mut event: GuildDeleteEvent = serde_json::from_value(
                 serde_json::json!({"id": guild.to_string(), "unavailable": unavailable}),
             )
             .unwrap();
             assert!((collector.0)(&Event::GuildDelete(event.clone())));
-            cache.update(&mut event);
+            cache_d.update(&mut event);
             event.guild
         };
         (create, delete)
     }
 
-    /// Run an async test on a current-thread Tokio runtime with a single
-    /// blocking worker so tests can deterministically hold `Db::spawn_db_blocking`'s
-    /// caller-pool wrapper before triggering a concurrent gateway event.
-    fn run_single_blocking_worker(future: impl std::future::Future<Output = ()>) {
+    fn run_single_blocking_worker<R>(future: impl std::future::Future<Output = R>) -> R {
         tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
             .build()
             .unwrap()
-            .block_on(future);
+            .block_on(future)
     }
 
-    /// Hold the sole blocking worker of [`run_single_blocking_worker`] until
-    /// explicitly released while polling `load` once. On a current-thread
-    /// runtime `Db::spawn_db_blocking` queues a wrapper on the caller's
-    /// blocking pool (before offloading SQLite work to `jmodguard-db-blocking`),
-    /// so occupying that sole worker guarantees `load` captures its membership,
-    /// generation, and flight state, acquires its DB permit, and parks at
-    /// `Poll::Pending` throughout `while_blocked`.
     async fn hold_in_flight_config_load<T>(
         mut load: std::pin::Pin<&mut impl std::future::Future>,
         while_blocked: impl FnOnce() -> T,
     ) -> T {
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        let blocking_worker = tokio::task::spawn_blocking(move || {
+        let worker = tokio::task::spawn_blocking(move || {
             started.send(()).unwrap();
             let _ = blocked.recv();
         });
@@ -4422,128 +3913,103 @@ mod tests {
         }
         let result = while_blocked();
         release.send(()).unwrap();
-        blocking_worker.await.unwrap();
+        worker.await.unwrap();
         result
     }
 
     #[test]
-    fn confirmed_departure_releases_compiled_config_and_fences_in_flight_loads() {
+    fn config_cache_departure_fencing() {
+        let tpl = run_single_blocking_worker(EnrolledTemplate::new(false));
+
+        // 1. Confirmed departure releases compiled config and fences in-flight loads across rejoin.
         run_single_blocking_worker(async {
-            use serenity::client::EventHandler;
-            let (directory, app, _) = counter_fixture("config_departure").await;
-            let (ctx, _) = counter_context(&app, false).await;
-            let (create, delete) = gateway_config_events(&app, &ctx);
+            let env = tpl.open("config_departure");
+            let (ctx, create, delete) = env.config_session().await;
             create(10, 100);
-            let handler = super::Handler {
-                app: std::sync::Arc::clone(&app),
+            let handler = Handler {
+                app: Arc::clone(&env.app),
             };
-            let loaded = app.configs.get(&app.db, 10).await.unwrap();
-            let released = std::sync::Arc::downgrade(&loaded);
+            let loaded = env.get_config(10).await;
+            let released = Arc::downgrade(&loaded);
             handler
                 .guild_delete(ctx.clone(), delete(10, true), None)
                 .await;
-            assert!(
-                app.configs
-                    .last_known(10)
-                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
-                "a temporary outage keeps the last-known configuration"
-            );
+            assert!(env.last_known_is(10, &loaded));
             create(10, 100);
             tokio::time::pause();
-            tokio::time::advance(std::time::Duration::from_secs(16)).await;
+            tokio::time::advance(Duration::from_secs(16)).await;
 
-            // A load of the departing incarnation is deterministically held on SQL
-            // while the confirmed departure runs.
-            let mut stale = Box::pin(app.configs.get(&app.db, 10));
+            let mut stale = Box::pin(env.app.configs.get(&env.app.db, 10));
             let departure = hold_in_flight_config_load(stale.as_mut(), || {
-                let departure = delete(10, false);
-                assert!(app.configs.last_known(10).is_none());
-                departure
+                let d = delete(10, false);
+                assert!(env.app.configs.last_known(10).is_none());
+                d
             })
             .await;
             drop(loaded);
 
-            // Rejoin loads independently of the delayed result. The old departure
-            // callback may finish after the rejoin and its configuration load.
             create(10, 200);
-            let rejoined = app.configs.get(&app.db, 10).await.unwrap();
+            let rejoined = env.get_config(10).await;
             handler.guild_delete(ctx.clone(), departure, None).await;
             let late = stale.await.unwrap();
-            assert!(!std::sync::Arc::ptr_eq(&late, &rejoined));
-            let late_weak = std::sync::Arc::downgrade(&late);
+            assert!(!Arc::ptr_eq(&late, &rejoined));
+            let late_weak = Arc::downgrade(&late);
             drop(late);
             assert!(late_weak.upgrade().is_none());
-            assert!(
-                released.upgrade().is_none(),
-                "confirmed departure must release the compiled config after its last reader finishes"
-            );
-            assert!(
-                app.configs
-                    .last_known(10)
-                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &rejoined))
-            );
-            let rejoined_weak = std::sync::Arc::downgrade(&rejoined);
+            assert!(released.upgrade().is_none());
+            assert!(env.last_known_is(10, &rejoined));
+            let rejoined_weak = Arc::downgrade(&rejoined);
             drop(rejoined);
             delete(10, false);
             assert!(rejoined_weak.upgrade().is_none());
-
-            drop(handler);
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
         });
-    }
 
-    #[test]
-    fn confirmed_departure_during_an_outage_fences_pending_and_queued_loads() {
+        // 2. Confirmed departure during an outage fences pending loads and delayed create callbacks.
         run_single_blocking_worker(async {
-            use serenity::client::EventHandler;
-            let (directory, app, _) = counter_fixture("config_departure_outage").await;
-            let (ctx, _) = counter_context(&app, false).await;
-            let (create, delete) = gateway_config_events(&app, &ctx);
+            let env = tpl.open("config_departure_outage");
+            let (ctx, create, delete) = env.config_session().await;
             let delayed_create = create(10, 100);
-            let handler = super::Handler {
-                app: std::sync::Arc::clone(&app),
+            let handler = Handler {
+                app: Arc::clone(&env.app),
             };
-
             handler
                 .guild_delete(ctx.clone(), delete(10, true), None)
                 .await;
-            let mut pending = Box::pin(app.configs.get(&app.db, 10));
+            let mut pending = Box::pin(env.app.configs.get(&env.app.db, 10));
             let departure =
                 hold_in_flight_config_load(pending.as_mut(), || delete(10, false)).await;
 
-            // Serenity keeps its unavailable marker through the confirmed delete.
             handler.guild_delete(ctx.clone(), departure, None).await;
             handler
                 .guild_create(ctx.clone(), delayed_create, Some(false))
                 .await;
-            drop(app.configs.get(&app.db, 10).await.unwrap());
-            assert!(
-                app.configs.last_known(10).is_none(),
-                "a delayed create callback must not reopen the departed membership"
-            );
+            drop(env.get_config(10).await);
+            assert!(env.app.configs.last_known(10).is_none());
 
-            // Rejoin followed by another outage before any lookup is still an
-            // active membership, distinct from the load spanning the departure.
             create(10, 200);
             delete(10, true);
-            let during_outage = app.configs.get(&app.db, 10).await.unwrap();
+            let during_outage = env.get_config(10).await;
             let old = pending.await.unwrap();
-            assert!(!std::sync::Arc::ptr_eq(&old, &during_outage));
-            let old_weak = std::sync::Arc::downgrade(&old);
+            assert!(!Arc::ptr_eq(&old, &during_outage));
+            let old_weak = Arc::downgrade(&old);
             drop(old);
             assert!(old_weak.upgrade().is_none());
-            assert!(
-                app.configs
-                    .last_known(10)
-                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &during_outage)),
-                "only the rejoined membership may seed its outage fallback"
-            );
+            assert!(env.last_known_is(10, &during_outage));
+        });
 
-            drop(during_outage);
-            drop(handler);
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
+        // 3. Another guild's departure preserves an active guild's in-flight cold load.
+        run_single_blocking_worker(async {
+            let env = tpl.open("config_departure_other");
+            let (_ctx, create, delete) = env.config_session().await;
+            create(10, 100);
+            create(11, 100);
+            let mut cold = Box::pin(env.app.configs.get(&env.app.db, 11));
+            hold_in_flight_config_load(cold.as_mut(), || {
+                delete(10, false);
+            })
+            .await;
+            let loaded = cold.await.unwrap();
+            assert!(env.last_known_is(11, &loaded));
         });
     }
 
@@ -4553,188 +4019,185 @@ mod tests {
         guild: i64,
         read: std::pin::Pin<&mut impl std::future::Future>,
     ) {
-        // Steer the first poll to primary, where it reads a real SQLite snapshot.
         db.test_inject_next_config_snapshot(
             db::load_config_parts_with_version(db, guild).await.unwrap(),
         );
         hold_in_flight_config_load(read, || {}).await;
-        // Wait for the primary read to relinquish its permit without polling its result.
         db.with_conn(|_| Ok(())).await.unwrap();
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    fn primary_config_read_recovers_after_one_invalidation() {
+    fn primary_config_read_invalidation_and_departure_fencing() {
+        let tpl = run_single_blocking_worker(EnrolledTemplate::new(false));
+
+        // 1. Primary read recovers after one invalidation and seeds cache + fallback.
         run_single_blocking_worker(async {
-            let (directory, app, _) = counter_fixture("primary_config_invalidation").await;
-            let (ctx, _) = counter_context(&app, false).await;
-            let (create, _) = gateway_config_events(&app, &ctx);
+            let env = tpl.open("primary_config_invalidation");
+            let (_ctx, create, _) = env.config_session().await;
             create(10, 100);
-
-            db::patch_settings(&app.db, 10, Some(Some("updated!".into())), None, None)
-                .await
-                .unwrap();
-            let reader = Db::open(&directory.join("core.db"), 1).unwrap();
-            let mut pending = Box::pin(app.configs.get(&reader, 10));
+            env.patch_prefix(10, "updated!").await;
+            let reader = Db::open(env.path(), 1).unwrap();
+            let mut pending = Box::pin(env.app.configs.get(&reader, 10));
             buffer_primary_config_read(&reader, 10, pending.as_mut()).await;
-
-            // The command invalidates after its write. Membership and the
-            // committed revision remain stable throughout primary fallback.
-            app.invalidate_configs();
-            let loaded = pending
-                .await
-                .expect("one invalidation must allow primary recovery");
+            env.app.invalidate_configs();
+            let loaded = pending.await.expect("one invalidation must allow recovery");
             assert_eq!(loaded.settings.prefix, "updated!");
-            assert!(
-                app.configs
-                    .last_known(10)
-                    .is_some_and(|entry| { std::sync::Arc::ptr_eq(&entry, &loaded) }),
-                "the recovered snapshot must seed the active guild's fallback"
-            );
-            let hit = app.configs.get(&reader, 10).await.unwrap();
-            assert!(std::sync::Arc::ptr_eq(&hit, &loaded));
-
+            assert!(env.last_known_is(10, &loaded));
+            assert!(Arc::ptr_eq(
+                &env.app.configs.get(&reader, 10).await.unwrap(),
+                &loaded
+            ));
             drop(reader);
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
         });
-    }
 
-    #[cfg(debug_assertions)]
-    #[test]
-    fn departed_primary_config_read_preserves_current_revision_and_fallbacks() {
+        // 2. Late primary read from a departed membership preserves current revision and fallbacks.
         run_single_blocking_worker(async {
-            let (directory, app, _) = counter_fixture("departed_primary_config").await;
-            let (ctx, _) = counter_context(&app, false).await;
-            let (create, delete) = gateway_config_events(&app, &ctx);
+            let env = tpl.open("departed_primary_config");
+            let (_ctx, create, delete) = env.config_session().await;
             create(10, 100);
             create(11, 100);
-
-            db::patch_settings(&app.db, 10, Some(Some("previous!".into())), None, None)
-                .await
-                .unwrap();
-            let old_reader = Db::open(&directory.join("core.db"), 1).unwrap();
-            let mut late = Box::pin(app.configs.get(&old_reader, 10));
+            env.patch_prefix(10, "previous!").await;
+            let old_reader = Db::open(env.path(), 1).unwrap();
+            let mut late = Box::pin(env.app.configs.get(&old_reader, 10));
             buffer_primary_config_read(&old_reader, 10, late.as_mut()).await;
 
             delete(10, false);
-            db::patch_settings(&app.db, 10, Some(Some("rejoined!".into())), None, None)
-                .await
-                .unwrap();
+            env.patch_prefix(10, "rejoined!").await;
             create(10, 200);
-            let rejoined = app.configs.get(&app.db, 10).await.unwrap();
-            let other = app.configs.get(&app.db, 11).await.unwrap();
+            let rejoined = env.get_config(10).await;
+            let other = env.get_config(11).await;
             assert_eq!(rejoined.settings.prefix, "rejoined!");
 
             let late = late.await;
-            assert!(
-                app.configs
-                    .last_known(10)
-                    .is_some_and(|entry| { std::sync::Arc::ptr_eq(&entry, &rejoined) }),
-                "a late primary result must preserve the rejoined membership's publication"
-            );
-            assert!(
-                app.configs
-                    .last_known(11)
-                    .is_some_and(|entry| { std::sync::Arc::ptr_eq(&entry, &other) }),
-                "a late primary result must preserve an unrelated guild's fallback"
-            );
+            assert!(env.last_known_is(10, &rejoined));
+            assert!(env.last_known_is(11, &other));
             assert_eq!(late.unwrap().settings.prefix, "rejoined!");
-
             drop(old_reader);
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
-        });
-    }
-
-    #[test]
-    fn another_guilds_departure_keeps_an_active_guilds_cold_load() {
-        run_single_blocking_worker(async {
-            let (directory, app, _) = counter_fixture("config_departure_other").await;
-            let (ctx, _) = counter_context(&app, false).await;
-            let (create, delete) = gateway_config_events(&app, &ctx);
-            create(10, 100);
-            create(11, 100);
-
-            // Active guild 11 has no cached configuration and its first load is
-            // deterministically held on SQL when guild 10 confirms its departure.
-            let mut cold = Box::pin(app.configs.get(&app.db, 11));
-            hold_in_flight_config_load(cold.as_mut(), || {
-                delete(10, false);
-            })
-            .await;
-            let loaded = cold.await.unwrap();
-            assert!(
-                app.configs
-                    .last_known(11)
-                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
-                "an unrelated departure must not drop an active guild's fallback"
-            );
-
-            drop(app);
-            std::fs::remove_dir_all(directory).unwrap();
         });
     }
 }
 
 #[cfg(test)]
 mod rate_limit_tests {
+    use super::tests::{TempDb, open_state};
     use super::{
-        Handler, RateLimitWait, member_sync_deadline_ms, note_rate_limit_wait,
-        redact_rate_limit_path,
+        Handler, RateLimitWait, member_sync_deadline_ms, message_mention_counts,
+        note_rate_limit_wait, observe_member_sync_rate_limit_wait, redact_rate_limit_path,
+        with_member_sync_fixture_now,
     };
-    use crate::config::BotProcessConfig;
     use crate::db::Db;
-    use crate::logging::persistence_log_tests::CapturedLog;
+    use crate::logging::{CoreTemplate, persistence_log_tests::CapturedLog};
     use crate::state::BotState;
     use jmodguard::db::SqlExecutor;
-    use serenity::http::LightMethod;
+    use serenity::http::{LightMethod, Route};
+    use serenity::model::id::{ApplicationId, InteractionId, MessageId, WebhookId};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tracing::instrument::WithSubscriber;
 
-    fn wait(timeout: Duration, method: LightMethod, path: &str, global: bool) -> RateLimitWait {
+    const NOW_MS: i64 = 1_900_000_000_000;
+    const TOKEN_A: &str = "synthetic_token_r4303412353";
+    const TOKEN_B: &str = "synthetic_token_r4303412353_other";
+
+    fn wait(secs: u64, method: LightMethod, path: &str, global: bool) -> RateLimitWait {
         RateLimitWait {
-            timeout,
+            timeout: Duration::from_secs(secs),
             method,
             path: path.into(),
             global,
         }
     }
 
-    async fn test_state() -> (std::path::PathBuf, Arc<BotState>, Handler) {
-        let directory =
-            std::env::temp_dir().join(format!("rate_limit_hook_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let db_path = directory.join("core.db");
-        let mut cfg = BotProcessConfig::default();
-        cfg.db.path = db_path;
-        let app = BotState::new(cfg, Db::open(&directory.join("core.db"), 2).unwrap()).unwrap();
-        let handler = Handler {
-            app: Arc::clone(&app),
-        };
-        (directory, app, handler)
+    struct RateLimitFixture {
+        // Drop Handler/BotState before TempDb removes SQLite files.
+        handler: Handler,
+        app: Arc<BotState>,
+        db: TempDb,
     }
 
-    fn rate_limit_wait_lines(text: &str) -> usize {
-        text.lines()
-            .filter(|line| line.contains("rate-limit wait"))
-            .count()
-    }
-
-    async fn wait_epoch_persisted(app: &BotState, timeout: Duration) {
-        tokio::time::timeout(timeout, async {
-            while app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                != app
-                    .member_sync_rate_limit_persisted_epoch
-                    .load(Ordering::Acquire)
-            {
-                app.member_sync_pacing_persisted.notified().await;
+    impl RateLimitFixture {
+        fn open(core: Option<&CoreTemplate>) -> Self {
+            let db = TempDb::unique("rate_limit_hook");
+            if let Some(core) = core {
+                core.copy_to(db.path());
             }
-        })
-        .await
-        .expect("member sync pacing epoch must be acknowledged");
+            let app = open_state(db.path());
+            let handler = Handler {
+                app: Arc::clone(&app),
+            };
+            Self { handler, app, db }
+        }
+
+        fn with_bot_id(core: Option<&CoreTemplate>, bot_id: i64) -> Self {
+            let fx = Self::open(core);
+            fx.app.member_sync_bot_id.store(bot_id, Ordering::Relaxed);
+            fx
+        }
+
+        async fn record(&self, secs: u64, path: &str, global: bool, log: Option<&CapturedLog>) {
+            let fut =
+                self.handler
+                    .record_rate_limit_wait(wait(secs, LightMethod::Get, path, global));
+            if let Some(log) = log {
+                fut.with_subscriber(log.dispatch()).await;
+            } else {
+                fut.await;
+            }
+        }
+
+        fn until_ms(&self) -> i64 {
+            self.app
+                .member_sync_rate_limit_until_ms
+                .load(Ordering::Relaxed)
+        }
+
+        fn epochs(&self) -> (u64, u64) {
+            (
+                self.app
+                    .member_sync_rate_limit_epoch
+                    .load(Ordering::Acquire),
+                self.app
+                    .member_sync_rate_limit_persisted_epoch
+                    .load(Ordering::Acquire),
+            )
+        }
+
+        async fn pacing(&self, bot_id: i64) -> Option<i64> {
+            pacing_deadline(&self.app, bot_id).await
+        }
+
+        async fn set_reject_trigger(&self, install: bool) {
+            let sql = if install {
+                "CREATE TRIGGER reject_pacing_extend BEFORE UPDATE ON member_sync_pacing BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;"
+            } else {
+                "DROP TRIGGER reject_pacing_extend;"
+            };
+            self.app
+                .db
+                .with_conn(|c| c.execute_batch_bounded(sql, 65_536))
+                .await
+                .unwrap();
+        }
+
+        async fn wait_epoch_persisted(&self, timeout: Duration) {
+            tokio::time::timeout(timeout, async {
+                while self.epochs().0 != self.epochs().1 {
+                    self.app.member_sync_pacing_persisted.notified().await;
+                }
+            })
+            .await
+            .expect("member sync pacing epoch must be acknowledged");
+        }
+
+        fn note(&self, method: LightMethod, path: &str, global: bool, at: Instant) -> bool {
+            note_rate_limit_wait(&self.app, &wait(1, method, path, global), at)
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.app.rate_limit_waits.lock().keys().cloned().collect()
+        }
     }
 
     async fn pacing_deadline(app: &BotState, bot_id: i64) -> Option<i64> {
@@ -4743,7 +4206,7 @@ mod rate_limit_tests {
                 let present: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM member_sync_pacing WHERE bot_id=?1",
                     [bot_id],
-                    |row| Ok(row.get(0)?),
+                    |r| Ok(r.get(0)?),
                 )?;
                 if present == 0 {
                     return Ok(None);
@@ -4751,7 +4214,7 @@ mod rate_limit_tests {
                 conn.query_row(
                     "SELECT request_after_ms FROM member_sync_pacing WHERE bot_id=?1",
                     [bot_id],
-                    |row| Ok(row.get(0)?),
+                    |r| Ok(r.get(0)?),
                 )
                 .map(Some)
             })
@@ -4759,773 +4222,445 @@ mod rate_limit_tests {
             .unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn hook_saves_simulated_member_deadline() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        let member_wait = wait(
-            Duration::from_secs(60),
-            LightMethod::Get,
-            "/guilds/1/members",
-            false,
-        );
-        const NOW_MS: i64 = 1_900_000_000_000;
-        super::with_member_sync_fixture_now(
-            NOW_MS,
-            handler.record_rate_limit_wait(member_wait.clone()),
-        )
-        .with_subscriber(log.dispatch())
-        .await;
-        let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert_eq!(stored, NOW_MS + 60_000);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
-        let text = log.text();
-        assert_eq!(rate_limit_wait_lines(&text), 1);
-        assert!(text.contains("WARN"));
-        assert!(text.contains("/guilds/1/members"));
-        assert!(text.contains("Get"));
-        assert!(!text.contains("429"));
-        let first_stored = stored;
-        super::with_member_sync_fixture_now(NOW_MS, handler.record_rate_limit_wait(member_wait))
-            .with_subscriber(log.dispatch())
-            .await;
-        assert_eq!(rate_limit_wait_lines(&log.text()), 1);
-        assert_eq!(
-            app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
-            first_stored
-        );
-        std::fs::remove_dir_all(directory).unwrap();
+    fn rate_limit_wait_lines(text: &str) -> usize {
+        text.lines()
+            .filter(|line| line.contains("rate-limit wait"))
+            .count()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn saved_deadline_blocks_claims_after_reopen() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(60),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_saves_persists_concurrently_and_monotonically_extends_member_deadline() {
+        let core = CoreTemplate::new();
+
+        // 1. Simulated clock persistence, log fields, duplicate suppression, and reopen enforcement.
+        let simulated_and_reopen = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let log = CapturedLog::default();
+            let member_wait = wait(60, LightMethod::Get, "/guilds/1/members", false);
+            with_member_sync_fixture_now(
+                NOW_MS,
+                fx.handler.record_rate_limit_wait(member_wait.clone()),
+            )
             .with_subscriber(log.dispatch())
             .await;
-        let deadline = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        let db_path = app.db.path().to_path_buf();
-        drop(handler);
-        drop(app);
-
-        let reopened = Db::open(&db_path, 2).unwrap();
-        assert!(
-            crate::db::claim_member_sync_request(
-                &reopened,
-                42,
-                "after-restart".into(),
-                deadline - 1,
-                15_000,
-                90_000,
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            crate::db::claim_member_sync_request(
-                &reopened,
-                42,
-                "after-restart".into(),
-                deadline,
-                15_000,
-                90_000,
-            )
-            .await
-            .unwrap()
-            .is_some()
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn route_filter_matches_the_replaced_callback() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(5),
-                LightMethod::Get,
-                "/channels/1/messages",
-                false,
-            ))
-            .with_subscriber(dispatch.clone())
-            .await;
-        assert_eq!(
-            app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(pacing_deadline(&app, 42).await, None);
-        assert_eq!(rate_limit_wait_lines(&log.text()), 1);
-
-        let mut previous = 0;
-        for (timeout_secs, path, global) in [
-            (30u64, "/guilds/1/members", false),
-            (60, "/guilds/1/bans", false),
-            (90, "/guilds/1/audit-logs", false),
-            (120, "/gateway/bot", true),
-        ] {
-            handler
-                .record_rate_limit_wait(wait(
-                    Duration::from_secs(timeout_secs),
-                    LightMethod::Get,
-                    path,
-                    global,
-                ))
-                .with_subscriber(dispatch.clone())
-                .await;
-            let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
+            let stored = fx.until_ms();
+            assert_eq!(stored, NOW_MS + 60_000);
+            assert_eq!(fx.pacing(42).await, Some(stored));
+            let text = log.text();
+            assert_eq!(rate_limit_wait_lines(&text), 1);
             assert!(
-                stored > previous,
-                "{path} must extend the member-sync deadline"
+                text.contains("WARN") && text.contains("/guilds/1/members") && text.contains("Get")
             );
-            assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
-            previous = stored;
-        }
-        // `thread-members` does not contain the `/members` needle, so the old
-        // callback did not arm the gate for it. The wait is still logged.
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(150),
-                LightMethod::Get,
-                "/channels/1/thread-members",
-                false,
-            ))
-            .with_subscriber(dispatch.clone())
-            .await;
-        assert_eq!(
-            app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
-            previous
+            assert!(!text.contains("429"));
+
+            with_member_sync_fixture_now(NOW_MS, fx.handler.record_rate_limit_wait(member_wait))
+                .with_subscriber(log.dispatch())
+                .await;
+            assert_eq!(rate_limit_wait_lines(&log.text()), 1);
+            assert_eq!(fx.until_ms(), stored);
+
+            let db_path = fx.app.db.path().to_path_buf();
+            let _keep_db = fx.db;
+            drop(fx.handler);
+            drop(fx.app);
+
+            let reopened = Db::open(&db_path, 2).unwrap();
+            for (now, allowed) in [(stored - 1, false), (stored, true)] {
+                assert_eq!(
+                    crate::db::claim_member_sync_request(
+                        &reopened,
+                        42,
+                        "after-restart".into(),
+                        now,
+                        15_000,
+                        90_000,
+                    )
+                    .await
+                    .unwrap()
+                    .is_some(),
+                    allowed
+                );
+            }
+        };
+
+        // 2. Late shorter wait cannot shorten the deadline; a later longer wait extends it.
+        let monotonic = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let log = CapturedLog::default();
+            fx.record(90, "/guilds/1/members", false, Some(&log)).await;
+            let high = fx.until_ms();
+            fx.record(10, "/guilds/1/members", false, Some(&log)).await;
+            assert_eq!(fx.until_ms(), high);
+            assert_eq!(fx.pacing(42).await, Some(high));
+            fx.record(120, "/guilds/1/bans", false, Some(&log)).await;
+            let newer = fx.until_ms();
+            assert!(newer > high);
+            assert_eq!(fx.pacing(42).await, Some(newer));
+        };
+
+        // 3. Concurrent routes commit the maximum eligible deadline across tasks.
+        let concurrent = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let log = CapturedLog::default();
+            let dispatch = log.dispatch();
+            let handler = Arc::new(fx.handler);
+            let mut joins = Vec::new();
+            for (secs, path) in [
+                (30, "/guilds/1/members"),
+                (90, "/guilds/1/bans"),
+                (120, "/channels/9/messages"),
+            ] {
+                let (handler, dispatch) = (Arc::clone(&handler), dispatch.clone());
+                joins.push(tokio::spawn(async move {
+                    with_member_sync_fixture_now(
+                        NOW_MS,
+                        handler.record_rate_limit_wait(wait(secs, LightMethod::Get, path, false)),
+                    )
+                    .with_subscriber(dispatch)
+                    .await;
+                }));
+            }
+            for join in joins {
+                join.await.unwrap();
+            }
+            let stored = fx
+                .app
+                .member_sync_rate_limit_until_ms
+                .load(Ordering::Relaxed);
+            assert_eq!(stored, NOW_MS + 90_000);
+            assert_eq!(pacing_deadline(&fx.app, 42).await, Some(stored));
+            assert_eq!(rate_limit_wait_lines(&log.text()), 3);
+        };
+        tokio::join!(simulated_and_reopen, monotonic, concurrent);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_filter_arms_member_sync_only_for_eligible_routes_and_redacts_webhooks() {
+        let core = CoreTemplate::new();
+
+        // 1. Standard route filtering (including thread-members non-match).
+        let standard = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let log = CapturedLog::default();
+            fx.record(5, "/channels/1/messages", false, Some(&log))
+                .await;
+            assert_eq!(fx.until_ms(), 0);
+            assert_eq!(fx.pacing(42).await, None);
+            assert_eq!(rate_limit_wait_lines(&log.text()), 1);
+
+            let mut previous = 0;
+            for (secs, path, global) in [
+                (30, "/guilds/1/members", false),
+                (60, "/guilds/1/bans", false),
+                (90, "/guilds/1/audit-logs", false),
+                (120, "/gateway/bot", true),
+            ] {
+                fx.record(secs, path, global, Some(&log)).await;
+                let stored = fx.until_ms();
+                assert!(stored > previous, "{path}");
+                assert_eq!(fx.pacing(42).await, Some(stored));
+                previous = stored;
+            }
+            fx.record(150, "/channels/1/thread-members", false, Some(&log))
+                .await;
+            assert_eq!(fx.until_ms(), previous);
+            assert_eq!(fx.pacing(42).await, Some(previous));
+            let text = log.text();
+            assert_eq!(rate_limit_wait_lines(&text), 6);
+            assert!(!text.contains("429"));
+        };
+
+        // 2. Webhook token segments matching route keywords never arm member sync and are redacted.
+        let webhooks = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let log = CapturedLog::default();
+            for suffix in ["members", "bans", "audit-logs"] {
+                let path = format!("https://discord.com/api/v10/webhooks/42/{suffix}");
+                fx.record(30, &path, false, Some(&log)).await;
+                assert_eq!(fx.until_ms(), 0);
+                assert_eq!(fx.pacing(42).await, None);
+            }
+            fx.record(60, "/guilds/1/members", false, Some(&log)).await;
+            let members_deadline = fx.until_ms();
+            assert!(members_deadline > 0);
+            assert_eq!(fx.pacing(42).await, Some(members_deadline));
+
+            let global_wh = format!("https://discord.com/api/v10/webhooks/42/{TOKEN_A}");
+            fx.record(90, &global_wh, true, Some(&log)).await;
+            assert!(fx.until_ms() > members_deadline);
+            let text = log.text();
+            for forbidden in [
+                TOKEN_A,
+                "/webhooks/42/members",
+                "/webhooks/42/bans",
+                "/webhooks/42/audit-logs",
+            ] {
+                assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+            }
+        };
+        tokio::join!(standard, webhooks);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_pacing_write_rolls_back_and_recovers_across_retry_paths() {
+        let core = CoreTemplate::new();
+        let run = |mode: &'static str| {
+            let core = &core;
+            async move {
+                let fx = RateLimitFixture::open(Some(core));
+                if mode == "republish_bot_id" {
+                    fx.app.publish_member_sync_bot_id(42).await;
+                    assert_eq!(fx.pacing(42).await, None, "{mode}");
+                } else {
+                    fx.app.member_sync_bot_id.store(42, Ordering::Relaxed);
+                }
+                let log = CapturedLog::default();
+                fx.record(30, "/guilds/1/members", false, Some(&log)).await;
+                let kept = fx.pacing(42).await.unwrap();
+
+                fx.set_reject_trigger(true).await;
+                fx.record(90, "/guilds/1/bans", false, Some(&log)).await;
+                let pending = fx.until_ms();
+                assert!(pending > kept, "{mode}");
+                assert_eq!(fx.pacing(42).await, Some(kept), "{mode}");
+                let (epoch, persisted) = fx.epochs();
+                assert!(epoch > persisted, "{mode}");
+                assert!(log.text().contains("/guilds/1/bans"), "{mode}");
+
+                fx.set_reject_trigger(false).await;
+                match mode {
+                    "next_wait" => {
+                        fx.record(90, "/guilds/1/bans", false, None).await;
+                        let final_deadline = fx.until_ms();
+                        assert!(final_deadline >= pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(final_deadline), "{mode}");
+                    }
+                    "republish_bot_id" => {
+                        fx.app.publish_member_sync_bot_id(42).await;
+                        assert_eq!(fx.until_ms(), pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(pending), "{mode}");
+                        let (e, p) = fx.epochs();
+                        assert_eq!(e, p);
+                    }
+                    "background_retry" => {
+                        fx.wait_epoch_persisted(Duration::from_secs(5)).await;
+                        assert_eq!(fx.until_ms(), pending, "{mode}");
+                        assert_eq!(fx.pacing(42).await, Some(pending), "{mode}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        tokio::join!(
+            run("next_wait"),
+            run("republish_bot_id"),
+            run("background_retry")
         );
-        assert_eq!(pacing_deadline(&app, 42).await, Some(previous));
-        let text = log.text();
-        assert_eq!(rate_limit_wait_lines(&text), 6);
-        assert!(!text.contains("429"));
-        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn member_sync_pacing_publication_and_exit_handoff() {
+        use serenity::all::{Cache, CurrentUser, UserUpdateEvent};
+        let core = CoreTemplate::new();
+
+        // 1. Missing bot_id stays silent without persisting until member_sync::run publishes it.
+        let publish = async {
+            let fx = RateLimitFixture::open(Some(&core));
+            assert_eq!(fx.app.member_sync_bot_id.load(Ordering::Relaxed), 0);
+            let log = CapturedLog::default();
+            fx.record(60, "/guilds/1/members", false, Some(&log)).await;
+            let stored = fx.until_ms();
+            assert!(stored > 0);
+            let (epoch, persisted) = fx.epochs();
+            assert!(epoch > 0 && persisted == 0);
+            assert_eq!(fx.pacing(42).await, None);
+            assert_eq!(fx.pacing(0).await, None);
+            let text = log.text();
+            assert_eq!(rate_limit_wait_lines(&text), 1);
+            assert!(!text.contains("failed to persist") && !text.contains("429"));
+
+            let cache = Arc::new(Cache::new());
+            let mut user = CurrentUser::default();
+            user.id = serenity::model::id::UserId::new(42);
+            let mut event: UserUpdateEvent =
+                serde_json::from_value(serde_json::to_value(user).unwrap()).unwrap();
+            cache.update(&mut event);
+
+            let worker = tokio::spawn(crate::member_sync::run(
+                Arc::clone(&fx.app),
+                Arc::new(serenity::http::Http::new("unused")),
+                cache,
+            ));
+            fx.wait_epoch_persisted(Duration::from_secs(5)).await;
+            worker.abort();
+            let _ = worker.await;
+            assert_eq!(fx.epochs(), (epoch, epoch));
+            assert_eq!(fx.pacing(42).await, Some(stored));
+        };
+
+        // 2. Exit handoff reclaims an epoch armed while the previous persist task is exiting.
+        let handoff = async {
+            let fx = RateLimitFixture::with_bot_id(Some(&core), 42);
+            let at_exit = Arc::new(tokio::sync::Notify::new());
+            let (release_exit, exit_released) = std::sync::mpsc::channel::<()>();
+            let exit_released = parking_lot::Mutex::new(exit_released);
+            fx.app
+                .set_member_sync_rate_limit_persist_exit_hook(Some(Arc::new({
+                    let at_exit = Arc::clone(&at_exit);
+                    move || {
+                        at_exit.notify_one();
+                        let _ = exit_released.lock().recv();
+                    }
+                })));
+            fx.record(2, "/guilds/1/members", false, None).await;
+            tokio::time::timeout(Duration::from_secs(5), at_exit.notified())
+                .await
+                .expect("persist task must reach exit handoff");
+            assert_eq!(fx.epochs().0, fx.epochs().1);
+
+            observe_member_sync_rate_limit_wait(
+                &fx.app,
+                wait(90, LightMethod::Get, "/guilds/1/members", false),
+            );
+            assert!(fx.epochs().0 > fx.epochs().1);
+
+            drop(release_exit);
+            fx.wait_epoch_persisted(Duration::from_secs(5)).await;
+            assert_eq!(fx.pacing(42).await, Some(fx.until_ms()));
+            fx.app.set_member_sync_rate_limit_persist_exit_hook(None);
+        };
+        tokio::join!(publish, handoff);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rate_limit_wait_log_throttles_per_route() {
-        let (directory, app, _handler) = test_state().await;
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
+    async fn rate_limit_wait_log_throttling_normalization_and_token_redaction() {
+        use LightMethod::{Get, Patch, Post};
+        // Purely in-memory throttle map tests; no SQLite state is written across subcases.
+        let fx = RateLimitFixture::open(None);
         let t0 = tokio::time::Instant::now().into_std();
-        let members = wait(
-            Duration::from_secs(1),
-            LightMethod::Get,
-            "/guilds/1/members",
-            false,
-        );
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(&app, &members, t0));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &members,
-                t0 + Duration::from_secs(30)
-            ));
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Post,
-                    "/guilds/1/members",
-                    false,
-                ),
-                t0,
-            ));
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Get,
-                    "/channels/1/messages",
-                    false,
-                ),
-                t0,
-            ));
-            assert!(note_rate_limit_wait(
-                &app,
-                &members,
-                t0 + Duration::from_secs(60),
-            ));
-        });
-        let text = log.text();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let run_seq = |seq: &[(LightMethod, &str, bool, u64, bool)]| {
+            *fx.app.rate_limit_waits.lock() = Default::default();
+            let log = CapturedLog::default();
+            tracing::dispatcher::with_default(&log.dispatch(), || {
+                for &(method, path, global, secs, expected) in seq {
+                    assert_eq!(
+                        fx.note(method, path, global, at(secs)),
+                        expected,
+                        "{method:?} {path} global={global} @{secs}s"
+                    );
+                }
+            });
+            log.text()
+        };
+
+        // 1. Per-route and per-method 60s throttle window.
+        let text = run_seq(&[
+            (Get, "/guilds/1/members", false, 0, true),
+            (Get, "/guilds/1/members", false, 30, false),
+            (Post, "/guilds/1/members", false, 0, true),
+            (Get, "/channels/1/messages", false, 0, true),
+            (Get, "/guilds/1/members", false, 60, true),
+        ]);
         assert_eq!(rate_limit_wait_lines(&text), 4);
         assert!(!text.contains("429"));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn concurrent_routes_commit_the_max_deadline() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-        let handler = Arc::new(handler);
-        const NOW_MS: i64 = 1_900_000_000_000;
-        let tasks = [
-            (Duration::from_secs(30), "/guilds/1/members"),
-            (Duration::from_secs(90), "/guilds/1/bans"),
-            (Duration::from_secs(120), "/channels/9/messages"),
-        ];
-        let mut joins = Vec::new();
-        for (timeout, path) in tasks {
-            let handler = Arc::clone(&handler);
-            let dispatch = dispatch.clone();
-            joins.push(tokio::spawn(async move {
-                super::with_member_sync_fixture_now(
-                    NOW_MS,
-                    handler.record_rate_limit_wait(wait(timeout, LightMethod::Get, path, false)),
-                )
-                .with_subscriber(dispatch)
-                .await;
-            }));
-        }
-        for join in joins {
-            join.await.unwrap();
-        }
-        let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert_eq!(stored, NOW_MS + 90_000);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
-        assert_eq!(rate_limit_wait_lines(&log.text()), 3);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn late_write_back_cannot_shorten_the_deadline() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(dispatch.clone())
-            .await;
-        let high = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(10),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(dispatch.clone())
-            .await;
-        assert_eq!(
-            app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
-            high
-        );
-        assert_eq!(pacing_deadline(&app, 42).await, Some(high));
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(120),
-                LightMethod::Get,
-                "/guilds/1/bans",
-                false,
-            ))
-            .with_subscriber(dispatch)
-            .await;
-        let newer = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(newer > high);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(newer));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn failed_pacing_write_rolls_back_and_retry_persists() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(30),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(log.dispatch())
-            .await;
-        let kept = pacing_deadline(&app, 42).await.unwrap();
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "CREATE TRIGGER reject_pacing_extend
-BEFORE UPDATE ON member_sync_pacing
-BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
-                    65_536,
-                )
-            })
-            .await
-            .unwrap();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/bans",
-                false,
-            ))
-            .with_subscriber(log.dispatch())
-            .await;
-        let advanced = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(advanced > kept);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(kept));
-        assert!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                > app
-                    .member_sync_rate_limit_persisted_epoch
-                    .load(Ordering::Acquire)
-        );
-        let text = log.text();
-        assert!(text.contains("/guilds/1/bans"));
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded("DROP TRIGGER reject_pacing_extend;", 65_536)
-            })
-            .await
-            .unwrap();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/bans",
-                false,
-            ))
-            .await;
-        let final_deadline = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(final_deadline > kept);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(final_deadline));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn missing_bot_id_does_not_persist_or_log_a_pacing_error() {
-        let (directory, app, handler) = test_state().await;
-        let log = CapturedLog::default();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(60),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(log.dispatch())
-            .await;
-        assert!(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed) > 0);
-        assert_eq!(pacing_deadline(&app, 42).await, None);
-        assert_eq!(pacing_deadline(&app, 0).await, None);
-        let text = log.text();
-        assert_eq!(rate_limit_wait_lines(&text), 1);
-        assert!(!text.contains("failed to persist"));
-        assert!(!text.contains("429"));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pending_deadline_is_persisted_when_the_member_sync_loop_publishes_the_bot_id() {
-        use serenity::all::{Cache, CurrentUser, UserUpdateEvent};
-        use std::sync::Arc;
-
-        let (directory, app, handler) = test_state().await;
-        assert_eq!(app.member_sync_bot_id.load(Ordering::Relaxed), 0);
-        let log = CapturedLog::default();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(60),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(log.dispatch())
-            .await;
-        let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(stored > 0);
-        let epoch = app.member_sync_rate_limit_epoch.load(Ordering::Acquire);
-        assert!(epoch > 0);
-        assert_eq!(
-            app.member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Acquire),
-            0
-        );
-        assert_eq!(pacing_deadline(&app, 42).await, None);
-        assert!(!log.text().contains("failed to persist"));
-
-        let cache = Arc::new(Cache::new());
-        let mut user = CurrentUser::default();
-        user.id = serenity::model::id::UserId::new(42);
-        let mut event: UserUpdateEvent =
-            serde_json::from_value(serde_json::to_value(user).unwrap()).unwrap();
-        cache.update(&mut event);
-
-        let worker = tokio::spawn(crate::member_sync::run(
-            app.clone(),
-            Arc::new(serenity::http::Http::new("unused")),
-            cache,
-        ));
-        // The committed row can be visible before the worker acknowledges it.
-        wait_epoch_persisted(&app, Duration::from_secs(5)).await;
-        worker.abort();
-        let _ = worker.await;
-        assert_eq!(
-            app.member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Acquire),
-            epoch
-        );
-        assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
-        assert_eq!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Relaxed),
-            app.member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Relaxed)
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn failed_pacing_write_retries_when_the_bot_id_is_published_again() {
-        let (directory, app, handler) = test_state().await;
-        app.publish_member_sync_bot_id(42).await;
-        assert_eq!(pacing_deadline(&app, 42).await, None);
-
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(30),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .await;
-        let kept = pacing_deadline(&app, 42).await.unwrap();
-
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "CREATE TRIGGER reject_pacing_extend
-BEFORE UPDATE ON member_sync_pacing
-BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
-                    65_536,
-                )
-            })
-            .await
-            .unwrap();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/bans",
-                false,
-            ))
-            .await;
-        let advanced = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(advanced > kept);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(kept));
-        assert!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                > app
-                    .member_sync_rate_limit_persisted_epoch
-                    .load(Ordering::Acquire)
-        );
-
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded("DROP TRIGGER reject_pacing_extend;", 65_536)
-            })
-            .await
-            .unwrap();
-
-        app.publish_member_sync_bot_id(42).await;
-        assert_eq!(
-            pacing_deadline(&app, 42).await,
-            Some(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed))
-        );
-        assert!(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed) > kept);
-        assert_eq!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Relaxed),
-            app.member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Relaxed)
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn member_sync_rate_limit_persist_exit_reclaims_epoch_armed_during_handoff() {
-        use super::observe_member_sync_rate_limit_wait;
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let at_exit = Arc::new(tokio::sync::Notify::new());
-        // Dropping the sender releases this and every later exit handoff.
-        let (release_exit, exit_released) = std::sync::mpsc::channel::<()>();
-        let exit_released = parking_lot::Mutex::new(exit_released);
-        app.set_member_sync_rate_limit_persist_exit_hook(Some(Arc::new({
-            let at_exit = Arc::clone(&at_exit);
-            move || {
-                at_exit.notify_one();
-                let _ = exit_released.lock().recv();
-            }
-        })));
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(2),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .await;
-        tokio::time::timeout(Duration::from_secs(5), at_exit.notified())
-            .await
-            .expect("persist task must reach exit handoff");
-        assert_eq!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Acquire),
-            app.member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Acquire)
-        );
-
-        observe_member_sync_rate_limit_wait(
-            &app,
-            wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ),
-        );
-        assert!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                > app
-                    .member_sync_rate_limit_persisted_epoch
-                    .load(Ordering::Acquire),
-            "new pacing epoch must stay dirty while the exiting task is still marked running"
-        );
-
-        drop(release_exit);
-        wait_epoch_persisted(&app, Duration::from_secs(5)).await;
-        assert_eq!(
-            pacing_deadline(&app, 42).await,
-            Some(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed))
-        );
-        app.set_member_sync_rate_limit_persist_exit_hook(None);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn handler_failed_pacing_write_retries_without_another_wait() {
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(30),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .await;
-        let kept = pacing_deadline(&app, 42).await.unwrap();
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "CREATE TRIGGER reject_pacing_extend
-BEFORE UPDATE ON member_sync_pacing
-BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
-                    65_536,
-                )
-            })
-            .await
-            .unwrap();
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                "/guilds/1/bans",
-                false,
-            ))
-            .await;
-        assert!(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed) > kept);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(kept));
-        assert!(
-            app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                > app
-                    .member_sync_rate_limit_persisted_epoch
-                    .load(Ordering::Acquire)
-        );
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded("DROP TRIGGER reject_pacing_extend;", 65_536)
-            })
-            .await
-            .unwrap();
-        let target = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        wait_epoch_persisted(&app, Duration::from_secs(5)).await;
-        assert_eq!(pacing_deadline(&app, 42).await, Some(target));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn global_wait_logs_after_a_local_wait_on_the_same_route() {
-        let (directory, app, _handler) = test_state().await;
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-        let t0 = tokio::time::Instant::now().into_std();
-        let members = wait(
-            Duration::from_secs(1),
-            LightMethod::Get,
-            "/guilds/1/members",
-            false,
-        );
-        let global_members = wait(
-            Duration::from_secs(1),
-            LightMethod::Get,
-            "/guilds/1/members",
-            true,
-        );
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(&app, &members, t0));
-            assert!(note_rate_limit_wait(
-                &app,
-                &global_members,
-                t0 + Duration::from_secs(30)
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &global_members,
-                t0 + Duration::from_secs(40)
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &members,
-                t0 + Duration::from_secs(30)
-            ));
-        });
-        let text = log.text();
+        // 2. Global wait logs independently after a local wait on the same route.
+        let text = run_seq(&[
+            (Get, "/guilds/1/members", false, 0, true),
+            (Get, "/guilds/1/members", true, 30, true),
+            (Get, "/guilds/1/members", true, 40, false),
+            (Get, "/guilds/1/members", false, 30, false),
+        ]);
         assert_eq!(rate_limit_wait_lines(&text), 2);
         assert!(text.contains("global=true"));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn distinct_resource_ids_share_one_throttle_key() {
-        use serenity::http::Route;
-        use serenity::model::id::InteractionId;
+        let interaction = |id, token| {
+            Route::InteractionResponse {
+                interaction_id: InteractionId::new(id),
+                token,
+            }
+            .path()
+            .into_owned()
+        };
+        let webhook_orig = |token| {
+            Route::WebhookOriginalInteractionResponse {
+                application_id: ApplicationId::new(100),
+                token,
+            }
+            .path()
+            .into_owned()
+        };
 
-        let (directory, app, _handler) = test_state().await;
+        // 3. Distinct resource IDs share one normalized throttle key and never leak IDs/tokens.
+        let text = run_seq(&[
+            (Get, "/guilds/1/members", false, 0, true),
+            (Get, "/guilds/999/members", false, 1, false),
+        ]);
+        assert_eq!(fx.keys(), ["Get route /guilds/{id}/members"]);
+        assert!(text.contains("/guilds/1/members"));
+
+        let (post_200, post_201) = (interaction(200, TOKEN_A), interaction(201, TOKEN_A));
         let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-        let t0 = tokio::time::Instant::now().into_std();
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Get,
-                    "/guilds/1/members",
-                    false,
-                ),
-                t0,
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Get,
-                    "/guilds/999/members",
-                    false,
-                ),
-                t0 + Duration::from_secs(1),
-            ));
+        tracing::dispatcher::with_default(&log.dispatch(), || {
+            assert!(fx.note(Get, "/guilds/3/bans", false, at(1)));
+            assert!(fx.note(Post, &post_200, false, at(1)));
+            assert!(!fx.note(Post, &post_201, false, at(2)));
         });
-        let keys = app
-            .rate_limit_waits
-            .lock()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0], "Get route /guilds/{id}/members");
-        assert!(!keys[0].contains("/guilds/1"));
-        assert!(!keys[0].contains("/guilds/999"));
-        assert!(log.text().contains("/guilds/1/members"));
+        assert!(!log.text().contains(TOKEN_A));
+        let keys = fx.keys();
+        assert!(keys.iter().any(|k| {
+            k == "Post route https://discord.com/api/v10/interactions/{id}/{token}/callback"
+        }));
+        assert!(keys.iter().all(|k| {
+            !k.contains("/interactions/200/")
+                && !k.contains("/interactions/201/")
+                && !k.contains(TOKEN_A)
+        }));
 
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Get,
-                    "/guilds/3/bans",
-                    false,
-                ),
-                t0 + Duration::from_secs(1),
-            ));
-        });
-
-        let post_path_a = Route::InteractionResponse {
-            interaction_id: InteractionId::new(200),
-            token: TOKEN_A,
+        // 4. Interaction and webhook tokens are redacted in logs and shared across tokens in keys.
+        let (patch_a, patch_b) = (webhook_orig(TOKEN_A), webhook_orig(TOKEN_B));
+        let (post_a, post_b) = (interaction(200, TOKEN_A), interaction(200, TOKEN_B));
+        assert!(patch_a.contains(TOKEN_A) && post_a.contains(TOKEN_A));
+        let text = run_seq(&[
+            (Patch, &patch_a, false, 0, true),
+            (Post, &post_a, false, 0, true),
+            (Patch, &patch_b, false, 30, false),
+            (Post, &post_b, false, 30, false),
+        ]);
+        assert_eq!(rate_limit_wait_lines(&text), 2);
+        for required in [
+            "WARN",
+            "Patch",
+            "Post",
+            "{token}",
+            "/messages/@original",
+            "/callback",
+        ] {
+            assert!(text.contains(required), "missing {required}: {text}");
         }
-        .path()
-        .into_owned();
-        let post_path_b = Route::InteractionResponse {
-            interaction_id: InteractionId::new(201),
-            token: TOKEN_A,
+        for forbidden in [TOKEN_A, TOKEN_B, "429"] {
+            assert!(!text.contains(forbidden), "unexpected {forbidden}: {text}");
         }
-        .path()
-        .into_owned();
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Post,
-                    &post_path_a,
-                    false
-                ),
-                t0 + Duration::from_secs(1),
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Post,
-                    &post_path_b,
-                    false
-                ),
-                t0 + Duration::from_secs(2),
-            ));
-        });
-        let text = log.text();
-        assert!(!text.contains(TOKEN_A));
-        let keys = app
-            .rate_limit_waits
-            .lock()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        let interaction_key =
-            "Post route https://discord.com/api/v10/interactions/{id}/{token}/callback";
-        assert!(keys.iter().any(|key| key == interaction_key));
+        let keys = fx.keys();
+        assert_eq!(keys.len(), 2);
+        for expected in [
+            "Patch route https://discord.com/api/v10/webhooks/{id}/{token}/messages/@original",
+            "Post route https://discord.com/api/v10/interactions/{id}/{token}/callback",
+        ] {
+            assert!(keys.iter().any(|k| k == expected), "missing {expected}");
+        }
         assert!(
             keys.iter()
-                .all(|key| !key.contains("/interactions/200/")
-                    && !key.contains("/interactions/201/"))
+                .all(|k| !k.contains(TOKEN_A) && !k.contains(TOKEN_B))
         );
-        for key in &keys {
-            assert!(!key.contains(TOKEN_A));
-        }
-        std::fs::remove_dir_all(directory).unwrap();
+        let log = CapturedLog::default();
+        tracing::dispatcher::with_default(&log.dispatch(), || {
+            assert!(fx.note(Patch, &patch_a, false, at(60)));
+        });
+        let text = log.text();
+        assert_eq!(rate_limit_wait_lines(&text), 1);
+        assert!(!text.contains(TOKEN_A) && !text.contains(TOKEN_B));
     }
 
     #[test]
@@ -5535,94 +4670,73 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             let room = (max - now) as u64;
             for millis in [0, 1, 5, room.saturating_sub(1), room, room + 1, u64::MAX] {
                 for nanos in [0, 999_999] {
-                    let wait = Duration::from_millis(millis) + Duration::from_nanos(nanos);
+                    let w = Duration::from_millis(millis) + Duration::from_nanos(nanos);
                     let expected = (u128::from(now as u64) + u128::from(millis)).min(max as u128);
-                    assert_eq!(member_sync_deadline_ms(now, wait) as u128, expected);
+                    assert_eq!(member_sync_deadline_ms(now, w) as u128, expected);
                 }
             }
             assert_eq!(member_sync_deadline_ms(now, Duration::MAX), max);
         }
     }
 
-    const TOKEN_A: &str = "synthetic_token_r4303412353";
-    const TOKEN_B: &str = "synthetic_token_r4303412353_other";
-
     #[test]
     fn redact_rate_limit_path_keeps_safe_routes_and_edges() {
-        use serenity::http::Route;
-        use serenity::model::id::{ApplicationId, InteractionId, MessageId, WebhookId};
-
-        let serenity_pairs = [
+        let (application_id, interaction_id, webhook_id, message_id) = (
+            ApplicationId::new(100),
+            InteractionId::new(200),
+            WebhookId::new(300),
+            MessageId::new(55),
+        );
+        let token = TOKEN_A;
+        for (route, expected) in [
             (
                 Route::WebhookOriginalInteractionResponse {
-                    application_id: ApplicationId::new(100),
-                    token: TOKEN_A,
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/100/{token}/messages/@original".to_string(),
+                    application_id,
+                    token,
+                },
+                "https://discord.com/api/v10/webhooks/100/{token}/messages/@original",
             ),
             (
                 Route::InteractionResponse {
-                    interaction_id: InteractionId::new(200),
-                    token: TOKEN_A,
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/interactions/200/{token}/callback".to_string(),
+                    interaction_id,
+                    token,
+                },
+                "https://discord.com/api/v10/interactions/200/{token}/callback",
             ),
             (
-                Route::WebhookWithToken {
-                    webhook_id: WebhookId::new(300),
-                    token: TOKEN_A,
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/300/{token}".to_string(),
+                Route::WebhookWithToken { webhook_id, token },
+                "https://discord.com/api/v10/webhooks/300/{token}",
             ),
             (
                 Route::WebhookFollowupMessages {
-                    application_id: ApplicationId::new(100),
-                    token: TOKEN_A,
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/100/{token}".to_string(),
+                    application_id,
+                    token,
+                },
+                "https://discord.com/api/v10/webhooks/100/{token}",
             ),
             (
                 Route::WebhookMessage {
-                    webhook_id: WebhookId::new(300),
-                    token: TOKEN_A,
-                    message_id: MessageId::new(55),
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/300/{token}/messages/55".to_string(),
+                    webhook_id,
+                    token,
+                    message_id,
+                },
+                "https://discord.com/api/v10/webhooks/300/{token}/messages/55",
             ),
             (
                 Route::WebhookFollowupMessage {
-                    application_id: ApplicationId::new(100),
-                    token: TOKEN_A,
-                    message_id: MessageId::new(55),
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/100/{token}/messages/55".to_string(),
+                    application_id,
+                    token,
+                    message_id,
+                },
+                "https://discord.com/api/v10/webhooks/100/{token}/messages/55",
             ),
             (
-                Route::Webhook {
-                    webhook_id: WebhookId::new(300),
-                }
-                .path()
-                .into_owned(),
-                "https://discord.com/api/v10/webhooks/300".to_string(),
+                Route::Webhook { webhook_id },
+                "https://discord.com/api/v10/webhooks/300",
             ),
-        ];
-        for (input, expected) in serenity_pairs {
-            assert!(
-                input.contains(TOKEN_A) || !expected.contains("{token}"),
-                "Serenity must expand live tokens in route paths"
-            );
+        ] {
+            let input = route.path().into_owned();
+            assert!(input.contains(TOKEN_A) || !expected.contains("{token}"));
             let redacted = redact_rate_limit_path(&input);
             assert_eq!(redacted, expected);
             assert!(!redacted.contains(TOKEN_A));
@@ -5631,86 +4745,37 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             }
         }
 
-        let pairs = [
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/@original",
-                "/webhooks/100/{token}/messages/@original",
-            ),
-            (
-                "/interactions/200/synthetic_token_r4303412353/callback",
-                "/interactions/200/{token}/callback",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/55",
-                "/webhooks/100/{token}/messages/55",
-            ),
-            (
-                "/webhooks/300/synthetic_token_r4303412353/slack",
-                "/webhooks/300/{token}/slack",
-            ),
-            (
-                "/webhooks/300/synthetic_token_r4303412353/github",
-                "/webhooks/300/{token}/github",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/@original/extra",
-                "/webhooks/100/{token}/messages/@original/extra",
-            ),
-            (
-                "/interactions/200/synthetic_token_r4303412353/callback/extra",
-                "/interactions/200/{token}/callback/extra",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/",
-                "/webhooks/100/{token}/",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/@original/",
-                "/webhooks/100/{token}/messages/@original/",
-            ),
-            (
-                "/webhooks//synthetic_token_r4303412353/messages/@original",
-                "/webhooks//{token}/messages/@original",
-            ),
-            (
-                "https://discord.com/api/v10/webhooks/100/synthetic_token_r4303412353/messages/@original?wait=true",
-                "https://discord.com/api/v10/webhooks/100/{token}/messages/@original?wait=true",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353?wait=true&token=synthetic_token_r4303412353",
-                "/webhooks/100/{token}?wait=true&token={token}",
-            ),
-            (
-                "/interactions/200/synthetic_token_r4303412353/callback?wait=true",
-                "/interactions/200/{token}/callback?wait=true",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/@original?",
-                "/webhooks/100/{token}/messages/@original?",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353/messages/@original#frag",
-                "/webhooks/100/{token}/messages/@original#frag",
-            ),
-            (
-                "/webhooks/100/synthetic_token_r4303412353#synthetic_token_r4303412353",
-                "/webhooks/100/{token}#{token}",
-            ),
-            (
-                "http://discord.com:443/api/v10/webhooks/100/synthetic_token_r4303412353/messages/@original",
-                "http://discord.com:443/api/v10/webhooks/100/{token}/messages/@original",
-            ),
-        ];
-        for (input, expected) in pairs {
-            let redacted = redact_rate_limit_path(input);
-            assert_eq!(redacted, expected);
+        // `{T}` expands to TOKEN_A on input and `{token}` on expected output.
+        for template in [
+            "/webhooks/100/{T}/messages/@original",
+            "/interactions/200/{T}/callback",
+            "/webhooks/100/{T}/messages/55",
+            "/webhooks/300/{T}/slack",
+            "/webhooks/300/{T}/github",
+            "/webhooks/100/{T}/messages/@original/extra",
+            "/interactions/200/{T}/callback/extra",
+            "/webhooks/100/{T}/",
+            "/webhooks/100/{T}/messages/@original/",
+            "/webhooks//{T}/messages/@original",
+            "https://discord.com/api/v10/webhooks/100/{T}/messages/@original?wait=true",
+            "/webhooks/100/{T}?wait=true&token={T}",
+            "/interactions/200/{T}/callback?wait=true",
+            "/webhooks/100/{T}/messages/@original?",
+            "/webhooks/100/{T}/messages/@original#frag",
+            "/webhooks/100/{T}#{T}",
+            "http://discord.com:443/api/v10/webhooks/100/{T}/messages/@original",
+        ] {
+            let input = template.replace("{T}", TOKEN_A);
+            let expected = template.replace("{T}", "{token}");
+            let redacted = redact_rate_limit_path(&input);
+            assert_eq!(redacted, expected, "{input}");
             assert!(!redacted.contains(TOKEN_A));
-            if expected.contains("messages/55") || input.contains("/messages/55") {
+            if expected.contains("messages/55") {
                 assert!(redacted.contains("55"));
             }
         }
 
-        let unchanged = [
+        for input in [
             "",
             "/guilds/1/members",
             "/guilds/1/bans",
@@ -5725,230 +4790,30 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             "/interactions/200",
             "/interactions/200/",
             "/interactions/200/callback",
-            "/interactions/200/synthetic_token_r4303412353",
-            "webhooks/100/synthetic_token_r4303412353",
+            &format!("/interactions/200/{TOKEN_A}"),
+            &format!("webhooks/100/{TOKEN_A}"),
             "https://discord.com/api/v10",
             "https://discord.com/api/v10/guilds/1/members",
             "https://discord.com/api/v10/channels/1/webhooks",
             "/guilds/1/members?limit=1000",
-            "/guilds/1/members?token=synthetic_token_r4303412353",
-        ];
-        for input in unchanged {
-            assert_eq!(redact_rate_limit_path(input), input);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn rate_limit_wait_log_redacts_interaction_tokens() {
-        use serenity::http::Route;
-        use serenity::model::id::{ApplicationId, InteractionId};
-
-        let (directory, app, _handler) = test_state().await;
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-        let t0 = tokio::time::Instant::now().into_std();
-
-        let patch_path = Route::WebhookOriginalInteractionResponse {
-            application_id: ApplicationId::new(100),
-            token: TOKEN_A,
-        }
-        .path()
-        .into_owned();
-        let post_path = Route::InteractionResponse {
-            interaction_id: InteractionId::new(200),
-            token: TOKEN_A,
-        }
-        .path()
-        .into_owned();
-        assert!(patch_path.contains(TOKEN_A));
-        assert!(post_path.contains(TOKEN_A));
-
-        let patch_b_path = Route::WebhookOriginalInteractionResponse {
-            application_id: ApplicationId::new(100),
-            token: TOKEN_B,
-        }
-        .path()
-        .into_owned();
-        let post_b_path = Route::InteractionResponse {
-            interaction_id: InteractionId::new(200),
-            token: TOKEN_B,
-        }
-        .path()
-        .into_owned();
-
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Patch,
-                    &patch_path,
-                    false
-                ),
-                t0,
-            ));
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(Duration::from_secs(1), LightMethod::Post, &post_path, false),
-                t0,
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Patch,
-                    &patch_b_path,
-                    false
-                ),
-                t0 + Duration::from_secs(30),
-            ));
-            assert!(!note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Post,
-                    &post_b_path,
-                    false
-                ),
-                t0 + Duration::from_secs(30),
-            ));
-        });
-
-        let text = log.text();
-        assert_eq!(rate_limit_wait_lines(&text), 2);
-        assert!(text.contains("WARN"));
-        assert!(text.contains("Patch"));
-        assert!(text.contains("Post"));
-        assert!(text.contains("{token}"));
-        assert!(text.contains("/messages/@original"));
-        assert!(text.contains("/callback"));
-        assert!(!text.contains(TOKEN_A));
-        assert!(!text.contains(TOKEN_B));
-        assert!(!text.contains("429"));
-
-        let keys = app
-            .rate_limit_waits
-            .lock()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(keys.len(), 2);
-        let expected_keys = [
-            "Patch route https://discord.com/api/v10/webhooks/{id}/{token}/messages/@original"
-                .to_string(),
-            "Post route https://discord.com/api/v10/interactions/{id}/{token}/callback".to_string(),
-        ];
-        for key in &expected_keys {
-            assert!(keys.contains(key));
-            assert!(!key.contains(TOKEN_A));
-            assert!(!key.contains(TOKEN_B));
-        }
-
-        tracing::dispatcher::with_default(&dispatch, || {
-            assert!(note_rate_limit_wait(
-                &app,
-                &wait(
-                    Duration::from_secs(1),
-                    LightMethod::Patch,
-                    &patch_path,
-                    false
-                ),
-                t0 + Duration::from_secs(60),
-            ));
-        });
-        let text = log.text();
-        assert_eq!(rate_limit_wait_lines(&text), 3);
-        assert!(!text.contains(TOKEN_A));
-        assert!(!text.contains(TOKEN_B));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn webhook_token_segment_does_not_arm_member_sync() {
-        const RAW_TOKEN: &str = "synthetic_token_r4303412353";
-        let (directory, app, handler) = test_state().await;
-        app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        let log = CapturedLog::default();
-        let dispatch = log.dispatch();
-
-        for path in [
-            "https://discord.com/api/v10/webhooks/42/members",
-            "https://discord.com/api/v10/webhooks/42/bans",
-            "https://discord.com/api/v10/webhooks/42/audit-logs",
+            &format!("/guilds/1/members?token={TOKEN_A}"),
         ] {
-            handler
-                .record_rate_limit_wait(wait(
-                    Duration::from_secs(30),
-                    LightMethod::Get,
-                    path,
-                    false,
-                ))
-                .with_subscriber(dispatch.clone())
-                .await;
-            assert_eq!(
-                app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
-                0
-            );
-            assert_eq!(pacing_deadline(&app, 42).await, None);
+            assert_eq!(redact_rate_limit_path(input), input, "{input}");
         }
-
-        let text = log.text();
-        assert!(!text.contains("/webhooks/42/members"));
-        assert!(!text.contains("/webhooks/42/bans"));
-        assert!(!text.contains("/webhooks/42/audit-logs"));
-
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(60),
-                LightMethod::Get,
-                "/guilds/1/members",
-                false,
-            ))
-            .with_subscriber(dispatch.clone())
-            .await;
-        let members_deadline = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(members_deadline > 0);
-        assert_eq!(pacing_deadline(&app, 42).await, Some(members_deadline));
-
-        handler
-            .record_rate_limit_wait(wait(
-                Duration::from_secs(90),
-                LightMethod::Get,
-                &format!("https://discord.com/api/v10/webhooks/42/{}", RAW_TOKEN),
-                true,
-            ))
-            .with_subscriber(dispatch)
-            .await;
-        assert!(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed) > members_deadline);
-        let text = log.text();
-        assert!(!text.contains(RAW_TOKEN));
-        assert!(!text.contains("/webhooks/42/members"));
-        assert!(!text.contains("/webhooks/42/bans"));
-        assert!(!text.contains("/webhooks/42/audit-logs"));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn broadcast_mention_counts_once_in_mention_spam_window() {
         let mut msg: serenity::model::channel::Message =
             serde_json::from_value(serde_json::json!({
-                "id": "10",
-                "channel_id": "20",
+                "id": "10", "channel_id": "20",
                 "author": { "id": "30", "username": "alice", "discriminator": "0000" },
-                "content": "@everyone hello",
-                "timestamp": "2026-01-01T00:00:00Z",
-                "tts": false,
-                "mention_everyone": true,
-                "mentions": [],
-                "mention_roles": [],
-                "attachments": [],
-                "embeds": [],
-                "pinned": false,
-                "type": 0
+                "content": "@everyone hello", "timestamp": "2026-01-01T00:00:00Z",
+                "tts": false, "mention_everyone": true, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false, "type": 0
             }))
             .unwrap();
-        let (everyone_mentions, here_mentions, role_mentions) = super::message_mention_counts(&msg);
-        assert_eq!((everyone_mentions, here_mentions, role_mentions), (1, 0, 0));
+        assert_eq!(message_mention_counts(&msg), (1, 0, 0));
 
         let engine = crate::automod::AutomodEngine::new();
         let cfg = crate::state::CachedGuildConfig {
@@ -5964,70 +4829,48 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
                     (id.to_owned(), r)
                 })
                 .collect(),
-            commands: std::collections::HashMap::new(),
-            templates: std::collections::HashMap::new(),
-            log_channels: std::collections::HashMap::new(),
-            log_filters: std::collections::HashMap::new(),
+            commands: Default::default(),
+            templates: Default::default(),
+            log_channels: Default::default(),
+            log_filters: Default::default(),
             known_bad_hashes: None,
-            regexes: crate::state::BadwordMatcher::default(),
-            known_spam: jmodguard::known_spam::CompiledList::default(),
-            custom_patterns: std::collections::HashMap::new(),
-            custom_words: std::collections::HashMap::new(),
+            regexes: Default::default(),
+            known_spam: Default::default(),
+            custom_patterns: Default::default(),
+            custom_words: Default::default(),
         };
         let roles = [];
-        // Five `@everyone` messages must NOT exceed the default limit of 5.
-        for id in 1..=5u64 {
-            msg.id = serenity::model::id::MessageId::new(id);
-            let (e, h, r) = super::message_mention_counts(&msg);
-            let ctx = crate::automod::MsgCtx {
-                guild_id: 1,
-                message_id: msg.id.get(),
-                channel_id: msg.channel_id.get(),
-                author_id: msg.author.id.get(),
-                content: &msg.content,
-                attachment_count: 0,
-                sticker_count: 0,
-                everyone_mentions: e,
-                here_mentions: h,
-                role_mentions: r,
-                joined_secs_ago: None,
-                account_age_days: Some(30),
-                member_roles: &roles,
-                is_moderator: false,
-                can_mention_everyone: true,
-                mention_permission_unknown: false,
-                received: None,
-            };
-            assert!(
-                engine.evaluate(&cfg, &ctx).is_none(),
-                "message {id} with 1 broadcast mention must not exceed default limit 5"
-            );
-        }
-        // The 6th message crosses the limit and records evidence mentions = 1.
-        msg.id = serenity::model::id::MessageId::new(6);
-        let (e, h, r) = super::message_mention_counts(&msg);
-        let ctx = crate::automod::MsgCtx {
-            guild_id: 1,
-            message_id: msg.id.get(),
-            channel_id: msg.channel_id.get(),
-            author_id: msg.author.id.get(),
-            content: &msg.content,
-            attachment_count: 0,
-            sticker_count: 0,
-            everyone_mentions: e,
-            here_mentions: h,
-            role_mentions: r,
-            joined_secs_ago: None,
-            account_age_days: Some(30),
-            member_roles: &roles,
-            is_moderator: false,
-            can_mention_everyone: true,
-            mention_permission_unknown: false,
-            received: None,
+        let eval = |msg: &serenity::model::channel::Message| {
+            let (e, h, r) = message_mention_counts(msg);
+            engine.evaluate(
+                &cfg,
+                &crate::automod::MsgCtx {
+                    guild_id: 1,
+                    message_id: msg.id.get(),
+                    channel_id: msg.channel_id.get(),
+                    author_id: msg.author.id.get(),
+                    content: &msg.content,
+                    attachment_count: 0,
+                    sticker_count: 0,
+                    everyone_mentions: e,
+                    here_mentions: h,
+                    role_mentions: r,
+                    joined_secs_ago: None,
+                    account_age_days: Some(30),
+                    member_roles: &roles,
+                    is_moderator: false,
+                    can_mention_everyone: true,
+                    mention_permission_unknown: false,
+                    received: None,
+                },
+            )
         };
-        let fired = engine
-            .evaluate(&cfg, &ctx)
-            .expect("6th broadcast mention must trigger mention_spam");
+        for id in 1..=5u64 {
+            msg.id = MessageId::new(id);
+            assert!(eval(&msg).is_none(), "message {id} must not exceed limit 5");
+        }
+        msg.id = MessageId::new(6);
+        let fired = eval(&msg).expect("6th broadcast mention must trigger mention_spam");
         assert_eq!(fired.rule_id, "mention_spam");
         assert_eq!(fired.evidence["mentions"], serde_json::json!(1));
     }
