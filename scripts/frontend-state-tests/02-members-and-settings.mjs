@@ -13,9 +13,11 @@ import {
   CASE_ID,
   assertAccessible,
   bansView,
+  button,
   caseDialog,
   casesView,
   chooseOption,
+  clickButton,
   commandEditorHarness,
   configuredDashboard,
   iconAction,
@@ -41,8 +43,6 @@ const errResponse = (status, body = {}, retryAfter = null) => ({
   text: async () => JSON.stringify(body),
 });
 
-const button = (root, label) => findNode(root, n => n.localName === 'button' && textOf(n) === label);
-const clickButton = (root, label) => fire(button(root, label), 'click');
 const setChecked = (control, checked) => fire(control, 'change', { target: { checked } });
 const countTimers = (h, delay) => [...h.timers.values()].filter(timer => timer.delay === delay).length;
 const searchParams = url => new URL(url, 'https://fixture.test').searchParams;
