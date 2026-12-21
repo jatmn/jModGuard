@@ -1,5 +1,4 @@
 import {
-  findNode,
   fire,
   harness,
   openTooltip,
@@ -20,6 +19,7 @@ import {
   iconUrl,
   kpi,
   kpiValue,
+  nav,
   ownerHarness,
   platformGuild,
   platformMembersPath,
@@ -31,6 +31,7 @@ import {
   resourceHistory,
   resourcePoints,
   resourceSnapshot,
+  setControl,
   switcherGuilds,
   unknownDatabase,
   usageDatabase,
@@ -39,11 +40,59 @@ import {
 } from './shared.mjs';
 import fs from 'node:fs';
 
+const buttonIn = (root, label) => [...root.querySelectorAll('button')].find(button => button.textContent === label);
+
+const clickButton = (root, label) => fire(buttonIn(root, label), 'click');
+
+async function ownerView(tab, read) {
+  const h = ownerHarness(read);
+  await nav(h, tab);
+  return h;
+}
+
+// Leaves each read pending until the test answers or refuses it.
+function heldReads() {
+  const reads = [];
+  const hold = (url, options) => {
+    const read = { url, options, ...Promise.withResolvers() };
+    reads.push(read);
+    return read.promise;
+  };
+  return { reads, hold };
+}
+
+async function answer(read, data) {
+  read.resolve(response(data));
+  await settle();
+}
+
+async function refuse(read, message) {
+  read.reject(new Error(message));
+  await settle();
+}
+
+const armedTimers = (h, delay) => [...h.timers].filter(([, timer]) => timer.delay === delay);
+
+// Fires the timer armed for `delay` and moves the fixture clock with it. An interval stays armed.
+async function runTimer(h, delay, repeating = false) {
+  const armed = armedTimers(h, delay).find(([, timer]) => Boolean(timer.repeating) === repeating);
+  assert.ok(armed, `expected an armed ${delay}ms timer`);
+  const [id, timer] = armed;
+  if (!repeating) h.timers.delete(id);
+  h.advanceTime(delay);
+  await timer.fn();
+  await settle();
+}
+
 const usageCards = (h) => [...h.nodes.get('#content').querySelectorAll('.du-card')];
 
 const usageFigures = (card) => [...card.querySelectorAll('.du-figures > *')].map(node => node.textContent);
 
 const usageFacts = (card) => Object.fromEntries([...card.querySelectorAll('.du-facts > div')].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]));
+
+const usageView = (...databases) => ownerView('usage', async () => response(usageOverview(databases)));
+
+const breakdownButton = (h) => buttonIn(usageCards(h)[0], 'Show current breakdown');
 
 const metricLabels = (card) => [...card.querySelectorAll('.du-metric-label')].map(node => node.textContent);
 
@@ -70,13 +119,11 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
 test('Database Usage shows size, limit share, next threshold, health and freshness without expanding anything', async () => {
   const calls = [];
   const shared = usageDatabase({ id: 'a'.repeat(32), kind: 'guild', pages: 2351, free: 24 });
-  const h = ownerHarness(async (url, options) => {
+  const h = await ownerView('usage', async (url, options) => {
     calls.push([url, options.method]);
     if (url === '/api/database-usage') return response(usageOverview([usageDatabase(), shared, unknownDatabase()]));
     throw new Error(`unexpected fetch ${url}`);
   });
-  h.app.navigate('usage');
-  await settle();
   assert.deepEqual(calls, [['/api/database-usage', 'POST']], 'one owner read, no guild-scoped reads');
   const header = h.nodes.get('#content .page-header');
   assert.equal(header.querySelector('h2').textContent, 'Database Usage');
@@ -105,7 +152,7 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   const pages = core.querySelector('.du-share');
   assert.equal(pages.getAttribute('role'), 'img');
   assert.equal(pages.getAttribute('aria-label'), 'Pages: 98 in use and 20 reusable of 118.');
-  assert.deepEqual([...pages.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width)), [83.05, 16.95]);
+  assert.deepEqual(shareWidths(pages), [83.05, 16.95]);
   assert.match(textOf(core.querySelector('.du-metrics')), /98 used20 reusable of 118 × 4,096 B/);
   assert.match(textOf(core.querySelector('.du-metrics')), /No usage history available/, 'an older response has no series');
 
@@ -154,7 +201,7 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
 
 test('Database Usage keeps the selected breakdown through two polls and charts each database separately', async () => {
   let polls = 0, detailReads = 0;
-  const h = ownerHarness(async (url) => {
+  const h = await ownerView('usage', async (url) => {
     if (url === '/api/database-usage/core') {
       detailReads++;
       const detail = usageDatabase();
@@ -177,18 +224,12 @@ test('Database Usage keeps the selected breakdown through two polls and charts e
     polls++;
     return response(usageOverview(databases));
   });
-  h.app.navigate('usage');
-  await settle();
   const [core, guild] = usageCards(h);
   for (const card of [core, guild]) await fire(card.querySelector('summary'), 'click');
   await fire(core.querySelector('details button'), 'click');
   assert.match(usageFacts(core).Indexes, /^0\.04 MB/);
   for (let minute = 1; minute <= 2; minute++) {
-    const [id, timer] = [...h.timers].find(([, timer]) => timer.delay === 60000);
-    h.timers.delete(id);
-    h.advanceTime(60000);
-    timer.fn();
-    await settle();
+    await runTimer(h, 60000);
     const [current, shared] = usageCards(h);
     assert.ok(current.querySelector('details').open && shared.querySelector('details').open);
     assert.match(usageFacts(current).Indexes, /^0\.04 MB \(8\.47%/, 'category percentages use their own measurement');
@@ -212,9 +253,7 @@ test('Database Usage plots small changes by measurement time and keeps constant 
   const guild = usageDatabase({ id: 'a'.repeat(32), kind: 'guild', allocation_history: history([123, 123, 123]) });
   guild.capture_status = 'stale';
   guild.capture.heartbeat_age_ms = 420000;
-  const h = ownerHarness(async () => response(usageOverview([core, guild])));
-  h.app.navigate('usage');
-  await settle();
+  const h = await usageView(core, guild);
   const [growing, flat] = usageCards(h);
   const points = card => card.querySelector('.du-metric:last-child polyline').getAttribute('points')
     .split(' ').map(point => point.split(',').map(Number));
@@ -242,9 +281,7 @@ test('Database Usage health badges and next threshold follow each operating stat
     database.percent_of_limit = mb / 10;
     return database;
   });
-  const h = ownerHarness(async () => response(usageOverview(databases)));
-  h.app.navigate('usage');
-  await settle();
+  const h = await usageView(...databases);
   for (const [index, card] of usageCards(h).entries()) {
     const [status, , label, badge, tone, next] = states[index];
     assert.equal(card.querySelector('.du-health').textContent, label, status);
@@ -254,42 +291,13 @@ test('Database Usage health badges and next threshold follow each operating stat
   }
 });
 
-test('Database Usage keeps the last figures, marked stale, when a refresh fails, and coalesces refreshes', async () => {
-  const calls = [];
-  let release;
-  let fail = false;
-  const h = ownerHarness(async (url) => {
-    calls.push(url);
-    if (fail) throw new Error('usage unavailable');
-    await new Promise(resolve => { release = resolve; });
-    return response(usageOverview([usageDatabase()]));
-  });
-  h.app.navigate('usage');
-  await settle();
-  await fire(h.nodes.get('#refresh-usage'), 'click');
-  assert.equal(calls.length, 1, 'an overlapping refresh shares the read in flight');
-  release();
-  await settle();
-  assert.deepEqual(usageFigures(usageCards(h)[0])[0], '0.48 MB allocated');
-  assert.equal(usageCards(h)[0].dataset.usageStale, undefined);
-  fail = true;
-  await fire(h.nodes.get('#refresh-usage'), 'click');
-  const [card] = usageCards(h);
-  assert.equal(card.dataset.usageStale, '1');
-  assert.match(textOf(card), /Stale: the latest usage refresh failed/);
-  assert.equal(usageFigures(card)[0], '0.48 MB allocated', 'the last successful figures remain');
-  assert.match(h.nodes.get('#usage-status').textContent, /Usage refresh failed: usage unavailable\. The figures below are from the last successful response\./);
-});
-
 test('Database Usage Details lists physical categories with a plain capture reason', async () => {
   const database = usageDatabase({ id: 'a'.repeat(32), kind: 'guild' });
   database.capture.reason = 'content_access';
   database.usage = { allocated_bytes: 10000000, breakdown_quality: 'measured', category_sampled_at: USAGE_NOW - 30, snapshot_count: 7,
     categories: { snapshot_data_bytes: 1000000, moderation_evidence_data_bytes: 2000000, configuration_data_bytes: 1000000,
       operational_data_bytes: 2000000, index_bytes: 1000000, reusable_bytes: 1000000, system_unattributed_bytes: 2000000 } };
-  const h = ownerHarness(async () => response(usageOverview([database])));
-  h.app.navigate('usage');
-  await settle();
+  const h = await usageView(database);
   const [card] = usageCards(h);
   const facts = usageFacts(card);
   assert.equal(facts.Breakdown, '10.00 MB measured just now');
@@ -301,56 +309,26 @@ test('Database Usage Details lists physical categories with a plain capture reas
 });
 
 test('a late breakdown response never replaces a newer aggregate usage sample', async () => {
-  let resolveDetail;
+  const { reads, hold } = heldReads();
   let allocated = 1000000;
   const database = () => usageDatabase({ usage: { allocated_bytes: allocated } });
-  const h = ownerHarness(async (url) => {
-    if (url === '/api/database-usage/core') return new Promise(resolve => { resolveDetail = resolve; });
+  const h = await ownerView('usage', async (url) => {
+    if (url === '/api/database-usage/core') return hold();
     return response(usageOverview([database()]));
   });
-  h.app.navigate('usage');
-  await settle();
-  await fire(findNode(usageCards(h)[0], n => n.localName === 'button' && n.textContent === 'Show current breakdown'), 'click');
+  await fire(breakdownButton(h), 'click');
   allocated = 2000000;
   await fire(h.nodes.get('#refresh-usage'), 'click');
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');
   allocated = 1000000;
-  resolveDetail(response(database()));
-  await settle();
+  await answer(reads[0], database());
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');
-});
-
-test('a breakdown read from a previous visit cannot replace the current visit\'s sample', async () => {
-  const reads = [];
-  let allocated = 1000000;
-  const h = ownerHarness(async (url) => {
-    if (url === '/api/database-usage/core') return new Promise(resolve => { reads.push(resolve); });
-    if (url === '/api/database-usage') return response(usageOverview([usageDatabase({ usage: { allocated_bytes: allocated } })]));
-    return response({ servers: [] });
-  });
-  const breakdown = () => findNode(usageCards(h)[0], n => n.localName === 'button' && n.textContent === 'Show current breakdown');
-  h.app.navigate('usage');
-  await settle();
-  await fire(breakdown(), 'click');
-  h.app.navigate('servers');
-  await settle();
-  allocated = 2000000;
-  h.app.navigate('usage');
-  await settle();
-  await fire(breakdown(), 'click');
-  reads[0](response(usageDatabase({ usage: { allocated_bytes: 1000000 } })));
-  await settle();
-  assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated', 'the old visit cannot overwrite the current overview');
-  assert.equal(reads.length, 2, 'the new visit starts an independent detail read');
-  reads[1](response(usageDatabase({ usage: { allocated_bytes: 3000000 } })));
-  await settle();
-  assert.equal(usageFigures(usageCards(h)[0])[0], '3.00 MB allocated');
 });
 
 test('a breakdown read clears its own card\'s stale flag, and a later failed aggregate keeps that breakdown stale', async () => {
   let fail = false, stale = false;
   let detail = 2000000;
-  const h = ownerHarness(async (url) => {
+  const h = await ownerView('usage', async (url) => {
     if (url === '/api/database-usage/core') {
       const sample = usageDatabase();
       sample.measurement.sampled_at = USAGE_NOW;
@@ -360,10 +338,7 @@ test('a breakdown read clears its own card\'s stale flag, and a later failed agg
     if (fail) throw new Error('offline');
     return response(usageOverview([usageDatabase({ status: stale ? 'stale' : 'normal', stale, usage: { allocated_bytes: 1000000 } })]));
   });
-  h.app.navigate('usage');
-  await settle();
-  const breakdown = () => findNode(usageCards(h)[0], n => n.localName === 'button' && n.textContent === 'Show current breakdown');
-  await fire(breakdown(), 'click');
+  await fire(breakdownButton(h), 'click');
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');
   stale = true;
   await fire(h.nodes.get('#refresh-usage'), 'click');
@@ -374,17 +349,18 @@ test('a breakdown read clears its own card\'s stale flag, and a later failed agg
   assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated');
   assert.equal(usageCards(h)[0].dataset.usageStale, '1');
   detail = 3000000;
-  await fire(breakdown(), 'click');
+  await fire(breakdownButton(h), 'click');
   assert.equal(usageFigures(usageCards(h)[0])[0], '3.00 MB allocated');
   assert.equal(usageCards(h)[0].dataset.usageStale, undefined);
 });
 
 const platformHistoryPath = (days) => `/api/platform/analytics?days=${days}&include_members=false`;
 
-function platformReply(url, snapshot) {
-  const { members, ...history } = snapshot;
-  return response(url === platformMembersPath ? members : history);
-}
+const platformHistory = ({ members, ...history }) => history;
+
+const platformReply = (url, snapshot) => response(url === platformMembersPath ? snapshot.members : platformHistory(snapshot));
+
+const platformView = (snapshot = platformSnapshot()) => ownerView('platform-analytics', async url => platformReply(url, snapshot));
 
 const platformPanel = (h, title) => [...platformPage(h).querySelectorAll('.an-panel')].find((panel) => panel.querySelector('.an-panel-title').textContent === title);
 
@@ -395,9 +371,10 @@ const platformServers = (h) => [...platformPanel(h, 'Servers').querySelectorAll(
 
 test('Platform analytics shows every metric together with changes, names, icons and directory status', async () => {
   const calls = [];
-  const h = ownerHarness(async (url, options) => { calls.push([url, options.method]); return platformReply(url, platformSnapshot()); });
-  h.app.navigate('platform-analytics');
-  await settle();
+  const h = await ownerView('platform-analytics', async (url, options) => {
+    calls.push([url, options.method]);
+    return platformReply(url, platformSnapshot());
+  });
   assert.deepEqual(calls, [[platformHistoryPath(30), 'POST'], [platformMembersPath, 'POST']]);
   const page = platformPage(h);
   assert.equal(page.querySelector('.page-header h2').textContent, 'Platform analytics');
@@ -463,8 +440,7 @@ test('Platform Servers list shows unstarted imports and links to authorized Memb
     reconciliation_reason: 'gateway continuity interrupted', gap_at: Date.UTC(2026, 10, 23, 12) };
   const h = ownerHarness(async url => platformReply(url, snapshot));
   h.app.state.guilds = [{ id: PLATFORM_IDS[0], name: 'Alpha', access: 'manage' }];
-  h.app.navigate('platform-analytics');
-  await settle();
+  await nav(h, 'platform-analytics');
   const [first, second] = platformPanel(h, 'Servers').querySelectorAll('tbody tr');
   assert.equal(first.querySelector('.an-badge').textContent, 'not imported');
   assert.equal(first.querySelector('a').textContent, 'Import');
@@ -475,9 +451,7 @@ test('Platform Servers list shows unstarted imports and links to authorized Memb
 });
 
 test('Platform analytics ranks active servers, movers and each server\'s share of the fleet', async () => {
-  const h = ownerHarness(async url => platformReply(url, platformSnapshot()));
-  h.app.navigate('platform-analytics');
-  await settle();
+  const h = await platformView();
   assert.deepEqual(platformRank(h, 'Most active servers'), ['Alpha 8', 'Beta 1']);
   assert.deepEqual(platformRank(h, 'Least active servers'), [`Server ${PLATFORM_IDS[2]} 0`, 'Beta 1', 'Alpha 8'], 'departed servers are not ranked as least active');
   assert.deepEqual(platformRank(h, 'Biggest movers'), ['Alpha +5', 'Beta −3', 'Delta −2']);
@@ -486,9 +460,7 @@ test('Platform analytics ranks active servers, movers and each server\'s share o
   assert.deepEqual(platformRank(h, 'Share of mod actions'), ['Alpha 100%']);
   assert.equal(platformPanel(h, 'Share of bans').querySelector('.an-rank-row').getAttribute('title'), `Alpha (${PLATFORM_IDS[0]}): 3`);
 
-  const quiet = ownerHarness(async url => platformReply(url, platformSnapshot(30, { series: analyticsDays(30), previous: platformPrevious(), guilds: [platformGuild(2)] })));
-  quiet.app.navigate('platform-analytics');
-  await settle();
+  const quiet = await platformView(platformSnapshot(30, { series: analyticsDays(30), previous: platformPrevious(), guilds: [platformGuild(2)] }));
   assert.deepEqual([...platformPage(quiet).querySelectorAll('.an-panel .an-empty')].map((n) => n.textContent),
     ['No actions in this range.', 'No change from the previous 30 days.', 'No bans in this range.', 'No spam hits in this range.', 'No mod actions in this range.']);
   const [enforcement, membership] = platformPage(quiet).querySelectorAll('.an-panel svg[role="img"]');
@@ -501,72 +473,62 @@ test('Platform analytics ranks active servers, movers and each server\'s share o
 test('Platform analytics resolves fifth-place ties by name and then guild ID', async () => {
   const guilds = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Foxtrot', 'Echo', 'Echo'].map((name, i) =>
     platformGuild(0, { name, guild_id: String(900000000000000007n - BigInt(i)), mod_actions: 1 }));
-  const h = ownerHarness(async url => platformReply(url, platformSnapshot(30, { guilds })));
-  h.app.navigate('platform-analytics');
-  await settle();
+  const h = await platformView(platformSnapshot(30, { guilds }));
   const leaders = platformPanel(h, 'Most active servers').querySelectorAll('.an-rank-row');
   assert.deepEqual([...leaders].map(row => row.getAttribute('title')),
     [0, 1, 2, 3, 6].map(i => `${guilds[i].name} (${guilds[i].guild_id}): 1`));
 });
 
 test('Platform analytics server table sorts by any column and filters by name, ID and status', async () => {
-  const h = ownerHarness(async url => platformReply(url, platformSnapshot()));
-  h.app.navigate('platform-analytics');
-  await settle();
+  const h = await platformView();
   const panel = platformPanel(h, 'Servers');
   const header = (label) => [...panel.querySelectorAll('thead th')].find((th) => th.querySelector('button').firstChild.textContent === label);
   assert.equal(header('Actions').getAttribute('aria-sort'), 'descending');
-  await fire(header('Server').querySelector('button'), 'click');
-  assert.equal(header('Server').getAttribute('aria-sort'), 'ascending');
-  assert.equal(header('Actions').getAttribute('aria-sort'), 'none');
-  assert.deepEqual(platformServers(h), ['Alpha', 'Beta', 'Delta', 'Unknown server']);
-  await fire(header('Server').querySelector('button'), 'click');
-  assert.deepEqual(platformServers(h), ['Unknown server', 'Delta', 'Beta', 'Alpha']);
-  await fire(header('Leaves').querySelector('button'), 'click');
-  assert.deepEqual(platformServers(h), ['Beta', 'Alpha', 'Unknown server', 'Delta']);
-  await fire(header('Members').querySelector('button'), 'click');
-  assert.deepEqual(platformServers(h), ['Alpha', 'Beta', 'Unknown server', 'Delta']);
+  for (const [column, direction, expected] of [
+    ['Server', 'ascending', ['Alpha', 'Beta', 'Delta', 'Unknown server']],
+    ['Server', 'descending', ['Unknown server', 'Delta', 'Beta', 'Alpha']],
+    ['Leaves', 'descending', ['Beta', 'Alpha', 'Unknown server', 'Delta']],
+    ['Members', 'descending', ['Alpha', 'Beta', 'Unknown server', 'Delta']],
+  ]) {
+    await fire(header(column).querySelector('button'), 'click');
+    assert.equal(header(column).getAttribute('aria-sort'), direction, column);
+    assert.equal(header('Actions').getAttribute('aria-sort'), 'none', column);
+    assert.deepEqual(platformServers(h), expected, `${column} ${direction}`);
+  }
 
   const search = panel.querySelector('input[aria-label="Filter servers"]');
-  search.value = 'BET';
-  await fire(search, 'input');
-  assert.deepEqual(platformServers(h), ['Beta']);
-  search.value = '0000000004';
-  await fire(search, 'input');
-  assert.deepEqual(platformServers(h), ['Delta'], 'IDs match too');
-  assert.equal(panel.querySelector('.pa-count').textContent, '1 of 4 servers');
-  search.value = 'nothing';
-  await fire(search, 'input');
-  assert.deepEqual(platformServers(h), ['No servers match this filter.']);
-  search.value = '';
-  await fire(search, 'input');
+  for (const [query, count, expected] of [
+    ['BET', 1, ['Beta']],
+    ['0000000004', 1, ['Delta']],
+    ['nothing', 0, ['No servers match this filter.']],
+    ['', 4, ['Alpha', 'Beta', 'Unknown server', 'Delta']],
+  ]) {
+    await setControl(search, query);
+    assert.deepEqual(platformServers(h), expected, `filter "${query}"`);
+    assert.equal(panel.querySelector('.pa-count').textContent, `${count} of 4 servers`, `filter "${query}"`);
+  }
   const status = panel.querySelector('select[aria-label="Server status"]');
   for (const [value, expected] of [['departed', ['Delta']], ['active', ['Alpha', 'Beta', 'Unknown server']], ['directory', ['Alpha', 'Unknown server']], ['activity', ['Alpha', 'Beta']]]) {
-    status.value = value;
-    await fire(status, 'change');
+    await setControl(status, value, 'change');
     assert.deepEqual(platformServers(h), expected, value);
   }
 });
 
 test('Platform analytics shows history while directory totals are delayed and refreshes totals only on request', async () => {
-  const memberReads = [];
+  const { reads: memberReads, hold: readDirectory } = heldReads();
   const historyReads = [];
-  const readDirectory = () => new Promise(resolve => memberReads.push(resolve));
   const snapshot = platformSnapshot();
-  const h = ownerHarness(async (url, options) => {
+  const h = await ownerView('platform-analytics', async (url, options) => {
     assert.equal(options.method, 'POST');
-    if (url === platformMembersPath) return response(await readDirectory());
+    if (url === platformMembersPath) return readDirectory();
 
     const query = new URL(url, 'https://ui.example.test').searchParams;
     const days = Number(query.get('days'));
-    const { members, ...history } = platformSnapshot(days);
     historyReads.push(days);
     // The legacy response cannot return its history until the directory read ends.
-    return response(query.get('include_members') === 'false'
-      ? history : { ...history, members: await readDirectory() });
+    if (query.get('include_members') !== 'false') return readDirectory();
+    return response(platformHistory(platformSnapshot(days)));
   });
-  h.app.navigate('platform-analytics');
-  await settle();
   const page = platformPage(h);
   assert.equal(kpiValue(page, 'Warnings'), '5', 'history renders while the member directory read is still pending');
   assert.equal(page.querySelectorAll('.an-panel svg[role="img"]').length, 2);
@@ -578,8 +540,7 @@ test('Platform analytics shows history while directory totals are delayed and re
   assert.deepEqual(historyReads, [30, 7]);
   assert.equal(memberReads.length, 1, 'switching range leaves the pending directory read in place');
   assert.equal(kpiValue(page, 'Warnings'), '5');
-  memberReads[0](snapshot.members);
-  await settle();
+  await answer(memberReads[0], snapshot.members);
   assert.equal(kpiValue(page, 'Members'), '40');
   assert.match(page.querySelector('#platform-members-status').textContent, /Member totals are partial/);
 
@@ -593,16 +554,14 @@ test('Platform analytics shows history while directory totals are delayed and re
   assert.deepEqual(historyReads, [30, 7, 90, 90]);
   assert.equal(memberReads.length, 2);
   assert.equal(kpiValue(page, 'Members'), '40', 'the prior totals stay visible while refreshing');
-  memberReads[1]({ status: 'unavailable' });
-  await settle();
+  await answer(memberReads[1], { status: 'unavailable' });
   assert.equal(kpiValue(page, 'Warnings'), '5');
   assert.equal(kpiValue(page, 'Members'), '—');
   assert.match(page.querySelector('#platform-members-status').textContent, /Member totals are unavailable/);
 
   await fire(refresh, 'click');
   assert.equal(memberReads.length, 3);
-  memberReads[2]({ ...snapshot.members, status: 'complete', current: 51, guilds_unavailable: 0, guilds_incomplete: 0 });
-  await settle();
+  await answer(memberReads[2], { ...snapshot.members, status: 'complete', current: 51, guilds_unavailable: 0, guilds_incomplete: 0 });
   assert.equal(kpiValue(page, 'Members'), '51');
   assert.equal(page.querySelector('#platform-members-status'), null);
 });
@@ -617,7 +576,7 @@ test('Platform analytics distinguishes a server outside the saved directory snap
     snapshot_guild_ids: ids,
     by_guild: Object.fromEntries(ids.map((id, index) => [id, { current: index === 0 ? 40 : 0, coverage: 'complete' }])),
   };
-  const h = ownerHarness(async (url) => {
+  const h = await ownerView('platform-analytics', async (url) => {
     if (url === platformMembersPath) {
       memberReads += 1;
       return response(memberReads !== 2 ? directory : {
@@ -633,8 +592,6 @@ test('Platform analytics distinguishes a server outside the saved directory snap
     }
     return platformReply(url, snapshot);
   });
-  h.app.navigate('platform-analytics');
-  await settle();
   const page = platformPage(h);
   const delta = () => [...platformPanel(h, 'Servers').querySelectorAll('tbody tr')]
     .find(row => row.querySelector('.pa-server-name').textContent === 'Delta');
@@ -659,14 +616,11 @@ test('Platform analytics distinguishes a server outside the saved directory snap
 });
 
 test('Platform analytics reads the selected 7, 30 or 90 day range', async () => {
-  const pending = [];
-  const h = ownerHarness(async (url) => url === platformMembersPath
+  const { reads: pending, hold } = heldReads();
+  const h = await ownerView('platform-analytics', async (url) => url === platformMembersPath
     ? platformReply(url, platformSnapshot())
-    : new Promise((resolve) => pending.push({ url, resolve })));
-  h.app.navigate('platform-analytics');
-  await settle();
-  pending.shift().resolve(platformReply(platformHistoryPath(30), platformSnapshot(30)));
-  await settle();
+    : hold(url));
+  await answer(pending.shift(), platformHistory(platformSnapshot(30)));
   const page = platformPage(h);
   for (const [label, days] of [['Last 7 days', 7], ['Last 90 days', 90]]) {
     await fire(page.querySelector(`[aria-label="${label}"]`), 'click');
@@ -676,8 +630,7 @@ test('Platform analytics reads the selected 7, 30 or 90 day range', async () => 
     const snapshot = platformSnapshot(days);
     // A 90-day previous window reaches past the membership counter horizon.
     if (days === 90) snapshot.previous = { ...snapshot.previous, joins: null, leaves: null };
-    pending.shift().resolve(platformReply(platformHistoryPath(days), snapshot));
-    await settle();
+    await answer(pending.shift(), platformHistory(snapshot));
     assert.equal(page.querySelector('.page-header-detail').textContent, `All servers · last ${days} days (UTC)`);
     assert.equal(page.querySelector(`[aria-label="${label}"]`).getAttribute('aria-pressed'), 'true');
     assert.equal(kpi(page, 'Warnings').getAttribute('aria-label'), `Warnings: 5, up 4 vs previous ${days} days`);
@@ -687,15 +640,12 @@ test('Platform analytics reads the selected 7, 30 or 90 day range', async () => 
 });
 
 test('Platform analytics retains totals, charts and rows through refresh failures and recovers', async () => {
-  const pending = [];
+  const { reads: pending, hold } = heldReads();
   const snapshot = platformSnapshot();
-  const h = ownerHarness(async (url, options) => url === platformMembersPath
+  const h = await ownerView('platform-analytics', async (url, options) => url === platformMembersPath
     ? platformReply(url, snapshot)
-    : new Promise((resolve, reject) => pending.push({ resolve, reject, options })));
-  h.app.navigate('platform-analytics');
-  await settle();
-  pending[0].resolve(platformReply(platformHistoryPath(30), snapshot));
-  await settle();
+    : hold(url, options));
+  await answer(pending[0], platformHistory(snapshot));
   const panel = () => h.nodes.get('#content');
   const totals = () => [...panel().querySelectorAll('.an-kpi-value')].map(el => el.textContent);
   const originalTotals = totals();
@@ -711,8 +661,7 @@ test('Platform analytics retains totals, charts and rows through refresh failure
   };
   await fire(h.nodes.get('#refresh-platform-analytics'), 'click');
   assertRetained();
-  pending[1].reject(new Error('offline'));
-  await settle();
+  await refuse(pending[1], 'offline');
   assertRetained();
   assert.match(h.nodes.get('#platform-analytics-status').textContent, /refresh failed: offline.*stale/i);
   assert.match(h.nodes.get('#platform-members-status').textContent, /1 counted server has incomplete member-directory coverage/);
@@ -720,19 +669,15 @@ test('Platform analytics retains totals, charts and rows through refresh failure
   assertRetained();
   assert.match(h.nodes.get('#platform-analytics-status').textContent, /refresh failed: offline.*stale/i, 'retained figures remain stale while retrying');
   assert.ok(h.nodes.get('#platform-analytics-status').classList.contains('alert-warning'));
-  const timeout = [...h.timers.values()].find(timer => timer.delay === 30000);
-  assert.ok(timeout);
-  await timeout.fn();
+  await runTimer(h, 30000);
   assert.equal(pending[2].options.signal.aborted, true);
-  pending[2].reject(new Error('aborted'));
-  await settle();
+  await refuse(pending[2], 'aborted');
   assertRetained();
   assert.match(h.nodes.get('#platform-analytics-status').textContent, /timed out.*stale/i);
   await fire(h.nodes.get('#refresh-platform-analytics'), 'click');
   assertRetained();
   assert.match(h.nodes.get('#platform-analytics-status').textContent, /timed out.*stale/i, 'a timeout warning also survives the pending retry');
-  pending[3].resolve(platformReply(platformHistoryPath(30), { ...snapshot, servers: 4 }));
-  await settle();
+  await answer(pending[3], platformHistory({ ...snapshot, servers: 4 }));
   assert.equal(totals()[0], '4');
   assert.equal(h.nodes.get('#platform-analytics-status'), null, 'successful history clears only the history warning');
   assert.equal(panel().querySelectorAll('.an-cursor').length, 0, 'new daily data clears both cursors');
@@ -744,12 +689,10 @@ test('Platform analytics retains totals, charts and rows through refresh failure
 
 test('Platform analytics initial failure reports unavailability and retry restores the view', async () => {
   let fail = true;
-  const h = ownerHarness(async url => {
+  const h = await ownerView('platform-analytics', async url => {
     if (fail) throw new Error('offline');
     return platformReply(url, { servers: 0, series: [], guilds: [], members: { status: 'complete', servers: 0, current: 0, known: 0, by_guild: {} } });
   });
-  h.app.navigate('platform-analytics');
-  await settle();
   assert.match(h.nodes.get('#platform-analytics-status').textContent, /Platform analytics unavailable: offline/);
   assert.match(h.nodes.get('#platform-members-status').textContent, /Member totals unavailable. offline/);
   assert.equal(kpiValue(platformPage(h), 'Warnings'), '—', 'a failed read is not shown as zero');
@@ -761,124 +704,108 @@ test('Platform analytics initial failure reports unavailability and retry restor
   assert.deepEqual(platformServers(h), ['No servers yet.']);
 });
 
-test('Database Usage polls only while visible, ages retained samples and cleans up on exit', async () => {
-  let reads = 0, release, fail = false;
-  const h = ownerHarness(async (url) => {
-    if (url !== '/api/database-usage') return response({ servers: [] });
-    reads++;
-    if (reads > 1) await new Promise(resolve => { release = resolve; });
-    if (fail) throw new Error('offline');
-    return response(usageOverview([usageDatabase()]));
-  });
-  h.app.navigate('usage');
-  await settle();
-  const poll = () => [...h.timers].filter(([, timer]) => timer.delay === 60000);
-  assert.equal(poll().length, 1, 'one poll follows the completed overview');
-  const [id, timer] = poll()[0];
-  h.timers.delete(id);
-  h.advanceTime(60000);
-  await timer.fn();
-  assert.equal(reads, 2, 'the visible page refreshes after one minute');
+test('Database Usage polls only while visible, coalesces refreshes, ages retained samples and cleans up on exit', async () => {
+  const { reads, hold } = heldReads();
+  const h = await ownerView('usage', async (url) => url === '/api/database-usage' ? hold() : response({ servers: [] }));
+  const card = () => usageCards(h)[0];
+  const poll = () => armedTimers(h, 60000);
   await fire(h.nodes.get('#refresh-usage'), 'click');
-  assert.equal(reads, 2, 'manual refresh shares the pending poll');
+  assert.equal(reads.length, 1, 'an overlapping refresh shares the read in flight');
+  await answer(reads[0], usageOverview([usageDatabase()]));
+  assert.equal(usageFigures(card())[0], '0.48 MB allocated');
+  assert.equal(card().dataset.usageStale, undefined);
+  assert.equal(poll().length, 1, 'one poll follows the completed overview');
+  await runTimer(h, 60000);
+  assert.equal(reads.length, 2, 'the visible page refreshes after one minute');
+  await fire(h.nodes.get('#refresh-usage'), 'click');
+  assert.equal(reads.length, 2, 'manual refresh shares the pending poll');
   assert.equal(poll().length, 0, 'no next poll while a read is pending');
-  fail = true;
-  release();
-  await settle();
-  assert.match(usageCards(h)[0].querySelector('.du-chip').textContent, /Measured 3 min ago/);
-  assert.equal(usageCards(h)[0].dataset.usageStale, '1');
+  await refuse(reads[1], 'offline');
+  assert.match(card().querySelector('.du-chip').textContent, /Measured 3 min ago/);
+  assert.equal(card().dataset.usageStale, '1');
   assert.equal(poll().length, 1, 'a failed poll schedules a bounded retry');
-  h.document.visibilityState = 'hidden';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
+  visibility(h, 'hidden');
   await settle();
   assert.equal(poll().length, 0, 'hiding the page clears the timer');
   h.advanceTime(600000);
-  h.document.visibilityState = 'visible';
-  h.document.dispatchEvent(new h.window.Event('visibilitychange'));
+  visibility(h, 'visible');
   await settle();
-  assert.equal(reads, 3, 'visibility restoration immediately refreshes');
-  assert.match(usageCards(h)[0].querySelector('.du-chip').textContent, /Measured 13 min ago/, 'age advances even while the new read is pending');
-  fail = false;
-  release();
-  await settle();
-  assert.equal(usageCards(h)[0].dataset.usageStale, undefined);
+  assert.equal(reads.length, 3, 'visibility restoration immediately refreshes');
+  assert.match(card().querySelector('.du-chip').textContent, /Measured 13 min ago/, 'age advances even while the new read is pending');
+  await answer(reads[2], usageOverview([usageDatabase()]));
+  assert.equal(card().dataset.usageStale, undefined);
   assert.equal(poll().length, 1);
   const pendingTimer = poll()[0][1];
   // Bot servers revalidates its own cached list while visible; leave for a page that does not.
-  h.app.navigate('resources');
-  await settle();
+  await nav(h, 'resources');
   assert.equal(poll().length, 0);
   assert.equal(h.documentListeners.has('visibilitychange'), false);
   await pendingTimer.fn();
-  assert.equal(reads, 3, 'an already queued callback cannot read after unmount');
+  assert.equal(reads.length, 3, 'an already queued callback cannot read after unmount');
 });
 
 for (const retained of [false, true]) test(`Database Usage ignores a hidden overview completion with ${retained ? 'retained stale figures' : 'no previous sample'}`, async () => {
-  const pending = [];
-  const h = ownerHarness((url, options) => {
+  const { reads, hold } = heldReads();
+  const h = await ownerView('usage', (url, options) => {
     assert.equal(url, '/api/database-usage');
     assert.equal(options.method, 'POST');
-    return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    return hold();
   });
-  h.app.navigate('usage');
-  await settle();
   if (retained) {
-    pending.shift().resolve(response(usageOverview([usageDatabase()])));
-    await settle();
+    await answer(reads.shift(), usageOverview([usageDatabase()]));
     await fire(h.nodes.get('#refresh-usage'), 'click');
-    pending.shift().reject(new Error('offline'));
-    await settle();
-    assert.equal(usageCards(h)[0].dataset.usageStale, '1');
+    await refuse(reads.shift(), 'usage unavailable');
+    const [card] = usageCards(h);
+    assert.equal(card.dataset.usageStale, '1');
+    assert.match(textOf(card), /Stale: the latest usage refresh failed/);
+    assert.equal(usageFigures(card)[0], '0.48 MB allocated', 'the last successful figures remain');
+    assert.match(h.nodes.get('#usage-status').textContent,
+      /Usage refresh failed: usage unavailable\. The figures below are from the last successful response\./);
     await fire(h.nodes.get('#refresh-usage'), 'click');
   }
   const previousCards = h.nodes.get('#usage-cards').textContent;
   const previousError = h.nodes.get('#usage-status')?.textContent;
   visibility(h, 'hidden');
-  pending.shift().resolve(response(usageOverview([usageDatabase({ pages: 200 })])));
-  await settle();
+  await answer(reads.shift(), usageOverview([usageDatabase({ pages: 200 })]));
   assert.equal(h.nodes.get('#usage-cards').textContent, previousCards, 'a hidden completion must not paint or replace cards');
   assert.equal(h.nodes.get('#usage-status')?.textContent, previousError, 'a hidden completion must not clear a retained error');
-  assert.equal([...h.timers.values()].filter(timer => timer.delay === 60000).length, 0, 'no polling while hidden');
+  assert.equal(armedTimers(h, 60000).length, 0, 'no polling while hidden');
   visibility(h, 'visible');
   await settle();
-  assert.equal(pending.length, 1, 'returning to the page starts a new overview read');
-  pending.shift().resolve(response(usageOverview([usageDatabase({ pages: 300 })])));
-  await settle();
+  assert.equal(reads.length, 1, 'returning to the page starts a new overview read');
+  await answer(reads.shift(), usageOverview([usageDatabase({ pages: 300 })]));
   assert.equal(usageFigures(usageCards(h)[0])[0], '1.23 MB allocated', 'only the new visible response is applied');
   assert.equal(usageCards(h)[0].dataset.usageStale, undefined);
   assert.equal(h.nodes.get('#usage-status'), null);
-  assert.equal([...h.timers.values()].filter(timer => timer.delay === 60000).length, 1, 'visible polling resumes');
+  assert.equal(armedTimers(h, 60000).length, 1, 'visible polling resumes');
 });
 
 test('a pending breakdown disables repeated clicks across overview refreshes and isolates visits', async () => {
-  const pending = [];
-  const h = ownerHarness(async (url) => {
-    if (url === '/api/database-usage/core') return new Promise(resolve => pending.push(resolve));
-    if (url === '/api/database-usage') return response(usageOverview([usageDatabase()]));
+  const { reads, hold } = heldReads();
+  const sample = (allocated_bytes) => usageDatabase({ usage: { allocated_bytes } });
+  let overview = sample(1000000);
+  const h = await ownerView('usage', async (url) => {
+    if (url === '/api/database-usage/core') return hold();
+    if (url === '/api/database-usage') return response(usageOverview([overview]));
     return response({ servers: [] });
   });
-  const button = () => findNode(usageCards(h)[0], n => n.localName === 'button' && n.textContent === 'Show current breakdown');
-  h.app.navigate('usage');
-  await settle();
-  await fire(button(), 'click');
-  assert.equal(button().disabled, true);
-  await fire(button(), 'click');
+  await fire(breakdownButton(h), 'click');
+  assert.equal(breakdownButton(h).disabled, true);
+  await fire(breakdownButton(h), 'click');
   await fire(h.nodes.get('#refresh-usage'), 'click');
-  await fire(button(), 'click');
-  assert.equal(pending.length, 1, 'the native disabled control excludes overlapping reads');
-  h.app.navigate('servers');
-  await settle();
-  h.app.navigate('usage');
-  await settle();
-  await fire(button(), 'click');
-  assert.equal(pending.length, 2, 'the new visit owns an independent request');
-  pending[0](response(usageDatabase({ pages: 1000 })));
-  await settle();
-  assert.equal(button().disabled, true, 'an old visit cannot clear the current loading state');
-  pending[1](response(usageDatabase({ pages: 2000 })));
-  await settle();
-  assert.equal(button().disabled, false);
-  assert.equal(usageFigures(usageCards(h)[0])[0], '8.19 MB allocated');
+  await fire(breakdownButton(h), 'click');
+  assert.equal(reads.length, 1, 'the native disabled control excludes overlapping reads');
+  await nav(h, 'servers');
+  overview = sample(2000000);
+  await nav(h, 'usage');
+  await fire(breakdownButton(h), 'click');
+  assert.equal(reads.length, 2, 'the new visit starts an independent detail read');
+  await answer(reads[0], sample(1000000));
+  assert.equal(breakdownButton(h).disabled, true, 'an old visit cannot clear the current loading state');
+  assert.equal(usageFigures(usageCards(h)[0])[0], '2.00 MB allocated', 'the old visit cannot overwrite the current overview');
+  await answer(reads[1], sample(3000000));
+  assert.equal(breakdownButton(h).disabled, false);
+  assert.equal(usageFigures(usageCards(h)[0])[0], '3.00 MB allocated');
 });
 
 const resourceCards = (h) => [...h.nodes.get('#content').querySelectorAll('.br-card')];
@@ -892,51 +819,80 @@ const resourceFact = (card, label) => [...card.querySelectorAll('.du-facts > div
 const resourceTileValue = (h, label) => [...h.nodes.get('#content').querySelectorAll('.br-kpi')]
   .find((tile) => tile.querySelector('.an-kpi-label').textContent === label).querySelector('.an-kpi-value').textContent;
 
+// Every request serves the latest `snapshot()`, so a test can change what Refresh returns.
+const resourcesView = (snapshot) => ownerView('resources', async () => response(snapshot()));
+
+const refreshResources = (h) => fire(h.nodes.get('#refresh-resources'), 'click');
+
+const bunnyView = (provider) => resourcesView(() => resourceSnapshot({ provider }));
+
+const bunnyProvider = (fields) => ({ status: 'configured', month: '2026-11', ...fields });
+
+const bunnyCosts = (h) => h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
+
+const bunnyHistory = (h) => bunnyCosts(h).querySelector('[aria-labelledby="resources-bunny-history"]');
+
+const shareWidths = (bar) => [...bar.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width));
+
 const ownerResourcePath = '/api/owner/resources?range=24h';
 
 const workspaceConfigPath = guild => `/api/guilds/${guild.id}/config`;
 
 const workspaceAnalyticsPath = guild => `/api/guilds/${guild.id}/analytics?days=30`;
 
+// Signs in, serves `reads` by path and records every other request as a write. A write
+// handler can change what the next read returns; without one, a write is unexpected.
+async function signedInView({ me, reads, write, confirm }) {
+  const writes = [];
+  const h = harness(async (url, options) => {
+    const read = { '/api/me': () => response(me()), ...reads }[url];
+    if (read) {
+      assert.equal(options.method, 'POST', url);
+      return read();
+    }
+    assert.ok(write, `unexpected request ${url}`);
+    writes.push([options.method, url, options.body && JSON.parse(options.body)]);
+    return write(url) ?? response({ changed: true });
+  }, new Map(), new Map(), confirm);
+  await h.app.init();
+  await settle();
+  return { h, content: h.nodes.get('#content'), writes };
+}
+
+const applicant = (fields = {}) => ({ user: { id: '42' }, guilds: [], can_request_server_enrollment: true, ...fields });
+
+const enrollmentView = ({ enrollments, ...options }) => signedInView({
+  me: applicant,
+  reads: { '/api/server-enrollments': enrollments },
+  ...options,
+});
+
 test('a granted admin can request enrollment before they have a workspace', async () => {
   const guild = { id: '9007199254740995', name: 'Delegate community' };
   let pending = false;
-  const h = harness(async (url, options) => {
-    assert.equal(options.method, 'POST');
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], can_enroll_server: true, is_bot_owner: false,
-    });
-    if (url === '/api/server-enrollments') return response({
+  const { h, content, writes } = await enrollmentView({
+    me: () => ({ user: { id: '42' }, guilds: [], can_enroll_server: true, is_bot_owner: false }),
+    enrollments: () => response({
       grant: { grant_id: 'captured-grant' },
       guilds: [guild],
       requests: pending ? [{ guild_id: guild.id, guild_name: guild.name, status: 'pending', request_id: 'first' }] : [],
-    });
-    if (url === `/api/server-enrollments/${guild.id}/request`) {
-      assert.deepEqual(JSON.parse(options.body), { grant_id: 'captured-grant' });
-      pending = true;
-      return response({ changed: true });
-    }
-    assert.fail(`unexpected request ${url}`);
+    }),
+    write: () => { pending = true; },
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.equal(h.nodes.get('#tabs [data-tab="servers"]'), null);
-  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
+  await clickButton(content, 'Request enrollment');
+  assert.deepEqual(writes, [['POST', `/api/server-enrollments/${guild.id}/request`, { grant_id: 'captured-grant' }]]);
   assert.match(content.textContent, /Delegate community.*Awaiting approval/);
   assert.doesNotMatch(content.textContent, /Invite bot/);
 });
 
 test('Your servers asks for both approvals only after a new applicant submits', async () => {
   const guild = { id: '9007199254740995', name: 'Starting community', access: 'manage', enrolled: false };
-  const mutations = [];
   let submitted = false;
-  const h = harness(async (url, options) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [guild], can_request_server_enrollment: true,
-    });
-    if (url === '/api/server-enrollments') return response({
+  const { h, content, writes } = await enrollmentView({
+    me: () => applicant({ guilds: [guild] }),
+    enrollments: () => response({
       grant: null,
       managed_servers: [{ ...guild, status: submitted ? 'pending' : 'bot_not_invited', can_request: !submitted }],
       admin_request: submitted ? { denied: false } : null,
@@ -944,22 +900,14 @@ test('Your servers asks for both approvals only after a new applicant submits', 
         guild_id: guild.id, guild_name: guild.name, request_id: 'server-request', status: 'pending',
         needs_admin_approval: true,
       }] : [],
-    });
-    if (url === `/api/server-enrollments/${guild.id}/request`) {
-      mutations.push(JSON.parse(options.body));
-      submitted = true;
-      return response({ changed: true });
-    }
-    assert.fail(`unexpected request ${url}`);
+    }),
+    write: () => { submitted = true; },
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.equal(h.document.querySelector('[data-tab="analytics"]'), null);
-  assert.deepEqual(mutations, []);
-  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
-  assert.deepEqual(mutations, [{}]);
+  assert.deepEqual(writes, []);
+  await clickButton(content, 'Request enrollment');
+  assert.deepEqual(writes, [['POST', `/api/server-enrollments/${guild.id}/request`, {}]]);
   assert.match(content.textContent, /Your server admin request is awaiting approval/);
   assert.match(content.textContent, /Starting community.*Awaiting server admin approval/);
 });
@@ -967,28 +915,22 @@ test('Your servers asks for both approvals only after a new applicant submits', 
 test('Your servers explains a hidden reservation and missing Discord role scope', async () => {
   const guild = { id: '9007199254740995', name: 'Available community' };
   let grant = null;
-  const h = harness(async (url) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], can_request_server_enrollment: true, role_scope_missing: true,
-    });
-    assert.equal(url, '/api/server-enrollments');
-    return response({
+  const { content } = await enrollmentView({
+    me: () => applicant({ role_scope_missing: true }),
+    enrollments: () => response({
       grant, managed_servers: [{ ...guild, status: 'bot_not_invited', can_request: true }],
       admin_request: grant ? null : { denied: false },
       requests: [], unavailable_reservations: 1,
-    });
+    }),
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.match(content.textContent, /Sign out and sign in again so jModGuard can check your server roles/);
   assert.match(content.textContent, /still uses an enrollment slot.*Ask the instance owner to release it/);
   assert.match(content.textContent, /Available community.*Bot not invited/);
-  assert.ok(![...content.querySelectorAll('button')].some(button => button.textContent === 'Request enrollment'));
+  assert.equal(buttonIn(content, 'Request enrollment'), undefined);
 
   grant = { grant_id: 'approved-grant', server_limit: 1 };
-  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
+  await clickButton(content, 'Refresh');
   assert.match(content.textContent, /Your server admin access is approved/);
   assert.match(content.textContent, /still uses an enrollment slot.*Ask the instance owner to release it/);
 });
@@ -998,61 +940,47 @@ test('Server approvals disables server approval until the matching admin request
   const application = { user_id: user, request_id: 'admin-request' };
   const server = { user_id: user, guild_id: guild, guild_name: 'Starting community', request_id: 'server-request' };
   let adminApproved = false;
-  const reviews = [];
-  const h = harness(async (url, options) => {
-    if (url === '/api/me') return response({
-      user: { id: '99' }, guilds: [], is_system_admin: true, can_request_server_enrollment: true,
-    });
-    if (url === '/api/server-enrollments/pending') return response({
-      admin_requests: adminApproved ? [] : [application],
-      requests: [{ ...server, needs_admin_approval: !adminApproved }],
-    });
-    reviews.push([url, JSON.parse(options.body)]);
-    if (url.endsWith('/approve')) adminApproved = true;
-    return response({ changed: true });
+  const { content, writes } = await signedInView({
+    me: () => ({ user: { id: '99' }, guilds: [], is_system_admin: true, can_request_server_enrollment: true }),
+    reads: {
+      '/api/server-enrollments/pending': () => response({
+        admin_requests: adminApproved ? [] : [application],
+        requests: [{ ...server, needs_admin_approval: !adminApproved }],
+      }),
+    },
+    write: (url) => { adminApproved ||= url.endsWith('/approve'); },
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   const approvals = () => [...content.querySelectorAll('button')].filter(btn => btn.textContent === 'Approve');
-  assert.equal(approvals().length, 2);
-  assert.equal(approvals()[0].disabled, false);
-  assert.equal(approvals()[1].disabled, true);
+  assert.deepEqual(approvals().map(button => button.disabled), [false, true]);
   assert.match(content.textContent, /Approve the server admin request first/);
   await fire(approvals()[0], 'click');
   await settle();
-  assert.equal(approvals().length, 1);
-  assert.equal(approvals()[0].disabled, false);
-  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Deny'), 'click');
-  assert.deepEqual(reviews, [
-    [`/api/server-admin-requests/${user}/approve`, { request_id: application.request_id }],
-    [`/api/server-enrollments/${guild}/deny`, { request_id: server.request_id }],
+  assert.deepEqual(approvals().map(button => button.disabled), [false]);
+  await clickButton(content, 'Deny');
+  assert.deepEqual(writes, [
+    ['POST', `/api/server-admin-requests/${user}/approve`, { request_id: application.request_id }],
+    ['POST', `/api/server-enrollments/${guild}/deny`, { request_id: server.request_id }],
   ]);
 });
 
 test('Your servers shows enrollment status and confirms removal before ending access', async () => {
-  const id = '9007199254740995';
-  const membership = 'live-enrollment';
-  const requestId = 'approved-request';
-  const active = { id, name: 'Set up community', icon: 'a1b2c3' };
+  const active = { id: '9007199254740995', name: 'Set up community', icon: 'a1b2c3' };
   const pending = { id: '20', name: 'Pending community' };
   const notInvited = { id: '30', name: 'Uninvited community' };
   const notEnrolled = { id: '40', name: 'Unenrolled community' };
   const approved = { id: '50', name: 'Approved community' };
+  const removal = { enrollment_id: 'live-enrollment', request_id: 'approved-request' };
   const inviteUrl = 'https://discord.com/oauth2/authorize?guild_id=50';
-  const enrollmentActions = [];
   const inviteVisits = [];
+  const confirmations = [];
   let botJoined = false;
   let finished = false;
-  const removals = [];
-  const confirmations = [];
   let confirmed = false;
   let removed = false;
-  const h = harness(async (url, options) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, can_request_server_enrollment: true,
+  const { h, writes } = await signedInView({
+    me: () => applicant({
       guilds: removed ? [] : [{ ...active, enrolled: true, access: 'manage' }],
-      enrollment_statuses: removed ? {} : { [id]: 'set_up' },
+      enrollment_statuses: removed ? {} : { [active.id]: 'set_up' },
       enrollment_guilds: [
         { ...pending, enrolled: false, enrollment_status: 'pending' },
         { ...notInvited, enrolled: false, enrollment_status: 'bot_not_invited' },
@@ -1060,42 +988,36 @@ test('Your servers shows enrollment status and confirms removal before ending ac
         { ...approved, enrolled: false, enrollment_status: 'pending' },
         ...(removed ? [{ ...active, enrolled: false, enrollment_status: 'not_enrolled' }] : []),
       ],
-    });
-    if (url === workspaceConfigPath(active)) return response({ enrollment_id: membership });
-    if (url === workspaceAnalyticsPath(active)) return response({});
-    if (url === '/api/server-enrollments') return response({
-      grant: { grant_id: 'current-grant' },
-      managed_servers: [
-        { ...active, status: removed ? 'not_enrolled' : 'set_up', can_request: removed,
-          removal: removed ? null : { enrollment_id: membership, request_id: requestId } },
-        { ...pending, status: 'pending', can_request: false },
-        { ...notInvited, status: 'bot_not_invited', can_request: true },
-        { ...notEnrolled, status: 'not_enrolled', can_request: true },
-        { ...approved, status: finished ? 'set_up' : 'pending', can_request: false },
-      ],
-      requests: [
-        { guild_id: pending.id, request_id: 'pending-request', status: 'pending' },
-        { guild_id: approved.id, request_id: 'install-request', status: 'approved', needs_install: !botJoined },
-      ],
-    });
-    if (url === '/api/server-enrollments/50/install' || url === '/api/server-enrollments/50/finish') {
-      enrollmentActions.push([url, JSON.parse(options.body)]);
-      finished = url.endsWith('/finish');
-      return response(url.endsWith('/install') ? { install_url: inviteUrl } : { changed: true });
-    }
-    if (url === `/api/server-enrollments/${id}`) {
-      removals.push([options.method, JSON.parse(options.body)]);
-      removed = true;
-      return response({ changed: true });
-    }
-    assert.fail(`unexpected request ${url}`);
-  }, new Map(), new Map(), message => {
-    confirmations.push(message);
-    return confirmed;
+    }),
+    reads: {
+      [workspaceConfigPath(active)]: () => response({ enrollment_id: removal.enrollment_id }),
+      [workspaceAnalyticsPath(active)]: () => response({}),
+      '/api/server-enrollments': () => response({
+        grant: { grant_id: 'current-grant' },
+        managed_servers: [
+          { ...active, status: removed ? 'not_enrolled' : 'set_up', can_request: removed, removal: removed ? null : removal },
+          { ...pending, status: 'pending', can_request: false },
+          { ...notInvited, status: 'bot_not_invited', can_request: true },
+          { ...notEnrolled, status: 'not_enrolled', can_request: true },
+          { ...approved, status: finished ? 'set_up' : 'pending', can_request: false },
+        ],
+        requests: [
+          { guild_id: pending.id, request_id: 'pending-request', status: 'pending' },
+          { guild_id: approved.id, request_id: 'install-request', status: 'approved', needs_install: !botJoined },
+        ],
+      }),
+    },
+    write: (url) => {
+      if (url.endsWith('/install')) return response({ install_url: inviteUrl });
+      if (url.endsWith('/finish')) finished = true;
+      else removed = true;
+    },
+    confirm: (message) => {
+      confirmations.push(message);
+      return confirmed;
+    },
   });
   h.location.assign = url => inviteVisits.push(url);
-  await h.app.init();
-  await settle();
   const header = h.document.querySelector('.workspace-header');
   const marker = () => header.querySelector('.server-enrollment-marker');
   assert.equal(header.querySelector('select, [aria-haspopup="listbox"], [role="listbox"]'), null);
@@ -1115,7 +1037,6 @@ test('Your servers shows enrollment status and confirms removal before ending ac
 
   const content = h.nodes.get('#content');
   const row = guild => [...content.querySelectorAll('li')].find(item => item.textContent.includes(guild.name));
-  const buttonIn = (parent, label) => [...parent.querySelectorAll('button')].find(button => button.textContent === label);
   const remove = () => buttonIn(row(active), 'Remove from system');
   const guide = () => content.querySelector('.setup-guidance');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
@@ -1132,8 +1053,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   await select(notEnrolled);
   assert.match(guide().textContent, /Unenrolled community.*Go to “Request enrollment”/);
   const search = content.querySelector('input[type="search"]');
-  search.value = pending.name;
-  await fire(search, 'input');
+  await setControl(search, pending.name);
   assert.equal(row(notEnrolled), undefined);
   await fire(guide().querySelector('button'), 'click');
   assert.ok(row(notEnrolled));
@@ -1142,30 +1062,30 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.match(guide().textContent, /Approved community.*Go to “Invite bot”/);
   await fire(guide().querySelector('button'), 'click');
   assert.equal(h.document.activeElement, buttonIn(row(approved), 'Invite bot'));
-  assert.deepEqual(enrollmentActions, [], 'jumping to the action does not invite the bot');
-  await fire(buttonIn(row(approved), 'Invite bot'), 'click');
+  assert.deepEqual(writes, [], 'jumping to the action does not invite the bot');
+  await clickButton(row(approved), 'Invite bot');
   assert.deepEqual(inviteVisits, [inviteUrl]);
   botJoined = true;
-  await fire(buttonIn(content, 'Refresh'), 'click');
+  await clickButton(content, 'Refresh');
   assert.equal(header.querySelector('#workspace-name').textContent, approved.name);
   assert.match(guide().textContent, /Approved community.*Go to “Finish enrollment”/);
   await fire(guide().querySelector('button'), 'click');
   assert.equal(h.document.activeElement, buttonIn(row(approved), 'Finish enrollment'));
   assert.equal(finished, false);
   assert.equal(buttonIn(row(approved), 'Invite bot'), undefined);
-  await fire(buttonIn(row(approved), 'Finish enrollment'), 'click');
+  await clickButton(row(approved), 'Finish enrollment');
   assert.equal(guide(), null, 'the updated enrollment row supersedes a still-pending profile');
-  assert.deepEqual(enrollmentActions, [
-    ['/api/server-enrollments/50/install', { request_id: 'install-request' }],
-    ['/api/server-enrollments/50/finish', { request_id: 'install-request' }],
+  assert.deepEqual(writes.splice(0), [
+    ['POST', '/api/server-enrollments/50/install', { request_id: 'install-request' }],
+    ['POST', '/api/server-enrollments/50/finish', { request_id: 'install-request' }],
   ]);
 
   await fire(remove(), 'click');
-  assert.deepEqual(removals, []);
+  assert.deepEqual(writes, []);
   assert.match(confirmations[0], /bot stays installed.*configuration and retained data.*kept/i);
   confirmed = true;
   await fire(remove(), 'click');
-  assert.deepEqual(removals, [['DELETE', { enrollment_id: membership, request_id: requestId }]]);
+  assert.deepEqual(writes, [['DELETE', `/api/server-enrollments/${active.id}`, removal]]);
   assert.match(row(active).textContent, /Not enrolled.*Request enrollment/);
   assert.equal(remove(), undefined);
 });
@@ -1173,32 +1093,26 @@ test('Your servers shows enrollment status and confirms removal before ending ac
 test('Your servers preserves approved actions with an older API response', async () => {
   const inviteUrl = 'https://discord.com/oauth2/authorize?guild_id=10';
   const approved = { guild_id: '10', guild_name: 'Approved server', status: 'approved', request_id: 'prior-request' };
-  const calls = [];
+  const visits = [];
   let installed = false;
-  const h = harness(async (url, options) => {
-    if (url === '/api/me') return response({ user: { id: '42' }, guilds: [], can_enroll_server: true });
-    if (url === '/api/server-enrollments') return response({
+  const { h, content, writes } = await enrollmentView({
+    me: () => ({ user: { id: '42' }, guilds: [], can_enroll_server: true }),
+    enrollments: () => response({
       grant: { grant_id: 'existing-grant' }, guilds: [{ id: '20', name: 'Available server' }],
       requests: [{ ...approved, needs_install: !installed }],
-    });
-    calls.push([url, JSON.parse(options.body)]);
-    return response(url.endsWith('/install') ? { install_url: inviteUrl } : { changed: true });
+    }),
+    write: url => url.endsWith('/install') ? response({ install_url: inviteUrl }) : undefined,
   });
-  const visits = [];
   h.location.assign = url => visits.push(url);
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
-  const button = text => [...content.querySelectorAll('button')].find(candidate => candidate.textContent === text);
-  assert.ok(button('Request enrollment'));
-  await fire(button('Invite bot'), 'click');
+  assert.ok(buttonIn(content, 'Request enrollment'));
+  await clickButton(content, 'Invite bot');
   assert.deepEqual(visits, [inviteUrl]);
   installed = true;
-  await fire(button('Refresh'), 'click');
-  await fire(button('Finish enrollment'), 'click');
-  assert.deepEqual(calls, [
-    ['/api/server-enrollments/10/install', { request_id: approved.request_id }],
-    ['/api/server-enrollments/10/finish', { request_id: approved.request_id }],
+  await clickButton(content, 'Refresh');
+  await clickButton(content, 'Finish enrollment');
+  assert.deepEqual(writes, [
+    ['POST', '/api/server-enrollments/10/install', { request_id: approved.request_id }],
+    ['POST', '/api/server-enrollments/10/finish', { request_id: approved.request_id }],
   ]);
 });
 
@@ -1210,36 +1124,23 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
     { id: '40', name: 'Alpha Unenrolled', status: 'not_enrolled', role: 'administrator', member_count: 1200, can_request: true },
     { id: '50', name: 'Delta Approved', status: 'pending', role: 'owner', member_count: 42, can_request: false },
   ];
-  const h = harness(async (url) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
-    });
-    if (url === '/api/server-enrollments') return response({
+  const { h, content } = await enrollmentView({
+    enrollments: () => response({
       grant: { grant_id: 'g1' },
       managed_servers: servers,
       requests: [
         { guild_id: '20', request_id: 'req-20', status: 'pending' },
         { guild_id: '50', request_id: 'req-50', status: 'approved', needs_install: true },
       ],
-    });
-    assert.fail(`unexpected request ${url}`);
+    }),
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   assert.ok(content.querySelector('.page-header h2'), 'uses Sentinel pageHeader');
   assert.equal(content.querySelector('.list, .list-row, .list-col-grow'), null, 'retires legacy daisy list markup');
   const rows = () => [...content.querySelectorAll('.sf-enrollment-row')];
   const rowNames = () => rows().map((item) => item.querySelector('.sf-enrollment-name').textContent);
 
   // Default sort: actionable rows first (approved -> requestable not_enrolled -> requestable bot_not_invited -> removable set_up -> non-actionable pending).
-  assert.deepEqual(rowNames(), [
-    'Delta Approved',
-    'Alpha Unenrolled',
-    'Charlie Uninvited',
-    'Zulu Active',
-    'Bravo Pending',
-  ]);
+  assert.deepEqual(rowNames(), ['Delta Approved', 'Alpha Unenrolled', 'Charlie Uninvited', 'Zulu Active', 'Bravo Pending']);
 
   // Rich metadata: status badges, Discord roles, member counts (omitted when null), and larger icons.
   const zulu = rows().find((item) => item.textContent.includes('Zulu Active'));
@@ -1255,56 +1156,32 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
   assert.match(bravo.textContent, /Administrator/);
   assert.doesNotMatch(bravo.textContent, /member/i, 'omits member count when null');
 
-  // Sort by Name (A-Z).
   const sortSelect = content.querySelector('select[aria-label="Sort servers"]');
   assert.ok(sortSelect.querySelector('option[value="members"]'), 'Most members sort shown when counts exist');
-  sortSelect.value = 'name';
-  await fire(sortSelect, 'change');
-  assert.deepEqual(rowNames(), [
-    'Alpha Unenrolled',
-    'Bravo Pending',
-    'Charlie Uninvited',
-    'Delta Approved',
-    'Zulu Active',
-  ]);
-
-  // Sort by Status (set_up -> pending -> not_enrolled -> bot_not_invited).
-  sortSelect.value = 'status';
-  await fire(sortSelect, 'change');
-  assert.deepEqual(rowNames(), [
-    'Zulu Active',
-    'Bravo Pending',
-    'Alpha Unenrolled',
-    'Charlie Uninvited',
-    'Delta Approved',
-  ]);
-
-  // Sort by Most members (descending, null member counts last).
-  sortSelect.value = 'members';
-  await fire(sortSelect, 'change');
-  assert.deepEqual(rowNames(), [
-    'Alpha Unenrolled',
-    'Zulu Active',
-    'Delta Approved',
-    'Bravo Pending',
-    'Charlie Uninvited',
-  ]);
+  for (const [order, expected] of [
+    ['name', ['Alpha Unenrolled', 'Bravo Pending', 'Charlie Uninvited', 'Delta Approved', 'Zulu Active']],
+    // set_up -> pending -> not_enrolled -> bot_not_invited.
+    ['status', ['Zulu Active', 'Bravo Pending', 'Alpha Unenrolled', 'Charlie Uninvited', 'Delta Approved']],
+    // Descending, null member counts last.
+    ['members', ['Alpha Unenrolled', 'Zulu Active', 'Delta Approved', 'Bravo Pending', 'Charlie Uninvited']],
+  ]) {
+    await setControl(sortSelect, order, 'change');
+    assert.deepEqual(rowNames(), expected, `sorted by ${order}`);
+  }
 
   // Search filtering, filtered-empty state, Clear search, and no false unsaved-draft dirtying.
   const search = content.querySelector('input[aria-label="Search servers by name"]');
-  search.value = 'alpha';
-  await fire(search, 'input');
+  await setControl(search, 'alpha');
   assert.deepEqual(rowNames(), ['Alpha Unenrolled']);
   assert.match(content.querySelector('.sf-enrollment-count').textContent, /1 of 5 servers/);
   assert.equal(h.app.state.dirty, undefined);
 
-  search.value = 'no-such-server';
-  await fire(search, 'input');
+  await setControl(search, 'no-such-server');
   assert.equal(rows().length, 0);
   const filteredEmpty = content.querySelector('.sf-enrollment-filtered-empty');
   assert.ok(filteredEmpty, 'renders filtered-empty state distinct from true empty state');
   assert.match(filteredEmpty.textContent, /No servers match/);
-  await fire([...filteredEmpty.querySelectorAll('button')].find((btn) => btn.textContent === 'Clear search'), 'click');
+  await clickButton(filteredEmpty, 'Clear search');
   assert.equal(rows().length, 5);
   assert.equal(h.document.activeElement, search, 'Clear search returns keyboard focus to the search input');
 });
@@ -1315,25 +1192,16 @@ test('Your servers search preserves the selected order across locale and rank ti
     status: i % 2 ? 'pending' : 'not_enrolled', can_request: i % 2 === 0,
     member_count: [null, 12, 0, 12, null, 0][i],
   }));
-  const h = harness(async url => {
-    if (url === '/api/me') return response({ user: { id: '42' }, guilds: [], can_request_server_enrollment: true });
-    if (url === '/api/server-enrollments') return response({ managed_servers: servers, requests: [] });
-    assert.fail(url);
-  });
+  const { h, content: page } = await enrollmentView({ enrollments: () => response({ managed_servers: servers, requests: [] }) });
   const rankings = h.measureManagedServerRankings();
-  await h.app.init();
-  await settle();
-  const page = h.nodes.get('#content');
   const select = page.querySelector('select[aria-label="Sort servers"]');
   const search = page.querySelector('input[aria-label="Search servers by name"]');
   for (const mode of ['name', 'actionable', 'status', 'members']) {
-    select.value = mode;
-    await fire(select, 'change');
+    await setControl(select, mode, 'change');
     const rankingsBeforeTyping = rankings();
     assert.ok(rankingsBeforeTyping > 0);
     for (const text of ['nord', ' ÉCOLE ', '東京', 'absent', '']) {
-      search.value = text;
-      await fire(search, 'input');
+      await setControl(search, text);
       const expected = servers.filter(row => row.name.toLowerCase().includes(text.trim().toLowerCase()));
       const rank = row => {
         if (mode === 'members') return row.member_count === null ? Infinity : -row.member_count;
@@ -1363,18 +1231,12 @@ test('Your servers default sort agrees with the available actions across grants 
     for (const reservation of ['none', 'pending', 'ended', 'denied', 'hidden']) {
       const requests = ['none', 'hidden'].includes(reservation) ? []
         : [{ guild_id: '30', request_id: 'req-30', status: reservation }];
-      const h = harness(async url => {
-        if (url === '/api/me') return response({
-          user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
-        });
-        if (url === '/api/server-enrollments') return response({
+      const { content } = await enrollmentView({
+        enrollments: () => response({
           grant, managed_servers: servers, requests, unavailable_reservations: Number(reservation === 'hidden'),
-        });
-        assert.fail(url);
+        }),
       });
-      await h.app.init();
-      await settle();
-      const rows = [...h.nodes.get('#content').querySelectorAll('.sf-enrollment-row')];
+      const rows = [...content.querySelectorAll('.sf-enrollment-row')];
       const requestable = grant !== null || ['none', 'ended', 'denied'].includes(reservation);
       const names = requestable
         ? ['Alpha Unenrolled', 'Bravo Uninvited', 'Zulu Removable', 'Charlie Pending', 'Omega Active']
@@ -1389,39 +1251,13 @@ test('Your servers default sort agrees with the available actions across grants 
 });
 
 test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {
-  let resolveEnrollments;
-  let mode = 'loading';
-  const h = harness(async (url) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
-    });
-    if (url === '/api/server-enrollments') {
-      if (mode === 'loading') {
-        return new Promise((resolve) => { resolveEnrollments = resolve; });
-      }
-      if (mode === 'empty') return response({ grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] });
-      if (mode === 'error') {
-        return { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'Discord temporarily unavailable' }) };
-      }
-      return response({
-        grant: null,
-        managed_servers: [{ id: '10', name: 'No Count Server', status: 'bot_not_invited', role: 'owner', member_count: null, can_request: true }],
-        requests: [],
-      });
-    }
-    assert.fail(`unexpected request ${url}`);
-  });
-  const initPromise = h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
+  const { reads, hold } = heldReads();
+  const { content } = await enrollmentView({ enrollments: hold });
   assert.ok(content.querySelector('.sf-enrollment-state[role="status"]'), 'renders designed loading state');
   assert.match(content.textContent, /Loading your servers/);
 
   // Resolve to empty list + denied admin notice.
-  mode = 'empty';
-  resolveEnrollments(response({ grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] }));
-  await initPromise;
-  await settle();
+  await answer(reads[0], { grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] });
   assert.ok(content.querySelector('.sf-empty-panel'), 'renders designed empty panel');
   assert.match(content.textContent, /No manageable Discord servers found/);
   const deniedNotice = content.querySelector('.sf-enrollment-notice.alert-error[role="status"]');
@@ -1429,16 +1265,21 @@ test('Your servers omits Most members sort when no server provides member_count 
   assert.match(deniedNotice.textContent, /Your server admin request was denied/);
 
   // Switch to error state.
-  mode = 'error';
-  await fire([...content.querySelectorAll('button')].find((btn) => btn.textContent === 'Refresh'), 'click');
+  await clickButton(content, 'Refresh');
+  reads[1].resolve(readFailure(500, 'Discord temporarily unavailable'));
+  await settle();
   const alert = content.querySelector('.sf-enrollment-notice[role="alert"]');
   assert.ok(alert, 'renders designed error alert');
   assert.match(alert.textContent, /Could not load your servers/);
   assert.match(alert.textContent, /Discord temporarily unavailable/);
 
   // Recover via Try again into a list without member_count.
-  mode = 'no-counts';
-  await fire([...alert.querySelectorAll('button')].find((btn) => btn.textContent === 'Try again'), 'click');
+  await clickButton(alert, 'Try again');
+  await answer(reads[2], {
+    grant: null,
+    managed_servers: [{ id: '10', name: 'No Count Server', status: 'bot_not_invited', role: 'owner', member_count: null, can_request: true }],
+    requests: [],
+  });
   const sortSelect = content.querySelector('select[aria-label="Sort servers"]');
   assert.equal(sortSelect.querySelector('option[value="members"]'), null, 'hides Most members sort when no member_count is present');
 });
@@ -1450,39 +1291,31 @@ test('a system admin without a server admin grant can add a bot server', async (
   let directoryUnavailable = false;
   let revokedReads = 0;
   let overlappingProfileReads = 0;
-  let releaseEarlierProfile;
-  let releaseProfile;
-  let releaseFirstDenial;
-  let releaseDirectory;
-  const earlierProfile = new Promise(resolve => { releaseEarlierProfile = resolve; });
-  const pendingProfile = new Promise(resolve => { releaseProfile = resolve; });
-  const firstDenial = new Promise(resolve => { releaseFirstDenial = resolve; });
-  const pendingDirectory = new Promise(resolve => { releaseDirectory = resolve; });
+  const earlierProfile = Promise.withResolvers();
+  const pendingProfile = Promise.withResolvers();
+  const firstDenial = Promise.withResolvers();
+  const pendingDirectory = Promise.withResolvers();
   const profile = () => response({
     user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
     can_enroll_server: !granted, can_request_server_enrollment: true, install_url: granted ? installUrl : null,
     role_discovery_incomplete: granted,
   });
   const previouslyGranted = profile();
-  const denied = { ok: false, status: 403, headers: { get: () => null },
-    text: async () => JSON.stringify({ error: 'bot owner or system admin required' }) };
+  const denied = readFailure(403, 'bot owner or system admin required');
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST');
     if (url === '/api/me') {
       if (granted) return profile();
       overlappingProfileReads++;
-      return overlappingProfileReads === 1 ? earlierProfile : pendingProfile;
+      return overlappingProfileReads === 1 ? earlierProfile.promise : pendingProfile.promise;
     }
     if (url === '/api/server-enrollments/pending') return response({ requests: [] });
     if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
     if (url === '/api/owner-servers') {
-      if (granted && directoryUnavailable) return {
-        ok: false, status: 503, headers: { get: () => null },
-        text: async () => JSON.stringify({ error: 'directory unavailable' }),
-      };
+      if (granted && directoryUnavailable) return readFailure(503, 'directory unavailable');
       if (granted) return response({ servers: observed ? [directoryServer] : [] });
       revokedReads++;
-      return revokedReads === 1 ? firstDenial : pendingDirectory;
+      return revokedReads === 1 ? firstDenial.promise : pendingDirectory.promise;
     }
     assert.fail(`unexpected request ${url}`);
   });
@@ -1498,40 +1331,37 @@ test('a system admin without a server admin grant can add a bot server', async (
   assert.equal(install?.getAttribute('href'), installUrl);
   assert.equal(install?.getAttribute('target'), '_blank');
   observed = true;
-  const refresh = () => [...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh');
-  await fire(refresh(), 'click');
+  await clickButton(content, 'Refresh');
   assert.match(content.textContent, /Alpha/);
   assert.doesNotMatch(content.textContent, /Manage server access/);
   assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
 
   directoryUnavailable = true;
-  await fire(refresh(), 'click');
+  await clickButton(content, 'Refresh');
   assert.match(content.textContent, /directory unavailable/);
   assert.equal(content.querySelector('a[aria-label^="Add server"]')?.getAttribute('href'), installUrl,
     'directory data failure leaves the current system admin able to install');
 
   granted = false;
   try {
-    await fire(refresh(), 'click');
-    const retryDiscovery = [...h.document.querySelectorAll('button')]
-      .find(button => button.textContent === 'Retry server discovery');
-    await fire(retryDiscovery, 'click');
+    await clickButton(content, 'Refresh');
+    await clickButton(h.document, 'Retry server discovery');
     assert.equal(overlappingProfileReads, 1);
-    releaseFirstDenial(denied);
+    firstDenial.resolve(denied);
     await settle();
     assert.equal(overlappingProfileReads, 2);
     assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
-    releaseEarlierProfile(previouslyGranted);
+    earlierProfile.resolve(previouslyGranted);
     await settle();
-    await fire(refresh(), 'click');
+    await clickButton(content, 'Refresh');
     assert.equal(revokedReads, 2);
     assert.equal(content.querySelector('a[aria-label^="Add server"]'), null,
       'a pending directory read cannot restore the link before authorization is confirmed');
   } finally {
-    releaseFirstDenial(denied);
-    releaseEarlierProfile(previouslyGranted);
-    releaseDirectory(denied);
-    releaseProfile(profile());
+    firstDenial.resolve(denied);
+    earlierProfile.resolve(previouslyGranted);
+    pendingDirectory.resolve(denied);
+    pendingProfile.resolve(profile());
     await settle();
   }
   assert.equal(botServersTab(), null);
@@ -1539,17 +1369,13 @@ test('a system admin without a server admin grant can add a bot server', async (
 });
 
 test('a superseded profile refresh cannot replace the workspace with startup feedback', async () => {
-  let releaseEarlier;
-  const earlierResponse = new Promise(resolve => { releaseEarlier = resolve; });
-  const warmingUp = {
-    ok: false, status: 503, headers: { get: () => null },
-    text: async () => JSON.stringify({ error: 'not ready' }),
-  };
+  const earlierProfile = Promise.withResolvers();
+  const warmingUp = readFailure(503, 'not ready');
   let reads = 0;
   const h = harness(async (url) => {
     assert.equal(url, '/api/me');
     reads++;
-    if (reads === 1) return earlierResponse;
+    if (reads === 1) return earlierProfile.promise;
     if (reads === 2) return warmingUp;
     return response({ user: { id: '42' }, guilds: [] });
   });
@@ -1564,7 +1390,7 @@ test('a superseded profile refresh cannot replace the workspace with startup fee
   await current;
   assert.equal(h.nodes.get('#main-view').classList.contains('hidden'), false);
 
-  releaseEarlier(warmingUp);
+  earlierProfile.resolve(warmingUp);
   await settle();
   assert.equal(h.nodes.get('#main-view')?.classList.contains('hidden'), false,
     'a transient response for the obsolete profile must leave the workspace visible');
@@ -1588,84 +1414,84 @@ function restoreResourcesFixture(guilds, configRead, preview = false, identity =
   return { h, calls, urls: () => calls.map(({ url }) => url) };
 }
 
+// Startup restores Bot Resources from the owner read alone, whatever the server configuration does.
+async function openRestoredResources(guilds, configRead) {
+  const fixture = restoreResourcesFixture(guilds, configRead);
+  const startup = fixture.h.app.init();
+  await settle();
+  assert.deepEqual(fixture.urls(), ['/api/me', ownerResourcePath]);
+  await startup;
+  assert.equal(fixture.h.nodes.get('#content h2')?.textContent, 'Bot Resources');
+  return fixture;
+}
+
+// An access list whose next read can fail, or stay pending until the test answers it.
+function accessList(rows) {
+  const list = { rows, failure: null, held: null };
+  list.read = () => {
+    if (list.failure) return readFailure(503, list.failure);
+    const { held } = list;
+    list.held = null;
+    return held?.promise ?? response(rows());
+  };
+  return list;
+}
+
+// A scheduled read that returns the same rows leaves the keyboard on the reviewed action.
+async function assertReadKeepsFocus(h, list, action, startRead) {
+  action.focus();
+  const held = Promise.withResolvers();
+  list.held = held;
+  await startRead();
+  assert.equal(list.held, null, 'the page started its scheduled read');
+  assert.ok(h.document.activeElement === action, 'a pending read preserves focus');
+  await answer(held, list.rows());
+  assert.ok(h.document.activeElement === action, 'refreshing the same row preserves focus');
+}
+
 test('a system admin can grant and approve enrollment without an owner workspace', async () => {
   const userId = '9007199254740997';
   const guildId = '9007199254740999';
   const requestId = 'a'.repeat(32);
   const request = { guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId };
   let pending = false;
-  let granted = false;
-  let unavailable = false;
-  let delayedRead = null;
-  const h = harness(async (url, options) => {
-    assert.equal(options.method, 'POST');
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: true,
-    });
-    if (url === '/api/server-enrollments/pending') {
-      if (unavailable) return readFailure(503, 'Approval queue temporarily unavailable');
-      if (delayedRead) {
-        const read = delayedRead;
-        delayedRead = null;
-        return read.promise;
-      }
-      return response({
-        requests: pending ? [request] : [],
-      });
-    }
-    if (url === '/api/server-admins/grant') {
-      assert.deepEqual(JSON.parse(options.body), { user_id: userId });
-      granted = true;
-      return response({ changed: true });
-    }
-    if (url === `/api/server-enrollments/${guildId}/approve`) {
-      assert.deepEqual(JSON.parse(options.body), { request_id: requestId });
+  const queue = accessList(() => ({ requests: pending ? [request] : [] }));
+  const { h, content, writes } = await signedInView({
+    me: () => ({ user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: true }),
+    reads: { '/api/server-enrollments/pending': queue.read },
+    write: (url) => {
+      if (!url.endsWith('/approve')) return;
       pending = false;
-      unavailable = true;
-      return response({ changed: true });
-    }
-    assert.fail(`unexpected request ${url}`);
+      queue.failure = 'Approval queue temporarily unavailable';
+    },
   });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Server approvals');
   assert.match(content.textContent, /No requests awaiting approval/);
-  visibility(h, 'hidden');
+  const returnAfterInterval = async () => {
+    visibility(h, 'hidden');
+    h.advanceTime(180000);
+    visibility(h, 'visible');
+    await settle();
+  };
   pending = true;
-  h.advanceTime(180000);
-  visibility(h, 'visible');
-  await settle();
+  await returnAfterInterval();
   assert.match(content.textContent, /Enrolling server/, 'returning after the refresh interval reads new requests');
   for (const ownerTab of ['server-admins', 'system-admins']) {
     assert.equal(h.nodes.get(`#tabs [data-tab="${ownerTab}"]`), null);
   }
   assert.equal(h.document.querySelector('a[href="/administration/index.html"]'), null);
-  const input = content.querySelector('input');
-  input.value = userId;
-  await fire(input, 'input');
-  const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
-  await fire(button('Grant access'), 'click');
-  assert.equal(granted, true);
-  const approve = button('Approve');
-  approve.focus();
-  const revalidation = Promise.withResolvers();
-  delayedRead = revalidation;
-  visibility(h, 'hidden');
-  h.advanceTime(180000);
-  visibility(h, 'visible');
-  await settle();
-  assert.equal(delayedRead, null, 'the queue started its scheduled read');
-  assert.ok(h.document.activeElement === approve, 'a pending queue read preserves focus');
-  revalidation.resolve(response({ requests: [request] }));
-  await settle();
-  assert.ok(h.document.activeElement === approve, 'refreshing the same request preserves focus');
+  await setControl(content.querySelector('input'), userId);
+  await clickButton(content, 'Grant access');
+  const grant = ['POST', '/api/server-admins/grant', { user_id: userId }];
+  assert.deepEqual(writes, [grant], 'the grant is sent before any approval');
+  const approve = buttonIn(content, 'Approve');
+  await assertReadKeepsFocus(h, queue, approve, returnAfterInterval);
   await fire(approve, 'click');
-  assert.equal(pending, false);
+  assert.deepEqual(writes, [grant, ['POST', `/api/server-enrollments/${guildId}/approve`, { request_id: requestId }]]);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
-  assert.equal(button('Approve'), undefined, 'a failed refresh leaves no stale approval action');
-  unavailable = false;
-  await fire(button('Refresh'), 'click');
+  assert.equal(buttonIn(content, 'Approve'), undefined, 'a failed refresh leaves no stale approval action');
+  queue.failure = null;
+  await clickButton(content, 'Refresh');
   assert.match(content.textContent, /No requests awaiting approval/);
 });
 
@@ -1673,87 +1499,49 @@ test('the owner can add and remove a system admin from the roster', async () => 
   const userId = '9007199254740997';
   const grantId = 'a'.repeat(32);
   let admins = [];
-  let unavailable = false;
-  let delayedRead = null;
-  const h = harness(async (url, options) => {
-    if (url === '/api/me') return response({
-      user: { id: '99' }, guilds: [], is_bot_owner: true, is_system_admin: false,
-    });
-    if (url === '/api/system-admins') {
-      assert.equal(options.method, 'POST');
-      if (unavailable) return readFailure(503, 'System admin roster temporarily unavailable');
-      if (delayedRead) {
-        const read = delayedRead;
-        delayedRead = null;
-        return read.promise;
-      }
-      return response({ admins });
-    }
-    if (url === '/api/system-admins/grant') {
-      assert.equal(options.method, 'POST');
-      assert.deepEqual(JSON.parse(options.body), { user_id: userId });
-      admins = [{ user_id: userId, grant_id: grantId }];
-      return response({ changed: true });
-    }
-    if (url === `/api/system-admins/${userId}`) {
-      assert.equal(options.method, 'DELETE');
-      assert.deepEqual(JSON.parse(options.body), { grant_id: grantId });
-      admins = [];
-      unavailable = true;
-      return response({ changed: true });
-    }
-    assert.fail(`unexpected request ${url}`);
+  const roster = accessList(() => ({ admins }));
+  const { h, writes } = await signedInView({
+    me: () => ({ user: { id: '99' }, guilds: [], is_bot_owner: true, is_system_admin: false }),
+    reads: {
+      '/api/owner-servers': () => response({ servers: [] }),
+      '/api/system-admins': roster.read,
+    },
+    write: (url) => {
+      admins = url.endsWith('/grant') ? [{ user_id: userId, grant_id: grantId }] : [];
+      if (!admins.length) roster.failure = 'System admin roster temporarily unavailable';
+    },
   });
-  await h.app.init();
   await fire(h.nodes.get('#hub-nav [data-hub="fleet"]'), 'click');
   await fire(h.nodes.get('#tabs [data-tab="system-admins"]'), 'click');
   const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'System admins');
   assert.match(content.textContent, /No system admins/);
-  const input = content.querySelector('input');
-  input.value = userId;
-  await fire(input, 'input');
-  const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
-  await fire(button('Grant access'), 'click');
+  await setControl(content.querySelector('input'), userId);
+  await clickButton(content, 'Grant access');
   assert.match(content.textContent, new RegExp(userId));
-  const revoke = button('Revoke access');
-  revoke.focus();
-  const revalidation = Promise.withResolvers();
-  delayedRead = revalidation;
-  const refresh = [...h.timers].find(([, timer]) => timer.delay === 180000);
-  assert.ok(refresh, 'a visible roster schedules the next refresh');
-  h.timers.delete(refresh[0]);
-  h.advanceTime(refresh[1].delay);
-  await refresh[1].fn();
-  await settle();
-  assert.equal(delayedRead, null, 'the roster started its scheduled read');
-  assert.ok(h.document.activeElement === revoke, 'a pending roster read preserves focus');
-  revalidation.resolve(response({ admins }));
-  await settle();
-  assert.ok(h.document.activeElement === revoke, 'refreshing the same grant preserves focus');
+  const revoke = buttonIn(content, 'Revoke access');
+  await assertReadKeepsFocus(h, roster, revoke, () => runTimer(h, 180000));
   await fire(revoke, 'click');
+  assert.deepEqual(writes, [
+    ['POST', '/api/system-admins/grant', { user_id: userId }],
+    ['DELETE', `/api/system-admins/${userId}`, { grant_id: grantId }],
+  ]);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
-  assert.equal(button('Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
-  unavailable = false;
-  await fire(button('Refresh'), 'click');
+  assert.equal(buttonIn(content, 'Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
+  roster.failure = null;
+  await clickButton(content, 'Refresh');
   assert.match(content.textContent, /No system admins/);
 });
 
 test('restored Bot Resources defers a slow guild configuration until Command Center opens', async () => {
   const [guild] = switcherGuilds;
   const config = Promise.withResolvers();
-  const { h, calls, urls } = restoreResourcesFixture([guild], () => config.promise);
-  const startup = h.app.init();
-  await settle();
-  assert.deepEqual(urls(), ['/api/me', ownerResourcePath]);
-  await startup;
-  assert.equal(h.nodes.get('#content h2')?.textContent, 'Bot Resources');
+  const { h, calls, urls } = await openRestoredResources([guild], () => config.promise);
 
   await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   assert.deepEqual(urls(), ['/api/me', ownerResourcePath, workspaceConfigPath(guild)]);
   assert.match(h.nodes.get('#content').textContent, /Loading your workspace/);
-  config.resolve(response({ enrollment_id: 'guild-membership' }));
-  await settle();
+  await answer(config, { enrollment_id: 'guild-membership' });
   const analytics = calls.filter(({ url }) => url === workspaceAnalyticsPath(guild));
   assert.equal(analytics.length, 1);
   assert.equal(analytics[0].method, 'POST');
@@ -1764,12 +1552,8 @@ for (const switchServer of [false, true]) {
   test(`Bot Resources stays mounted when delayed guild config arrives ${switchServer ? 'after a server switch' : 'for the same server'}`, async () => {
     const [first, second] = switcherGuilds;
     const pending = Promise.withResolvers();
-    const { h, calls, urls } = restoreResourcesFixture([first, second], url => url === workspaceConfigPath(first)
+    const { h, calls, urls } = await openRestoredResources([first, second], url => url === workspaceConfigPath(first)
       ? pending.promise : response({ enrollment_id: 'second-membership' }));
-    const startup = h.app.init();
-    await settle();
-    assert.deepEqual(urls(), ['/api/me', ownerResourcePath]);
-    await startup;
 
     await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
     assert.equal(urls().at(-1), workspaceConfigPath(first));
@@ -1785,8 +1569,7 @@ for (const switchServer of [false, true]) {
     }
     const beforeResponse = urls().slice();
     const mountedHeader = h.nodes.get('#content h2');
-    pending.resolve(response({ enrollment_id: 'first-membership' }));
-    await settle();
+    await answer(pending, { enrollment_id: 'first-membership' });
     assert.deepEqual(urls(), beforeResponse);
     assert.equal(mountedHeader.textContent, 'Bot Resources');
     assert.equal(h.nodes.get('#content h2'), mountedHeader);
@@ -1818,9 +1601,7 @@ test('retrying server discovery on Bot Resources defers a fresh enrollment until
   enrollment = 'replacement-membership';
   identity.role_discovery_incomplete = false;
   const beforeRetry = calls.length;
-  const retry = [...h.document.querySelectorAll('button')].find(button => button.textContent === 'Retry server discovery');
-  assert.ok(retry);
-  await fire(retry, 'click');
+  await clickButton(h.document, 'Retry server discovery');
   await settle();
   const discoveryCalls = urls().slice(beforeRetry).filter(url => url === '/api/me' || url === workspaceConfigPath(guild));
   assert.deepEqual(discoveryCalls, ['/api/me']);
@@ -1848,11 +1629,7 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
   assert.equal(preview.h.nodes.get('#tabs [data-tab="resources"]'), null);
   assert.ok(preview.h.nodes.get('#preview-banner'));
 
-  const owner = restoreResourcesFixture([], () => { throw new Error('no selected server'); });
-  await owner.h.app.init();
-  await settle();
-  assert.deepEqual(owner.urls(), ['/api/me', ownerResourcePath]);
-  assert.equal(owner.h.nodes.get('#content h2')?.textContent, 'Bot Resources');
+  const owner = await openRestoredResources([], () => { throw new Error('no selected server'); });
   assert.equal(owner.h.nodes.get('#workspace-name').textContent, 'Your servers');
 });
 
@@ -1863,9 +1640,10 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   snapshot.processes.bot.history.totals.db_primary_begin_timeouts = 31;
   snapshot.processes.bot.history.breakdowns.db_primary_begin_ms = [['>5s', 9], ['<=1s', 8], ['<=5s', 7], ['<=50ms', 6], ['<=250ms', 5], ['<=10ms', 4]];
   snapshot.processes.api.history.breakdowns.db_primary_begin_ms = [['<=5s', 4], ['<=250ms', 3]];
-  const h = ownerHarness(async (url, options) => { calls.push([url, options.method]); return response(snapshot); });
-  h.app.navigate('resources');
-  await settle();
+  const h = await ownerView('resources', async (url, options) => {
+    calls.push([url, options.method]);
+    return response(snapshot);
+  });
   assert.deepEqual(calls, [['/api/owner/resources?range=24h', 'POST']], 'one owner read');
   const page = h.nodes.get('#content');
   assert.equal(page.querySelector('.page-header h2').textContent, 'Bot Resources');
@@ -1885,7 +1663,7 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   assert.equal(resourceFact(bot, 'Restarts in last 24 hours'), '1');
   assert.doesNotMatch(textOf(bot), /Container filesystem|Not measured/);
   assert.equal(resourceFact(bot, 'Temporary files'), '4.1 KB of 64.0 MB in /tmp');
-  assert.ok(findNode(bot, n => n.localName === 'button' && n.textContent === 'Database Usage'), 'links to Database Usage for database size');
+  assert.ok(buttonIn(bot, 'Database Usage'), 'links to Database Usage for database size');
   assert.equal(resourceTileValue(h, 'Gateway/min'), '12.0');
   assert.equal(resourceTileValue(h, 'Discord 429s'), '2');
   assert.equal(resourceTileValue(h, 'Shard latency'), '45 ms');
@@ -1939,9 +1717,7 @@ test('Bot Resources shows idle API samples, gaps and latency upper bounds separa
     p50_ms: 1000, p95_ms: 2500, latency_requests: 2,
   });
   const month = resourceSnapshot({ range: '30d', from_secs: RESOURCE_TO - 30 * 86400, span_secs: 3600, bucket_secs: 14400, api: { history } });
-  const h = ownerHarness(async url => response(url.endsWith('range=30d') ? month : resourceSnapshot()));
-  h.app.navigate('resources');
-  await settle();
+  const h = await ownerView('resources', async url => response(url.endsWith('range=30d') ? month : resourceSnapshot()));
   await fire(h.nodes.get('#content').querySelector('[aria-label="Last 30 days"]'), 'click');
   const panel = h.nodes.get('#content').querySelector('[aria-labelledby="resources-api-activity"]');
   assert.match(textOf(panel), /Idle periods show zero requests and no latency/);
@@ -1972,9 +1748,7 @@ test('Bot Resources distinguishes history preparation failure and labels reused 
         api: { current: resourceCurrent(), history: null },
       }),
     });
-    const h = ownerHarness(async () => response(snapshot));
-    h.app.navigate('resources');
-    await settle();
+    const h = await resourcesView(() => snapshot);
     assert.equal(h.nodes.get('#resources-status').textContent, cached
       ? 'History could not be prepared. Trends are from the last successful read (stale).'
       : 'History could not be prepared. Current API values are live.');
@@ -1991,9 +1765,7 @@ test('Bot Resources says Unavailable for unread values and never shows them as z
       history: null,
     },
   });
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
+  const h = await resourcesView(() => snapshot);
   const [bot, api] = resourceCards(h);
   assert.equal(bot.querySelector('.du-health').textContent, 'Unavailable');
   assert.match(textOf(bot), /has not saved a status yet/);
@@ -2014,16 +1786,13 @@ test('Bot Resources says Unavailable for unread values and never shows them as z
 
 test('Bot Resources hides Bunny costs without config and renders partial provider history', async () => {
   let snapshot = resourceSnapshot();
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
-  const section = () => h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
+  const h = await resourcesView(() => snapshot);
+  const section = () => bunnyCosts(h);
   const detail = () => section().querySelector('[aria-label="Magic Containers month-to-date estimate components"]');
   assert.equal(section(), null);
 
   const sampledAt = new Date(RESOURCE_NOW_MS - 5 * 24 * 3600e3).toISOString();
-  snapshot = resourceSnapshot({ provider: {
-    status: 'configured', month: '2026-11',
+  snapshot = resourceSnapshot({ provider: bunnyProvider({
     magic_containers: { status: 'available', configured_resources: 1, month_to_date_usd: 2.25, projected_usd: 4.75, last_updated_secs: RESOURCE_NOW_MS / 1000 },
     magic_breakdown: { cpu: 0.02, ram: 0.30, egress: 0.75, volume: null },
     magic_cpu_hourly_averages: { sampled_at: sampledAt, min: 1.04 * 0.08, max: 1.23 * 0.08 },
@@ -2031,15 +1800,15 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
     storage: { status: 'unavailable', configured_resources: 1, month_to_date_usd: 0.005, projected_usd: 0.01, last_updated_secs: RESOURCE_NOW_MS / 1000, partial: true },
     cdn: { status: 'unavailable' },
     history: [{ month: '2026-10', magic_containers: { usd: 3.25, partial: false }, database: { usd: 0 }, storage: null }],
-  } });
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  }) });
+  await refreshResources(h);
   const panel = section();
   assert.ok(panel);
   assert.match(textOf(panel), /2026-11 \(UTC\)/);
   assert.match(textOf(panel), /Bunny’s monthly figure is the authoritative Magic Containers projection/);
   assert.match(textOf(panel), /Partial estimates cover CPU, RAM, egress, and allocated volumes when available/);
   assert.match(textOf(panel), /Projected month \(USD\)Month-to-date estimate \(USD\)/);
-  assert.equal(panel.querySelector('[aria-labelledby="resources-bunny-history"] thead th:nth-child(2)').textContent, 'Subtotal of known estimates');
+  assert.equal(bunnyHistory(h).querySelector('thead th:nth-child(2)').textContent, 'Subtotal of known estimates');
   assert.match(textOf(detail()), /CPU cost\$0\.02Estimated hourly average CPU cores per pod0\.08–0\.1/);
   assert.match(textOf(panel), /volume chart units are unverified/);
   assert.match(textOf(detail()), /VolumesNot available/);
@@ -2062,7 +1831,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   snapshot.provider.magic_cpu_hourly_averages.max = snapshot.provider.magic_cpu_hourly_averages.min;
   delete snapshot.provider.magic_cpu_hourly_averages.sampled_at;
   snapshot.provider.history[0].magic_containers = { usd: null, egress_rate_unknown: true, partial: true };
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.match(textOf(section()), /Magic Containers\$4.75Not available/);
   assert.match(textOf(section()), /EgressUnknown regional rate/);
   assert.match(textOf(detail()), /Volumes\$0\.00/);
@@ -2075,7 +1844,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   snapshot.provider.magic_containers.partial = true;
   snapshot.provider.magic_breakdown = { cpu: null, ram: null, egress: null, volume, egress_rate_unknown: false };
   delete snapshot.provider.magic_cpu_hourly_averages;
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.match(textOf(section()), /Magic Containers\$4\.75<\$0\.01 \(partial\)/);
   for (const label of ['CPU cost', 'RAM', 'Egress']) {
     assert.match(textOf(detail()), new RegExp(`${label}Not available`));
@@ -2083,7 +1852,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.match(textOf(detail()), /Volumes<\$0\.01/);
 
   snapshot = resourceSnapshot();
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.equal(section(), null);
 });
 
@@ -2092,14 +1861,10 @@ test('Bot Resources labels only incomplete Bunny database projections as partial
     status: 'partial', configured_resources: 2, partial: true, projection_partial: true,
     month_to_date_usd: 0, projected_usd: 0, last_updated_secs: RESOURCE_NOW_MS / 1000,
   };
-  const snapshot = resourceSnapshot({ provider: {
-    status: 'configured', month: '2026-11',
+  const h = await bunnyView(bunnyProvider({
     database,
     magic_containers: { status: 'available', configured_resources: 1, projected_usd: 4.75 },
-  } });
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
+  }));
   const row = (label) => [...h.nodes.get('#content')
     .querySelectorAll('[aria-label="Current Bunny costs"] tbody tr')]
     .find((tr) => tr.querySelector('th').textContent === label);
@@ -2109,19 +1874,18 @@ test('Bot Resources labels only incomplete Bunny database projections as partial
   assert.equal(row('Magic Containers').querySelector('td strong').textContent, '$4.75');
 
   database.status = 'unavailable';
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.equal(project(), '$0.00 (partial)');
   assert.match(textOf(row('Database')), /Not available · last successful figures shown/);
 
   delete database.projection_partial;
   database.status = 'partial';
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.equal(project(), '$0.00');
 });
 
 test('Bot Resources marks unknown Bunny costs in history bars and explains collector failures', async () => {
-  let provider = {
-    status: 'configured', month: '2026-11',
+  let provider = bunnyProvider({
     magic_containers: { configured_resources: 1 },
     database: { configured_resources: 1 },
     history: [
@@ -2130,15 +1894,11 @@ test('Bot Resources marks unknown Bunny costs in history bars and explains colle
       { month: '2026-09', magic_containers: { usd: null, egress_rate_unknown: true }, database: null },
       { month: '2026-10', magic_containers: { usd: 0 }, database: { usd: 0 } },
     ],
-  };
-  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
-  h.app.navigate('resources');
-  await settle();
-  const section = () => h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
-  const bars = [...section().querySelectorAll('.du-share')];
+  });
+  const h = await resourcesView(() => resourceSnapshot({ provider }));
+  const bars = [...bunnyCosts(h).querySelectorAll('.du-share')];
   assert.deepEqual(bars.map(bar => bar.classList.contains('du-share-unknown')), [false, true, true, false]);
-  assert.deepEqual(bars.map(bar => [...bar.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width))),
-    [[100], [50], [], []]);
+  assert.deepEqual(bars.map(shareWidths), [[100], [50], [], []]);
   assert.match(bars[1].getAttribute('aria-label'), /Magic Containers Unknown egress rate, Database \$1\.00/);
   assert.match(textOf(bars[2].closest('td')), /Not available/);
   assert.match(textOf(bars[3].closest('td')), /\$0\.00/);
@@ -2148,15 +1908,14 @@ test('Bot Resources marks unknown Bunny costs in history bars and explains colle
     ['collector_start_failed', /could not start. Check the API logs/],
   ]) {
     provider = { status: 'unavailable', reason };
-    await fire(h.nodes.get('#refresh-resources'), 'click');
-    assert.match(textOf(section()), message);
-    assert.equal(section().querySelector('table'), null);
+    await refreshResources(h);
+    assert.match(textOf(bunnyCosts(h)), message);
+    assert.equal(bunnyCosts(h).querySelector('table'), null);
   }
 });
 
 test('Bot Resources marks where a Bunny resource changed in the same history series', async () => {
-  const provider = {
-    status: 'configured', month: '2026-11',
+  const h = await bunnyView(bunnyProvider({
     magic_containers: { configured_resources: 1 },
     storage: { configured_resources: 1 },
     history: [
@@ -2168,42 +1927,33 @@ test('Bot Resources marks where a Bunny resource changed in the same history ser
         storage: { usd: 10.25, partial: true, resource_changed: true },
       },
     ],
-  };
-  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
-  h.app.navigate('resources');
-  await settle();
-  const history = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-history"]');
-  const [september, october] = history.querySelectorAll('tbody tr');
+  }));
+  const [september, october] = bunnyHistory(h).querySelectorAll('tbody tr');
   assert.match(textOf(september), /^2026-09\$7\.50/);
   assert.doesNotMatch(textOf(september), /resource changed/);
   assert.match(textOf(october), /^2026-10\$11\.50\$1\.25 \+ unknown egress rate \(partial\)Not available\$10\.25 \(partial\) \(resource changed\)$/);
   const bar = october.querySelector('.du-share');
   assert.ok(bar.classList.contains('du-share-unknown'));
-  assert.deepEqual([...bar.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width).toFixed(2)), ['10.87', '89.13']);
+  assert.deepEqual(shareWidths(bar).map(width => width.toFixed(2)), ['10.87', '89.13']);
   assert.match(october.querySelector('[role="img"]').getAttribute('aria-label'), /Storage \$10\.25 \(partial\) \(resource changed\)/);
-  const section = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
-  assert.match(textOf(section), /“Resource changed” marks the last month with estimates for a previously configured resource/);
+  assert.match(textOf(bunnyCosts(h)), /“Resource changed” marks the last month with estimates for a previously configured resource/);
 });
 
 test('Bot Resources renders scoped CDN usage and includes its estimates in current and historical totals', async () => {
-  const provider = {
-    status: 'configured', month: '2026-11',
+  const provider = bunnyProvider({
     magic_containers: { status: 'available', configured_resources: 1, month_to_date_usd: 2, projected_usd: 4 },
     cdn: { status: 'unavailable', configured_resources: 0 },
     history: [{ month: '2026-10', magic_containers: { usd: 1.25 } }],
-  };
-  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
-  h.app.navigate('resources');
-  await settle();
+  });
+  const h = await bunnyView(provider);
   const root = h.nodes.get('#content');
-  const cost = () => root.querySelector('[aria-labelledby="resources-bunny-costs"]');
+  const cost = () => bunnyCosts(h);
   const panel = () => root.querySelector('[aria-labelledby="resources-bunny-cdn"]');
-  const reload = () => fire(h.nodes.get('#refresh-resources'), 'click');
   assert.equal(panel(), null);
   assert.doesNotMatch(textOf(cost()), /\bCDN\b/);
 
   provider.cdn.configured_resources = 1;
-  await reload();
+  await refreshResources(h);
   assert.match(textOf(panel()), /Not available/);
   assert.doesNotMatch(textOf(panel()), /last successful|Top countries|CDN bandwidth/);
 
@@ -2223,7 +1973,7 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
     UserBalanceHistoryChart: stats.UserBalanceHistoryChart,
   };
   provider.history[0].cdn = { usd: 0.5 };
-  await reload();
+  await refreshResources(h);
   const assertUsage = () => {
     const text = textOf(panel());
     assert.match(text, /CDN bandwidth12.5 GB/);
@@ -2244,12 +1994,12 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
   assert.match(textOf(cost().querySelector('tfoot')), /Total of available estimates\$4.25\$2.13/);
   assert.match(textOf(cost()), /CDN\$0.25\$0.13/);
   assert.match(textOf(cost()), /When Standard Network pricing is configured, CDN estimates use the lowest rate/);
-  const history = cost().querySelector('[aria-labelledby="resources-bunny-history"]');
+  const history = bunnyHistory(h);
   assert.match(textOf(history.querySelector('tbody')), /2026-10\$1.75.*\$0.50/);
   assert.match(history.querySelector('[role="img"]').getAttribute('aria-label'), /CDN \$0.50/);
 
   provider.cdn.status = 'unavailable';
-  await reload();
+  await refreshResources(h);
   assertUsage();
   assert.match(textOf(panel()), /Not available · last successful figures shown/);
   assert.match(textOf(cost()), /CDN\$0.25\$0.13.*last successful figures shown/);
@@ -2257,12 +2007,12 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
   provider.cdn = { status: 'available', configured_resources: 1,
     month_to_date_usd: null, projected_usd: null, last_updated_secs: updated };
   delete provider.history[0].cdn;
-  await reload();
+  await refreshResources(h);
   assertUsage();
   assert.doesNotMatch(textOf(panel()), /Not available · last successful/);
   assert.match(textOf(cost().querySelector('tfoot')), /Total of available estimates\$4.00\$2.00/);
   assert.match(textOf(cost()), /CDNNot availableNot available/);
-  const unpricedHistory = cost().querySelector('[aria-labelledby="resources-bunny-history"]');
+  const unpricedHistory = bunnyHistory(h);
   assert.equal(unpricedHistory.querySelector('thead th:nth-child(2)').textContent, 'Subtotal of known estimates');
   assert.match(textOf(unpricedHistory.querySelector('tbody')), /2026-10\$1.25.*Not available/);
 });
@@ -2277,9 +2027,7 @@ test('Bot Resources keeps individual readings and hides local estimates even wit
     }) },
     api: { current: resourceCurrent({ memory: { program_bytes: 60 * 2 ** 20 } }) },
   });
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
+  const h = await resourcesView(() => snapshot);
   const page = h.nodes.get('#content');
   assert.doesNotMatch(textOf(page), /Local memory block estimate|Hosting cost estimate|cgroup|hosting_estimate/i);
   const [bot, api] = resourceCards(h);
@@ -2294,13 +2042,11 @@ test('Bot Resources keeps individual readings and hides local estimates even wit
 
 test('Bot Resources marks retained history stale after a failed refresh', async () => {
   let snapshot = resourceSnapshot();
-  const h = ownerHarness(async () => response(snapshot));
-  h.app.navigate('resources');
-  await settle();
+  const h = await resourcesView(() => snapshot);
   assert.equal(h.nodes.get('#resources-status'), null);
 
   snapshot = { ...snapshot, generated_at_ms: RESOURCE_NOW_MS + 180_000, history_status: 'stale' };
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.match(h.nodes.get('#resources-status').textContent, /History could not be refreshed; trends are from the last successful read \(stale\)/);
 });
 
@@ -2308,15 +2054,13 @@ test('Bot Resources marks an old status stale and re-reads on range change and R
   const calls = [];
   const current = resourceCurrent({ interval_ms: 60000, stale_after_ms: 125000, age_ms: 300000, cpu_tenths: 56,
     info: { ...resourceCurrent().info, cpu_limit: { Millicores: 8000 } } });
-  const h = ownerHarness(async (url) => {
+  const h = await ownerView('resources', async (url) => {
     calls.push(url);
     const range = url.endsWith('7d') ? { range: '7d', from_secs: RESOURCE_TO - 7 * 86400 } : {};
     const sample = calls.length < 3 ? current : { ...current, info: { ...current.info, cpu_limit: { Millicores: 1000 } } };
     const history = calls.length < 4 ? resourceHistory() : resourceHistory({ points: resourcePoints([10, 20, null, 0]) });
     return response(resourceSnapshot({ ...range, bot: { current: sample, history } }));
   });
-  h.app.navigate('resources');
-  await settle();
   const [bot, api] = resourceCards(h);
   assert.equal(bot.querySelector('.du-health').textContent, 'Stale');
   assert.match(bot.querySelector('.du-stale').textContent, /^Stale: older than 2 min 5 s/);
@@ -2331,24 +2075,16 @@ test('Bot Resources marks an old status stale and re-reads on range change and R
   assert.equal(topTick(), '66.0%');
   await fire(h.nodes.get('#content').querySelector('[aria-label="Last 7 days"]'), 'click');
   assert.notEqual(cpuPlot().getAttribute('aria-label'), originalLabel, 'the range updates the plotted times');
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.match(cpuPlot().getAttribute('aria-label'), /Average latest 30\.0%/, 'quota changes do not rescale history');
   assert.equal(topTick(), '66.0%');
-  await fire(h.nodes.get('#refresh-resources'), 'click');
+  await refreshResources(h);
   assert.equal(topTick(), '4.40%', 'a quieter range uses a lower axis maximum');
   assert.match(cpuPlot().getAttribute('aria-label'), /Average latest 0%/, 'a measured zero is present');
   assert.equal(cpuPlot().querySelector('polyline.br-tone-avg').getAttribute('points').split(' ').length, 2, 'the unsampled bucket breaks the line');
   assert.ok(cpuPlot().querySelector('circle.br-tone-avg'), 'the zero after the gap is drawn');
   assert.deepEqual(calls, ['/api/owner/resources?range=24h', ...Array(3).fill('/api/owner/resources?range=7d')]);
 });
-
-async function runHarnessInterval(h, delay = 5000) {
-  const pending = [...h.timers].find(([, timer]) => timer.repeating && timer.delay === delay);
-  assert(pending, `expected a ${delay}ms interval`);
-  h.advanceTime(delay);
-  await pending[1].fn();
-  await settle();
-}
 
 test('Bot Resources uses one freshness window without rerendering history on idle ticks', async () => {
   const snapshot = resourceSnapshot({
@@ -2366,8 +2102,7 @@ test('Bot Resources uses one freshness window without rerendering history on idl
     observe(element) { if (element.localName === 'svg') resize.set(element, this.measure); }
     disconnect() {}
   };
-  h.app.navigate('resources');
-  await settle();
+  await nav(h, 'resources');
   const [bot, api] = resourceCards(h);
   const plot = bot.querySelector('.br-metric svg');
   const linePoints = () => plot.querySelector('polyline.br-tone-avg').getAttribute('points');
@@ -2378,7 +2113,7 @@ test('Bot Resources uses one freshness window without rerendering history on idl
   }
   const mountedRenders = renders();
   assert.equal(mountedRenders, 8);
-  await runHarnessInterval(h);
+  await runTimer(h, 5000, true);
   assert.match(bot.querySelector('.du-chip').textContent, /Sampled 1 min 24 s ago/);
   assert.equal(renders() - mountedRenders, 0, 'idle freshness tick renders zero history charts');
 
@@ -2391,12 +2126,12 @@ test('Bot Resources uses one freshness window without rerendering history on idl
   assert.notEqual(linePoints(), previousPoints);
 
   h.advanceTime(36_000);
-  await runHarnessInterval(h);
+  await runTimer(h, 5000, true);
   for (const card of [bot, api]) {
     assert.equal(card.querySelector('.du-chip').textContent, 'Sampled 2 min 5 s ago');
     assert.equal(card.getAttribute('data-freshness'), 'fresh');
   }
-  await runHarnessInterval(h);
+  await runTimer(h, 5000, true);
   for (const card of [bot, api]) {
     assert.equal(card.getAttribute('data-freshness'), 'stale');
     assert.equal(card.querySelector('.du-chip').textContent, 'Sampled 2 min 10 s ago');

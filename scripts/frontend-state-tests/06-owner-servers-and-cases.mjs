@@ -5,8 +5,8 @@ import assert from '../frontend-test-assert.mjs';
 import {
   CASE_AUTHOR, CASE_ID, CASE_MODERATOR, CASE_SUBJECT, assertShortHelp, banRows, bansView, builtinRecord,
   caseDialog, caseFixture, caseHistory, caseNames, caseRecord, casesView, commandFixture, directoryServer,
-  flushMembers, iconAction, memberLabelled, memberView, ownerHarness, queuedAction, readFailure,
-  settleMemberSearch, switcherGuilds, switcherHarness, visibility,
+  flushMembers, iconAction, memberLabelled, memberView, nav, ownerHarness, queuedAction, readFailure,
+  setControl, settleMemberSearch, switcherGuilds, switcherHarness, visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
 
@@ -26,16 +26,10 @@ const listTable = (root) => root.querySelector('table:has(th[aria-sort])');
 const directoryName = (h) => h.nodes.get('#content tbody tr td:first-child').textContent;
 const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
 const triggerDebounce = (h) => [...h.timers.values()].find(timer => timer.delay === 300).fn();
-const nav = async (h, tab) => { h.app.navigate(tab); await settle(); };
 const setVis = async (h, state) => { visibility(h, state); await settle(); };
 const resolveSettle = async (fn, ...args) => { fn(...args); await settle(); };
 const initSettle = async (h) => { await h.app.init(); await settle(); };
 const clickBtn = (root, text) => fire(btn(root, text), 'click');
-
-async function setControl(el, value, event = 'input') {
-  el.value = value;
-  await fire(el, event);
-}
 
 function assertParams(params, expected, ctx = '') {
   for (const [key, value] of Object.entries(expected)) {
