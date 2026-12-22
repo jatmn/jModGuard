@@ -985,12 +985,12 @@ test('analytics range switching fetches each range once and reuses loaded ranges
     pending.shift().resolve(response(analyticsSummary(days, overrides)));
     await settle();
   };
-  const button = label => panel.querySelector(`[aria-label="${label}"]`);
-  const choose = label => fire(button(label), 'click');
+  const rangeButton = label => panel.querySelector(`[aria-label="${label}"]`);
+  const choose = label => fire(rangeButton(label), 'click');
   await answer(30);
   for (const [label, days] of [['Last 7 days', 7], ['Last 90 days', 90]]) {
     await choose(label);
-    assert.equal(button(label).getAttribute('aria-pressed'), 'true');
+    assert.equal(rangeButton(label).getAttribute('aria-pressed'), 'true');
     assert.equal(pending.length, 1, label);
     assert.equal(pending[0].url, `/api/guilds/${app.state.guilds[0].id}/analytics?days=${days}`);
     // Layout stays while the new range loads.

@@ -8,6 +8,7 @@ import globals from "globals";
 import noAdHocApiError from "./no-ad-hoc-api-error.js";
 import noAppTab from "./no-app-tab.js";
 import noAuthStatusSubstring from "./no-auth-status-substring.js";
+import noLocalSharedHelper from "./no-local-shared-helper.js";
 import testFlake from "./test-flake.js";
 
 export const frontendTests = [
@@ -123,7 +124,7 @@ export default defineConfig([
         files: frontendTests,
         linterOptions: { noInlineConfig: true },
         languageOptions: { globals: globals.node },
-        plugins: { jmodguard: { rules: { "test-flake": testFlake } } },
-        rules: { "jmodguard/test-flake": "error" },
+        plugins: { jmodguard: { rules: { "no-local-shared-helper": noLocalSharedHelper, "test-flake": testFlake } } },
+        rules: { "jmodguard/no-local-shared-helper": "error", "jmodguard/test-flake": "error" },
     },
 ]);
