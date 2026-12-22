@@ -311,6 +311,10 @@ export function visibility(h, value) {
   h.document.dispatchEvent(new h.window.Event('visibilitychange'));
 }
 
+export const button = (root, label) => findNode(root, n => n.localName === 'button' && textOf(n) === label);
+
+export const clickButton = (root, label) => fire(button(root, label), 'click');
+
 export async function nav(h, tab) {
   h.app.navigate(tab);
   await settle();

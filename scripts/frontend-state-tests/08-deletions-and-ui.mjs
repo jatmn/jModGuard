@@ -14,88 +14,149 @@ import {
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
 import {
-  banRows,
+  builtinRecord,
+  button,
   caseFixture,
   casesView,
+  clickButton,
+  commandFixture,
   configuredDashboard,
+  nav,
   ownerHarness,
+  readFailure,
+  setControl,
 } from './shared.mjs';
+
+const contentOf = h => h.nodes.get('#content');
+
+// The account ID stays on a request until its erasure completes.
+const deletionRequest = (request_id, state, fields = {}) => ({
+  request_id,
+  state,
+  subject_id: state === 'complete' ? null : '4242',
+  created_at_ms: 1,
+  result: {},
+  ...fields,
+});
+
+const OWNER_DELETIONS = '/api/owner/deletions';
+
+// One operator request, with a [server, state, fields] row for each server that recorded it.
+const fleetRequest = (request_id, rows, fields = {}) => ({
+  request_id,
+  guilds: rows.map(([guild_id, state, row]) => ({ guild_id, request: deletionRequest(request_id, state, row) })),
+  ...fields,
+});
+
+// `hosted` pairs each server with the time the bot joined it.
+const fleetList = (requests, hosted, unavailable_guilds = []) => ({
+  requests,
+  hosted_guilds: hosted.map(([guild_id, joined_at_ms]) => ({ guild_id, joined_at_ms })),
+  unavailable_guilds,
+  retention: { unconfirmed_days: 30, completed_days: 90 },
+});
+
+// Records every call, answers the list read at `path` and passes each request's own step to `answer`.
+// Anything else stays pending.
+function deletionServer(path, list, answer = () => undefined) {
+  const calls = [];
+  const serve = async (url, options) => {
+    const method = options.method || 'GET';
+    const body = options.body ? JSON.parse(options.body) : null;
+    calls.push({ method, url, enrollment: options.headers['x-jmodguard-enrollment'] || null, body });
+    if (url === path && method === 'POST') return response(list());
+    const [, id, step = ''] = url.split(path)[1]?.match(/^\/([0-9a-f]{32})(\/[a-z]+)?$/) ?? [];
+    return (id && answer(`${method}${step}`, id)) ?? new Promise(() => {});
+  };
+  const puts = () => calls.filter(({ method }) => method === 'PUT');
+  return { calls, puts, serve };
+}
+
+const PARTIAL_CREATE = response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
+
+const FULL_CREATE = response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', ok: {} }] });
+
+// Answers each create with the next reply and repeats the last one, so an extra create shows in the count.
+const creates = replies => step => {
+  if (step !== 'PUT') return undefined;
+  return replies.length > 1 ? replies.shift() : replies[0];
+};
+
+const requesterInput = h => contentOf(h).querySelector('input[placeholder="123456789012345678"]');
+
+async function recordRequest(h, account) {
+  await setControl(requesterInput(h), account);
+  await clickButton(contentOf(h), 'Record request');
+}
 
 // #1060: moderators handle deletion requests; an ID alone is never enough.
 test('a moderation-only server opens Deletions and walks a request through verify, preview and confirm', async () => {
   const subject = '4242424242424242';
   let request = null;
-  const calls = [];
-  const h = harness(async (url, options) => {
-    const method = options.method || 'GET';
-    calls.push([method, url, options.headers['x-jmodguard-enrollment'] || null, options.body ? JSON.parse(options.body) : null]);
-    if (url.endsWith('/deletions') && method === 'POST') {
-      return response({ enrollment_id: 'membership', requests: request ? [request] : [], retention: { unconfirmed_days: 30, completed_days: 90 } });
-    }
-    const match = url.match(/\/deletions\/([0-9a-f]{32})(\/[a-z]+)?$/);
-    if (match && method === 'PUT') {
-      request = { request_id: match[1], state: 'verifying', subject_id: subject, created_at_ms: 1, result: {} };
+  const { calls, puts, serve } = deletionServer('/api/guilds/987654321098765432/deletions',
+    () => ({ enrollment_id: 'membership', requests: request ? [request] : [], retention: { unconfirmed_days: 30, completed_days: 90 } }),
+    (step, id) => {
+      if (step === 'POST/preview') return response({ guild: { cases_about: 2, cases_mentioning: 1, message_snapshots: 3 }, core: { warnings: 1, active_bans: 1 } });
+      if (step === 'PUT') request = deletionRequest(id, 'verifying', { subject_id: subject });
+      if (step === 'POST/verify') request = { ...request, state: 'verified', verification: 'discord_dm' };
+      if (step === 'POST/confirm') request = { ...request, state: 'queued' };
       return response({ request });
-    }
-    if (match?.[2] === '/verify') { request = { ...request, state: 'verified', verification: 'discord_dm' }; return response({ request }); }
-    if (match?.[2] === '/preview') return response({ guild: { cases_about: 2, cases_mentioning: 1, message_snapshots: 3 }, core: { warnings: 1, active_bans: 1 } });
-    if (match?.[2] === '/confirm') { request = { ...request, state: 'queued' }; return response({ request }); }
-    return new Promise(() => {});
-  });
+    });
+  const h = harness(serve);
   Object.assign(h.app.state.guilds[0], { access: 'none', manage: false, can_ban_members: false, can_delete_cases: false, can_handle_deletions: true });
   h.app.state.config = null;
   h.app.navigate('cases');
   assert.equal(h.app.state.tab, 'deletions', 'a server opened only for deletions lands on Deletions');
   assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-tab], #tabs [data-tab]')].map((n) => n.dataset.tab), ['deletions']);
   await settle();
-  assert.ok(!calls.some(([, url]) => url.endsWith('/config')), 'Deletions needs no dashboard configuration read');
+  assert.ok(!calls.some(({ url }) => url.endsWith('/config')), 'Deletions needs no dashboard configuration read');
 
-  const input = [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
-  input.value = subject;
-  await fire(input, 'input');
-  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Record request'), 'click');
-  await settle();
-  const put = calls.find(([method]) => method === 'PUT');
-  assert.ok(put, 'the request is recorded');
-  assert.equal(put[2], 'membership', 'writes present the token the list returned');
-  assert.deepEqual(put[3], { subject_id: subject });
-  const buttons = () => [...h.document.querySelectorAll('#content button')].map((n) => n.textContent);
-  assert.ok(!buttons().includes('Confirm erasure'), 'nothing can be erased before verification');
+  await recordRequest(h, subject);
+  const [put] = puts();
+  assert.equal(puts().length, 1, 'the request is recorded once');
+  assert.equal(put.enrollment, 'membership', 'writes present the token the list returned');
+  assert.deepEqual(put.body, { subject_id: subject });
+  const confirmButton = () => button(contentOf(h), 'Confirm erasure');
+  assert.equal(confirmButton(), null, 'nothing can be erased before verification');
 
-  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Mark verified'), 'click');
-  await settle();
-  assert.deepEqual(calls.find(([, url]) => url.endsWith('/verify'))[3], { method: 'discord_dm' });
-  const confirmButton = () => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Confirm erasure');
+  await clickButton(contentOf(h), 'Mark verified');
+  assert.deepEqual(calls.find(({ url }) => url.endsWith('/verify')).body, { method: 'discord_dm' });
   assert.ok(confirmButton().disabled, 'confirmation waits for the preview');
-  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Preview what will be removed'), 'click');
-  await settle();
-  assert.match(h.nodes.get('#content').textContent, /Cases filed against them: 2/);
-  assert.match(h.nodes.get('#content').textContent, /active ban keeps only the Discord ID/);
+  await clickButton(contentOf(h), 'Preview what will be removed');
+  assert.match(contentOf(h).textContent, /Cases filed against them: 2/);
+  assert.match(contentOf(h).textContent, /active ban keeps only the Discord ID/);
   await fire(confirmButton(), 'click');
   await settle();
-  assert.ok(calls.some(([method, url]) => method === 'POST' && url.endsWith('/confirm')));
-  assert.match(h.nodes.get('#content').textContent, /In progress/);
+  assert.equal(calls.filter(({ method, url }) => method === 'POST' && url.endsWith('/confirm')).length, 1, 'the erasure starts once');
+  assert.match(contentOf(h).textContent, /In progress/);
 });
 
+const resultText = (result, subject_id = null) => deletionResultText(
+  deletionRequest('abcdef0123456789abcdef0123456789', 'complete', { subject_id, completed_at_ms: Date.UTC(2026, 10, 30), result }), 'First');
+
 test('the private deletion result names counts but never the requester', () => {
-  const sample = {
-    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: '123456789012345678', completed_at_ms: Date.UTC(2026, 10, 30),
-    result: { directory_entries: 1, message_snapshots: 4, cases_redacted: 2, retained_active_bans: 1 },
-  };
-  const text = deletionResultText(sample, 'First');
+  const counts = { directory_entries: 1, message_snapshots: 4, cases_redacted: 2, retained_active_bans: 1 };
+  const text = resultText(counts, '123456789012345678');
   assert.match(text, /reference ABCDEF01/);
   assert.match(text, /1 member-directory entries, 4 saved message snapshots, 2 moderation cases edited/);
   assert.match(text, /active ban keeps only your Discord ID/);
   assert.match(text, /were not changed/);
   assert.doesNotMatch(text, /123456789012345678/, 'non-null requester ID must not leak into the result');
   assert.doesNotMatch(text, /\d{15,}/, 'no Discord ID in the result');
-  assert.equal(deletionResultText({ ...sample, subject_id: null }, 'First'), text);
+  assert.equal(resultText(counts), text);
+});
+
+test('a zero-removal result with a retained ban does not claim nothing was stored', () => {
+  const text = resultText({ retained_active_bans: 1 });
+  assert.doesNotMatch(text, /We found no stored data about your account\./);
+  assert.match(text, /Apart from the active ban described below/);
+  assert.match(text, /active ban keeps only your Discord ID/);
 });
 
 test('View as keeps Deletions read-only', async () => {
-  const h = harness(async (url) => url.endsWith('/deletions')
-    ? response({ enrollment_id: 'membership', requests: [{ request_id: 'a'.repeat(32), state: 'verifying', subject_id: '42', created_at_ms: 1, result: {} }] })
-    : new Promise(() => {}));
+  const { serve } = deletionServer('/api/guilds/987654321098765432/deletions',
+    () => ({ enrollment_id: 'membership', requests: [deletionRequest('a'.repeat(32), 'verifying')] }));
+  const h = harness(serve);
   h.location.hash = '#preview=fixture-preview';
   h.app.capturePreviewToken();
   h.app.state.me.preview = { profile: 'administrator', guild_id: h.app.state.guilds[0].id };
@@ -108,55 +169,35 @@ test('View as keeps Deletions read-only', async () => {
 });
 
 test('fleet deletions never report completion or success for servers that did not take part', async () => {
-  const id = 'c'.repeat(32);
-  const complete = { request_id: id, state: 'complete', subject_id: null, completed_at_ms: 1, created_at_ms: 1, result: { message_snapshots: 2 } };
-  const h = ownerHarness(async (url, options) => {
-    const method = options.method || 'GET';
-    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
-      return response({ requests: [{ request_id: id, guilds: [{ guild_id: '10', request: complete }] }], hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: 5 }], unavailable_guilds: [] });
-    }
-    if (method === 'PUT') return response({ request_id: 'x', guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
-    return new Promise(() => {});
-  });
-  h.app.navigate('owner-deletions');
-  await settle();
-  const content = () => h.nodes.get('#content').textContent;
-  assert.match(content(), /Not recorded in 1 server: 20/, 'a server that joined after the request is not missing');
-  assert.match(content(), /Waiting for every server to finish/);
-  assert.doesNotMatch(content(), /Result for the requester/, 'no completion message while a server never ran');
+  const finished = ['10', 'complete', { completed_at_ms: 1, result: { message_snapshots: 2 } }];
+  const { serve } = deletionServer(OWNER_DELETIONS,
+    () => fleetList([fleetRequest('c'.repeat(32), [finished])], [['10', 0], ['20', 0], ['30', 5]]), creates([PARTIAL_CREATE]));
+  const h = ownerHarness(serve);
+  await nav(h, 'owner-deletions');
+  const content = contentOf(h).textContent;
+  assert.match(content, /Not recorded in 1 server: 20/, 'a server that joined after the request is not missing');
+  assert.match(content, /Waiting for every server to finish/);
+  assert.doesNotMatch(content, /Result for the requester/, 'no completion message while a server never ran');
 
-  const input = [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
-  input.value = '4242424242';
-  await fire(input, 'input');
-  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Record request'), 'click');
-  await settle();
+  await recordRequest(h, '4242424242');
   assert.match(h.toast().textContent, /1 server\(s\) did not accept this step/);
   assert.doesNotMatch(h.toast().textContent, /Request recorded/);
 });
 
 test('fleet deletion participation follows the earliest request time and preserves unknown server status', async () => {
-  const requestId = 'c'.repeat(32);
-  const complete = (created_at_ms) => ({
-    request_id: requestId, state: 'complete', subject_id: null, created_at_ms, completed_at_ms: 30, result: {},
-  });
+  const finished = [['10', 20], ['11', 10]].map(([guild, created_at_ms]) => [guild, 'complete', { created_at_ms, completed_at_ms: 30 }]);
   let hosted = [];
   let unavailable = [];
-  const h = ownerHarness(async (url) => url.endsWith('/api/owner/deletions') ? response({
-    requests: [{ request_id: requestId, guilds: [
-      { guild_id: '10', request: complete(20) }, { guild_id: '11', request: complete(10) },
-    ] }],
-    hosted_guilds: [{ guild_id: '10', joined_at_ms: 1 }, { guild_id: '11', joined_at_ms: 2 }, ...hosted],
-    unavailable_guilds: unavailable,
-  }) : new Promise(() => {}));
-  h.app.navigate('owner-deletions');
-  await settle();
+  const { serve } = deletionServer(OWNER_DELETIONS,
+    () => fleetList([fleetRequest('c'.repeat(32), finished)], [['10', 1], ['11', 2], ...hosted], unavailable));
+  const h = ownerHarness(serve);
+  await nav(h, 'owner-deletions');
   for (const [joined, participates] of [[9, true], [10, true], [11, false], [null, true]]) {
     for (const status of ['readable', 'unreadable', 'absent from roster']) {
-      hosted = status === 'absent from roster' ? [] : ['42', '33'].map(guild_id => ({ guild_id, joined_at_ms: joined }));
+      hosted = status === 'absent from roster' ? [] : [['42', joined], ['33', joined]];
       unavailable = status === 'readable' ? [] : ['42', '33'];
-      const refresh = [...h.document.querySelectorAll('#content button')].find(n => n.textContent === 'Refresh');
-      await fire(refresh, 'click');
-      const content = h.nodes.get('#content').textContent;
+      await clickButton(contentOf(h), 'Refresh');
+      const content = contentOf(h).textContent;
       const missing = participates && status === 'readable';
       const unknown = status === 'absent from roster' || (participates && status === 'unreadable');
       const context = JSON.stringify({ joined, status });
@@ -170,79 +211,58 @@ test('fleet deletion participation follows the earliest request time and preserv
 
 test('a partly finished fleet request confirms only previewed servers and keeps each stop reason', async () => {
   const id = 'd'.repeat(32);
-  const row = (state, extra = {}) => ({ request_id: id, state, subject_id: state === 'complete' ? null : '4242', created_at_ms: 10, result: {}, ...extra });
   let late = false;
-  const confirms = [];
-  const h = ownerHarness(async (url, options) => {
-    const method = options.method || 'GET';
-    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
-      return response({
-        requests: [{ request_id: id, guilds: [
-          { guild_id: '10', request: row(late ? 'verified' : 'complete') },
-          { guild_id: '20', request: row('verified') },
-          { guild_id: '30', request: row('attention', { attention: 'evidence_cleanup_pending' }) },
-          { guild_id: '40', request: row('attention', { attention: 'moderation_in_progress' }) },
-        ] }],
-        hosted_guilds: ['10', '20', '30', '40'].map((guild_id) => ({ guild_id, joined_at_ms: 0 })),
-        unavailable_guilds: [],
-      });
-    }
-    if (url.endsWith('/preview')) {
-      const coded = { error: 'deletion request is not in a state that allows this step', code: 'deletion_state' };
-      return response({ guilds: [
-        { guild_id: '10', ...coded },
-        { guild_id: '20', ok: { subject_id: '4242', guild: { cases_about: 1 }, core: {} } },
-        { guild_id: '30', ...coded },
-        { guild_id: '40', ...coded },
-        { guild_id: '50', error: 'this server is not assigned a guild store', code: 'guild_store_unplaced' },
-      ] });
-    }
-    if (url.endsWith('/confirm')) {
-      confirms.push(JSON.parse(options.body));
-      return response({ guilds: [{ guild_id: '20', ok: row('queued') }] });
-    }
-    return new Promise(() => {});
-  });
-  const content = () => h.nodes.get('#content').textContent;
-  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
-  h.app.navigate('owner-deletions');
-  await settle();
+  const list = () => fleetList([fleetRequest(id, [
+    ['10', late ? 'verified' : 'complete'],
+    ['20', 'verified'],
+    ['30', 'attention', { attention: 'evidence_cleanup_pending' }],
+    ['40', 'attention', { attention: 'moderation_in_progress' }],
+  ])], ['10', '20', '30', '40'].map(guild => [guild, 0]));
+  const coded = { error: 'deletion request is not in a state that allows this step', code: 'deletion_state' };
+  const { calls, serve } = deletionServer(OWNER_DELETIONS, list, step => ({
+    'POST/preview': response({ guilds: [
+      { guild_id: '10', ...coded },
+      { guild_id: '20', ok: { subject_id: '4242', guild: { cases_about: 1 }, core: {} } },
+      { guild_id: '30', ...coded },
+      { guild_id: '40', ...coded },
+      { guild_id: '50', error: 'this server is not assigned a guild store', code: 'guild_store_unplaced' },
+    ] }),
+    'POST/confirm': response({ guilds: [{ guild_id: '20', ok: deletionRequest(id, 'queued') }] }),
+  })[step]);
+  const h = ownerHarness(serve);
+  const content = () => contentOf(h).textContent;
+  const confirmButton = () => button(contentOf(h), 'Confirm erasure');
+  await nav(h, 'owner-deletions');
   assert.match(content(), /Private evidence files could not be deleted yet/, 'each stop reason survives');
   assert.match(content(), /A ban for this account is still being recorded/, 'a second reason is not hidden');
-  await fire(button('Preview what will be removed'), 'click');
-  await settle();
+  await clickButton(contentOf(h), 'Preview what will be removed');
   assert.match(content(), /Cases filed against them: 1/);
-  assert.equal(button('Confirm erasure').disabled, false, 'finished servers do not block the waiting one');
+  assert.equal(confirmButton().disabled, false, 'finished servers do not block the waiting one');
 
   // A server that becomes ready after the preview needs a fresh preview.
   late = true;
-  await fire(button('Refresh'), 'click');
-  await settle();
-  assert.equal(button('Confirm erasure').disabled, true, 'the old preview does not cover the new server');
+  await clickButton(contentOf(h), 'Refresh');
+  assert.equal(confirmButton().disabled, true, 'the old preview does not cover the new server');
   assert.match(content(), /Preview again before confirming/);
 
   late = false;
-  await fire(button('Refresh'), 'click');
+  await clickButton(contentOf(h), 'Refresh');
+  await fire(confirmButton(), 'click');
   await settle();
-  await fire(button('Confirm erasure'), 'click');
-  await settle();
-  assert.deepEqual(confirms, [{ guilds: ['20'], subject_id: '4242' }], 'confirmation names only the previewed servers and account');
+  assert.deepEqual(calls.filter(({ url }) => url.endsWith('/confirm')).map(({ body }) => body),
+    [{ guilds: ['20'], subject_id: '4242' }], 'confirmation names only the previewed servers and account');
 });
 
-test('a zero-removal result with a retained ban does not claim nothing was stored', () => {
-  const text = deletionResultText({
-    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
-    result: { retained_active_bans: 1 },
-  }, 'First');
-  assert.doesNotMatch(text, /We found no stored data about your account\./);
-  assert.match(text, /Apart from the active ban described below/);
-  assert.match(text, /active ban keeps only your Discord ID/);
-});
+async function openOwnerDeletionForm(serve, t) {
+  const h = ownerHarness(serve);
+  const input = () => requesterInput(h);
+  const find = label => button(contentOf(h), label);
+  const content = () => contentOf(h).textContent;
 
-async function openOwnerDeletionForm(h, t) {
-  const input = () => h.document.querySelector('#content input[placeholder="123456789012345678"]');
-  const button = label => [...h.document.querySelectorAll('#content button')].find(n => n.textContent === label);
-  const content = () => h.nodes.get('#content').textContent;
+  function enter(account) {
+    input().value = account;
+    dispatch(input(), 'input');
+  }
 
   async function waitForRender(description, ready) {
     const rendered = Promise.withResolvers();
@@ -265,10 +285,10 @@ async function openOwnerDeletionForm(h, t) {
   }
 
   async function record({ saved }) {
-    dispatch(button('Record request'), 'click');
+    dispatch(find('Record request'), 'click');
     await waitForRender(saved ? 'the partial-create error and saved request' : 'the new request form', () =>
-      button('Record request')?.disabled === false &&
-      Boolean(button('Start a new request instead')) === saved &&
+      find('Record request')?.disabled === false &&
+      Boolean(find('Start a new request instead')) === saved &&
       (!saved || h.toast()?.textContent.includes('Select Record request again to finish request ')));
   }
 
@@ -276,7 +296,7 @@ async function openOwnerDeletionForm(h, t) {
     const hasUpdatedRow = () => [...h.document.querySelectorAll('#content tbody tr')].some(row =>
       row.textContent.includes(status));
     assert.equal(hasUpdatedRow(), false, `the old list already contains ${status}`);
-    dispatch(button('Refresh'), 'click');
+    dispatch(find('Refresh'), 'click');
     await waitForRender(status, hasUpdatedRow);
   }
 
@@ -284,69 +304,46 @@ async function openOwnerDeletionForm(h, t) {
   await waitForRender('the initial deletion list', () => content().includes('No operator deletion requests.'));
   // The partial-create error quotes this reference. Its digits must not sign the owner out.
   t.mock.method(h.window.crypto, 'randomUUID', () => 'ab401cde-1234-4567-89ab-0123456789ab', { times: 1 });
-  return { input, button, content, record, refresh, waitForRender };
+  return { h, input, find, content, enter, record, refresh, waitForRender };
 }
 
 test('an owner request recovers a partial create under the same ID and reports the last completion', async t => {
   const id = 'e'.repeat(32);
-  const puts = [];
-  let firstPut = true;
   const day = (d) => Date.UTC(2026, 0, d);
-  let rows = [];
-  let recoveryOpen = false;
-  const h = ownerHarness(async (url, options) => {
-    const method = options.method || 'GET';
-    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
-      return response({
-        requests: rows.length ? [{ request_id: id, guilds: rows, recovery_open: recoveryOpen }] : [],
-        hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: day(20) }],
-        unavailable_guilds: ['30'],
-        retention: { unconfirmed_days: 30, completed_days: 90 },
-      });
-    }
-    const match = url.match(/\/api\/owner\/deletions\/([0-9a-f]{32})$/);
-    if (match && method === 'PUT') {
-      puts.push([match[1], JSON.parse(options.body)]);
-      if (firstPut) {
-        firstPut = false;
-        return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
-      }
-      return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', ok: {} }] });
-    }
-    return new Promise(() => {});
-  });
-  const { input, button, content, record, refresh, waitForRender } = await openOwnerDeletionForm(h, t);
-  input().value = '4242';
-  dispatch(input(), 'input');
+  let requests = [];
+  const { puts, serve } = deletionServer(OWNER_DELETIONS,
+    () => fleetList(requests, [['10', 0], ['20', 0], ['30', day(20)]], ['30']), creates([PARTIAL_CREATE, FULL_CREATE]));
+  const { h, input, find, content, enter, record, refresh, waitForRender } = await openOwnerDeletionForm(serve, t);
+  enter('4242');
   await record({ saved: true });
   assert.equal(input().value, '4242', 'a partial create keeps the entered account');
   await record({ saved: false });
-  assert.equal(puts.length, 2);
-  assert.equal(puts[1][0], puts[0][0], 'the retry reuses the original request ID');
+  assert.equal(puts().length, 2);
+  assert.equal(puts()[1].url, puts()[0].url, 'the retry reuses the original request ID');
   assert.equal(input().value, '', 'a finished create clears the form');
 
   // An unfinished request missing a server offers to record it under the same ID.
-  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: day(1), result: {} } }];
-  recoveryOpen = true;
+  const created_at_ms = day(1);
+  requests = [fleetRequest(id, [['10', 'verifying', { created_at_ms }]], { recovery_open: true })];
   await refresh('Waiting for verification');
   assert.match(content(), /Not recorded in 1 server: 20\./);
-  dispatch(button('Record in the missing servers'), 'click');
+  dispatch(find('Record in the missing servers'), 'click');
   await waitForRender('the missing-server receipt', () =>
-    button('Refresh')?.disabled === false && h.toast()?.textContent === 'Request recorded in the missing servers');
-  assert.deepEqual(puts[2], [id, { subject_id: '4242' }]);
+    find('Refresh')?.disabled === false && h.toast()?.textContent === 'Request recorded in the missing servers');
+  assert.equal(puts()[2].url, `${OWNER_DELETIONS}/${id}`);
+  assert.deepEqual(puts()[2].body, { subject_id: '4242' });
 
   // Once the API reports the window closed it can take no more servers.
-  rows = [{ guild_id: '10', request: { request_id: id, state: 'queued', subject_id: '4242', created_at_ms: day(1), result: {} } }];
-  recoveryOpen = false;
+  requests = [fleetRequest(id, [['10', 'queued', { created_at_ms }]], { recovery_open: false })];
   await refresh('In progress');
   assert.match(content(), /Not recorded in 1 server: 20\. Record a new request to cover them\./);
-  assert.equal(button('Record in the missing servers'), undefined);
+  assert.equal(find('Record in the missing servers'), null);
 
   // Both servers finished on different days; server 30 joined later and is unreadable.
-  rows = [
-    { guild_id: '10', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(3), result: { warnings: 1 } } },
-    { guild_id: '20', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(9), result: {} } },
-  ];
+  requests = [fleetRequest(id, [
+    ['10', 'complete', { created_at_ms, completed_at_ms: day(3), result: { warnings: 1 } }],
+    ['20', 'complete', { created_at_ms, completed_at_ms: day(9) }],
+  ], { recovery_open: false })];
   await refresh('Account ID removed');
   assert.doesNotMatch(content(), /their status is unknown/, 'a later-joined unreadable server does not block');
   assert.match(content(), /Result for the requester/);
@@ -355,47 +352,84 @@ test('an owner request recovers a partial create under the same ID and reports t
 });
 
 test('an owner create whose saved request ID has closed starts a new request', async t => {
-  const puts = [];
-  const h = ownerHarness(async (url, options) => {
-    const method = options.method || 'GET';
-    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
-      return response({ requests: [], hosted_guilds: [], unavailable_guilds: [] });
-    }
-    const match = url.match(/\/api\/owner\/deletions\/([0-9a-f]{32})$/);
-    if (match && method === 'PUT') {
-      puts.push(match[1]);
-      if (puts.length === 1) return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
-      // The saved ID finished in server 10 before the retry, so it is closed.
-      if (puts.length === 2) {
-        return { ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'deletion request conflicts with an existing request', code: 'deletion_conflict' }) };
-      }
-      return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', ok: {} }] });
-    }
-    return new Promise(() => {});
-  });
-  const { input, button, content, record } = await openOwnerDeletionForm(h, t);
-  input().value = '4242';
-  dispatch(input(), 'input');
+  // The saved ID finished in server 10 before the retry, so it is closed.
+  const closed = readFailure(409, 'deletion request conflicts with an existing request', 'deletion_conflict');
+  const replies = [PARTIAL_CREATE, closed, FULL_CREATE];
+  const { puts, serve } = deletionServer(OWNER_DELETIONS, () => fleetList([], []), creates(replies));
+  const { input, find, content, enter, record } = await openOwnerDeletionForm(serve, t);
+  enter('4242');
   await record({ saved: true });
   assert.match(content(), /Record request finishes request AB401CDE for account 4242/);
-  assert.ok(button('Start a new request instead'), 'the owner can leave the saved request explicitly');
+  assert.ok(find('Start a new request instead'), 'the owner can leave the saved request explicitly');
   await record({ saved: false });
-  assert.equal(puts[1], puts[0], 'a recoverable create keeps its ID');
+  assert.equal(puts()[1].url, puts()[0].url, 'a recoverable create keeps its ID');
   assert.doesNotMatch(content(), /Record request finishes request/, 'a closed ID is dropped');
   assert.equal(input().value, '4242', 'the account stays entered');
   await record({ saved: false });
-  assert.equal(puts.length, 3);
-  assert.notEqual(puts[2], puts[0], 'the next attempt starts a new request');
+  assert.equal(puts().length, 3);
+  assert.notEqual(puts()[2].url, puts()[0].url, 'the next attempt starts a new request');
   assert.equal(input().value, '');
 
   // Leaving a saved request explicitly also starts a new one.
-  input().value = '5353';
-  dispatch(input(), 'input');
-  puts.length = 0;
+  replies.unshift(PARTIAL_CREATE);
+  enter('5353');
   await record({ saved: true });
-  dispatch(button('Start a new request instead'), 'click');
+  dispatch(find('Start a new request instead'), 'click');
   assert.doesNotMatch(content(), /Record request finishes request/);
 });
+
+const workspaceConfig = (fields = {}) => ({
+  enrollment_id: 'e1',
+  settings: { prefix: '!', bot_name: '' },
+  global_settings: { prefix: '!' },
+  rules: [],
+  commands: [],
+  log_channels: [],
+  badwords: [],
+  templates: [],
+  ...fields,
+});
+
+const ruleStep = (action, fields = {}) => ({ at: 1, action, duration_minutes: 0, delete_days: 0, reason: '', ...fields });
+
+const ruleValue = (fields = {}) => ({
+  enabled: true,
+  dry_run: false,
+  params: {},
+  actions: [],
+  whitelist_roles: [],
+  whitelist_channels: [],
+  whitelist_users: [],
+  include_channels: [],
+  ...fields,
+});
+
+const ruleRecord = (rule_id, name, effective, fields = {}) => ({
+  rule_id,
+  name,
+  description: `${name} description`,
+  effective,
+  guild_override: null,
+  global: null,
+  ...fields,
+});
+
+const commandValue = (name, fields = {}) => commandFixture(name, undefined, { grant_roles: [], ...fields });
+
+const inspector = h => h.document.querySelector('.sf-wb-inspector');
+
+const inspectedRule = h => inspector(h).querySelector('#sf-rule-inspector-title').textContent;
+
+const inspectedCommand = h => inspector(h).querySelector('#sf-cmd-inspector-title').textContent;
+
+const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelector(`.sf-tri[aria-label="${rule} inspector mode"]`), label);
+
+const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr')]
+  .map(row => [row.querySelector('th').textContent, row.textContent]));
+
+const railButtons = h => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+
+const fleetHub = h => h.document.querySelector('#hub-nav [data-hub="fleet"]');
 
 test('guild log channels omit stale system mappings and block access to the system console', async () => {
   const calls = [];
@@ -408,7 +442,7 @@ test('guild log channels omit stale system mappings and block access to the syst
     { event: 'member_join', effective: '222' },
   ] };
   h.app.navigate('logchannels');
-  const content = h.nodes.get('#content');
+  const content = contentOf(h);
   assert.match(content.textContent, /Member join/i);
   assert.doesNotMatch(content.textContent, /System/i);
   assert.equal(h.document.querySelector('#tabs [data-tab="system-log-channels"]'), null);
@@ -443,21 +477,17 @@ test('system admins explicitly approve migrated channel IDs in their own workspa
   });
   await h.app.init();
   await fire(h.document.querySelector('#tabs [data-tab="system-log-channels"]'), 'click');
-  const content = h.nodes.get('#content');
+  const content = contentOf(h);
   assert.match(content.textContent, /Old per-server mappings need approval/);
   assert.match(content.textContent, /Needs approval/);
   assert.match(content.textContent, new RegExp(channelId));
-  const select = content.querySelector('select');
-  select.value = guildId;
-  await fire(select, 'change');
-  const label = 'Approve channel';
-  const button = () => [...content.querySelectorAll('button')].find(node => node.textContent === label);
+  await setControl(content.querySelector('select'), guildId, 'change');
   assert.equal(content.querySelector('input').value, channelId);
   assert.equal(saves, 0);
-  await fire(button(), 'click');
+  await clickButton(content, 'Approve channel');
   assert.equal(saves, 1);
   assert.match(content.textContent, /Approved/);
-  assert.equal(button().disabled, true);
+  assert.equal(button(content, 'Approve channel').disabled, true);
 });
 
 test('Rule inspector controls switch to Dry and Off with captured enrollment', async () => {
@@ -466,52 +496,34 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment', a
     if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
     if (url.includes('/rules/mention_spam') && options.method === 'PUT') {
       const body = JSON.parse(options.body);
-      saves.push({ url, enrollment: options.headers['x-jmodguard-enrollment'], body });
-      return response({
-        config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: body.data },
-      });
+      saves.push({ enrollment: options.headers['x-jmodguard-enrollment'], data: body.data });
+      return response({ config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: body.data } });
     }
     return response({});
   });
-  h.app.state.config = {
+  h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-cc-1',
-    settings: { prefix: '!', bot_name: 'Guard' },
-    rules: [{
-      rule_id: 'mention_spam',
-      name: 'Mention spam',
-      description: 'Limits mentions',
-      effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-      guild_override: null,
-      global: { enabled: true, dry_run: false },
-    }],
+    rules: [ruleRecord('mention_spam', 'Mention spam', ruleValue({ params: { max_mentions: 5 }, actions: [ruleStep('delete')] }),
+      { global: { enabled: true, dry_run: false } })],
     commands: [{ name: 'warn', effective: { enabled: true } }],
     log_channels: [{ event: 'automod', effective: '123456789012345678' }],
-    badwords: [],
-  };
-  h.app.navigate('rules');
-  await settle();
-  const group = h.document.querySelector('.sf-tri[aria-label="Mention spam inspector mode"]');
-  assert.ok(group, 'inspector toggle renders for settings editors');
-  const dryBtn = [...group.querySelectorAll('button')].find((b) => b.textContent === 'Dry');
-  await fire(dryBtn, 'click');
-  await settle();
+  });
+  await nav(h, 'rules');
+  await setInspectedMode(h, 'Mention spam', 'Dry');
   assert.equal(saves.length, 1);
   assert.equal(saves[0].enrollment, 'mem-cc-1');
-  assert.equal(saves[0].body.data.enabled, true);
-  assert.equal(saves[0].body.data.dry_run, true);
+  assert.equal(saves[0].data.enabled, true);
+  assert.equal(saves[0].data.dry_run, true);
 
-  const offBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Mention spam inspector mode"] button')].find((b) => b.textContent === 'Off');
-  await fire(offBtn, 'click');
-  await settle();
+  await setInspectedMode(h, 'Mention spam', 'Off');
   assert.equal(saves.length, 2);
-  assert.equal(saves[1].body.data.enabled, false);
+  assert.equal(saves[1].data.enabled, false);
 
   // Read-only users never see inline mutation controls.
   const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));
   ro.app.state.guilds[0].access = 'dashboard';
   ro.app.state.config = h.app.state.config;
-  ro.app.navigate('rules');
-  await settle();
+  await nav(ro, 'rules');
   assert.equal(ro.app.state.tab, 'analytics');
   assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
 });
@@ -519,54 +531,49 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment', a
 test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbon ignores disabled dry-run rules', async () => {
   const h = ownerHarness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e2' } : {}));
   h.app.state.config = configuredDashboard();
-  h.app.navigate('analytics');
-  await settle();
+  await nav(h, 'analytics');
   // configuredDashboard() has 1 enabled non-dry rule and 1 disabled rule with dry_run: true.
   const ribbon = h.document.querySelector('.sf-ribbon');
   assert.doesNotMatch(ribbon.textContent, /1 dry/, 'disabled rule with dry_run=true is not counted as dry in telemetry ribbon');
 
-  const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
-  assert.equal(railButtons().length, 2, 'rail lists each server');
+  assert.equal(railButtons(h).length, 2, 'rail lists each server');
   h.app.navigate('rules');
-  await fire(railButtons()[0], 'click');
+  await fire(railButtons(h)[0], 'click');
   assert.equal(h.app.state.tab, 'rules', 'reselecting the active server keeps its current page');
-  await fire(railButtons()[1], 'click');
-  await settle();
+  await fire(railButtons(h)[1], 'click');
   assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
   assert.equal(h.app.state.tab, 'analytics', 'selecting a server from a guild page opens Command Center');
   assert.equal(h.nodes.get('#content h2').textContent, 'Command Center');
-  const fleetHub = () => h.document.querySelector('#hub-nav [data-hub="fleet"]');
   assert.equal(h.document.querySelector('[data-rail-fleet]'), null);
-  assert.equal(fleetHub().textContent, 'Fleet & Access');
-  await fire(fleetHub(), 'click');
+  assert.equal(fleetHub(h).textContent, 'Fleet & Access');
+  await fire(fleetHub(h), 'click');
   assert.equal(h.app.state.tab, 'servers');
 
   // Clicking the already-selected server from Fleet returns to its workspace.
-  await fire(railButtons()[1], 'click');
-  await settle();
+  await fire(railButtons(h)[1], 'click');
   assert.equal(h.app.state.tab, 'analytics', 'clicking already-selected server from Fleet opens Command Center');
 
   await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
   assert.equal(h.app.state.tab, 'resources');
-  await fire(railButtons()[1], 'click');
+  await fire(railButtons(h)[1], 'click');
   assert.equal(h.app.state.tab, 'analytics', 'returning from an owner page opens Command Center');
 
   // Clicking a different server from Fleet switches guild and opens Command Center.
-  await fire(fleetHub(), 'click');
+  await fire(fleetHub(h), 'click');
   assert.equal(h.app.state.tab, 'servers');
-  await fire(railButtons()[0], 'click');
-  await settle();
+  await fire(railButtons(h)[0], 'click');
   assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
   assert.equal(h.app.state.tab, 'analytics', 'clicking another server from Fleet opens its Command Center');
 });
 
 test('expandable server rail shows enlarged icons, names, status, account controls, persists state, and survives blocked storage', async () => {
   const storage = new Map();
+  const longName = 'Very Long Beta Guild Name That Should Truncate Cleanly';
   const makeGuilds = () => [
     { id: '987654321098765432', name: 'Alpha Community', icon: 'hash1', enrollment_status: 'set_up', access: 'manage', can_ban_members: true, can_delete_cases: true },
-    { id: '987654321098765433', name: 'Very Long Beta Guild Name That Should Truncate Cleanly', icon: null, enrollment_status: 'pending', access: 'manage', can_ban_members: true, can_delete_cases: true },
+    { id: '987654321098765433', name: longName, icon: null, enrollment_status: 'pending', access: 'manage', can_ban_members: true, can_delete_cases: true },
   ];
-  const setupRail = (sharedStorage) => {
+  const openRail = async (sharedStorage) => {
     const h = harness(async (url) => {
       if (url === '/api/server-enrollments') return response({
         managed_servers: [{ ...makeGuilds()[1], status: 'pending' }],
@@ -578,125 +585,108 @@ test('expandable server rail shows enlarged icons, names, status, account contro
     h.app.state.guilds = makeGuilds();
     h.app.state.guildId = h.app.state.guilds[0].id;
     h.app.state.config = configuredDashboard();
-    h.app.navigate('analytics');
+    await nav(h, 'analytics');
     return h;
   };
+  const railOf = view => view.document.querySelector('#server-rail');
+  const toggleOf = view => view.document.querySelector('[data-rail-toggle]');
+  // The rail, its toggle, the page body and the name labels agree on whether it is expanded.
+  const assertRail = (view, expanded, when) => {
+    assert.equal(railOf(view).classList.contains('sf-rail-expanded'), expanded, `${when}: rail class`);
+    assert.equal(railOf(view).getAttribute('data-rail-expanded'), String(expanded), `${when}: rail state`);
+    assert.equal(view.document.querySelector('.sf-body').classList.contains('sf-body-rail-expanded'), expanded, `${when}: body class`);
+    assert.equal(toggleOf(view).getAttribute('aria-expanded'), String(expanded), `${when}: toggle state`);
+    assert.equal(toggleOf(view).getAttribute('aria-label'), expanded ? 'Collapse server rail' : 'Expand server rail', `${when}: toggle label`);
+    assert.equal(view.document.querySelectorAll('.sf-rail-guilds .sf-srv-name').length, expanded ? 2 : 0, `${when}: server names`);
+    assert.equal(Boolean(view.document.querySelector('.sf-srv-name')), expanded, `${when}: a collapsed rail has no name labels`);
+  };
 
-  const h = setupRail(storage);
-  await settle();
-  const rail = () => h.document.querySelector('#server-rail');
-  const toggle = () => h.document.querySelector('[data-rail-toggle]');
-  const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
-  const account = () => rail().querySelector('button#logout-btn');
+  const h = await openRail(storage);
+  const account = () => railOf(h).querySelector('button#logout-btn');
 
   // Default collapsed state: enlarged 32px rail icons, icon-only rows with accessible names.
-  assert.equal(rail().classList.contains('sf-rail-expanded'), false);
-  assert.equal(rail().getAttribute('data-rail-expanded'), 'false');
-  assert.equal(toggle().tagName, 'BUTTON');
-  assert.equal(toggle().getAttribute('type'), 'button');
-  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
-  assert.equal(toggle().getAttribute('aria-controls'), 'server-rail');
-  assert.equal(toggle().getAttribute('aria-label'), 'Expand server rail');
-  assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('width'), '32');
-  assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('height'), '32');
-  assert.equal(h.document.querySelectorAll('.sf-srv-name').length, 0, 'collapsed rail hides server name labels');
-  assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
-  assert.ok(railButtons()[0].querySelector('.sf-srv-dot:not(.sf-srv-dot-pending)'));
-  assert.equal(railButtons()[1].getAttribute('aria-label'), 'Very Long Beta Guild Name That Should Truncate Cleanly — Pending');
+  assertRail(h, false, 'first visit');
+  assert.equal(toggleOf(h).tagName, 'BUTTON');
+  assert.equal(toggleOf(h).getAttribute('type'), 'button');
+  assert.equal(toggleOf(h).getAttribute('aria-controls'), 'server-rail');
+  assert.equal(railButtons(h)[0].querySelector('img.server-icon').getAttribute('width'), '32');
+  assert.equal(railButtons(h)[0].querySelector('img.server-icon').getAttribute('height'), '32');
+  assert.equal(railButtons(h)[0].getAttribute('aria-label'), 'Alpha Community — Set up');
+  assert.ok(railButtons(h)[0].querySelector('.sf-srv-dot:not(.sf-srv-dot-pending)'));
+  assert.equal(railButtons(h)[1].getAttribute('aria-label'), `${longName} — Pending`);
   assert.equal(h.document.querySelector('.workspace-header :is(#owner-tools, select, #user-chip, #logout-btn)'), null);
   assert.match(account().getAttribute('aria-label'), /Sign out.*owner/);
   assert.match(account().title, /Sign out.*owner/);
-  const appearance = rail().querySelector('select[aria-label="Appearance"]');
+  const appearance = railOf(h).querySelector('select[aria-label="Appearance"]');
   assert.ok(appearance.closest('.theme-picker').querySelector('svg[aria-hidden="true"]'));
   assert.match((await openTooltip(appearance)).textContent, /Appearance.*theme/);
   assert.deepEqual([...appearance.options].map(option => option.text), ['System', 'Light', 'Dark']);
-  appearance.value = 'dark';
-  await fire(appearance, 'change');
+  await setControl(appearance, 'dark', 'change');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
   assert.equal(storage.get('jmodguard.theme'), 'dark');
 
   // Expand rail: shows brand name, full server names with tooltip title, accessible enrollment status, and the account card.
-  await fire(toggle(), 'click');
-  await settle();
-  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
-  assert.equal(rail().getAttribute('data-rail-expanded'), 'true');
-  assert.equal(toggle().getAttribute('aria-expanded'), 'true');
-  assert.equal(toggle().getAttribute('aria-label'), 'Collapse server rail');
+  await fire(toggleOf(h), 'click');
+  assertRail(h, true, 'toggled open');
   assert.equal(h.document.querySelector('.sf-brand-name').textContent, 'jModGuard');
-  assert.equal(railButtons()[0].querySelector('.sf-srv-name').textContent, 'Alpha Community');
-  assert.equal(railButtons()[0].textContent, 'Alpha Community');
-  assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
-  assert.equal(railButtons()[1].querySelector('.sf-srv-name').textContent, 'Very Long Beta Guild Name That Should Truncate Cleanly');
-  assert.equal(railButtons()[1].querySelector('.sf-srv-name').getAttribute('title'), 'Very Long Beta Guild Name That Should Truncate Cleanly');
-  assert.equal(railButtons()[1].querySelector('.sf-srv-status').textContent, 'Pending');
-  assert.ok(railButtons()[1].querySelector('.sf-srv-dot-pending'));
+  assert.equal(railButtons(h)[0].querySelector('.sf-srv-name').textContent, 'Alpha Community');
+  assert.equal(railButtons(h)[0].textContent, 'Alpha Community');
+  assert.equal(railButtons(h)[0].getAttribute('aria-label'), 'Alpha Community — Set up');
+  assert.equal(railButtons(h)[1].querySelector('.sf-srv-name').textContent, longName);
+  assert.equal(railButtons(h)[1].querySelector('.sf-srv-name').getAttribute('title'), longName);
+  assert.equal(railButtons(h)[1].querySelector('.sf-srv-status').textContent, 'Pending');
+  assert.ok(railButtons(h)[1].querySelector('.sf-srv-dot-pending'));
   assert.equal(account().querySelector('#user-chip').textContent, 'owner');
   assert.match(account().textContent, /Sign out/);
-  assert.doesNotMatch(rail().textContent, /Fleet & Access/);
+  assert.doesNotMatch(railOf(h).textContent, /Fleet & Access/);
   assert.equal(storage.get('jmodguard.railExpanded'), 'true');
 
   // Selection and the Fleet hub keep working while expanded and leave expanded state intact.
-  await fire(railButtons()[1], 'click');
-  await settle();
+  await fire(railButtons(h)[1], 'click');
   assert.equal(h.app.state.guildId, '987654321098765433');
-  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+  assertRail(h, true, 'after selecting a server');
   const pending = h.nodes.get('.setup-guidance button');
   assert.match(pending.textContent, /Enrollment pending.*Your servers/);
   assert.equal(h.document.querySelectorAll('.setup-guidance').length, 1);
   await fire(pending, 'click');
-  await settle();
   assert.equal(h.app.state.tab, 'server-enrollment');
   const notices = h.document.querySelectorAll('.setup-guidance');
   assert.equal(notices.length, 1, 'Your servers only shows the enrollment notice for a manager');
   assert.equal(notices[0].getAttribute('aria-label'), 'Server enrollment');
   assert.match(notices[0].textContent, /Awaiting approval/);
-  await fire(h.document.querySelector('#hub-nav [data-hub="fleet"]'), 'click');
-  await settle();
+  await fire(fleetHub(h), 'click');
   assert.equal(h.app.state.tab, 'servers');
   assert.equal(h.nodes.get('.setup-guidance'), null);
-  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+  assertRail(h, true, 'on the Fleet hub');
 
   // Reloading restores the persisted expanded preference.
-  const reloaded = setupRail(storage);
-  await settle();
-  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
-  assert.equal(reloaded.document.querySelector('[data-rail-toggle]').getAttribute('aria-expanded'), 'true');
-  assert.equal(reloaded.document.querySelectorAll('.sf-rail-guilds .sf-srv-name').length, 2);
+  const reloaded = await openRail(storage);
+  assertRail(reloaded, true, 'after a reload');
 
   // Collapsing updates the DOM and persists false.
-  await fire(reloaded.document.querySelector('[data-rail-toggle]'), 'click');
-  await settle();
-  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
-  assert.equal(reloaded.document.querySelector('[data-rail-toggle]').getAttribute('aria-expanded'), 'false');
-  assert.equal(reloaded.document.querySelectorAll('.sf-rail-guilds .sf-srv-name').length, 0);
+  await fire(toggleOf(reloaded), 'click');
+  assertRail(reloaded, false, 'toggled closed');
   assert.equal(storage.get('jmodguard.railExpanded'), 'false');
 
   // Cross-tab storage events sync rail state without remounting.
-  reloaded.window.dispatchEvent(new reloaded.window.StorageEvent('storage', { key: 'jmodguard.railExpanded', newValue: 'true' }));
-  await settle();
-  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
-  assert.equal(reloaded.document.querySelector('.sf-body').classList.contains('sf-body-rail-expanded'), true);
-  reloaded.window.dispatchEvent(new reloaded.window.StorageEvent('storage', { key: 'jmodguard.railExpanded', newValue: 'false' }));
-  await settle();
-  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
-  assert.equal(reloaded.document.querySelector('.sf-body').classList.contains('sf-body-rail-expanded'), false);
+  for (const expanded of [true, false]) {
+    reloaded.window.dispatchEvent(new reloaded.window.StorageEvent('storage', { key: 'jmodguard.railExpanded', newValue: String(expanded) }));
+    await settle();
+    assertRail(reloaded, expanded, `another tab stored ${expanded}`);
+  }
 
   // Blocked browser storage starts collapsed without throwing and toggles cleanly in memory.
-  const blockedStorage = { get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } };
-  const blocked = setupRail(blockedStorage);
-  await settle();
-  assert.equal(blocked.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
-  await fire(blocked.document.querySelector('[data-rail-toggle]'), 'click');
-  await settle();
-  assert.equal(blocked.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
+  const blocked = await openRail({ get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } });
+  assertRail(blocked, false, 'storage blocked');
+  await fire(toggleOf(blocked), 'click');
+  assertRail(blocked, true, 'toggled open while storage is blocked');
 });
 
 test('an unpinned server rail collapses only after changing workspace pages', async () => {
   const storage = new Map([['jmodguard.railExpanded', 'true']]);
   const h = harness(undefined, storage, undefined, null);
   h.app.state.config = { ...configuredDashboard(), global_settings: {}, settings_override: {} };
-  h.app.navigate('settings');
-  await settle();
+  await nav(h, 'settings');
   const expanded = () => h.nodes.get('[data-rail-toggle]').getAttribute('aria-expanded');
   const pin = h.nodes.get('.sf-rail-head button[aria-label="Keep open"]');
   assert.equal(pin?.getAttribute('aria-pressed'), 'true', 'saved expansion restores a pinned rail');
@@ -706,9 +696,7 @@ test('an unpinned server rail collapses only after changing workspace pages', as
   await fire(h.nodes.get('#tabs [data-tab="settings"]'), 'click');
   assert.equal(expanded(), 'true', 'reselecting the current page leaves the unpinned rail open');
 
-  const input = h.nodes.get('#content input[type="text"]');
-  input.value = 'new';
-  await fire(input, 'input');
+  await setControl(h.nodes.get('#content input[type="text"]'), 'new');
   const rules = () => h.nodes.get('#tabs [data-tab="rules"]');
   await fire(rules(), 'click');
   await fire(h.nodes.get('[data-confirm-cancel]'), 'click');
@@ -725,60 +713,39 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   const puts = [];
   const h = harness(async (url, options) => {
     if (options?.method === 'PUT') {
-      puts.push({ url, body: JSON.parse(options.body) });
-      return response({ config_patch: { kind: 'rule', id: 'onboarding_bot_trap', scope: 'guild', value: JSON.parse(options.body).data } });
+      const body = JSON.parse(options.body);
+      puts.push(body);
+      return response({ config_patch: { kind: 'rule', id: 'onboarding_bot_trap', scope: 'guild', value: body.data } });
     }
     return response({});
   });
-  const trapEffective = { enabled: true, dry_run: false, params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 }, actions: [], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] };
-  h.app.state.config = {
+  const mention = (purge_last_hour, role, dry_run) => ruleValue({
+    dry_run, params: { max_mentions: 5 }, actions: [ruleStep('ban', { purge_last_hour })], whitelist_roles: [role],
+  });
+  const mentionOverride = mention(true, '222', false);
+  const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 } });
+  const invite = ruleValue({ enabled: false, params: { allowlist_codes: [] }, actions: [ruleStep('delete')] });
+  h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-wb-1',
-    settings: { prefix: '!', bot_name: 'Guard' },
     rules: [
-      {
-        rule_id: 'mention_spam',
-        name: 'Mention spam',
-        description: 'Limits mentions',
-        effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: true, reason: '' }], whitelist_roles: ['222'], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-        guild_override: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: true, reason: '' }], whitelist_roles: ['222'] },
-        global: { enabled: true, dry_run: true, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: false, reason: '' }], whitelist_roles: ['111'], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-      },
-      {
-        rule_id: 'onboarding_bot_trap',
-        name: 'Onboarding bot trap',
-        description: 'Catches onboarding bots',
-        effective: trapEffective,
-        guild_override: trapEffective,
-        global: null,
-      },
-      {
-        rule_id: 'invite',
-        name: 'Invite links',
-        description: 'Blocks Discord invites',
-        effective: { enabled: false, dry_run: false, params: { allowlist_codes: [] }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-        guild_override: null,
-        global: { enabled: false, dry_run: false, params: { allowlist_codes: [] }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }] },
-      },
+      ruleRecord('mention_spam', 'Mention spam', mentionOverride, { guild_override: mentionOverride, global: mention(false, '111', true) }),
+      ruleRecord('onboarding_bot_trap', 'Onboarding bot trap', trap, { guild_override: trap }),
+      ruleRecord('invite', 'Invite links', invite, { global: invite }),
     ],
-    commands: [],
     log_channels: [{ event: 'automod', effective: '999888777666555444' }],
-    badwords: [],
-  };
-  h.app.navigate('rules');
-  await settle();
-  const inspector = () => h.document.querySelector('.sf-wb-inspector');
-  assert.ok(inspector(), 'rule inspector renders beside the rule list');
-  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Mention spam');
-  assert.match(inspector().textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
+  });
+  await nav(h, 'rules');
+  assert.ok(inspector(h), 'rule inspector renders beside the rule list');
+  assert.equal(inspectedRule(h), 'Mention spam');
+  assert.match(inspector(h).textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
 
   // Switch to Global Diff tab inside the inline inspector: detects purge_last_hour, swapped role IDs, and labels matching fields.
-  const diffTab = [...inspector().querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff');
-  await fire(diffTab, 'click');
-  const diffRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
-  assert.match(diffRows.Enabled, /Matches global/, 'equal field on a stored guild override says Matches global');
-  assert.match(diffRows.Mode, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
-  assert.match(diffRows.Actions, /purge 1h[\s\S]*Override/, 'ban purge_last_hour difference is detected');
-  assert.match(diffRows.Exemptions, /111[\s\S]*222[\s\S]*Override/, 'swapped exemption role ID is detected');
+  await fire([...inspector(h).querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff'), 'click');
+  const rows = diffRows(h);
+  assert.match(rows.Enabled, /Matches global/, 'equal field on a stored guild override says Matches global');
+  assert.match(rows.Mode, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
+  assert.match(rows.Actions, /purge 1h[\s\S]*Override/, 'ban purge_last_hour difference is detected');
+  assert.match(rows.Exemptions, /111[\s\S]*222[\s\S]*Override/, 'swapped exemption role ID is detected');
   assert.equal(h.app.isDirty(), false, 'switching inspector view never marks drafts dirty');
 
   // Keyboard-operable selection button switches to Onboarding bot trap, and Off sends expected state.
@@ -786,216 +753,136 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.ok(trapSelectBtn, 'rule list exposes a focusable selection button');
   assert.equal(trapSelectBtn.getAttribute('aria-pressed'), 'false');
   await fire(trapSelectBtn, 'click');
-  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Onboarding bot trap');
-  const offBtn = [...inspector().querySelectorAll('.sf-tri[aria-label="Onboarding bot trap inspector mode"] button')].find((b) => b.textContent === 'Off');
-  await fire(offBtn, 'click');
-  await settle();
+  assert.equal(inspectedRule(h), 'Onboarding bot trap');
+  await setInspectedMode(h, 'Onboarding bot trap', 'Off');
   assert.equal(puts.length, 1);
-  assert.deepEqual(puts[0].body.expected, trapEffective, 'onboarding trap inline toggle includes expected rule');
-  assert.equal(puts[0].body.data.enabled, false);
+  assert.deepEqual(puts[0].expected, trap, 'onboarding trap inline toggle includes expected rule');
+  assert.equal(puts[0].data.enabled, false);
 
   // Zero-match filter hides the inspector instead of leaving an unrelated rule editable.
   const search = h.document.querySelector('input[aria-label="Filter automod rules"]');
-  search.value = 'no-matching-rule-xyz';
-  await fire(search, 'input');
+  await setControl(search, 'no-matching-rule-xyz');
   assert.equal(h.app.isDirty(), false, 'rule search never marks drafts dirty');
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 0);
-  assert.equal(inspector(), null, 'zero-match search hides the inspector');
+  assert.equal(inspector(h), null, 'zero-match search hides the inspector');
 
   // Matching search shows only matching rule and updates inspector.
-  search.value = 'invite';
-  await fire(search, 'input');
+  await setControl(search, 'invite');
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 1);
-  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Invite links');
+  assert.equal(inspectedRule(h), 'Invite links');
 });
 
 test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {
   const h = harness(async () => response({}));
-  h.app.state.config = {
+  const warn = commandValue('warn', { roles: ['111'] });
+  const warnOverride = commandValue('warn', { cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] });
+  const ban = commandValue('ban');
+  const softban = commandValue('softban');
+  const ping = commandValue('ping', { category: 'Utility', cooldown_secs: 5 });
+  h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-cmd-1',
-    settings: { prefix: '!', bot_name: 'Guard' },
-    rules: [],
     commands: [
-      {
-        name: 'warn',
-        scope: 'guild',
-        builtin: true,
-        guild_override: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] },
-        global: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], roles: ['111'], grant_roles: [] },
-        default: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], roles: ['111'], grant_roles: [] },
-        effective: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] },
-      },
-      {
-        name: 'ban',
-        scope: 'global',
-        builtin: true,
-        guild_override: null,
-        global: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: false, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
-        default: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
-        effective: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
-      },
-      {
-        name: 'softban',
-        scope: 'default',
-        builtin: true,
-        guild_override: null,
-        global: null,
-        default: { name: 'softban', category: 'Moderation', description: 'Softban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
-        effective: { name: 'softban', category: 'Moderation', description: 'Softban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
-      },
-      {
-        name: 'ping',
-        scope: 'global',
-        builtin: true,
-        guild_override: null,
-        global: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
-        default: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
-        effective: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
-      },
+      builtinRecord(warnOverride, { scope: 'guild', guild_override: warnOverride, global: warn, default: warn }),
+      builtinRecord(ban, { global: commandValue('ban', { enabled: false }), default: ban }),
+      builtinRecord(softban, { scope: 'default', global: null, default: softban }),
+      builtinRecord(ping, { global: ping, default: ping }),
     ],
-    log_channels: [],
-    badwords: [],
-  };
-  h.app.navigate('commands');
-  await settle();
-  const inspector = () => h.document.querySelector('.sf-wb-inspector');
-  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!warn');
-  const warnRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
+  });
+  await nav(h, 'commands');
+  assert.equal(inspectedCommand(h), '!warn');
+  const warnRows = diffRows(h);
   assert.match(warnRows.Cooldown, /0s[\s\S]*10s[\s\S]*Override/);
   assert.match(warnRows['Role restrictions'], /111[\s\S]*222[\s\S]*Override/, 'swapped role restriction ID flags Override');
   assert.match(warnRows['Role grants'], /None[\s\S]*333[\s\S]*Override/, 'role grants are compared separately from restrictions');
 
+  const inspect = name => fire(h.document.querySelector(`.commands-table button[aria-label="Inspect ${name}"]`), 'click');
   // Stale disabled global seed on a built-in without guild_override uses resolved default (shipped default, no false Override).
-  const banBtn = h.document.querySelector('.commands-table button[aria-label="Inspect ban"]');
-  assert.ok(banBtn, 'command row exposes keyboard-focusable Inspect icon button');
-  await fire(banBtn, 'click');
-  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!ban');
-  assert.match(inspector().textContent, /shipped default/);
-  const banRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
-  assert.match(banRows.State, /Enabled[\s\S]*Enabled[\s\S]*Inherited/, 'ignores stale disabled global seed for built-in');
+  await inspect('ban');
+  assert.equal(inspectedCommand(h), '!ban');
+  assert.match(inspector(h).textContent, /shipped default/);
+  assert.match(diffRows(h).State, /Enabled[\s\S]*Enabled[\s\S]*Inherited/, 'ignores stale disabled global seed for built-in');
 
   // Keyboard selection button selects shipped built-in softban and shows shipped default baseline (not Server only).
-  const softbanBtn = h.document.querySelector('.commands-table button[aria-label="Inspect softban"]');
-  assert.ok(softbanBtn, 'command row exposes focusable Inspect button for softban');
-  await fire(softbanBtn, 'click');
-  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!softban');
-  assert.match(inspector().textContent, /shipped default/);
-  assert.doesNotMatch(inspector().textContent, /Server only/);
+  await inspect('softban');
+  assert.equal(inspectedCommand(h), '!softban');
+  assert.match(inspector(h).textContent, /shipped default/);
+  assert.doesNotMatch(inspector(h).textContent, /Server only/);
 
-  const filter = h.document.querySelector('select[aria-label="Filter commands by category"]');
-  filter.value = 'Utility';
-  await fire(filter, 'change');
+  await setControl(h.document.querySelector('select[aria-label="Filter commands by category"]'), 'Utility', 'change');
   assert.equal(h.app.isDirty(), false, 'category filter never marks drafts dirty');
   assert.equal(h.document.querySelectorAll('.commands-table tbody tr').length, 1);
-  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!ping');
+  assert.equal(inspectedCommand(h), '!ping');
 });
 
 test('Log Channels routing nav preserves focused stream across refreshes and restores All streams', async () => {
   const h = harness(async () => response({}));
-  h.app.state.config = {
+  h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-log-1',
-    settings: { prefix: '!' },
-    rules: [],
-    commands: [],
     log_channels: [
       { event: 'automod', effective: '111222333444555666', ignore: { users: [], channels: [] } },
       { event: 'member_join', effective: '0', ignore: { users: [], channels: [] } },
     ],
-    badwords: [],
-  };
-  h.app.navigate('logchannels');
-  await settle();
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'default shows all streams');
-  const navButtons = [...h.document.querySelectorAll('.sf-log-nav-btn')];
-  assert.equal(navButtons.length, 3, 'All streams + 2 event streams');
-  await fire(navButtons[2], 'click');
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1, 'focuses selected stream');
-  assert.match(h.document.querySelector('.log-channel-card').textContent, /Member join/i);
+  });
+  const cards = () => h.document.querySelectorAll('.log-channel-card');
+  const streams = () => h.document.querySelectorAll('.sf-log-nav-btn');
+  await nav(h, 'logchannels');
+  assert.equal(cards().length, 2, 'default shows all streams');
+  assert.equal(streams().length, 3, 'All streams + 2 event streams');
+  await fire(streams()[2], 'click');
+  assert.equal(cards().length, 1, 'focuses selected stream');
+  assert.match(cards()[0].textContent, /Member join/i);
 
   // A background receipt or save remounting Content keeps the focused stream selected.
   h.app.renderTab();
   await settle();
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1, 'focused stream survives renderTab remount');
-  assert.match(h.document.querySelector('.log-channel-card').textContent, /Member join/i);
+  assert.equal(cards().length, 1, 'focused stream survives renderTab remount');
+  assert.match(cards()[0].textContent, /Member join/i);
 
-  await fire(h.document.querySelectorAll('.sf-log-nav-btn')[0], 'click');
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'All streams restores full list');
+  await fire(streams()[0], 'click');
+  assert.equal(cards().length, 2, 'All streams restores full list');
 
   // Switching to another guild resets focused stream cleanly.
-  await fire(h.document.querySelectorAll('.sf-log-nav-btn')[2], 'click');
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1);
+  await fire(streams()[2], 'click');
+  assert.equal(cards().length, 1);
   h.app.state.guildId = h.app.state.guilds[1].id;
   h.app.state.config = { ...h.app.state.config, enrollment_id: 'mem-log-2' };
   h.app.renderTab();
   await settle();
-  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'guild switch resets focused log stream');
+  assert.equal(cards().length, 2, 'guild switch resets focused log stream');
 });
 
 test('Workbench preserves filters across same-server refreshes, resets across server switches, and renders ban delete_days, invite allowlist, command behavior diff, and global/fenced rule toggles', async () => {
   const pendingSaves = [];
   const h = harness((url, options) => {
     if (options?.method === 'PUT') {
-      return new Promise((resolve) => pendingSaves.push({ url, body: JSON.parse(options.body), resolve }));
+      return new Promise((resolve) => pendingSaves.push({ body: JSON.parse(options.body), resolve }));
     }
     return Promise.resolve(response({}));
   });
-  h.app.state.config = {
-    enrollment_id: 'mem-s1',
-    settings: { prefix: '!' },
-    rules: [
-      {
-        rule_id: 'invite',
-        name: 'Invite links',
-        description: 'Blocks Discord invites',
-        effective: { enabled: true, dry_run: false, params: { allowlist_codes: ['partner1'] }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 3, purge_last_hour: false, reason: 'Promo' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-        guild_override: null,
-        global: { enabled: true, dry_run: false, params: { allowlist_codes: ['partner1'] }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 3, purge_last_hour: false, reason: 'Promo' }] },
-      },
-    ],
-    commands: [
-      {
-        name: 'custom_welcome',
-        scope: 'guild',
-        builtin: false,
-        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
-        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
-        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
-        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
-      },
-    ],
-    log_channels: [],
-    badwords: [],
+  const inviteRules = () => {
+    const invite = ruleValue({ params: { allowlist_codes: ['partner1'] }, actions: [ruleStep('ban', { delete_days: 3, reason: 'Promo' })] });
+    return [ruleRecord('invite', 'Invite links', invite, { global: invite })];
   };
+  const ruleSearch = () => h.document.querySelector('input[aria-label="Filter automod rules"]');
+  h.app.state.config = workspaceConfig({ enrollment_id: 'mem-s1', rules: inviteRules() });
 
   // Invite allowlist summary + ban delete_days preview + filter persistence across renderTab().
-  h.app.navigate('rules');
-  await settle();
-  const ruleInsp = h.document.querySelector('.sf-wb-inspector');
-  assert.match(ruleInsp.textContent, /isn't on the allowed list/, 'invite allowlist summary reflects allowlist_codes');
-  assert.match(ruleInsp.textContent, /delete 3d/, 'ban escalation preview renders delete_days');
+  await nav(h, 'rules');
+  assert.match(inspector(h).textContent, /isn't on the allowed list/, 'invite allowlist summary reflects allowlist_codes');
+  assert.match(inspector(h).textContent, /\(delete 3d\): Promo[\s\S]*\(delete 3d, Promo\)/, 'the escalation step and the log preview render delete_days');
 
-  const ruleSearch = h.document.querySelector('input[aria-label="Filter automod rules"]');
-  ruleSearch.value = 'invite';
-  await fire(ruleSearch, 'input');
+  await setControl(ruleSearch(), 'invite');
   h.app.renderTab();
   await settle();
-  assert.equal(h.document.querySelector('input[aria-label="Filter automod rules"]').value, 'invite', 'rule filter persists across same-server refresh');
+  assert.equal(ruleSearch().value, 'invite', 'rule filter persists across same-server refresh');
 
   // Pending rule mode save ignores late response after switching servers.
-  const dryBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Invite links inspector mode"] button')].find((b) => b.textContent === 'Dry');
-  const savePromise = fire(dryBtn, 'click');
+  const savePromise = setInspectedMode(h, 'Invite links', 'Dry');
   assert.equal(pendingSaves.length, 1);
   assert.equal(pendingSaves[0].body.scope, 'guild');
   // Switch server before the PUT resolves.
   h.app.state.guildId = h.app.state.guilds[1].id;
-  h.app.state.config = {
-    enrollment_id: 'mem-s2',
-    settings: { prefix: '?' },
-    rules: [{ ...h.app.state.config.rules[0], effective: { ...h.app.state.config.rules[0].effective, dry_run: false } }],
-    commands: [],
-    log_channels: [],
-    badwords: [],
-  };
+  h.app.state.config = workspaceConfig({ enrollment_id: 'mem-s2', settings: { prefix: '?' }, rules: inviteRules() });
   pendingSaves[0].resolve(response({ config_patch: { kind: 'rule', id: 'invite', scope: 'guild', value: { ...pendingSaves[0].body.data, dry_run: true } } }));
   await savePromise;
   await settle();
@@ -1004,200 +891,139 @@ test('Workbench preserves filters across same-server refreshes, resets across se
   // Server switch resets rule search filter.
   h.app.renderTab();
   await settle();
-  assert.equal(h.document.querySelector('input[aria-label="Filter automod rules"]').value, '', 'server switch resets rule filter');
+  assert.equal(ruleSearch().value, '', 'server switch resets rule filter');
 
   // Global workspace (guildId === "0") sends scope: "global".
   h.app.state.guildId = '0';
   h.app.state.guilds.push({ id: '0', name: 'Global', access: 'manage' });
   h.app.state.config = { ...h.app.state.config, enrollment_id: null };
-  h.app.navigate('rules');
-  await settle();
-  const globalDry = [...h.document.querySelectorAll('.sf-tri[aria-label="Invite links inspector mode"] button')].find((b) => b.textContent === 'Dry');
-  const globalSave = fire(globalDry, 'click');
+  await nav(h, 'rules');
+  const globalSave = setInspectedMode(h, 'Invite links', 'Dry');
   assert.equal(pendingSaves.at(-1).body.scope, 'global', 'global workbench rule toggle targets global scope');
   pendingSaves.at(-1).resolve(response({ config_patch: { kind: 'rule', id: 'invite', scope: 'global', value: pendingSaves.at(-1).body.data } }));
   await globalSave;
   await settle();
 
   // Command diff includes behavior comparison, including parameter changes within a matching step count/type.
+  const welcome = template => commandFixture('custom_welcome', { kind: 'plan', params: { steps: [{ type: 'reply', template }] } });
   h.app.state.guildId = h.app.state.guilds[0].id;
-  h.app.state.config = {
+  h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-s1',
-    settings: { prefix: '!' },
-    rules: [],
-    commands: [
-      {
-        name: 'custom_welcome',
-        scope: 'guild',
-        builtin: false,
-        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Welcome aboard!' }] } } },
-        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hi' }] } } },
-        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hi' }] } } },
-        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Welcome aboard!' }] } } },
-      },
-    ],
-    log_channels: [],
-    badwords: [],
-  };
-  h.app.navigate('commands');
-  await settle();
-  const cmdRows = Object.fromEntries([...h.document.querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
-  assert.match(cmdRows.Behavior, /template=Hi[\s\S]*template=Welcome aboard![\s\S]*Override/, 'command plan step parameter changes are displayed and flagged as Override');
+    commands: [{
+      name: 'custom_welcome',
+      scope: 'guild',
+      builtin: false,
+      guild_override: welcome('Welcome aboard!'),
+      global: welcome('Hi'),
+      default: welcome('Hi'),
+      effective: welcome('Welcome aboard!'),
+    }],
+  });
+  await nav(h, 'commands');
+  assert.match(diffRows(h).Behavior, /template=Hi[\s\S]*template=Welcome aboard![\s\S]*Override/, 'command plan step parameter changes are displayed and flagged as Override');
 });
+
+function assertClasses(node, label, present, retired) {
+  assert.ok(node, `${label} renders`);
+  for (const name of present) assert.ok(node.classList.contains(name), `${label} has .${name}`);
+  for (const name of retired) assert.equal(node.classList.contains(name), false, `${label} has no daisy .${name}`);
+}
 
 test('DataTable and direct Mantine Table use Mantine striping and row borders without daisy classes', async () => {
   const { fetchImpl } = caseFixture();
   const h = harness(fetchImpl);
-  const casesRoot = await casesView(h);
-  await settle();
-  const region = casesRoot.querySelector('.table-scroll[role="region"]');
+  const region = (await casesView(h)).querySelector('.table-scroll[role="region"]');
   assert.ok(region, 'DataTable preserves its scrollable region wrapper');
   assert.equal(region.getAttribute('aria-label'), 'Scrollable data table');
   const caseTable = region.querySelector('table');
-  assert.ok(caseTable.classList.contains('mantine-Table-table'), 'DataTable renders Mantine Table');
-  assert.ok(caseTable.classList.contains('case-table'), 'DataTable keeps page-specific table class');
-  assert.equal(caseTable.classList.contains('table'), false, 'daisy .table class is removed');
-  assert.equal(caseTable.classList.contains('table-zebra'), false, 'daisy .table-zebra class is removed');
+  const retired = ['table', 'table-zebra'];
+  assertClasses(caseTable, 'case DataTable', ['mantine-Table-table', 'case-table'], retired);
   assert.equal(caseTable.style.getPropertyValue('--table-striped-color'), 'var(--panel2)');
   assert.equal(caseTable.style.getPropertyValue('--table-border-color'), 'var(--shell-border)');
-  const caseBody = caseTable.querySelector('tbody');
-  assert.ok(caseBody.classList.contains('mantine-Table-tbody'), 'DataTable uses Mantine Table.Tbody');
-  const caseRow = caseBody.querySelector('tr');
-  assert.ok(caseRow.classList.contains('mantine-Table-tr'), 'DataTable rows use Mantine Table.Tr');
+  assertClasses(caseTable.querySelector('tbody'), 'case DataTable body', ['mantine-Table-tbody'], []);
+  const caseRow = caseTable.querySelector('tbody tr');
+  assertClasses(caseRow, 'case DataTable row', ['mantine-Table-tr'], []);
   assert.equal(caseRow.getAttribute('data-striped'), 'even', 'zebra tables match even-row striping via Mantine prop');
   assert.equal(caseRow.getAttribute('data-with-row-border'), 'true', 'row borders come from Mantine Table');
 
-  h.app.state.config = {
-    settings: { prefix: '!' },
-    rules: [],
-    commands: [
-      {
-        name: 'warn',
-        scope: 'guild',
-        builtin: true,
-        guild_override: null,
-        global: null,
-        default: { name: 'warn', category: 'Moderation', description: 'Warn a member', permission: 'Moderate Members', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'warn', params: {} } },
-        effective: { name: 'warn', category: 'Moderation', description: 'Warn a member', permission: 'Moderate Members', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'warn', params: {} } },
-      },
-    ],
-    log_channels: [],
-    badwords: [],
-  };
-  h.app.navigate('commands');
-  await settle();
-  const cmdTable = h.document.querySelector('.commands-table');
-  assert.ok(cmdTable.classList.contains('mantine-Table-table'));
-  assert.equal(cmdTable.classList.contains('table'), false);
-  assert.equal(cmdTable.classList.contains('table-zebra'), false);
-  assert.equal(cmdTable.querySelector('tbody tr').getAttribute('data-striped'), null, 'commands-table opts out of zebra striping');
-  const diffTable = h.document.querySelector('.sf-diff-table');
-  assert.ok(diffTable.classList.contains('mantine-Table-table'));
-  assert.equal(diffTable.classList.contains('table'), false);
-  assert.equal(diffTable.querySelector('tbody tr').getAttribute('data-striped'), null, 'direct Table stays unstriped');
+  const warn = commandFixture('warn', { kind: 'warn', params: {} });
+  h.app.state.config = workspaceConfig({ commands: [builtinRecord(warn, { global: null, default: warn })] });
+  await nav(h, 'commands');
+  for (const [label, selector] of [['commands DataTable', '.commands-table'], ['direct diff Table', '.sf-diff-table']]) {
+    const table = h.document.querySelector(selector);
+    assertClasses(table, label, ['mantine-Table-table'], retired);
+    assert.equal(table.querySelector('tbody tr').getAttribute('data-striped'), null, `${label} opts out of zebra striping`);
+  }
 });
 
 test('workspace form controls render Mantine TextInput, NativeSelect, Textarea, Switch, and Checkbox without daisy classes', async () => {
   const { fetchImpl } = caseFixture();
   const h = harness(fetchImpl);
-  const casesRoot = await casesView(h);
-  await settle();
-  const dateInput = casesRoot.querySelector('input[type="date"]');
-  assert.ok(dateInput, 'list filters retain native type="date" inputs');
-  assert.ok(dateInput.classList.contains('mantine-TextInput-input'), 'date filter uses Mantine TextInput');
-  assert.equal(dateInput.classList.contains('input'), false);
-  const filterSelect = casesRoot.querySelector('.list-filters select');
-  assert.ok(filterSelect.classList.contains('mantine-NativeSelect-input'), 'list filter uses Mantine NativeSelect');
-  assert.equal(filterSelect.classList.contains('select'), false);
-
-  h.app.state.config = {
-    enrollment_id: 'e1',
-    settings: { prefix: '!', bot_name: '' },
-    global_settings: { prefix: '!' },
-    rules: [],
-    commands: [],
-    log_channels: [{ event: 'message_delete', effective: '123456789012345678', ignore: { users: [], channels: [] } }],
-    badwords: [],
-    templates: [],
+  const assertControls = (root, controls) => {
+    for (const [label, selector, component, retired] of controls) {
+      assertClasses(root.querySelector(selector), label, [`mantine-${component}-input`], [retired]);
+    }
   };
+  assertControls(await casesView(h), [
+    ['native date filter', 'input[type="date"]', 'TextInput', 'input'],
+    ['list filter', '.list-filters select', 'NativeSelect', 'select'],
+  ]);
+
+  h.app.state.config = workspaceConfig({
+    log_channels: [{ event: 'message_delete', effective: '123456789012345678', ignore: { users: [], channels: [] } }],
+  });
   const modal = await h.app.editRule({
     rule_id: 'custom:12345678',
     name: 'Custom',
     custom: true,
-    effective: {
+    effective: ruleValue({
       name: 'Custom',
-      enabled: true,
       dry_run: true,
       skip_moderators: true,
       log_automod: true,
       open_case: false,
       params: { kind: 'channel_content', links: true, attachments: false, gifs: false, stickers: false, allowed_domains: [] },
       actions: [{ at: 1, action: 'warn', reason: '' }],
-      whitelist_roles: [],
-      whitelist_channels: [],
-      whitelist_users: [],
-      include_channels: [],
-    },
+    }),
   });
-  const switchInput = modal.querySelector('input[role="switch"]');
-  assert.ok(switchInput?.classList.contains('mantine-Switch-input'), 'rule toggles use Mantine Switch');
-  assert.equal(switchInput.classList.contains('toggle'), false);
-  const checkboxInput = modal.querySelector('.checkbox-group input[type="checkbox"]');
-  assert.ok(checkboxInput?.classList.contains('mantine-Checkbox-input'), 'rule checkboxes use Mantine Checkbox');
-  assert.equal(checkboxInput.classList.contains('checkbox'), false);
-  const textInput = modal.querySelector('input[type="text"]');
-  assert.ok(textInput?.classList.contains('mantine-TextInput-input'), 'rule text inputs use Mantine TextInput');
-  assert.equal(textInput.classList.contains('input'), false);
+  assertControls(modal, [
+    ['rule toggle', 'input[role="switch"]', 'Switch', 'toggle'],
+    ['rule checkbox', '.checkbox-group input[type="checkbox"]', 'Checkbox', 'checkbox'],
+    ['rule text input', 'input[type="text"]', 'TextInput', 'input'],
+  ]);
 
-  h.app.navigate('badwords');
-  await settle();
-  const textarea = h.document.querySelector('#content textarea');
-  assert.ok(textarea?.classList.contains('mantine-Textarea-input'), 'multiline fields use Mantine Textarea');
-  assert.equal(textarea.classList.contains('textarea'), false);
+  await nav(h, 'badwords');
+  assertControls(contentOf(h), [['multiline field', 'textarea', 'Textarea', 'textarea']]);
 });
 
 test('workspace cards and emptyPanel render Sentinel Paper cards without daisy classes', async () => {
   const h = harness();
   const retired = ['card', 'card-border', 'card-body', 'card-title', 'card-actions', 'bg-base-100', 'bg-base-200', 'rounded-box', 'hero', 'hero-content', 'hero-copy'];
   const assertNoRetired = (root, label) => {
-    for (const cls of retired) {
-      assert.equal(root.classList?.contains(cls) || false, false, `${label} must not have .${cls}`);
-      assert.equal(root.querySelector(`.${cls}`), null, `${label} subtree must not have .${cls}`);
-    }
+    assertClasses(root, label, [], retired);
+    for (const name of retired) assert.equal(root.querySelector(`.${name}`), null, `${label} subtree must not have .${name}`);
   };
 
-  h.app.state.config = {
-    enrollment_id: 'e1',
-    settings: { prefix: '!', bot_name: '' },
-    global_settings: { prefix: '!' },
+  h.app.state.config = workspaceConfig({
     rules: [{ rule_id: 'badword', name: 'Badwords', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'warn' }] } }],
-    commands: [],
-    log_channels: [],
-    badwords: [],
-    templates: [],
-  };
-  h.app.navigate('badwords');
-  await settle();
+  });
+  await nav(h, 'badwords');
   const badwordsCards = [...h.document.querySelectorAll('#content .sf-card')];
   assert.equal(badwordsCards.length, 4, 'badwords renders status, add, table, and collapsible tester Sentinel cards');
   for (const card of badwordsCards) {
-    assert.ok(card.classList.contains('mantine-Paper-root'), 'card renders Mantine Paper');
+    assertClasses(card, 'badwords card', ['mantine-Paper-root'], []);
     assert.equal(card.getAttribute('data-with-border'), 'true', 'card has Paper border');
     assert.ok(card.querySelector('.sf-card-body'), 'card uses .sf-card-body');
   }
-  const tester = h.document.querySelector('#content details.list-extra');
-  assert.ok(tester?.classList.contains('mantine-Paper-root'), 'collapsible tester renders directly as Paper details');
-  assert.ok(tester.classList.contains('sf-card'));
-  assertNoRetired(h.document.querySelector('#content'), 'badwords workspace');
+  assertClasses(h.document.querySelector('#content details.list-extra'), 'collapsible tester', ['mantine-Paper-root', 'sf-card'], []);
+  assertNoRetired(contentOf(h), 'badwords workspace');
 
   h.app.state.config = null;
   h.app.state.configRead = { activity: 'idle', error: 'Temporary outage' };
   h.app.renderTab();
   await settle();
   const empty = h.document.querySelector('#content .sf-empty-panel');
-  assert.ok(empty, 'emptyPanel renders .sf-empty-panel');
-  assert.ok(empty.classList.contains('mantine-Paper-root'), 'emptyPanel uses Mantine Paper');
-  assert.ok(empty.classList.contains('sf-card'), 'emptyPanel uses .sf-card');
+  assertClasses(empty, 'emptyPanel', ['mantine-Paper-root', 'sf-card'], []);
   assert.equal(empty.getAttribute('data-with-border'), 'true', 'emptyPanel uses Paper border');
   assert.ok(empty.querySelector('.sf-empty-panel-copy'), 'emptyPanel wraps copy cleanly');
   assertNoRetired(empty, 'emptyPanel');
@@ -1214,96 +1040,73 @@ test('in-app Sentinel confirmation modal handles Cancel, Close, Accept, destruct
     return response({});
   }, new Map(), new Map(), null);
   h.app.state.me = { user: { id: '1' }, is_bot_owner: true };
-  h.app.navigate('system-admins');
-  await settle();
+  await nav(h, 'system-admins');
+  const dialog = () => h.document.querySelector('[data-confirm-dialog]');
+  async function openDialog() {
+    await clickButton(contentOf(h), 'Revoke access');
+    assert.ok(dialog(), 'in-app confirmation modal opens');
+  }
+  async function closeDialog(label, selector, requests) {
+    await fire(dialog().querySelector(selector), 'click');
+    assert.equal(dialog(), null, `${label} closes modal`);
+    assert.deepEqual(deleted, requests, `delete requests after ${label}`);
+  }
 
-  const revokeButton = () => [...h.document.querySelectorAll('#content button')].find(b => b.textContent === 'Revoke access');
-  assert.ok(revokeButton(), 'Revoke access button renders inside Sentinel list');
-
-  // 1. Open dialog and dismiss with Cancel.
-  await fire(revokeButton(), 'click');
-  const dialog = h.document.querySelector('[data-confirm-dialog]');
-  assert.ok(dialog, 'in-app confirmation modal opens');
-  assert.equal(dialog.getAttribute('role'), 'dialog');
-  assert.equal(dialog.getAttribute('aria-modal'), 'true');
-  const labelledBy = dialog.getAttribute('aria-labelledby');
-  const describedBy = dialog.getAttribute('aria-describedby');
-  assert.ok(labelledBy, 'dialog links title via aria-labelledby');
-  assert.ok(describedBy, 'dialog links message via aria-describedby');
-  const titleEl = dialog.querySelector('.sf-confirm-title');
-  const msgEl = dialog.querySelector('.sf-confirm-message');
-  assert.equal(h.document.getElementById(labelledBy), titleEl, 'aria-labelledby resolves to Modal.Title');
-  assert.equal(h.document.getElementById(describedBy)?.textContent, msgEl.textContent, 'aria-describedby resolves to the confirmation message only (excluding footer buttons)');
+  await openDialog();
+  assert.equal(dialog().getAttribute('role'), 'dialog');
+  assert.equal(dialog().getAttribute('aria-modal'), 'true');
+  const titleEl = dialog().querySelector('.sf-confirm-title');
+  const msgEl = dialog().querySelector('.sf-confirm-message');
+  assert.equal(h.document.getElementById(dialog().getAttribute('aria-labelledby')), titleEl, 'aria-labelledby resolves to Modal.Title');
+  assert.equal(h.document.getElementById(dialog().getAttribute('aria-describedby'))?.textContent, msgEl.textContent, 'aria-describedby resolves to the confirmation message only (excluding footer buttons)');
   assert.match(titleEl.textContent, /Revoke system admin/);
   assert.match(msgEl.textContent, /555000111/);
-  const acceptBtn = dialog.querySelector('[data-confirm-accept]');
-  const cancelBtn = dialog.querySelector('[data-confirm-cancel]');
-  assert.ok(acceptBtn && cancelBtn);
-  assert.equal(acceptBtn.style.getPropertyValue('--button-bg'), 'var(--bad)', 'destructive confirm uses red filled button');
-  await fire(cancelBtn, 'click');
-  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'Cancel closes modal');
-  assert.deepEqual(deleted, [], 'Cancel sends no delete request');
+  assert.equal(dialog().querySelector('[data-confirm-accept]').style.getPropertyValue('--button-bg'), 'var(--bad)', 'destructive confirm uses red filled button');
+  await closeDialog('Cancel', '[data-confirm-cancel]', []);
 
-  // 2. Open dialog and dismiss via header CloseButton.
-  await fire(revokeButton(), 'click');
-  const closeBtn = h.document.querySelector('[data-confirm-dialog] button[aria-label="Close confirmation"]');
-  assert.ok(closeBtn, 'CloseButton renders in modal header');
-  await fire(closeBtn, 'click');
-  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'CloseButton closes modal');
-  assert.deepEqual(deleted, [], 'CloseButton sends no delete request');
+  await openDialog();
+  await closeDialog('CloseButton', 'button[aria-label="Close confirmation"]', []);
 
-  // 3. Open dialog and accept.
-  await fire(revokeButton(), 'click');
-  await fire(h.document.querySelector('[data-confirm-dialog] [data-confirm-accept]'), 'click');
-  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'Accept closes modal');
-  assert.deepEqual(deleted, ['/api/system-admins/555000111'], 'Accept completes the confirmed mutation');
+  await openDialog();
+  await closeDialog('Accept', '[data-confirm-accept]', ['/api/system-admins/555000111']);
 });
 
 test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list without bare headings or dead modifiers', async () => {
+  const grantedServer = { guild_id: '444', guild_name: 'Alpha', status: 'active', request_id: 'er1' };
+  const reads = {
+    '/api/system-admins': { admins: [{ grant_id: 'g1', user_id: '111' }] },
+    '/api/system-log-channels': { destinations: [{ guild_id: '987654321098765432', guild_name: 'First', enrollment: { id: 'e1' }, channel_id: '222', approved: true }] },
+    '/api/server-enrollments': {
+      grant: { grant_id: 'ga1' },
+      managed_servers: [{ id: '444', name: 'Alpha', status: 'set_up', role: 'owner', member_count: 10, can_request: false }],
+      requests: [],
+    },
+    '/api/server-enrollments/pending': {
+      admin_requests: [{ request_id: 'ar1', user_id: '333' }],
+      requests: [{ request_id: 'er1', guild_id: '444', guild_name: 'Alpha', user_id: '333', needs_admin_approval: false }],
+    },
+    '/api/server-admins': { admins: [{ grant_id: 'ga1', user_id: '333', server_limit: 2, guilds: [grantedServer] }] },
+    '/api/owner-servers': { servers: [{ guild_id: '987654321098765432', name: 'First', active: true, member_count: 5, enrollment_id: 'e1' }] },
+    [OWNER_DELETIONS]: { requests: [], hosted_guilds: [], unavailable_guilds: [] },
+  };
+  const guildReads = {
+    'access-roles': { roles: [{ role_id: '9001', level: 'dashboard' }], ttl_secs: 60, revision: 'r1' },
+    deletions: { enrollment_id: 'e1', requests: [] },
+    actions: [],
+    cases: { cases: [], names: {}, summaries: {}, total: 0 },
+    bans: { bans: [], names: {}, moderators: [], total: 0 },
+    events: { events: [], names: {} },
+    members: { members: [] },
+    'member-sync': { status: 'not_started', coverage: 'not_started' },
+    analytics: { series: [], heatmap: [], top_rules: [], mod_action_kinds: [], moderators: [] },
+  };
   const h = harness(async (url) => {
-    if (url === '/api/system-admins') return response({ admins: [{ grant_id: 'g1', user_id: '111' }] });
-    if (url === '/api/system-log-channels') {
-      return response({ destinations: [{ guild_id: '987654321098765432', guild_name: 'First', enrollment: { id: 'e1' }, channel_id: '222', approved: true }] });
-    }
-    if (url === '/api/server-enrollments') {
-      return response({
-        grant: { grant_id: 'ga1' },
-        managed_servers: [{ id: '444', name: 'Alpha', status: 'set_up', role: 'owner', member_count: 10, can_request: false }],
-        requests: [],
-      });
-    }
-    if (url === '/api/server-enrollments/pending') {
-      return response({
-        admin_requests: [{ request_id: 'ar1', user_id: '333' }],
-        requests: [{ request_id: 'er1', guild_id: '444', guild_name: 'Alpha', user_id: '333', needs_admin_approval: false }],
-      });
-    }
-    if (url === '/api/server-admins') {
-      return response({ admins: [{ grant_id: 'ga1', user_id: '333', server_limit: 2, guilds: [{ guild_id: '444', guild_name: 'Alpha', status: 'active', request_id: 'er1' }] }] });
-    }
-    if (url === '/api/owner-servers') {
-      return response({ servers: [{ guild_id: '987654321098765432', name: 'First', active: true, member_count: 5, enrollment_id: 'e1' }] });
-    }
-    if (url.includes('/api/guilds/') && url.includes('/access-roles')) {
-      return response({ roles: [{ role_id: '9001', level: 'dashboard' }], ttl_secs: 60, revision: 'r1' });
-    }
-    if (url.includes('/api/guilds/') && url.includes('/deletions')) return response({ enrollment_id: 'e1', requests: [] });
-    if (url === '/api/owner/deletions') return response({ requests: [], hosted_guilds: [], unavailable_guilds: [] });
-    if (url.includes('/api/guilds/') && url.includes('/actions')) return response([]);
-    if (url.includes('/api/guilds/') && url.includes('/cases')) return response({ cases: [], names: {}, summaries: {}, total: 0 });
-    if (url.includes('/api/guilds/') && url.includes('/bans')) return response({ bans: [], names: {}, moderators: [], total: 0 });
-    if (url.includes('/api/guilds/') && url.includes('/events')) return response({ events: [], names: {} });
-    if (url.includes('/api/guilds/') && url.includes('/members')) return response({ members: [] });
-    if (url.includes('/api/guilds/') && url.includes('/member-sync')) return response({ status: 'not_started', coverage: 'not_started' });
-    if (url.includes('/api/guilds/') && url.includes('/analytics')) return response({ series: [], heatmap: [], top_rules: [], mod_action_kinds: [], moderators: [] });
-    return response({});
+    const [, guildRead] = url.match(/^\/api\/guilds\/\d+\/([a-z-]+)/) ?? [];
+    return response(reads[url] ?? guildReads[guildRead] ?? {});
   });
   h.app.state.me = { user: { id: '1' }, is_bot_owner: true, is_system_admin: true, can_request_server_enrollment: true };
   h.app.state.guilds[0].can_handle_deletions = true;
-  h.app.state.config = {
-    enrollment_id: 'e1',
-    settings: { prefix: '!', bot_name: '' },
-    global_settings: { prefix: '!' },
+  h.app.state.config = workspaceConfig({
     rules: [
       { rule_id: 'badword', name: 'Badwords', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'warn' }] } },
       { rule_id: 'known_spam', name: 'Known spam', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'ban' }] } },
@@ -1311,60 +1114,39 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     ],
     commands: [{ name: 'stats', builtin: true, system_admin_only: true, effective: { name: 'stats', aliases: [], description: 'Status' } }],
     log_channels: [{ event: 'automod', effective: '0', ignore: { users: [], channels: [] } }],
-    badwords: [],
     known_spam: [],
     known_bad_images: [],
     templates: [{ event: 'automod', effective: 'hi', shipped: 'hi' }],
     event_types: ['automod'],
-  };
+  });
 
   for (const tab of ['system-admins', 'system-log-channels', 'server-approvals', 'server-admins', 'server-enrollment']) {
-    h.app.navigate(tab);
-    await settle();
-    const content = h.document.querySelector('#content');
-    assert.ok(content.querySelector('.page-header h2'), `${tab} renders .page-header h2`);
-    assert.ok(content.querySelector('.sf-card .sf-list .sf-list-row'), `${tab} renders Sentinel list inside SentinelCard`);
-    assert.equal(content.querySelector('.list, .list-row, .list-col-grow'), null, `${tab} has no bare .list/.list-row/.list-col-grow`);
+    await nav(h, tab);
+    assert.ok(contentOf(h).querySelector('.page-header h2'), `${tab} renders .page-header h2`);
+    assert.ok(contentOf(h).querySelector('.sf-card .sf-list .sf-list-row'), `${tab} renders Sentinel list inside SentinelCard`);
+    assert.equal(contentOf(h).querySelector('.list, .list-row, .list-col-grow'), null, `${tab} has no bare .list/.list-row/.list-col-grow`);
   }
 
   for (const tab of ['cases', 'bans', 'members', 'events', 'actions', 'servers', 'badwords', 'known-spam', 'known-bad-images', 'templates', 'commands', 'logchannels', 'settings', 'deletions', 'owner-deletions', 'analytics']) {
-    h.app.navigate(tab);
-    await settle();
-    const content = h.document.querySelector('#content');
-    assert.ok(content.querySelector('.page-header h2'), `${tab} renders .page-header h2`);
-    assert.ok(content.querySelector('.sf-card'), `${tab} renders SentinelCard surfaces`);
-    for (const h2 of content.querySelectorAll('h2')) {
+    await nav(h, tab);
+    assert.ok(contentOf(h).querySelector('.page-header h2'), `${tab} renders .page-header h2`);
+    assert.ok(contentOf(h).querySelector('.sf-card'), `${tab} renders SentinelCard surfaces`);
+    for (const h2 of contentOf(h).querySelectorAll('h2')) {
       assert.ok(h2.closest('.page-header, .sf-empty-panel'), `${tab} has no bare h2 outside .page-header`);
     }
   }
 
   // Preview mode AccessRolesCard uses Sentinel .sf-list instead of a raw <ul>.
   h.app.state.me = { user: { id: '1' }, preview: { profile: 'administrator', guild_id: h.app.state.guildId } };
-  h.app.navigate('settings');
-  await settle();
+  await nav(h, 'settings');
   assert.ok(h.document.querySelector('#content .sf-card .sf-list .sf-list-row'), 'preview AccessRolesCard renders .sf-list');
 });
 
-test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast in Light and Dark themes in Firefox', { timeout: 60000 }, async t => {
-  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
-    if (!url.pathname.endsWith('/config')) return false;
-    json({
-      enrollment_id: 'e1',
-      settings: { prefix: '!', bot_name: '' },
-      global_settings: { prefix: '!' },
-      rules: [],
-      commands: [],
-      log_channels: [],
-      badwords: [],
-      templates: [],
-    });
-    return true;
-  }));
-  if (!session) return;
-  const { server, browser } = session;
-  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-
-  const evalRes = await browser.send('script.evaluate', {
+// Runs `script` in the built app, with `wait` and `editSettings` in scope, and returns the value it reports.
+async function runInWorkspace(browser, label, script) {
+  const evaluated = await browser.send('script.evaluate', {
+    target: { context: browser.context },
+    awaitPromise: true,
     expression: `(async () => {
       const wait = (fn, label) => new Promise((resolve, reject) => {
         const start = Date.now();
@@ -1376,14 +1158,35 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
         };
         tick();
       });
+      const editSettings = async (value) => {
+        (await wait(() => document.querySelector('#hub-nav [data-hub="config"]'), 'config hub')).click();
+        (await wait(() => document.querySelector('#tabs [data-tab="settings"]'), 'settings tab')).click();
+        const input = await wait(() => document.querySelector('#content input[type="text"]'), 'settings input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(() => document.querySelector('#workspace-status')?.textContent === 'Unsaved changes', 'dirty status');
+      };
+      ${script}
+    })()`,
+  });
+  assert.ok(evaluated.result, `Firefox ${label} script failed: ${JSON.stringify(evaluated.exceptionDetails)}`);
+  return JSON.parse(evaluated.result.value);
+}
+
+test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast in Light and Dark themes in Firefox', { timeout: 60000 }, async t => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json(workspaceConfig());
+    return true;
+  }));
+  if (!session) return;
+  const { origin, browser } = session;
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `${origin}/`, wait: 'complete' });
+
+  const outcome = await runInWorkspace(browser, 'theme', `
       let nativeConfirmCalled = false;
       window.confirm = () => { nativeConfirmCalled = true; return false; };
-      (await wait(() => document.querySelector('#hub-nav [data-hub="config"]'), 'config hub')).click();
-      (await wait(() => document.querySelector('#tabs [data-tab="settings"]'), 'settings tab')).click();
-      const input = await wait(() => document.querySelector('#content input[type="text"]'), 'settings input');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'dirty-val');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      await wait(() => document.querySelector('#workspace-status')?.textContent === 'Unsaved changes', 'dirty status');
+      await editSettings('dirty-val');
 
       const checks = {};
       for (const theme of ['light', 'dark']) {
@@ -1403,19 +1206,12 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
           modal: modal.getAttribute('aria-modal'),
           bg: style.backgroundColor,
           fg: msgStyle.color,
-          border: style.borderTopColor,
           message: msg.textContent,
         };
         focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         await wait(() => !document.querySelector('[data-confirm-dialog]'), 'escape closes ' + theme);
       }
-      return JSON.stringify({ nativeConfirmCalled, stillDirty: document.querySelector('#content input[type="text"]')?.value === 'dirty-val', checks });
-    })()`,
-    target: { context: browser.context },
-    awaitPromise: true,
-  });
-  assert.ok(evalRes.result, `Firefox script failed: ${JSON.stringify(evalRes.exceptionDetails)}`);
-  const outcome = JSON.parse(evalRes.result.value);
+      return JSON.stringify({ nativeConfirmCalled, stillDirty: document.querySelector('#content input[type="text"]')?.value === 'dirty-val', checks });`);
   assert.equal(outcome.nativeConfirmCalled, false, 'Firefox never calls native confirm()');
   assert.equal(outcome.stillDirty, true, 'Escape dismiss preserves unsaved draft');
   for (const theme of ['light', 'dark']) {
@@ -1430,28 +1226,10 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
   const enlarged = await launchFirefox(64);
   try {
     await enlarged.send('browsingContext.setViewport', { context: enlarged.context, viewport: { width: 320, height: 640 } });
-    await enlarged.send('browsingContext.navigate', { context: enlarged.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-    const enlargedRes = await enlarged.send('script.evaluate', {
-      target: { context: enlarged.context },
-      awaitPromise: true,
-      expression: `(async () => {
-        const wait = (fn, label) => new Promise((resolve, reject) => {
-          const start = Date.now();
-          const tick = () => {
-            const val = fn();
-            if (val) return resolve(val);
-            if (Date.now() - start > 5000) return reject(new Error('Timed out: ' + label));
-            setTimeout(tick, 25);
-          };
-          tick();
-        });
+    await enlarged.send('browsingContext.navigate', { context: enlarged.context, url: `${origin}/`, wait: 'complete' });
+    const m = await runInWorkspace(enlarged, '64px', `
         const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        (await wait(() => document.querySelector('#hub-nav [data-hub="config"]'), 'config hub')).click();
-        (await wait(() => document.querySelector('#tabs [data-tab="settings"]'), 'settings tab')).click();
-        const input = await wait(() => document.querySelector('#content input[type="text"]'), 'settings input');
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'dirty-enlarged');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        await wait(() => document.querySelector('#workspace-status')?.textContent === 'Unsaved changes', 'dirty status');
+        await editSettings('dirty-enlarged');
         document.querySelector('#hub-nav [data-hub="command"]').click();
         const modal = await wait(() => document.querySelector('[data-confirm-dialog]'), 'confirm modal 64px');
         await wait(() => document.querySelector('[data-confirm-dialog] :focus'), 'confirm focus 64px');
@@ -1463,12 +1241,10 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
           const label = button.querySelector('.mantine-Button-label') || button;
           const range = document.createRange();
           range.selectNodeContents(label);
-          const textRect = range.getBoundingClientRect();
-          const btnRect = button.getBoundingClientRect();
           return {
             text: button.textContent.trim(),
-            btnRect: btnRect.toJSON(),
-            textRect: textRect.toJSON(),
+            btnRect: button.getBoundingClientRect().toJSON(),
+            textRect: range.getBoundingClientRect().toJSON(),
           };
         });
         return JSON.stringify({
@@ -1477,11 +1253,7 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
           focusedText: focused.textContent.trim(),
           focusedRect: focusedRect.toJSON(),
           buttons,
-        });
-      })()`,
-    });
-    assert.ok(enlargedRes.result, `Firefox 64px script failed: ${JSON.stringify(enlargedRes.exceptionDetails)}`);
-    const m = JSON.parse(enlargedRes.result.value);
+        });`);
     assert.equal(m.buttons.length, 2, JSON.stringify(m));
     for (const b of m.buttons) {
       assert.ok(b.btnRect.right <= m.modalRect.right + 1, `button fits inside dialog: ${JSON.stringify(b)}`);

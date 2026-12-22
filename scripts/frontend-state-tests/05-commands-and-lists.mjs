@@ -18,7 +18,9 @@ import {
   assertAccessible,
   assertShortHelp,
   builtinRecord,
+  button,
   chooseOption,
+  clickButton,
   commandEditorHarness,
   commandFixture,
   iconAction,
@@ -40,8 +42,6 @@ const errResponse = (status, body = {}, retryAfter = null) => ({
 });
 
 const labelled = (root, label) => findNode(root, n => n.localName === 'label' && textOf(n) === label)?.control;
-const button = (root, label) => findNode(root, n => n.localName === 'button' && textOf(n) === label);
-const clickButton = (root, label) => fire(button(root, label), 'click');
 const clickSave = (modal) => clickButton(modal, 'Save');
 const setChecked = (el, checked) => fire(el, 'change', { target: { checked } });
 const commandSummary = (modal) => textOf(modal.querySelector('.rule-summary[role="status"]'));
