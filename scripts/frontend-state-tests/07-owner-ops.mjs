@@ -15,6 +15,8 @@ import {
   USAGE_NOW,
   analyticsDays,
   assertEnforcementScale,
+  button,
+  clickButton,
   directoryServer,
   iconUrl,
   kpi,
@@ -39,10 +41,6 @@ import {
   visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
-
-const buttonIn = (root, label) => [...root.querySelectorAll('button')].find(button => button.textContent === label);
-
-const clickButton = (root, label) => fire(buttonIn(root, label), 'click');
 
 async function ownerView(tab, read) {
   const h = ownerHarness(read);
@@ -92,7 +90,7 @@ const usageFacts = (card) => Object.fromEntries([...card.querySelectorAll('.du-f
 
 const usageView = (...databases) => ownerView('usage', async () => response(usageOverview(databases)));
 
-const breakdownButton = (h) => buttonIn(usageCards(h)[0], 'Show current breakdown');
+const breakdownButton = (h) => button(usageCards(h)[0], 'Show current breakdown');
 
 const metricLabels = (card) => [...card.querySelectorAll('.du-metric-label')].map(node => node.textContent);
 
@@ -927,7 +925,7 @@ test('Your servers explains a hidden reservation and missing Discord role scope'
   assert.match(content.textContent, /Sign out and sign in again so jModGuard can check your server roles/);
   assert.match(content.textContent, /still uses an enrollment slot.*Ask the instance owner to release it/);
   assert.match(content.textContent, /Available community.*Bot not invited/);
-  assert.equal(buttonIn(content, 'Request enrollment'), undefined);
+  assert.equal(button(content, 'Request enrollment'), null);
 
   grant = { grant_id: 'approved-grant', server_limit: 1 };
   await clickButton(content, 'Refresh');
@@ -1037,7 +1035,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
 
   const content = h.nodes.get('#content');
   const row = guild => [...content.querySelectorAll('li')].find(item => item.textContent.includes(guild.name));
-  const remove = () => buttonIn(row(active), 'Remove from system');
+  const remove = () => button(row(active), 'Remove from system');
   const guide = () => content.querySelector('.setup-guidance');
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.match(guide().textContent, /Pending community.*Awaiting approval/);
@@ -1046,8 +1044,8 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.match(row(notInvited).textContent, /Bot not invited.*Request enrollment/);
   assert.match(row(notEnrolled).textContent, /Not enrolled.*Request enrollment/);
   assert.equal(row(active).querySelector('img').getAttribute('src'), iconUrl(active));
-  assert.equal(buttonIn(row(pending), 'Invite bot'), undefined);
-  assert.equal(buttonIn(row(approved), 'Finish enrollment'), undefined);
+  assert.equal(button(row(pending), 'Invite bot'), null);
+  assert.equal(button(row(approved), 'Finish enrollment'), null);
   const select = guild => fire([...h.document.querySelectorAll('.sf-rail-guilds button')]
     .find(button => button.getAttribute('aria-label').startsWith(guild.name)), 'click');
   await select(notEnrolled);
@@ -1057,11 +1055,11 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.equal(row(notEnrolled), undefined);
   await fire(guide().querySelector('button'), 'click');
   assert.ok(row(notEnrolled));
-  assert.equal(h.document.activeElement, buttonIn(row(notEnrolled), 'Request enrollment'));
+  assert.equal(h.document.activeElement, button(row(notEnrolled), 'Request enrollment'));
   await select(approved);
   assert.match(guide().textContent, /Approved community.*Go to “Invite bot”/);
   await fire(guide().querySelector('button'), 'click');
-  assert.equal(h.document.activeElement, buttonIn(row(approved), 'Invite bot'));
+  assert.equal(h.document.activeElement, button(row(approved), 'Invite bot'));
   assert.deepEqual(writes, [], 'jumping to the action does not invite the bot');
   await clickButton(row(approved), 'Invite bot');
   assert.deepEqual(inviteVisits, [inviteUrl]);
@@ -1070,9 +1068,9 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.equal(header.querySelector('#workspace-name').textContent, approved.name);
   assert.match(guide().textContent, /Approved community.*Go to “Finish enrollment”/);
   await fire(guide().querySelector('button'), 'click');
-  assert.equal(h.document.activeElement, buttonIn(row(approved), 'Finish enrollment'));
+  assert.equal(h.document.activeElement, button(row(approved), 'Finish enrollment'));
   assert.equal(finished, false);
-  assert.equal(buttonIn(row(approved), 'Invite bot'), undefined);
+  assert.equal(button(row(approved), 'Invite bot'), null);
   await clickButton(row(approved), 'Finish enrollment');
   assert.equal(guide(), null, 'the updated enrollment row supersedes a still-pending profile');
   assert.deepEqual(writes.splice(0), [
@@ -1087,7 +1085,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   await fire(remove(), 'click');
   assert.deepEqual(writes, [['DELETE', `/api/server-enrollments/${active.id}`, removal]]);
   assert.match(row(active).textContent, /Not enrolled.*Request enrollment/);
-  assert.equal(remove(), undefined);
+  assert.equal(remove(), null);
 });
 
 test('Your servers preserves approved actions with an older API response', async () => {
@@ -1104,7 +1102,7 @@ test('Your servers preserves approved actions with an older API response', async
     write: url => url.endsWith('/install') ? response({ install_url: inviteUrl }) : undefined,
   });
   h.location.assign = url => visits.push(url);
-  assert.ok(buttonIn(content, 'Request enrollment'));
+  assert.ok(button(content, 'Request enrollment'));
   await clickButton(content, 'Invite bot');
   assert.deepEqual(visits, [inviteUrl]);
   installed = true;
@@ -1484,12 +1482,12 @@ test('a system admin can grant and approve enrollment without an owner workspace
   await clickButton(content, 'Grant access');
   const grant = ['POST', '/api/server-admins/grant', { user_id: userId }];
   assert.deepEqual(writes, [grant], 'the grant is sent before any approval');
-  const approve = buttonIn(content, 'Approve');
+  const approve = button(content, 'Approve');
   await assertReadKeepsFocus(h, queue, approve, returnAfterInterval);
   await fire(approve, 'click');
   assert.deepEqual(writes, [grant, ['POST', `/api/server-enrollments/${guildId}/approve`, { request_id: requestId }]]);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
-  assert.equal(buttonIn(content, 'Approve'), undefined, 'a failed refresh leaves no stale approval action');
+  assert.equal(button(content, 'Approve'), null, 'a failed refresh leaves no stale approval action');
   queue.failure = null;
   await clickButton(content, 'Refresh');
   assert.match(content.textContent, /No requests awaiting approval/);
@@ -1519,7 +1517,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
   await setControl(content.querySelector('input'), userId);
   await clickButton(content, 'Grant access');
   assert.match(content.textContent, new RegExp(userId));
-  const revoke = buttonIn(content, 'Revoke access');
+  const revoke = button(content, 'Revoke access');
   await assertReadKeepsFocus(h, roster, revoke, () => runTimer(h, 180000));
   await fire(revoke, 'click');
   assert.deepEqual(writes, [
@@ -1527,7 +1525,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
     ['DELETE', `/api/system-admins/${userId}`, { grant_id: grantId }],
   ]);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
-  assert.equal(buttonIn(content, 'Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
+  assert.equal(button(content, 'Revoke access'), null, 'a failed refresh leaves no stale revoke action');
   roster.failure = null;
   await clickButton(content, 'Refresh');
   assert.match(content.textContent, /No system admins/);
@@ -1663,7 +1661,7 @@ test('Bot Resources shows both processes on the status CPU basis with activity a
   assert.equal(resourceFact(bot, 'Restarts in last 24 hours'), '1');
   assert.doesNotMatch(textOf(bot), /Container filesystem|Not measured/);
   assert.equal(resourceFact(bot, 'Temporary files'), '4.1 KB of 64.0 MB in /tmp');
-  assert.ok(buttonIn(bot, 'Database Usage'), 'links to Database Usage for database size');
+  assert.ok(button(bot, 'Database Usage'), 'links to Database Usage for database size');
   assert.equal(resourceTileValue(h, 'Gateway/min'), '12.0');
   assert.equal(resourceTileValue(h, 'Discord 429s'), '2');
   assert.equal(resourceTileValue(h, 'Shard latency'), '45 ms');

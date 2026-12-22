@@ -4,9 +4,9 @@ import {
 import assert from '../frontend-test-assert.mjs';
 import {
   CASE_AUTHOR, CASE_ID, CASE_MODERATOR, CASE_SUBJECT, assertShortHelp, banRows, bansView, builtinRecord,
-  caseDialog, caseFixture, caseHistory, caseNames, caseRecord, casesView, commandFixture, directoryServer,
-  flushMembers, iconAction, memberLabelled, memberView, nav, ownerHarness, queuedAction, readFailure,
-  setControl, settleMemberSearch, switcherGuilds, switcherHarness, visibility,
+  button, caseDialog, caseFixture, caseHistory, caseNames, caseRecord, casesView, clickButton, commandFixture,
+  directoryServer, flushMembers, iconAction, memberLabelled, memberView, nav, ownerHarness, queuedAction,
+  readFailure, setControl, settleMemberSearch, switcherGuilds, switcherHarness, visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
 
@@ -14,7 +14,6 @@ const INSTALL_URL = 'https://discord.com/oauth2/authorize?client_id=123456789012
 const BASE_URL = 'https://fixture.test';
 const iconSet = createIconSet({ React, mantine });
 
-const btn = (root, text) => findNode(root, n => n.localName === 'button' && n.textContent === text);
 const parseUrl = (url) => new URL(url, BASE_URL);
 const locationQuery = (h) => new URLSearchParams(h.location.search);
 const callsEnding = (calls, suffix) => calls.filter(c => parseUrl(c.url ?? c).pathname.endsWith(suffix));
@@ -29,7 +28,6 @@ const triggerDebounce = (h) => [...h.timers.values()].find(timer => timer.delay 
 const setVis = async (h, state) => { visibility(h, state); await settle(); };
 const resolveSettle = async (fn, ...args) => { fn(...args); await settle(); };
 const initSettle = async (h) => { await h.app.init(); await settle(); };
-const clickBtn = (root, text) => fire(btn(root, text), 'click');
 
 function assertParams(params, expected, ctx = '') {
   for (const [key, value] of Object.entries(expected)) {
@@ -284,22 +282,22 @@ test('the Server admins page uses the reviewed grant and request when updating a
     await setControl(rowInput(), val);
     assert.equal(submit().disabled, disabled, msg);
   }
-  await clickBtn(content(), 'Approve');
+  await clickButton(content(), 'Approve');
   assert.deepEqual({ draftLimit: rowInput().value, unusedLimit: content().querySelector(`[aria-label="Enrollment limit for ${unused.user_id}"]`).value }, { draftLimit: '3', unusedLimit: '5' });
   await fire(row().querySelector('form'), 'submit');
   assert.deepEqual({ savedLimit: rowInput().value, disabled: submit().disabled }, { savedLimit: '3', disabled: true });
 
   await setControl(rowInput(), '04');
   admin.server_limit = 4;
-  await clickBtn(content(), 'Refresh');
+  await clickButton(content(), 'Refresh');
   assert.ok(submit().disabled, 'saved limit agrees with draft');
   admin.server_limit = 5;
-  await clickBtn(content(), 'Refresh');
+  await clickButton(content(), 'Refresh');
   assert.deepEqual({ updatedLimit: rowInput().value, disabled: submit().disabled }, { updatedLimit: '5', disabled: true });
 
   await fire(row().querySelector('[aria-label="Revoke access to Alpha"]'), 'click');
   assert.doesNotMatch(row().textContent, /Alpha/);
-  await clickBtn(row(), 'Revoke grant');
+  await clickButton(row(), 'Revoke grant');
   assert.equal(row(), undefined);
   assert.match(content().textContent, /444444444444444444/);
   assert.deepEqual(changes, [
@@ -326,7 +324,7 @@ test('Bot servers directory renders facts, leave icon, and repeat enrollment acr
   assert.deepEqual([enroll.calls[0].method, link?.getAttribute('href'), link.target, link.relList.contains('noopener')], ['POST', INSTALL_URL, '_blank', true]);
   assert.doesNotMatch(textOf(enroll.panel), /New Server/);
   servers = [...servers, { ...directoryServer, guild_id: '333333333333333333', name: 'New Server' }];
-  await fire(btn(enroll.panel, 'Refresh'), 'click');
+  await fire(button(enroll.panel, 'Refresh'), 'click');
   assertMatches(textOf(enroll.panel), [/New Server/, /Alpha/]);
   assert.equal(addServer(enroll.panel)?.getAttribute('href'), INSTALL_URL);
 
@@ -497,7 +495,7 @@ test('workspace access and preview profiles match navigation and available contr
 
     const controls = [];
     const has = (sel) => h.nodes.get(sel);
-    const hasBtn = (name) => Boolean(btn(h.document.querySelector('#content'), name));
+    const hasBtn = (name) => Boolean(button(h.document.querySelector('#content'), name));
     const pushIf = (cond, name) => { if (cond) controls.push(name); };
     const visit = async (tab, wait = false) => { h.app.navigate(tab); if (wait) await settle(); };
 
@@ -574,11 +572,11 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   assertIconAction(iconAction(first.rows()[0], 'Remove role'), 'remove', 'Remove role');
   for (const b of panel.querySelectorAll('.access-role-row button')) assert.ok(b.classList.contains('mantine-ActionIcon-root'));
 
-  await fire(btn(panel, 'Add role'), 'click', {});
+  await fire(button(panel, 'Add role'), 'click', {});
   assert.deepEqual([first.rows().length, first.rows()[0].querySelector('input').value], [2, '111111111111111111']);
   await setControl(first.rows()[1].querySelector('input'), '<@&222222222222222222>');
   await setControl(first.rows()[1].querySelector('select'), 'settings', 'change');
-  await fire(btn(panel, 'Save access roles'), 'click', {});
+  await fire(button(panel, 'Save access roles'), 'click', {});
   const puts = first.puts('/access-roles');
   assert.equal(puts.length, 1);
   assert.equal(puts[0].url, '/api/guilds/987654321098765432/access-roles');
@@ -596,11 +594,11 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   const caseInput = shared.h.elements.find(n => n.localName === 'input' && /comma-separated/.test(n.getAttribute('placeholder') || ''));
   assert.equal(caseInput.value, '777');
   await setControl(caseInput, '778');
-  await fire(btn(sp, 'Add role'), 'click', {});
+  await fire(button(sp, 'Add role'), 'click', {});
   await setControl(shared.rows()[0].querySelector('input'), '555');
-  await fire(btn(sp, 'Save access roles'), 'click', {});
+  await fire(button(sp, 'Save access roles'), 'click', {});
   assert.deepEqual([caseInput.value, Object.keys(shared.h.app.currentDrafts())], ['778', ['settings:roles']]);
-  await fire(btn(sp, 'Save case-removal roles'), 'click', {});
+  await fire(button(sp, 'Save case-removal roles'), 'click', {});
   assert.deepEqual({
     revisions: shared.puts().map(c => c.body.revision),
     roles: shared.puts().map(c => c.body.roles),
@@ -620,16 +618,16 @@ test('access-role drafts survive unrelated Settings saves and stay locked during
     } else {
       await setControl(s.rows()[0].querySelector('input'), '222222222222222222');
       await setControl(s.rows()[0].querySelector('select'), 'settings', 'change');
-      await fire(btn(s.h.document, 'Add role'), 'click');
+      await fire(button(s.h.document, 'Add role'), 'click');
       await setControl(s.rows()[1].querySelector('input'), '333333333333333333');
     }
     assert.equal(s.h.app.isDirty(), true);
     await setControl(s.h.elements.find(n => n.localName === 'input' && n.value === '!'), '?');
-    await fire(btn(s.h.document, 'Save'), 'click');
+    await fire(button(s.h.document, 'Save'), 'click');
     assert.deepEqual(s.rows().map(r => [r.querySelector('input').value, r.querySelector('select').value]),
       removeAll ? [] : [['222222222222222222', 'settings'], ['333333333333333333', 'dashboard']]);
     assert.equal(s.h.app.isDirty(), true);
-    await clickBtn(s.h.document, 'Save access roles');
+    await clickButton(s.h.document, 'Save access roles');
     assert.deepEqual(s.puts('/access-roles')[0].body.roles,
       removeAll ? [] : [{ role_id: '222222222222222222', level: 'settings' }, { role_id: '333333333333333333', level: 'dashboard' }]);
     assert.equal(s.h.app.isDirty(), false);
@@ -641,7 +639,7 @@ test('access-role drafts survive unrelated Settings saves and stay locked during
   await setControl(role(), '222222222222222222');
   await setControl(level(), 'settings', 'change');
   assert.equal(locked.h.app.isDirty(), true);
-  await fire(btn(locked.h.document, 'Save access roles'), 'click');
+  await fire(button(locked.h.document, 'Save access roles'), 'click');
   try {
     assert.deepEqual({
       busy: locked.h.app.isBusy(),
@@ -683,7 +681,7 @@ test('log action cancel controls and incomplete server discovery recovery match 
   assert.equal(h.app.state.me.user.id, '123456789012345678');
   assert.match(h.document.querySelector('#content').textContent, /Server discovery incomplete/);
   assert.doesNotMatch(h.document.querySelector('#content').textContent, /No servers to manage yet/);
-  const retry = () => btn(h.document, 'Retry server discovery');
+  const retry = () => button(h.document, 'Retry server discovery');
   const incompleteBanner = () => h.document.body.textContent.includes('Some server access checks could not finish');
   await fire(retry(), 'click');
   assert.deepEqual({ attempts, guildId: h.app.state.guildId, banner: incompleteBanner(), hasRetry: Boolean(retry()) }, { attempts: 2, guildId: guild.id, banner: true, hasRetry: true });
@@ -814,7 +812,7 @@ test('Members, Bans, and Bot actions row actions use colored icons and confirm d
     assert.deepEqual({ confirms, calls: actCalls }, { confirms: label === 'Force cancel' ? 1 : 0, calls: [['DELETE', `${path}/${id}`, 'membership'], read] });
   }
   actCalls.length = 0;
-  await fire(btn(aPanel, 'Refresh'), 'click');
+  await fire(button(aPanel, 'Refresh'), 'click');
   assert.deepEqual(actCalls, [read]);
 });
 
@@ -884,7 +882,7 @@ test('Config list, command, rule, and template actions use expected icons, confi
   assertIconAction(iconAction(table, 'Edit'), 'edit', 'Edit');
   assert.equal(assertIconRows(table), 2);
   const editor = await cmds.app.editCommand(null);
-  await fire(btn(editor, '+ add step'), 'click', {});
+  await fire(button(editor, '+ add step'), 'click', {});
   assertIconAction(iconAction(editor, 'Remove step 2'), 'remove', 'Remove step 2');
 
   const rules = harness();
@@ -935,7 +933,7 @@ test('sidebar hubs, reachability, navigation items, and rail controls match icon
 
   const tools = owner.document.querySelector('#server-rail #owner-tools');
   assertNavIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
-  assertNavIcon(btn(tools, 'View as…'), 'view-as', 'View as…');
+  assertNavIcon(button(tools, 'View as…'), 'view-as', 'View as…');
   assertNavIcon(owner.document.querySelector('#server-rail #logout-btn'), 'sign-out', 'Sign out');
 
   const preview = harness();
@@ -964,7 +962,7 @@ test('Cases row actions, click-to-open, role-gated removal, and confirmation gua
   await fire(row.querySelectorAll('td')[3], 'click', {});
   assert.ok(allowed.dialog());
   assert.equal(callsEnding(allowed.calls, `/cases/${CASE_ID}`).length, 1);
-  const remove = btn(allowed.dialog(), 'Remove case record');
+  const remove = button(allowed.dialog(), 'Remove case record');
   assert.deepEqual([remove.querySelector('svg').getAttribute('data-icon'), remove.querySelector('svg').classList.contains(`icon-${iconSet.ACTION_ICONS.remove.intent}`)], [iconSet.ACTION_ICONS.remove.icon, true]);
   assert.match(remove.getAttribute('title'), /Discord isn't changed/);
   assertIconAction(iconAction(allowed.dialog(), 'Download evidence-1'), 'download', 'Download evidence-1');
@@ -976,7 +974,7 @@ test('Cases row actions, click-to-open, role-gated removal, and confirmation gua
 
   const limited = await caseHarness(roleOverrides(false));
   await limited.open();
-  assert.deepEqual([Boolean(limited.dialog()), btn(limited.dialog(), 'Remove case record')], [true, null]);
+  assert.deepEqual([Boolean(limited.dialog()), button(limited.dialog(), 'Remove case record')], [true, null]);
 
   const prompts = [];
   const promptText = 'Remove this case record? This does not undo the Discord action.';
@@ -985,12 +983,12 @@ test('Cases row actions, click-to-open, role-gated removal, and confirmation gua
   await guarded.open();
   const dlg = guarded.dialog();
   const deletes = () => guarded.calls.filter(c => c.method === 'DELETE').map(c => c.url);
-  await fire(btn(dlg, 'Remove case record'), 'click');
+  await fire(button(dlg, 'Remove case record'), 'click');
   assert.deepEqual(deletes(), [], 'declining sends no case removal request');
   assert.deepEqual(prompts, [promptText]);
   assert.equal(guarded.dialog(), dlg, 'declining leaves the case open');
   allow = true;
-  await fire(btn(dlg, 'Remove case record'), 'click');
+  await fire(button(dlg, 'Remove case record'), 'click');
   assert.deepEqual(prompts, [promptText, promptText]);
   assert.deepEqual(deletes(), [`/api/guilds/${guarded.h.app.state.guildId}/cases/${CASE_ID}`]);
   assert.deepEqual({ dialog: guarded.dialog(), hasCaseParam: locationQuery(guarded.h).has('case') }, { dialog: null, hasCaseParam: false });
@@ -1120,7 +1118,7 @@ test('Case view handles required-read retries, optional channel-name skips/timeo
   assert.match(retry.dialog().querySelector('[role="alert"]').textContent, /Could not load this case: guild store is unavailable/);
   assert.equal(callsEnding(retry.calls, '/server-names').length, 0);
   fail = false;
-  await fire(btn(retry.dialog(), 'Try again'), 'click', {});
+  await fire(button(retry.dialog(), 'Try again'), 'click', {});
   assert.deepEqual([retry.dialog().querySelector('[role="alert"]'), callsEnding(retry.calls, `/cases/${CASE_ID}`).length, callsEnding(retry.calls, '/server-names').length], [null, 2, 1]);
   assertMatches(retry.dialogText(), [/Posted a phishing link/, /in channel 400/]);
 
@@ -1175,7 +1173,7 @@ test('Case view handles required-read retries, optional channel-name skips/timeo
     if (useEvent) await setControl(area, text);
     else area.value = text;
     if (useEvent) assert.equal(c.h.app.isDirty(), true);
-    await fire(btn(c.dialog(), 'Add note'), 'click', {});
+    await fire(button(c.dialog(), 'Add note'), 'click', {});
   };
 
   let history = [];
@@ -1224,7 +1222,7 @@ test('Cases filters, sort headers, bookmarks, reauthentication, server switch, a
   assert.equal(parseUrl(callsEnding(f.calls, '/members').at(-1).url).searchParams.get('status'), 'all');
   await fire(findNode(filters, n => n.localName === 'button' && /Kit Mod/.test(n.textContent)), 'click', {});
   assert.deepEqual([f.listQueries().at(-1).get('actor'), f.h.app.isDirty()], [CASE_MODERATOR, false]);
-  await fire(btn(f.root, 'Clear filters'), 'click', {});
+  await fire(button(f.root, 'Clear filters'), 'click', {});
   assertParams(f.listQueries().at(-1), { action: null, outcome: null, subject: null, actor: null });
   await fire(findNode(f.root, n => n.textContent === 'Removed records / retry cleanup'), 'click', {});
   assert.deepEqual([f.root.querySelector('.list-filters'), f.listQueries().at(-1).get('removed')], [null, 'true']);
@@ -1260,7 +1258,7 @@ test('Cases filters, sort headers, bookmarks, reauthentication, server switch, a
   assert.equal(locationQuery(hLink).has('case'), false);
   await fire(linkRoot.querySelector('thead button'), 'click');
   await setControl(linkRoot.querySelector('input[type="date"]'), '2026-01-02', 'change');
-  await fire(btn(linkRoot, 'Clear filters'), 'click');
+  await fire(button(linkRoot, 'Clear filters'), 'click');
   assertParams(locationQuery(hLink), { sort: 'case', from: null, case: null });
   assert.ok(linked.calls.filter(c => c.url.includes('/cases?')).every(c => !parseUrl(c.url).searchParams.has('case')));
   const reopened = harness(linked.fetchImpl);
@@ -1300,14 +1298,14 @@ test('Cases filters, sort headers, bookmarks, reauthentication, server switch, a
   // Case file cross-links filter to subject/moderator cases and open Members page.
   const links = await caseHarness({ '/members': () => response({ members: [], next_cursor: null }), '/member-sync': () => response({ status: 'complete' }) });
   await links.open();
-  await fire(btn(links.dialog(), 'Their other cases'), 'click', {});
+  await fire(button(links.dialog(), 'Their other cases'), 'click', {});
   assert.deepEqual([links.dialog(), links.listQueries().at(-1).get('subject'), locationQuery(links.h).has('case')], [null, CASE_SUBJECT, false]);
   assert.match(textOf(links.root.querySelector('.list-filters')), /Spammy/);
   await links.open();
-  await fire(btn(links.dialog(), 'Their other actions'), 'click', {});
+  await fire(button(links.dialog(), 'Their other actions'), 'click', {});
   assertParams(links.listQueries().at(-1), { actor: CASE_MODERATOR, subject: null });
   await links.open();
-  await fire(btn(links.dialog(), 'Member page'), 'click', {});
+  await fire(button(links.dialog(), 'Member page'), 'click', {});
   assert.deepEqual([links.h.app.state.tab, links.dialog()], ['members', null]);
   assertParams(parseUrl(callsEnding(links.calls, '/members').at(-1).url).searchParams, { q: CASE_SUBJECT, status: 'all' });
 });
@@ -1360,7 +1358,7 @@ test('Shared list controls restore, debounce, sort, clear and write the list URL
   assertParams(url.searchParams, { q: 'one %', dir: 'asc' });
   assert.equal(url.hash, '#preview=test');
 
-  await fire(btn(root, 'Clear filters'), 'click');
+  await fire(button(root, 'Clear filters'), 'click');
   assert.deepEqual([search.value, controls.query().toString(), root.querySelector('tbody').textContent], ['', 'sort=reason&dir=asc', 'No entries.']);
 });
 
@@ -1386,13 +1384,13 @@ test('Audit Log filters, sorts, bookmarks, and migrates legacy user links', asyn
     placeholders: ['Name or ID', 'Name or ID'], dateInputs: 2, defaultSort: true, detailsSort: null,
   });
 
-  await fire(btn(root, 'Next page'), 'click');
+  await fire(button(root, 'Next page'), 'click');
   await fire(sort('Actor'), 'click');
   assertParams(latest(), { after: null, sort: 'actor', dir: 'asc' });
   await fire(sort('Actor'), 'click');
   assert.equal(latest().get('dir'), 'desc');
 
-  await fire(btn(root, 'Next page'), 'click');
+  await fire(button(root, 'Next page'), 'click');
   const beforeDraft = requests.length;
   await setControl(user, 'spammer');
   assert.equal(requests.length, beforeDraft);
@@ -1416,7 +1414,7 @@ test('Audit Log filters, sorts, bookmarks, and migrates legacy user links', asyn
   const reopened = await auditLogView(bookmarked);
   assert.deepEqual(['User', 'Actor', 'Search', 'Event'].map(l => memberLabelled(reopened, l).value), ['spammer', '43', 'phishing', 'member_ban']);
   assertParams(latest(), { sort: 'actor', dir: 'desc' });
-  await fire(btn(reopened, 'Clear filters'), 'click');
+  await fire(button(reopened, 'Clear filters'), 'click');
   assertParams(latest(), { event: null, subject: null, user: null, actor: null, q: null, from: null, after: null });
 
   const old = (guild) => new URLSearchParams({ list: 'events', guild, sort: 'date', dir: 'desc', event: 'member_ban', user: '42' });
@@ -1556,7 +1554,7 @@ test('Audit Log Details summarize every event type, hide internal fields, and en
   assert.ok(owner.rawFormatCount() > 0);
 
   rows.splice(0, 2, auditRow(2, 'future_event', { detail: 'updated' }), rows[0]);
-  await fire(btn(owner.root, 'Refresh'), 'click');
+  await fire(button(owner.root, 'Refresh'), 'click');
   assert.deepEqual({
     requests: owner.requests.length, firstIsSecond: owner.root.querySelector('tbody tr details.audit-raw') === disclosures[1],
     openStates: [disclosures[1].open, disclosures[0].open], contents: contents(),
@@ -1589,7 +1587,7 @@ test('Audit Log Details summarize every event type, hide internal fields, and en
     return response(pathname.endsWith('/events') ? { events: banRow, names, next_cursor: null } : { bans: [], moderators: [], names: {} });
   });
   const view = await auditLogView(opened);
-  await fire(btn(view, 'View ban'), 'click');
+  await fire(button(view, 'View ban'), 'click');
   assert.deepEqual([opened.app.state.tab, bans.at(-1).get('subject')], ['bans', '9007199254740993']);
   assertParams(locationQuery(opened), { list: 'bans', subject: '9007199254740993', event: null });
 });
@@ -1605,11 +1603,11 @@ for (const [list, view] of allListViews) {
     const p = await pagedListHarness(list, view, { count: 105, storage });
     const latest = () => p.requests.at(-1).params;
     assert.deepEqual([[...p.size().options].map(o => o.textContent), latest().get('limit')], [['50', '100', '250', '500', '1000', 'All'], '50']);
-    await fire(btn(p.root, 'Next page'), 'click');
+    await fire(button(p.root, 'Next page'), 'click');
     assert.equal(latest().get('after'), 'cursor:50');
     await setControl(p.size(), '100', 'change');
     assert.deepEqual([latest().get('limit'), latest().get('after'), p.table().tBodies[0].rows.length, locationQuery(p.h).get('page_size')], ['100', null, 100, '100']);
-    await fire(btn(p.root, 'Next page'), 'click');
+    await fire(button(p.root, 'Next page'), 'click');
     assert.deepEqual([latest().get('after'), p.table().tBodies[0].rows.length, p.size().value], ['cursor:100', 5, '100']);
 
     await fire(p.table().querySelector('thead button'), 'click');
@@ -1619,7 +1617,7 @@ for (const [list, view] of allListViews) {
     await setControl(p.root.querySelector('input[type="search"]'), 'fixture');
     await triggerDebounce(p.h);
     assert.equal(latest().get('q'), 'fixture');
-    await fire(btn(p.root, 'Clear filters'), 'click');
+    await fire(button(p.root, 'Clear filters'), 'click');
     assertParams(latest(), { q: null, limit: '100' });
     assert.deepEqual([locationQuery(p.h).get('page_size'), p.size().value], ['100', '100']);
 
@@ -1642,7 +1640,7 @@ for (const [list, view] of allListViews) {
     assert.deepEqual({ pairs: pairs(), rowCount: p.table().getAttribute('aria-rowcount'), visible: p.table().tBodies[0].rows.length },
       { pairs: [[250, null], [250, 'cursor:250']], rowCount: '501', visible: 100 });
     for (const [act, expectedPairs, expectedCount] of [
-      [() => fire(btn(p.root, 'Next page'), 'click'), [[250, 'cursor:500'], [250, 'cursor:750']], '501'],
+      [() => fire(button(p.root, 'Next page'), 'click'), [[250, 'cursor:500'], [250, 'cursor:750']], '501'],
       [() => setControl(p.size(), '1000', 'change'), [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750']], '1001'],
       [() => setControl(p.size(), 'all', 'change'), [[250, null], [250, 'cursor:250'], [250, 'cursor:500'], [250, 'cursor:750'], [250, 'cursor:1000']], '1038'],
     ]) {
@@ -1650,23 +1648,23 @@ for (const [list, view] of allListViews) {
       assert.deepEqual({ pairs: pairs(), rowCount: p.table().getAttribute('aria-rowcount') }, { pairs: expectedPairs, rowCount: expectedCount });
     }
     assert.match(p.root.textContent, /1,037/);
-    assert.equal(btn(p.root, 'Next page').disabled, true);
+    assert.equal(button(p.root, 'Next page').disabled, true);
 
     if (list === 'cases') {
       const positions = [...p.table().tBodies[0].rows].map(r => Number(r.getAttribute('aria-rowindex')));
       for (let offset = 100; offset < 1037; offset += 100) {
-        await fire(btn(p.root, 'Next rows'), 'click');
+        await fire(button(p.root, 'Next rows'), 'click');
         positions.push(...[...p.table().tBodies[0].rows].map(r => Number(r.getAttribute('aria-rowindex'))));
       }
-      assert.deepEqual({ positions, nextDisabled: btn(p.root, 'Next rows').getAttribute('aria-disabled'), lastWindow: p.table().tBodies[0].rows.length },
+      assert.deepEqual({ positions, nextDisabled: button(p.root, 'Next rows').getAttribute('aria-disabled'), lastWindow: p.table().tBodies[0].rows.length },
         { positions: Array.from({ length: 1037 }, (_, i) => i + 2), nextDisabled: 'true', lastWindow: 37 });
-      await fire(btn(p.root, 'Previous rows'), 'click');
+      await fire(button(p.root, 'Previous rows'), 'click');
       assert.equal(firstRowIndex(), '902');
     } else {
       assert.equal(firstRowIndex(), '2');
-      await fire(btn(p.root, 'Next rows'), 'click');
+      await fire(button(p.root, 'Next rows'), 'click');
       assert.equal(firstRowIndex(), '102');
-      await fire(btn(p.root, 'Previous rows'), 'click');
+      await fire(button(p.root, 'Previous rows'), 'click');
       assert.equal(firstRowIndex(), '2');
     }
 
@@ -1682,13 +1680,13 @@ for (const [list, view] of allListViews) {
       },
     });
     assert.match(c.root.textContent, /250 rows loaded/);
-    await fire(btn(c.root, 'Cancel loading'), 'click');
+    await fire(button(c.root, 'Cancel loading'), 'click');
     assert.equal(pendingSignal.aborted, true);
     assert.match(c.root.textContent, /Loading canceled/);
     await resolveSettle(unblock);
     assert.match(c.root.textContent, /Loading canceled/);
-    assert.equal(btn(c.root, 'Next page').disabled, true);
-    await fire(btn(c.root, 'Refresh'), 'click');
+    assert.equal(button(c.root, 'Next page').disabled, true);
+    await fire(button(c.root, 'Refresh'), 'click');
     assert.equal(c.table().tBodies[0].rows.length, 251);
   });
 }
@@ -1731,7 +1729,7 @@ test('Bot servers cache revalidates on return, reload, schedule, visibility, and
   assertFresh(h, '2');
 
   mock.state.fail = true;
-  await fire(btn(h.nodes.get('#content'), 'Refresh'), 'click');
+  await fire(button(h.nodes.get('#content'), 'Refresh'), 'click');
   assert.equal(mock.state.reads, 3);
   await mock.releaseAndSettle();
   assertFresh(h, '2');
@@ -1831,7 +1829,7 @@ test('display cache enforces storage/memory budgets, drops unserializable copies
   await oversized.changeDate(1, 'Prior', 0);
   const priorKey = readCacheKeys(oversized.session).at(-1);
   oversized.setNext('Oversized', 1_100_000);
-  await fire(btn(oversized.panel, 'Refresh'), 'click');
+  await fire(button(oversized.panel, 'Refresh'), 'click');
   assert.match(oversized.table(), /Oversized/);
   assert.deepEqual({ priorKeyRemoved: !oversized.session.has(priorKey), stored: oversized.stored('Oversized') }, { priorKeyRemoved: true, stored: false });
   await oversized.changeDate(2, 'Other', 0);
@@ -1906,7 +1904,7 @@ for (const [title, view, data, row] of [
     const status = () => panel.querySelector('.last-updated')?.textContent;
     assert.match(table(), row);
     fail = 'offline';
-    await clickBtn(panel, 'Refresh');
+    await clickButton(panel, 'Refresh');
     assert.match(table(), row);
     assert.equal(status(), 'Refreshing…');
     await resolveSettle(release);
@@ -1914,7 +1912,7 @@ for (const [title, view, data, row] of [
     assert.match(panel.querySelector('[role="alert"]').textContent, /Refresh failed: offline/);
     assert.match(status(), /^Last updated /);
     fail = 'denied';
-    await clickBtn(panel, 'Refresh');
+    await clickButton(panel, 'Refresh');
     assert.doesNotMatch(table(), row);
     assert.match(table(), /Access denied/);
     assert.deepEqual({ status: status(), cache: readCacheKeys(h.session) }, { status: undefined, cache: [] });
@@ -1990,7 +1988,7 @@ test('sign-out, enrollment changes, guild denials, rate limits, and malformed re
   const rlPanel = await bansView(rl);
   assert.match(rlPanel.querySelector('tbody').textContent, /Test-User-1/);
   limited = true;
-  await fire(btn(rlPanel, 'Refresh'), 'click');
+  await fire(button(rlPanel, 'Refresh'), 'click');
   assertBanCleared(rlPanel, rl.session, /Discord rate limited/);
 
   let malformed = false;
@@ -1999,7 +1997,7 @@ test('sign-out, enrollment changes, guild denials, rate limits, and malformed re
   const saved = [...hMal.session];
   const stamp = lastUpdated(hMal);
   malformed = true;
-  await fire(btn(hMal.nodes.get('#content'), 'Refresh'), 'click');
+  await fire(button(hMal.nodes.get('#content'), 'Refresh'), 'click');
   assert.deepEqual({ name: directoryName(hMal), stamp: lastUpdated(hMal), session: [...hMal.session] }, { name: directoryServer.name, stamp, session: saved });
   assert.match(hMal.nodes.get('#content').querySelector('[role="alert"]').textContent, /invalid display response/);
   const [key] = readCacheKeys(hMal.session);
@@ -2031,7 +2029,7 @@ for (const [list, view] of cachedListViews) {
     holdFirst = true;
     await setControl(p1.size(), '50', 'change');
     assert.deepEqual({ rows: rows(), status: lastUpdated(p1.h) }, { rows: 50, status: 'Refreshing…' });
-    await fire(btn(p1.root, 'Next page'), 'click');
+    await fire(button(p1.root, 'Next page'), 'click');
     assert.equal(p1.requests.at(-1).params.get('after'), 'cursor:50');
     await resolveSettle(releaseFirst);
     const firstRow = p1.table().tBodies[0].rows[0];
@@ -2049,7 +2047,7 @@ for (const [list, view] of cachedListViews) {
       [response({ [list]: {} }), /invalid display response/],
     ]) {
       failure = badResponse;
-      await fire(btn(p2.root, 'Refresh'), 'click');
+      await fire(button(p2.root, 'Refresh'), 'click');
       assert.deepEqual({ table: tableText(), session: [...p2.h.session] }, { table: original, session: saved });
       assert.match(p2.root.querySelector('[role="alert"]').textContent, message);
     }
@@ -2066,18 +2064,18 @@ for (const [list, view] of cachedListViews) {
       },
     });
     await setControl(p3.size(), 'all', 'change');
-    for (let step = 0; step < 5; step++) await fire(btn(p3.root, 'Next rows'), 'click');
+    for (let step = 0; step < 5; step++) await fire(button(p3.root, 'Next rows'), 'click');
     assert.match(p3.root.textContent, /Showing rows 501–600/);
     holdChunk = true;
     count = 500;
-    const refreshP3 = () => fire(btn(p3.root, 'Refresh'), 'click');
+    const refreshP3 = () => fire(button(p3.root, 'Refresh'), 'click');
     await refreshP3();
-    assert.ok(btn(p3.root, 'Cancel loading'));
+    assert.ok(button(p3.root, 'Cancel loading'));
     await resolveSettle(finish);
     assert.match(p3.root.textContent, /Showing rows 401–500/);
     assert.equal(p3.table().tBodies[0].rows.length, 100);
     await refreshP3();
-    await fire(btn(p3.root, 'Cancel loading'), 'click');
+    await fire(button(p3.root, 'Cancel loading'), 'click');
     assert.equal(canceledSignal.aborted, true);
     await resolveSettle(finish);
     assert.match(p3.root.textContent, /Loading canceled/);
@@ -2206,7 +2204,7 @@ test('Bans background refreshes preserve open reason drafts, bound scoped rechec
 
   b.setFailure(undefined);
   b.setCount(601);
-  await fire(btn(b.panel, 'Refresh'), 'click');
+  await fire(button(b.panel, 'Refresh'), 'click');
   assert.deepEqual({ cursors: b.requests.splice(0).map(r => r.params.get('after')), rows: b.rowCount(), draft: b.editor().value },
     { cursors: [null, 'cursor:250', 'cursor:500'], rows: '602', draft: 'Unsaved reason' });
   assert.notEqual(b.stamp(), originalStamp);
@@ -2234,7 +2232,7 @@ test('Bans background refreshes preserve open reason drafts, bound scoped rechec
   c.assertSnapshotUnchanged(savedC, stampC);
 
   await c.pauseRefresh();
-  await fire(btn(c.panel.querySelector('.ban-reason-editor'), 'Cancel'), 'click');
+  await fire(button(c.panel.querySelector('.ban-reason-editor'), 'Cancel'), 'click');
   await c.release();
   assert.deepEqual({ cursors: c.requests.map(r => r.params.get('after')), rows: c.rowCount() }, { cursors: [null, 'cursor:250', 'cursor:500'], rows: '602' });
   assert.notEqual(c.stamp(), stampC);

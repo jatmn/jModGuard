@@ -476,7 +476,7 @@ async function eslintRunner() {
     });
     const findings = (results) => results.flatMap((file) => file.messages.map((message) => {
         if (message.ruleId !== "jmodguard/test-flake") {
-            throw new Error(`${file.filePath}:${message.line}: ${message.message}`);
+            throw new Error(`${file.filePath}:${message.line}: ${message.ruleId ?? "eslint"}: ${message.message}`);
         }
         return finding(root, file.filePath, message.line, message.endLine, message.column, message.message);
     }));

@@ -293,3 +293,43 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     assert.match(removed.stderr, /^scripts\/frontend-clock-test\.mjs:3:5: clock in test clock/m);
     assert.match(removed.stderr, /Inherited test flake: .*clock in test legacy/);
 });
+
+async function lintSharedHelpers(body, filePath = "scripts/frontend-state-tests/06-owner-servers-and-cases.mjs") {
+    const [result] = await eslint.lintText(body, { filePath });
+    return result.messages
+        .filter(({ ruleId }) => ruleId === "jmodguard/no-local-shared-helper")
+        .map(({ ruleId, messageId }) => [ruleId, messageId]);
+}
+
+test("rejects local copies of shared frontend state-test helpers", async () => {
+    assert.deepEqual(await lintSharedHelpers(`
+        import { findNode, fire } from '../frontend-state-harness.mjs';
+        const btn = (root, text) => findNode(root, n => n.localName === 'button' && n.textContent === text);
+        const clickBtn = (root, text) => fire(btn(root, text), 'click');
+        const buttonIn = (root, label) => [...root.querySelectorAll('button')].find(button => button.textContent === label);
+        const clickButton = (root, label) => fire(buttonIn(root, label), 'click');
+        const approvals = () => [...document.querySelectorAll('button')].filter(btn => btn.textContent === 'Approve');
+        void btn; void clickBtn; void buttonIn; void clickButton; void approvals;
+    `), [
+        ["jmodguard/no-local-shared-helper", "buttonLookup"],
+        ["jmodguard/no-local-shared-helper", "buttonClick"],
+        ["jmodguard/no-local-shared-helper", "buttonLookup"],
+        ["jmodguard/no-local-shared-helper", "redefined"],
+    ]);
+});
+
+test("accepts shared helper imports and ignores harness-wide button scans", async () => {
+    assert.deepEqual(await lintSharedHelpers(`
+        import { fire } from '../frontend-state-harness.mjs';
+        import { button, clickButton } from './shared.mjs';
+        const contentButton = (h, label) => h.elements.find(n => n.localName === 'button' && n.textContent === label);
+        const clickContent = (h, label) => fire(contentButton(h, label), 'click');
+        const found = button;
+        void clickButton; void clickContent; void found;
+    `), []);
+    assert.deepEqual(await lintSharedHelpers(`
+        export const button = (root, label) => root;
+        export const clickButton = (root, label) => root;
+        void button; void clickButton;
+    `, "scripts/frontend-state-tests/shared.mjs"), []);
+});
