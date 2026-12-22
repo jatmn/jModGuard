@@ -471,8 +471,12 @@ async function eslintRunner() {
     const { ESLint } = createRequire(new URL("../tools/eslint/package.json", import.meta.url))("eslint");
     const { frontendTests } = await import("../tools/eslint/eslint.config.js");
     const root = process.cwd();
-    const lint = new ESLint({
-        overrideConfigFile: fileURLToPath(new URL("../tools/eslint/eslint.config.js", import.meta.url)),
+    const configFile = fileURLToPath(new URL("../tools/eslint/eslint.config.js", import.meta.url));
+    const lint = new ESLint({ overrideConfigFile: configFile });
+    // Baseline files can still contain helpers this change already removed.
+    const baselineLint = new ESLint({
+        overrideConfigFile: configFile,
+        overrideConfig: { rules: { "jmodguard/no-local-shared-helper": "off" } },
     });
     const findings = (results) => results.flatMap((file) => file.messages.map((message) => {
         if (message.ruleId !== "jmodguard/test-flake") {
@@ -483,7 +487,7 @@ async function eslintRunner() {
     return {
         current: async () => findings(await lint.lintFiles(frontendTests)),
         baseline: async (repo, files) => findings((await Promise.all(
-            files.map((file) => lint.lintText(repo.before(file), { filePath: file }))
+            files.map((file) => baselineLint.lintText(repo.before(file), { filePath: file }))
         )).flat()),
     };
 }

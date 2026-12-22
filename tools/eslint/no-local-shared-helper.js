@@ -35,10 +35,13 @@ function ownBodyText(context, node) {
 }
 
 function looksLikeButtonLookup(text) {
+    // Collectors that keep every match are a different helper from button().
+    if (/\.filter\s*\(/.test(text)) return false;
     const searchesRoot = /\bfindNode\s*\(/.test(text) || /\.querySelectorAll\s*\(\s*['"]button['"]\s*\)/.test(text);
     const buttonNode = /localName\s*===\s*['"]button['"]/.test(text) || /\.querySelectorAll\s*\(\s*['"]button['"]\s*\)/.test(text);
     const byText = /\btextContent\b/.test(text) || /\btextOf\s*\(/.test(text);
-    return searchesRoot && buttonNode && byText;
+    const singleMatch = /\bfindNode\s*\(/.test(text) || /\.find\s*\(/.test(text);
+    return searchesRoot && buttonNode && byText && singleMatch;
 }
 
 function looksLikeButtonClick(text) {
