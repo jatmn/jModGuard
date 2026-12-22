@@ -2682,627 +2682,195 @@ pub async fn resolve_user(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Behavior;
-    #[tokio::test]
-    async fn slash_http_saves_registration_and_failure_retries() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        const FIXTURE_CMD: &str = "slashfixture";
-        for (status, code) in [
-            (200, 0),
-            (403, 50013),
-            (404, 10004),
-            (400, 50035),
-            (400, 50001),
-            (503, 0),
-            (401, 0),
-        ] {
+    use crate::logging::CoreTemplate;
+    use crate::logging::persistence_log_tests::CapturedLog;
+    use crate::logging::tests::read_proxied_request;
+    use crate::state::SlashResyncPlan;
+    use serenity::model::channel::{
+        ChannelType, GuildChannel, Message, PermissionOverwrite, PermissionOverwriteType,
+    };
+    use serenity::model::guild::{Guild, Member};
+    use serenity::model::id::{ApplicationId, InteractionId};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct ProxyState {
+        status: AtomicUsize,
+        calls: AtomicUsize,
+        /// Guild and payload of each slash command registration.
+        puts: parking_lot::Mutex<Vec<(u64, serde_json::Value)>>,
+        /// Signals `received`, then holds the next reply until `resume`.
+        hold_next: AtomicBool,
+        received: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    /// Loopback Discord that counts each complete request and answers it with
+    /// the current status. Only slash registrations may succeed.
+    struct DiscordProxy {
+        http: serenity::http::Http,
+        state: Arc<ProxyState>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl DiscordProxy {
+        async fn start(status: usize, code: u32) -> Self {
+            use tokio::io::AsyncWriteExt as _;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&calls);
-            let response_status = Arc::new(AtomicUsize::new(status));
-            let server_status = Arc::clone(&response_status);
-            let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let received_requests = Arc::clone(&requests);
-            let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let server_pause = Arc::clone(&pause);
-            let received = Arc::new(tokio::sync::Notify::new());
-            let server_received = Arc::clone(&received);
-            let resume = Arc::new(tokio::sync::Notify::new());
-            let server_resume = Arc::clone(&resume);
+            let http = serenity::http::HttpBuilder::new("fixture")
+                .proxy(format!("http://{}", listener.local_addr().unwrap()))
+                .application_id(ApplicationId::new(1))
+                .ratelimiter_disabled(true)
+                .build();
+            let state = Arc::new(ProxyState::default());
+            state.status.store(status, Ordering::SeqCst);
+            let shared = Arc::clone(&state);
             let server = tokio::spawn(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    loop {
-                        let mut buf = [0; 4096];
-                        let n = stream.read(&mut buf).await.unwrap();
-                        assert!(n > 0);
-                        request.extend_from_slice(&buf[..n]);
-                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&request[..end]);
-                            let length: usize = headers
-                                .lines()
-                                .find_map(|line| {
-                                    let (name, value) = line.split_once(':')?;
-                                    name.eq_ignore_ascii_case("content-length")
-                                        .then(|| value.trim().parse().unwrap())
-                                })
-                                .unwrap_or(0);
-                            if request.len() >= end + 4 + length {
-                                if request.starts_with(b"PUT ") {
-                                    let route = headers
-                                        .lines()
-                                        .next()
-                                        .unwrap()
-                                        .split_whitespace()
-                                        .nth(1)
-                                        .unwrap();
-                                    let mut segments = route.split('/');
-                                    segments.find(|segment| *segment == "guilds").unwrap();
-                                    let guild: u64 = segments.next().unwrap().parse().unwrap();
-                                    let payload: serde_json::Value =
-                                        serde_json::from_slice(&request[end + 4..end + 4 + length])
-                                            .unwrap();
-                                    received_requests.lock().push((guild, payload));
-                                }
-                                break;
-                            }
-                        }
+                    let request = read_proxied_request(&mut stream)
+                        .await
+                        .expect("the client closed an unfinished request");
+                    let request = String::from_utf8_lossy(&request);
+                    let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+                    let put = headers.strip_prefix("PUT ");
+                    if let Some(route) = put {
+                        let path = route.split_whitespace().next().unwrap();
+                        let mut segments = path.split('/').skip_while(|part| *part != "guilds");
+                        let guild = segments.nth(1).unwrap().parse().unwrap();
+                        let payload = serde_json::from_str(body).unwrap();
+                        shared.puts.lock().push((guild, payload));
                     }
-                    count.fetch_add(1, Ordering::SeqCst);
-                    if server_pause.swap(false, Ordering::SeqCst) {
-                        server_received.notify_one();
-                        server_resume.notified().await;
+                    shared.calls.fetch_add(1, Ordering::SeqCst);
+                    if shared.hold_next.swap(false, Ordering::SeqCst) {
+                        shared.received.notify_one();
+                        shared.resume.notified().await;
                     }
-                    let status = server_status.load(Ordering::SeqCst);
+                    let status = shared.status.load(Ordering::SeqCst);
                     let body = if status == 200 {
-                        assert!(request.starts_with(b"PUT "));
+                        assert!(put.is_some(), "unexpected request: {headers}");
                         "[]".to_owned()
                     } else {
                         format!(r#"{{"code":{code},"message":"fixture rejection"}}"#)
                     };
                     let response = format!(
-                        "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
             });
-            let path = std::env::temp_dir()
-                .join(format!("slash_retry_{:032x}.db", rand::random::<u128>()));
+            Self {
+                http,
+                state,
+                server,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.state.calls.load(Ordering::SeqCst)
+        }
+
+        fn set_status(&self, status: usize) {
+            self.state.status.store(status, Ordering::SeqCst);
+        }
+
+        fn clear_puts(&self) {
+            self.state.puts.lock().clear();
+        }
+
+        fn put_guilds(&self) -> Vec<u64> {
+            let puts = self.state.puts.lock();
+            puts.iter().map(|(guild, _)| *guild).collect()
+        }
+
+        /// Fails if the server already stopped on an unexpected request.
+        async fn stop(self) {
+            self.server.abort();
+            assert!(self.server.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    struct CommandTestDirectory(std::path::PathBuf);
+
+    impl Drop for CommandTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) struct CommandTestFixture {
+        // Fields drop in order, so the database closes before its directory is removed.
+        pub(super) app: Arc<BotState>,
+        _directory: CommandTestDirectory,
+    }
+
+    impl CommandTestFixture {
+        pub(super) fn new() -> Self {
+            Self::open(None)
+        }
+
+        fn open(core: Option<&CoreTemplate>) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("cmd_test_{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&path).unwrap();
+            let directory = CommandTestDirectory(path);
+            let path = directory.0.join("core.db");
+            if let Some(core) = core {
+                core.copy_to(&path);
+            }
             let db = db::Db::open(&path, 2).unwrap();
             let app = BotState::new(Default::default(), db).unwrap();
-            app.activation.mark_lock_held(true);
-            let http = serenity::http::HttpBuilder::new("fixture")
-                .proxy(format!("http://{address}"))
-                .application_id(serenity::model::id::ApplicationId::new(1))
-                .ratelimiter_disabled(true)
-                .build();
-            let target = app.acknowledged_slash_registry_version();
-            let guild = GuildId::new(10);
-            if status == 200 {
-                assert!(sync_slash_commands_versioned_http(&app, &http, guild, target).await);
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                let mut command = crate::defaults::custom_command_fixture(FIXTURE_CMD);
-                use crate::db::SqlExecutor;
-                let fixture_seed = command.clone();
-                app.db
-                    .with_conn(move |conn| {
-                        conn.execute_bounded(
-                            "INSERT INTO commands(guild_id,name,data) VALUES (0, ?1, ?2)",
-                            crate::db::params![
-                                FIXTURE_CMD,
-                                serde_json::to_string(&fixture_seed)
-                                    .map_err(|e| anyhow::anyhow!(e))?
-                            ],
-                            64 * 1024 * 1024,
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-                let before = db::get_primary_versions(&app.db).await.unwrap();
-                db::upsert_command(&app.db, 0, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                assert_eq!(db::get_primary_versions(&app.db).await.unwrap(), before);
-                assert_eq!(app.pending_slash_registry_version().await.unwrap(), None);
-                assert_eq!(calls.load(Ordering::SeqCst), 1, "no poll-triggered PUT");
-
-                // Establish another guild before a guild-local edit.
-                assert!(
-                    sync_slash_commands_versioned_http(&app, &http, GuildId::new(20), target).await
-                );
-                assert_eq!(calls.load(Ordering::SeqCst), 2);
-                command.description.push_str(" changed");
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                let changed = app.pending_slash_registry_version().await.unwrap().unwrap();
-                assert_eq!(changed, target + 1);
-                let crate::state::SlashResyncPlan::Sync { guilds, .. } =
-                    app.plan_slash_resync(changed, &[10, 20])
-                else {
-                    panic!("expected pending guild reconciliation");
-                };
-                for guild in guilds {
-                    let before = calls.load(Ordering::SeqCst);
-                    assert!(
-                        sync_slash_commands_versioned_http(
-                            &app,
-                            &http,
-                            GuildId::new(guild),
-                            changed
-                        )
-                        .await
-                    );
-                    assert_eq!(
-                        calls.load(Ordering::SeqCst) - before,
-                        usize::from(guild == 10),
-                        "only the edited guild should receive a PUT"
-                    );
-                }
-                assert!(app.finish_slash_resync(changed, Default::default()));
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                assert_eq!(app.pending_slash_registry_version().await.unwrap(), None);
-                assert_eq!(calls.load(Ordering::SeqCst), 3, "unchanged guild save");
-
-                // Join and startup dispatch do not depend on a pending version.
-                db::enroll_guild(&app.db, 30, 100).await.unwrap();
-                assert!(
-                    sync_slash_commands_versioned_http(&app, &http, GuildId::new(30), changed)
-                        .await
-                );
-                assert_eq!(calls.load(Ordering::SeqCst), 4);
-                let restarted = BotState::new(Default::default(), app.db.clone()).unwrap();
-                restarted.activation.mark_lock_held(true);
-                assert_eq!(
-                    restarted.pending_slash_registry_version().await.unwrap(),
-                    None
-                );
-                assert!(
-                    sync_slash_commands_versioned_http(&restarted, &http, guild, changed).await
-                );
-                assert_eq!(calls.load(Ordering::SeqCst), 5);
-
-                // A new global command changes every guild's effective payload.
-                let mut global = command.clone();
-                global.name = "shared".into();
-                global.aliases.clear();
-                db::upsert_command(&app.db, 0, &global.name, &global)
-                    .await
-                    .unwrap();
-                let changed = app.pending_slash_registry_version().await.unwrap().unwrap();
-                requests.lock().clear();
-                for guild in [10, 20, 30] {
-                    assert!(
-                        sync_slash_commands_versioned_http(
-                            &app,
-                            &http,
-                            GuildId::new(guild),
-                            changed
-                        )
-                        .await
-                    );
-                }
-                assert_eq!(
-                    requests
-                        .lock()
-                        .iter()
-                        .map(|(guild, _)| *guild)
-                        .collect::<Vec<_>>(),
-                    vec![10, 20, 30]
-                );
-                {
-                    // Guild 10 keeps its local edit; the others share one payload.
-                    let registrations = app.slash_registrations.lock().await;
-                    assert!(registrations.shares_payload(20, 30));
-                    assert!(!registrations.shares_payload(10, 20));
-                    assert_eq!(registrations.distinct_payloads(), 2);
-                }
-                app.commit_slash_registry_version(changed);
-
-                // A second save during a PUT must survive completion of the old pass.
-                command.description = "first concurrent edit".into();
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                let first = app.pending_slash_registry_version().await.unwrap().unwrap();
-                app.plan_slash_resync(first, &[10, 20, 30]);
-                pause.store(true, Ordering::SeqCst);
-                let (synced, second) = tokio::join!(
-                    sync_slash_commands_versioned_http(&app, &http, guild, first),
-                    async {
-                        received.notified().await;
-                        command.description = "second concurrent edit".into();
-                        db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                            .await
-                            .unwrap();
-                        let second = app.pending_slash_registry_version().await.unwrap().unwrap();
-                        resume.notify_one();
-                        second
-                    }
-                );
-                assert!(synced);
-                assert!(!app.finish_slash_resync(first, Default::default()));
-                requests.lock().clear();
-                let (a, b) = tokio::join!(
-                    sync_slash_commands_versioned_http(&app, &http, guild, second),
-                    sync_slash_commands_versioned_http(&app, &http, guild, second),
-                );
-                assert!(a && b);
-                for guild in [20, 30] {
-                    assert!(
-                        sync_slash_commands_versioned_http(
-                            &app,
-                            &http,
-                            GuildId::new(guild),
-                            second
-                        )
-                        .await
-                    );
-                }
-                assert!(!sync_slash_commands_versioned_http(&app, &http, guild, first).await);
-                {
-                    let sent = requests.lock();
-                    assert_eq!(sent.len(), 1, "concurrent syncs must not duplicate PUTs");
-                    assert_eq!(sent[0].0, 10);
-                    let stats = sent[0]
-                        .1
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|cmd| cmd["name"] == FIXTURE_CMD)
-                        .unwrap();
-                    assert_eq!(stats["description"], "second concurrent edit");
-                }
-                app.commit_slash_registry_version(second);
-
-                // A transient failure must retry without another configuration write.
-                command.description = "retry this edit".into();
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                let changed = app.pending_slash_registry_version().await.unwrap().unwrap();
-                app.plan_slash_resync(changed, &[10, 20, 30]);
-                response_status.store(503, Ordering::SeqCst);
-                assert!(!sync_slash_commands_versioned_http(&app, &http, guild, changed).await);
-                assert!(!app.finish_slash_resync(changed, [10].into_iter().collect()));
-                response_status.store(200, Ordering::SeqCst);
-                requests.lock().clear();
-                assert!(!sync_slash_commands_versioned_http(&app, &http, guild, changed).await);
-                assert!(requests.lock().is_empty(), "backoff must suppress the PUT");
-                assert_eq!(
-                    app.pending_slash_registry_version().await.unwrap(),
-                    Some(changed)
-                );
-                let crate::state::SlashResyncPlan::Sync { guilds, .. } =
-                    app.plan_slash_resync(changed, &[10, 20, 30])
-                else {
-                    panic!("expected retry");
-                };
-                assert_eq!(guilds, vec![10]);
-                let retry_at = app.slash_retry_deadline_for_test(guild.get());
-                assert!(app.slash_sync_due(
-                    guild.get(),
-                    changed,
-                    &app.slash_registry_revision(),
-                    retry_at,
-                ));
-                // The first retry waits 30 seconds plus up to 7 seconds of jitter.
-                app.elapse_slash_retry_backoff_for_test(
-                    guild.get(),
-                    std::time::Duration::from_secs(38),
-                );
-                assert!(
-                    sync_slash_commands_versioned_http(&app, &http, guild, changed).await,
-                    "HTTP sync must retry after the backoff elapses",
-                );
-                assert!(app.finish_slash_resync(changed, Default::default()));
-                assert_eq!(
-                    requests
-                        .lock()
-                        .iter()
-                        .map(|(guild, _)| *guild)
-                        .collect::<Vec<_>>(),
-                    vec![10]
-                );
-
-                // A failed PUT may have applied remotely. Reverting to the
-                // last successful payload must still send the restored value.
-                let restored = command.clone();
-                command.description = "uncertain edit".into();
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                let uncertain = app.pending_slash_registry_version().await.unwrap().unwrap();
-                response_status.store(503, Ordering::SeqCst);
-                assert!(!sync_slash_commands_versioned_http(&app, &http, guild, uncertain).await);
-                db::upsert_command(&app.db, 10, FIXTURE_CMD, &restored)
-                    .await
-                    .unwrap();
-                let changed = app.pending_slash_registry_version().await.unwrap().unwrap();
-                response_status.store(200, Ordering::SeqCst);
-                requests.lock().clear();
-                assert!(sync_slash_commands_versioned_http(&app, &http, guild, changed).await);
-                assert_eq!(requests.lock().len(), 1, "restore requires a PUT");
-                app.commit_slash_registry_version(changed);
-
-                // A confirmed leave forgets success and pending failures; rejoin PUTs again.
-                app.retry_slash_registry_version();
-                app.plan_slash_resync(changed, &[10, 20, 30]);
-                assert!(!app.finish_slash_resync(changed, [10].into_iter().collect()));
-                assert_eq!(app.slash_registrations.lock().await.distinct_payloads(), 2);
-                app.forget_slash_guild(10).await;
-                {
-                    let registrations = app.slash_registrations.lock().await;
-                    assert!(!registrations.contains(10));
-                    assert_eq!(registrations.distinct_payloads(), 1, "unused payload freed");
-                    assert!(registrations.shares_payload(20, 30));
-                }
-                let cache = Arc::new(serenity::cache::Cache::default());
-                requests.lock().clear();
-                // An older poll can still hold the departed guild's ID.
-                assert!(
-                    !sync_slash_commands_versioned_http(&app, (&cache, &http), guild, changed)
-                        .await
-                );
-                assert!(requests.lock().is_empty());
-                assert!(!app.slash_registrations.lock().await.contains(10));
-                assert!(!app.finish_slash_resync(changed, [10].into_iter().collect()));
-                let crate::state::SlashResyncPlan::Sync { guilds, .. } =
-                    app.plan_slash_resync(changed, &[20, 30])
-                else {
-                    panic!("left guild must not block the remaining guilds");
-                };
-                requests.lock().clear();
-                for guild in guilds {
-                    assert!(
-                        sync_slash_commands_versioned_http(
-                            &app,
-                            &http,
-                            GuildId::new(guild),
-                            changed
-                        )
-                        .await
-                    );
-                }
-                assert!(app.finish_slash_resync(changed, Default::default()));
-                assert!(requests.lock().is_empty());
-                assert!(sync_slash_commands_versioned_http(&app, &http, guild, changed).await);
-                assert_eq!(
-                    requests
-                        .lock()
-                        .iter()
-                        .map(|(guild, _)| *guild)
-                        .collect::<Vec<_>>(),
-                    vec![10]
-                );
-                server.abort();
-                assert!(server.await.unwrap_err().is_cancelled());
-                drop(restarted);
-                drop(app);
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-                }
-                crate::tenant::remove_sidecars(&path);
-                continue;
+            Self {
+                app,
+                _directory: directory,
             }
-            assert!(!sync_slash_commands_versioned_http(&app, &http, guild, target).await);
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            let poll_interval = std::time::Duration::from_secs(5);
-            if status == 503 {
-                app.elapse_slash_retry_backoff_for_test(10, poll_interval);
-            }
-            assert!(!app.slash_sync_due(
-                10,
-                target,
-                &app.slash_registry_revision(),
-                app.start + poll_interval
-            ));
-            assert!(!sync_slash_commands_versioned_http(&app, &http, guild, target).await);
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                1,
-                "next poll must not send REST"
-            );
-            if status == 401 {
-                app.reset_slash_guild_retry(10);
-                assert!(
-                    app.pending_slash_registry_version()
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(
-                    !sync_slash_commands_versioned_http(&app, &http, GuildId::new(20), target)
-                        .await
-                );
-                assert!(!app.slash_sync_due(10, target + 1, "changed", app.start));
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        crate::gateway_budget::wait_for_gateway_identify(&http, &app.db)
-                    )
-                    .await
-                    .unwrap()
-                    .is_err()
-                );
-                assert_eq!(
-                    calls.load(Ordering::SeqCst),
-                    2,
-                    "gateway 401 must be surfaced without retrying"
-                );
-            } else if status == 503 {
-                app.retry_slash_registry_version();
-                app.plan_slash_resync(target, &[10, 20]);
-                assert!(!app.finish_slash_resync(target, [10].into_iter().collect()));
-                let command = crate::defaults::custom_command_fixture(FIXTURE_CMD);
-                use crate::db::SqlExecutor;
-                let fixture_seed = command.clone();
-                app.db
-                    .with_conn(move |conn| {
-                        conn.execute_bounded(
-                            "INSERT INTO commands(guild_id,name,data) VALUES (0, ?1, ?2)",
-                            crate::db::params![
-                                FIXTURE_CMD,
-                                serde_json::to_string(&fixture_seed)
-                                    .map_err(|e| anyhow::anyhow!(e))?
-                            ],
-                            64 * 1024 * 1024,
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-                db::upsert_command(&app.db, 0, FIXTURE_CMD, &command)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    app.pending_slash_registry_version().await.unwrap(),
-                    Some(target)
-                );
-                assert_eq!(
-                    app.plan_slash_resync(target, &[10, 20]),
-                    crate::state::SlashResyncPlan::Sync {
-                        guilds: vec![10],
-                        invalidate: false,
-                    }
-                );
-                assert!(app.slash_sync_due(
-                    10,
-                    target,
-                    &app.slash_registry_revision(),
-                    // Five seconds have already elapsed on the saved retry.
-                    app.start + std::time::Duration::from_secs(3601) - poll_interval
-                ));
-            } else {
-                assert!(!app.slash_sync_due(
-                    10,
-                    target,
-                    &app.slash_registry_revision(),
-                    app.start + std::time::Duration::from_secs(7200)
-                ));
-                assert!(app.slash_sync_due(10, target + 1, "changed", app.start));
-                app.reset_slash_guild_retry(10);
-                assert!(app.slash_sync_due(10, target, &app.slash_registry_revision(), app.start));
-            }
-            if matches!(status, 401 | 403 | 503) {
-                let mut repair =
-                    crate::enrollment_repair::EnrollmentRepair::new(Default::default(), app.start)
-                        .unwrap();
-                let source = crate::enrollment_repair::DiscordMembership {
-                    http: &http,
-                    bot_user_id: serenity::model::id::UserId::new(1),
-                };
-                assert!(repair.step(&app.db, &app.tenant, &source).await.is_err());
-                if status == 401 {
-                    crate::enrollment_repair::tests::assert_auth_stopped_after_deadline(
-                        &mut repair,
-                    );
-                }
-                assert!(
-                    repair
-                        .step(&app.db, &app.tenant, &source)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                assert_eq!(
-                    calls.load(Ordering::SeqCst),
-                    if status == 401 { 3 } else { 2 },
-                    "enrollment errors must not repeat on the next poll"
-                );
-            }
-            server.abort();
-            assert!(server.await.unwrap_err().is_cancelled());
-            drop(app);
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
-            crate::tenant::remove_sidecars(&path);
         }
+    }
+
+    /// A fresh app that may write, and a Discord that refuses every request.
+    async fn rejecting_fixture() -> (DiscordProxy, CommandTestFixture) {
+        let fixture = CommandTestFixture::new();
+        fixture.app.activation.mark_lock_held(true);
+        (DiscordProxy::start(403, 50013).await, fixture)
+    }
+
+    fn guild_config(loaded_at: Instant) -> CachedGuildConfig {
+        CachedGuildConfig {
+            version: 1,
+            durable_version: 1,
+            loaded_at,
+            settings: Default::default(),
+            rules: Default::default(),
+            commands: Default::default(),
+            templates: Default::default(),
+            log_channels: Default::default(),
+            log_filters: Default::default(),
+            known_bad_hashes: None,
+            known_spam: Default::default(),
+            regexes: Default::default(),
+            custom_words: Default::default(),
+            custom_patterns: Default::default(),
+        }
+    }
+
+    fn shipped_command(name: &str) -> CommandDef {
+        crate::defaults::default_commands()
+            .into_iter()
+            .find(|cmd| cmd.name == name)
+            .unwrap_or_else(|| panic!("{name} is a shipped command"))
     }
 
     fn say_cmd(response: &str) -> CommandDef {
         CommandDef {
-            name: "say".into(),
-            aliases: vec![],
-            category: String::new(),
-            description: String::new(),
-            usage: String::new(),
-            enabled: true,
             permission: "mod".into(),
-            roles: vec![],
-            grant_roles: vec![],
-            channels: vec![],
-            cooldown_secs: 0,
-            behavior: Behavior::Say,
             response: response.into(),
-            log_event: String::new(),
-            builtin_override: false,
+            ..crate::defaults::custom_command_fixture("say")
         }
     }
 
-    #[test]
-    fn command_mod_action_log_vars_preserve_response_and_custom_keys() {
-        let response = BTreeMap::from([
-            ("user".into(), "Moderator".into()),
-            ("actor".into(), "Moderator (<@7>)".into()),
-            ("actor_id".into(), "7".into()),
-            ("target".into(), "Target".into()),
-            ("target_id".into(), "91".into()),
-            ("reason".into(), "custom reason".into()),
-            ("custom_key".into(), "custom value".into()),
-        ]);
-        let cache = serenity::cache::Cache::default();
-        let vars = command_log_vars(
-            "custom",
-            "mod_action",
-            &response,
-            &cache,
-            UserId::new(7),
-            ChannelId::new(1),
-        );
-        assert_eq!(vars["user"], "Target");
-        assert_eq!(vars["mention"], "<@91>");
-        assert_eq!(vars["user_id"], "91");
-        for key in [
-            "actor",
-            "actor_id",
-            "target",
-            "target_id",
-            "reason",
-            "custom_key",
-        ] {
-            assert_eq!(vars[key], response[key]);
-        }
-        assert_eq!(response["user"], "Moderator");
-        assert!(!response.contains_key("mention"));
-        assert!(!response.contains_key("user_id"));
-        let custom = "{user} {mention} {user_id} {actor} {actor_id} {custom_key}";
-        assert_eq!(
-            templates::render(custom, &vars),
-            "Target <@91> 91 Moderator (<@7>) 7 custom value"
-        );
-        let mut id_only = response.clone();
-        id_only.remove("target");
-        let fallback = command_log_vars(
-            "custom",
-            "mod_action",
-            &id_only,
-            &cache,
-            UserId::new(7),
-            ChannelId::new(1),
-        );
-        assert_eq!(fallback["user"], "91");
-        assert_eq!(fallback["mention"], "<@91>");
-        assert_eq!(fallback["user_id"], "91");
+    fn vars<const N: usize>(pairs: [(&str, &str); N]) -> BTreeMap<String, String> {
+        pairs.map(|(key, value)| (key.into(), value.into())).into()
     }
 
     fn outcome(response: Option<&str>, suppress_response: bool) -> BehaviorOutcome {
@@ -3315,12 +2883,465 @@ mod tests {
         }
     }
 
+    fn outcome_with_vars(
+        response: Option<&str>,
+        vars: BTreeMap<String, String>,
+    ) -> BehaviorOutcome {
+        BehaviorOutcome {
+            vars,
+            ..outcome(response, false)
+        }
+    }
+
+    fn role(id: u64, permissions: Permissions) -> Role {
+        let mut role = Role::default();
+        role.id = RoleId::new(id);
+        role.name = "r".into();
+        role.permissions = permissions;
+        role
+    }
+
+    /// Lists the guild's own ID in `roles` when its default role is cached.
+    fn guild(id: u64, owner: u64, roles: &[(u64, Permissions)]) -> Guild {
+        let mut guild = Guild::default();
+        guild.id = GuildId::new(id);
+        guild.name = "g".into();
+        guild.owner_id = UserId::new(owner);
+        for &(id, permissions) in roles {
+            guild.roles.insert(RoleId::new(id), role(id, permissions));
+        }
+        guild
+    }
+
+    fn channel(
+        guild: &Guild,
+        id: u64,
+        kind: ChannelType,
+        overwrites: Vec<PermissionOverwrite>,
+    ) -> GuildChannel {
+        let mut channel = GuildChannel::default();
+        channel.id = ChannelId::new(id);
+        channel.guild_id = guild.id;
+        channel.name = "c".into();
+        channel.kind = kind;
+        channel.permission_overwrites = overwrites;
+        channel
+    }
+
+    fn for_role(role: u64) -> PermissionOverwriteType {
+        PermissionOverwriteType::Role(RoleId::new(role))
+    }
+
+    fn for_member(user: u64) -> PermissionOverwriteType {
+        PermissionOverwriteType::Member(UserId::new(user))
+    }
+
+    fn allow(kind: PermissionOverwriteType, allow: Permissions) -> PermissionOverwrite {
+        PermissionOverwrite {
+            allow,
+            deny: Permissions::empty(),
+            kind,
+        }
+    }
+
+    fn deny(kind: PermissionOverwriteType, deny: Permissions) -> PermissionOverwrite {
+        PermissionOverwrite {
+            allow: Permissions::empty(),
+            deny,
+            kind,
+        }
+    }
+
+    fn member(user_id: u64, role_ids: &[u64]) -> Member {
+        let mut member = Member::default();
+        member.user.id = UserId::new(user_id);
+        member.roles = role_ids.iter().copied().map(RoleId::new).collect();
+        member
+    }
+
+    async fn sync_slash(
+        app: &Arc<BotState>,
+        proxy: &DiscordProxy,
+        guild: u64,
+        version: u64,
+    ) -> bool {
+        sync_slash_commands_versioned_http(app, &proxy.http, GuildId::new(guild), version).await
+    }
+
+    async fn pending_slash(app: &BotState) -> Option<u64> {
+        app.pending_slash_registry_version().await.unwrap()
+    }
+
+    fn planned_guilds(app: &BotState, version: u64, cached: &[u64]) -> Vec<u64> {
+        match app.plan_slash_resync(version, cached) {
+            SlashResyncPlan::Sync { guilds, .. } => guilds,
+            SlashResyncPlan::Defer => panic!("{version} must reconcile some of {cached:?}"),
+        }
+    }
+
+    async fn save_command(app: &BotState, guild: i64, command: &CommandDef) {
+        db::upsert_command(&app.db, guild, &command.name, command)
+            .await
+            .unwrap();
+    }
+
+    /// Stores a global command without the version change of a normal save.
+    async fn seed_global_command(app: &BotState, command: &CommandDef) {
+        use crate::db::SqlExecutor;
+        let name = command.name.clone();
+        let data = serde_json::to_string(command).unwrap();
+        app.db
+            .with_conn(move |conn| {
+                conn.execute_bounded(
+                    "INSERT INTO commands(guild_id,name,data) VALUES (0, ?1, ?2)",
+                    crate::db::params![name, data],
+                    64 * 1024 * 1024,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slash_http_saves_registration_and_failure_retries() {
+        let proxy = DiscordProxy::start(200, 0).await;
+        let fixture = CommandTestFixture::new();
+        let app = &fixture.app;
+        app.activation.mark_lock_held(true);
+        let sync = |guild, version| sync_slash(app, &proxy, guild, version);
+        let target = app.acknowledged_slash_registry_version();
+        assert!(sync(10, target).await);
+        assert_eq!(proxy.calls(), 1);
+        let mut command = crate::defaults::custom_command_fixture("slashfixture");
+        seed_global_command(app, &command).await;
+        let before = db::get_primary_versions(&app.db).await.unwrap();
+        save_command(app, 0, &command).await;
+        assert_eq!(db::get_primary_versions(&app.db).await.unwrap(), before);
+        assert_eq!(pending_slash(app).await, None);
+        assert_eq!(proxy.calls(), 1, "no poll-triggered PUT");
+
+        // Establish another guild before a guild-local edit.
+        assert!(sync(20, target).await);
+        assert_eq!(proxy.calls(), 2);
+        command.description.push_str(" changed");
+        save_command(app, 10, &command).await;
+        let changed = pending_slash(app).await.unwrap();
+        assert_eq!(changed, target + 1);
+        assert_eq!(planned_guilds(app, changed, &[10, 20]), [10, 20]);
+        proxy.clear_puts();
+        assert!(sync(10, changed).await);
+        assert!(sync(20, changed).await);
+        assert_eq!(
+            proxy.put_guilds(),
+            [10],
+            "only the edited guild should receive a PUT"
+        );
+        assert_eq!(proxy.calls(), 3);
+        assert!(app.finish_slash_resync(changed, Default::default()));
+        save_command(app, 10, &command).await;
+        assert_eq!(pending_slash(app).await, None);
+        assert_eq!(proxy.calls(), 3, "unchanged guild save");
+
+        // Join and startup dispatch do not depend on a pending version.
+        db::enroll_guild(&app.db, 30, 100).await.unwrap();
+        assert!(sync(30, changed).await);
+        assert_eq!(proxy.calls(), 4);
+        let restarted = BotState::new(Default::default(), app.db.clone()).unwrap();
+        restarted.activation.mark_lock_held(true);
+        assert_eq!(pending_slash(&restarted).await, None);
+        assert!(sync_slash(&restarted, &proxy, 10, changed).await);
+        assert_eq!(proxy.calls(), 5);
+
+        // A new global command changes every guild's effective payload.
+        let mut global = command.clone();
+        global.name = "shared".into();
+        global.aliases.clear();
+        save_command(app, 0, &global).await;
+        let changed = pending_slash(app).await.unwrap();
+        proxy.clear_puts();
+        for guild in [10, 20, 30] {
+            assert!(sync(guild, changed).await, "guild {guild}");
+        }
+        assert_eq!(proxy.put_guilds(), [10, 20, 30]);
+        {
+            // Guild 10 keeps its local edit; the others share one payload.
+            let registrations = app.slash_registrations.lock().await;
+            assert!(registrations.shares_payload(20, 30));
+            assert!(!registrations.shares_payload(10, 20));
+            assert_eq!(registrations.distinct_payloads(), 2);
+        }
+        app.commit_slash_registry_version(changed);
+
+        // A second save during a PUT must survive completion of the old pass.
+        command.description = "first concurrent edit".into();
+        save_command(app, 10, &command).await;
+        let first = pending_slash(app).await.unwrap();
+        app.plan_slash_resync(first, &[10, 20, 30]);
+        proxy.state.hold_next.store(true, Ordering::SeqCst);
+        let (synced, second) = tokio::join!(sync(10, first), async {
+            proxy.state.received.notified().await;
+            command.description = "second concurrent edit".into();
+            save_command(app, 10, &command).await;
+            let second = pending_slash(app).await.unwrap();
+            proxy.state.resume.notify_one();
+            second
+        });
+        assert!(synced);
+        assert!(!app.finish_slash_resync(first, Default::default()));
+        proxy.clear_puts();
+        let (a, b) = tokio::join!(sync(10, second), sync(10, second));
+        assert!(a && b);
+        assert!(sync(20, second).await);
+        assert!(sync(30, second).await);
+        assert!(!sync(10, first).await);
+        assert_eq!(
+            proxy.put_guilds(),
+            [10],
+            "concurrent syncs must not duplicate PUTs"
+        );
+        {
+            let sent = proxy.state.puts.lock();
+            let commands = sent[0].1.as_array().unwrap();
+            let edited = commands.iter().find(|cmd| cmd["name"] == "slashfixture");
+            assert_eq!(edited.unwrap()["description"], "second concurrent edit");
+        }
+        app.commit_slash_registry_version(second);
+
+        // A transient failure must retry without another configuration write.
+        command.description = "retry this edit".into();
+        save_command(app, 10, &command).await;
+        let changed = pending_slash(app).await.unwrap();
+        app.plan_slash_resync(changed, &[10, 20, 30]);
+        proxy.set_status(503);
+        assert!(!sync(10, changed).await);
+        assert!(!app.finish_slash_resync(changed, [10].into()));
+        proxy.set_status(200);
+        proxy.clear_puts();
+        assert!(!sync(10, changed).await);
+        assert!(
+            proxy.put_guilds().is_empty(),
+            "backoff must suppress the PUT"
+        );
+        assert_eq!(pending_slash(app).await, Some(changed));
+        assert_eq!(planned_guilds(app, changed, &[10, 20, 30]), [10]);
+        assert!(app.slash_sync_due(
+            10,
+            changed,
+            &app.slash_registry_revision(),
+            app.slash_retry_deadline_for_test(10),
+        ));
+        // The first retry waits 30 seconds plus up to 7 seconds of jitter.
+        app.elapse_slash_retry_backoff_for_test(10, Duration::from_secs(38));
+        assert!(
+            sync(10, changed).await,
+            "HTTP sync must retry after the backoff elapses",
+        );
+        assert!(app.finish_slash_resync(changed, Default::default()));
+        assert_eq!(proxy.put_guilds(), [10]);
+
+        // A failed PUT may have applied remotely. Reverting to the
+        // last successful payload must still send the restored value.
+        let restored = command.clone();
+        command.description = "uncertain edit".into();
+        save_command(app, 10, &command).await;
+        let uncertain = pending_slash(app).await.unwrap();
+        proxy.set_status(503);
+        assert!(!sync(10, uncertain).await);
+        save_command(app, 10, &restored).await;
+        let changed = pending_slash(app).await.unwrap();
+        proxy.set_status(200);
+        proxy.clear_puts();
+        assert!(sync(10, changed).await);
+        assert_eq!(proxy.put_guilds(), [10], "restore requires a PUT");
+        app.commit_slash_registry_version(changed);
+
+        // A confirmed leave forgets success and pending failures; rejoin PUTs again.
+        app.retry_slash_registry_version();
+        app.plan_slash_resync(changed, &[10, 20, 30]);
+        assert!(!app.finish_slash_resync(changed, [10].into()));
+        assert_eq!(app.slash_registrations.lock().await.distinct_payloads(), 2);
+        app.forget_slash_guild(10).await;
+        {
+            let registrations = app.slash_registrations.lock().await;
+            assert!(!registrations.contains(10));
+            assert_eq!(registrations.distinct_payloads(), 1, "unused payload freed");
+            assert!(registrations.shares_payload(20, 30));
+        }
+        proxy.clear_puts();
+        // An older poll can still hold the departed guild's ID.
+        let cached_http = (&Arc::new(serenity::cache::Cache::default()), &proxy.http);
+        assert!(
+            !sync_slash_commands_versioned_http(app, cached_http, GuildId::new(10), changed).await
+        );
+        assert!(proxy.put_guilds().is_empty());
+        assert!(!app.slash_registrations.lock().await.contains(10));
+        assert!(!app.finish_slash_resync(changed, [10].into()));
+        assert_eq!(
+            planned_guilds(app, changed, &[20, 30]),
+            [20, 30],
+            "left guild must not block the remaining guilds"
+        );
+        assert!(sync(20, changed).await);
+        assert!(sync(30, changed).await);
+        assert!(app.finish_slash_resync(changed, Default::default()));
+        assert!(proxy.put_guilds().is_empty());
+        assert!(sync(10, changed).await);
+        assert_eq!(proxy.put_guilds(), [10]);
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn slash_http_failures_stop_or_back_off_by_status() {
+        let core = CoreTemplate::new();
+        for (status, code) in [
+            (403, 50013),
+            (404, 10004),
+            (400, 50035),
+            (400, 50001),
+            (503, 0),
+            (401, 0),
+        ] {
+            let row = format!("HTTP {status} code {code}");
+            let proxy = DiscordProxy::start(status, code).await;
+            let fixture = CommandTestFixture::open(Some(&core));
+            let app = &fixture.app;
+            app.activation.mark_lock_held(true);
+            let target = app.acknowledged_slash_registry_version();
+            let due_at = |at| app.slash_sync_due(10, target, &app.slash_registry_revision(), at);
+            assert!(!sync_slash(app, &proxy, 10, target).await, "{row}");
+            assert_eq!(proxy.calls(), 1, "{row}");
+            let poll_interval = Duration::from_secs(5);
+            if status == 503 {
+                app.elapse_slash_retry_backoff_for_test(10, poll_interval);
+            }
+            assert!(!due_at(app.start + poll_interval), "{row}");
+            assert!(!sync_slash(app, &proxy, 10, target).await, "{row}");
+            assert_eq!(proxy.calls(), 1, "{row}: next poll must not send REST");
+            match status {
+                401 => {
+                    app.reset_slash_guild_retry(10);
+                    assert_eq!(pending_slash(app).await, None);
+                    assert!(!sync_slash(app, &proxy, 20, target).await);
+                    assert!(!app.slash_sync_due(10, target + 1, "changed", app.start));
+                    assert_eq!(proxy.calls(), 1);
+                    let identify = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::gateway_budget::wait_for_gateway_identify(&proxy.http, &app.db),
+                    );
+                    assert!(identify.await.unwrap().is_err());
+                    assert_eq!(
+                        proxy.calls(),
+                        2,
+                        "gateway 401 must be surfaced without retrying"
+                    );
+                }
+                503 => {
+                    app.retry_slash_registry_version();
+                    app.plan_slash_resync(target, &[10, 20]);
+                    assert!(!app.finish_slash_resync(target, [10].into()));
+                    let command = crate::defaults::custom_command_fixture("slashfixture");
+                    seed_global_command(app, &command).await;
+                    save_command(app, 0, &command).await;
+                    assert_eq!(pending_slash(app).await, Some(target));
+                    assert_eq!(
+                        app.plan_slash_resync(target, &[10, 20]),
+                        SlashResyncPlan::Sync {
+                            guilds: vec![10],
+                            invalidate: false,
+                        }
+                    );
+                    // Five seconds have already elapsed on the saved retry.
+                    assert!(due_at(
+                        app.start + Duration::from_secs(3601) - poll_interval
+                    ));
+                }
+                _ => {
+                    assert!(!due_at(app.start + Duration::from_secs(7200)), "{row}");
+                    assert!(
+                        app.slash_sync_due(10, target + 1, "changed", app.start),
+                        "{row}"
+                    );
+                    app.reset_slash_guild_retry(10);
+                    assert!(due_at(app.start), "{row}");
+                }
+            }
+            if matches!(status, 401 | 403 | 503) {
+                let mut repair =
+                    crate::enrollment_repair::EnrollmentRepair::new(Default::default(), app.start)
+                        .unwrap();
+                let source = crate::enrollment_repair::DiscordMembership {
+                    http: &proxy.http,
+                    bot_user_id: UserId::new(1),
+                };
+                let first = repair.step(&app.db, &app.tenant, &source).await;
+                assert!(first.is_err(), "{row}");
+                if status == 401 {
+                    crate::enrollment_repair::tests::assert_auth_stopped_after_deadline(
+                        &mut repair,
+                    );
+                }
+                let next = repair.step(&app.db, &app.tenant, &source).await;
+                assert!(next.unwrap().is_none(), "{row}");
+                assert_eq!(
+                    proxy.calls(),
+                    if status == 401 { 3 } else { 2 },
+                    "{row}: enrollment errors must not repeat on the next poll"
+                );
+            }
+            proxy.stop().await;
+        }
+    }
+
+    #[test]
+    fn command_mod_action_log_vars_preserve_response_and_custom_keys() {
+        let response = vars([
+            ("user", "Moderator"),
+            ("actor", "Moderator (<@7>)"),
+            ("actor_id", "7"),
+            ("target", "Target"),
+            ("target_id", "91"),
+            ("reason", "custom reason"),
+            ("custom_key", "custom value"),
+        ]);
+        let cache = serenity::cache::Cache::default();
+        let log_vars = |response| {
+            let (actor, channel) = (UserId::new(7), ChannelId::new(1));
+            command_log_vars("custom", "mod_action", response, &cache, actor, channel)
+        };
+        let logged = log_vars(&response);
+        assert_eq!(logged["user"], "Target");
+        assert_eq!(logged["mention"], "<@91>");
+        assert_eq!(logged["user_id"], "91");
+        for key in [
+            "actor",
+            "actor_id",
+            "target",
+            "target_id",
+            "reason",
+            "custom_key",
+        ] {
+            assert_eq!(logged[key], response[key]);
+        }
+        assert_eq!(response["user"], "Moderator");
+        assert!(!response.contains_key("mention"));
+        assert!(!response.contains_key("user_id"));
+        let custom = "{user} {mention} {user_id} {actor} {actor_id} {custom_key}";
+        assert_eq!(
+            templates::render(custom, &logged),
+            "Target <@91> 91 Moderator (<@7>) 7 custom value"
+        );
+        let mut id_only = response.clone();
+        id_only.remove("target");
+        let fallback = log_vars(&id_only);
+        assert_eq!(fallback["user"], "91");
+        assert_eq!(fallback["mention"], "<@91>");
+        assert_eq!(fallback["user_id"], "91");
+    }
+
     #[test]
     fn unrelated_commands_keep_literal_dm_tokens_in_args() {
-        let say = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "say")
-            .unwrap();
+        let say = shipped_command("say");
         let mut args = Args::new("use --dm");
         let dm = if mod_reason_dm::command_supports_reason_dm(&say.behavior) {
             args.strip_dm_flag()
@@ -3376,126 +3397,107 @@ mod tests {
 
     #[test]
     fn slash_dm_option_sets_flag_without_polluting_reason_args() {
-        let kick = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "kick")
-            .unwrap();
-        let (args, dm) = options_to_args_with_dm(
-            &kick,
-            &[("user".into(), "42".into()), ("dm".into(), "true".into())],
-        );
-        assert!(dm);
-        assert_eq!(args, vec!["42"]);
-        assert!(!args.iter().any(|part| part == "true"));
-
-        let ban = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "ban")
-            .unwrap();
-        let (args, dm) = options_to_args_with_dm(
-            &ban,
-            &[("user".into(), "7".into()), ("dm".into(), "false".into())],
-        );
-        assert!(!dm);
-        assert_eq!(args, vec!["7"]);
-
-        let (args, dm) = options_to_args_with_dm(
-            &ban,
-            &[("user".into(), "7".into()), ("dm".into(), "true".into())],
-        );
-        assert!(dm);
-        assert_eq!(args, vec!["7"]);
+        for (command, user, dm) in [
+            ("kick", "42", true),
+            ("ban", "7", false),
+            ("ban", "7", true),
+        ] {
+            let options = [("user".into(), user.into()), ("dm".into(), dm.to_string())];
+            assert_eq!(
+                options_to_args_with_dm(&shipped_command(command), &options),
+                (vec![user.to_owned()], dm),
+                "{command} with dm={dm}"
+            );
+        }
     }
 
     #[test]
-    fn behavior_dynamic_response_preserves_literal_template_tokens() {
-        let testregex = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "testregex")
-            .unwrap();
-        let outcome = BehaviorOutcome {
-            response: Some("Normalized sample: `{user}`".into()),
-            vars: BTreeMap::from([("user".into(), "Moderator".into())]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
+    fn response_templates_expand_only_their_own_tokens() {
+        let kick = shipped_command("kick");
+        let custom_kick = CommandDef {
+            response: "Custom kick {target}".into(),
+            ..kick.clone()
         };
-        assert_eq!(
-            render_outcome(&testregex, &outcome),
-            "Normalized sample: `{user}`"
-        );
-    }
-
-    #[test]
-    fn custom_command_response_does_not_append_dm_clause_or_substitute_foreign_vars() {
-        let custom = say_cmd("See {target} for details");
-        let outcome = BehaviorOutcome {
-            response: None,
-            vars: BTreeMap::from([
-                ("target".into(), "Member".into()),
-                ("mod_reason_dm_clause".into(), " | Reason DM sent.".into()),
-            ]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        assert_eq!(render_outcome(&custom, &outcome), "See Member for details");
-    }
-
-    #[test]
-    fn shipped_kick_ban_response_adds_dm_clause_only_for_defaults() {
-        let kick = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "kick")
-            .unwrap();
-        let mut with_dm = BehaviorOutcome {
-            response: None,
-            vars: BTreeMap::from([
-                ("target".into(), "Member".into()),
-                ("reason".into(), "spam".into()),
-                ("mod_reason_dm_clause".into(), " | Reason DM sent.".into()),
-            ]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        assert_eq!(
-            render_outcome(&kick, &with_dm),
-            "👢 Kicked Member | spam | Reason DM sent."
-        );
-
-        let mut custom = kick.clone();
-        custom.response = "Custom kick {target}".into();
-        assert_eq!(render_outcome(&custom, &with_dm), "Custom kick Member");
-
-        with_dm.vars.remove("mod_reason_dm_clause");
-        assert_eq!(render_outcome(&kick, &with_dm), "👢 Kicked Member | spam");
+        let kicked = vars([("target", "Member"), ("reason", "spam")]);
+        let mut kicked_with_dm = kicked.clone();
+        kicked_with_dm.insert("mod_reason_dm_clause".into(), " | Reason DM sent.".into());
+        for (label, command, response, vars, expected) in [
+            (
+                "a custom command gets neither the DM clause nor foreign variables",
+                &say_cmd("See {target} for details"),
+                None,
+                vars([
+                    ("target", "Member"),
+                    ("mod_reason_dm_clause", " | Reason DM sent."),
+                ]),
+                "See Member for details",
+            ),
+            (
+                "the shipped reply gets the DM clause",
+                &kick,
+                None,
+                kicked_with_dm.clone(),
+                "👢 Kicked Member | spam | Reason DM sent.",
+            ),
+            (
+                "a customized shipped command does not",
+                &custom_kick,
+                None,
+                kicked_with_dm,
+                "Custom kick Member",
+            ),
+            (
+                "the shipped reply without a DM has no clause",
+                &kick,
+                None,
+                kicked,
+                "👢 Kicked Member | spam",
+            ),
+            (
+                "a substituted value keeps its own tokens",
+                &kick,
+                Some("unused {user}"),
+                vars([
+                    ("target", "Member"),
+                    ("reason", "spam {user}"),
+                    ("user", "Moderator"),
+                    ("response", "should not replace the template"),
+                ]),
+                "👢 Kicked Member | spam {user}",
+            ),
+            (
+                "the response slot does not expand dynamic text",
+                &say_cmd("{response}"),
+                Some("hello {user}"),
+                vars([("user", "Moderator")]),
+                "hello {user}",
+            ),
+        ] {
+            let outcome = outcome_with_vars(response, vars);
+            assert_eq!(render_outcome(command, &outcome), expected, "{label}");
+            assert_eq!(
+                prefix_response_text(command, &outcome).as_deref(),
+                Some(expected),
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn near_limit_kick_confirmation_stays_deliverable_with_dm_clause() {
-        let kick = crate::defaults::default_commands()
-            .into_iter()
-            .find(|c| c.name == "kick")
-            .unwrap();
-        let mut custom = kick.clone();
         let clause =
             mod_reason_dm::render_mod_reason_dm_clause(mod_reason_dm::ModReasonDmOutcome::Sent);
-        let clause_chars = clause.chars().count();
-        let body = "x".repeat(2000usize.saturating_sub(clause_chars));
-        custom.response = format!("{body}{{mod_reason_dm_clause}}");
-        let outcome = BehaviorOutcome {
-            response: None,
-            vars: BTreeMap::from([
-                ("target".into(), "Member".into()),
-                ("reason".into(), "spam".into()),
-                ("mod_reason_dm_clause".into(), clause),
-            ]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
+        let body = "x".repeat(2000usize.saturating_sub(clause.chars().count()));
+        let custom = CommandDef {
+            response: format!("{body}{{mod_reason_dm_clause}}"),
+            ..shipped_command("kick")
         };
-        let rendered = render_outcome(&custom, &outcome);
+        let vars = vars([
+            ("target", "Member"),
+            ("reason", "spam"),
+            ("mod_reason_dm_clause", &clause),
+        ]);
+        let rendered = render_outcome(&custom, &outcome_with_vars(None, vars));
         assert!(
             rendered.chars().count() <= 2000,
             "DM status made a valid custom confirmation undeliverable: {} characters",
@@ -3506,204 +3508,84 @@ mod tests {
 
     #[test]
     fn voice_not_cached_and_not_in_channel_replies_reach_operators() {
-        let command = crate::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "voice")
-            .expect("voice command");
-        assert!(
-            command.response.is_empty(),
-            "voice must use outcome.response like warns/banlist"
-        );
-        let vars = BTreeMap::from([
-            ("target".into(), "Alice".into()),
-            ("target_id".into(), "42".into()),
-        ]);
-        let not_cached = BehaviorOutcome {
-            response: Some(templates::render(
-                super::voice_lookup::GUILD_NOT_CACHED_TEMPLATE,
-                &vars,
-            )),
-            vars: vars.clone(),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        let not_cached_text = render_outcome(&command, &not_cached);
-        assert!(not_cached_text.contains("not cached"), "{not_cached_text}");
-        assert!(
-            !not_cached_text.contains("{channel_id}"),
-            "{not_cached_text}"
-        );
-        assert_eq!(
-            prefix_response_text(&command, &not_cached).as_deref(),
-            Some(not_cached_text.as_str())
-        );
-
-        let not_in_channel = BehaviorOutcome {
-            response: Some(templates::render(
-                super::voice_lookup::NOT_IN_CHANNEL_TEMPLATE,
-                &vars,
-            )),
-            vars: vars.clone(),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        let not_in_text = render_outcome(&command, &not_in_channel);
-        assert!(
-            not_in_text.contains("not in a voice channel"),
-            "{not_in_text}"
-        );
-        assert!(!not_in_text.contains("{channel_id}"), "{not_in_text}");
-        assert_eq!(
-            prefix_response_text(&command, &not_in_channel).as_deref(),
-            Some(not_in_text.as_str())
-        );
-
-        let channel_unavailable = BehaviorOutcome {
-            response: Some(templates::render(
-                super::voice_lookup::CHANNEL_UNAVAILABLE_TEMPLATE,
-                &vars,
-            )),
-            vars: vars.clone(),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        let unavailable_text = render_outcome(&command, &channel_unavailable);
-        assert!(
-            unavailable_text.contains("cannot be reported"),
-            "{unavailable_text}"
-        );
-        assert!(
-            !unavailable_text.contains("not cached"),
-            "{unavailable_text}"
-        );
+        let command = shipped_command("voice");
+        let vars = vars([("target", "Alice"), ("target_id", "42")]);
+        for (template, expected) in [
+            (
+                voice_lookup::GUILD_NOT_CACHED_TEMPLATE,
+                "**Alice** voice state is not cached.",
+            ),
+            (
+                voice_lookup::NOT_IN_CHANNEL_TEMPLATE,
+                "**Alice** is not in a voice channel.",
+            ),
+            (
+                voice_lookup::CHANNEL_UNAVAILABLE_TEMPLATE,
+                "**Alice** is in a voice channel that cannot be reported.",
+            ),
+        ] {
+            let text = templates::render(template, &vars);
+            let outcome = outcome_with_vars(Some(&text), vars.clone());
+            assert_eq!(render_outcome(&command, &outcome), expected);
+            assert_eq!(
+                prefix_response_text(&command, &outcome).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
     fn commands_without_a_response_template_keep_literal_output() {
-        let literal = "kept {user} {actor} {actor_id} {guild} {channel} {source_channel_id} {target} {reason} {mod_reason_dm_clause} {response}";
-        let vars = BTreeMap::from([
-            ("user".into(), "Moderator".into()),
-            ("actor".into(), "Mod (<@1>)".into()),
-            ("actor_id".into(), "1".into()),
-            ("guild".into(), "Server".into()),
-            ("channel".into(), "<#2>".into()),
-            ("source_channel_id".into(), "2".into()),
-            ("target".into(), "Member".into()),
-            ("reason".into(), "spam".into()),
-            ("mod_reason_dm_clause".into(), " | Reason DM sent.".into()),
-            ("response".into(), "should-not-replace".into()),
-        ]);
-        let mut saw_literal = false;
-        for command in crate::defaults::default_commands() {
-            if !command.response.is_empty() {
-                continue;
-            }
-            saw_literal = true;
-            let outcome = BehaviorOutcome {
-                response: Some(literal.into()),
-                vars: vars.clone(),
-                emitted_log_events: Vec::new(),
-                suppress_response: false,
-                embed: None,
-            };
-            assert_eq!(
-                render_outcome(&command, &outcome),
-                literal,
-                "{}",
-                command.name
+        let literal = "kept `{user}` {actor} {actor_id} {guild} {channel} {source_channel_id} {target} {reason} {mod_reason_dm_clause} {response}";
+        let outcome = outcome_with_vars(
+            Some(literal),
+            vars([
+                ("user", "Moderator"),
+                ("actor", "Mod (<@1>)"),
+                ("actor_id", "1"),
+                ("guild", "Server"),
+                ("channel", "<#2>"),
+                ("source_channel_id", "2"),
+                ("target", "Member"),
+                ("reason", "spam"),
+                ("mod_reason_dm_clause", " | Reason DM sent."),
+                ("response", "should-not-replace"),
+            ]),
+        );
+        let mut commands = crate::defaults::default_commands();
+        commands.retain(|command| command.response.is_empty());
+        for name in ["warns", "banlist", "testregex", "voice"] {
+            assert!(
+                commands.iter().any(|command| command.name == name),
+                "{name} publishes behavior text, not a response template"
             );
+        }
+        for command in commands {
+            let name = &command.name;
+            assert_eq!(render_outcome(&command, &outcome), literal, "{name}");
             assert_eq!(
                 prefix_response_text(&command, &outcome).as_deref(),
                 Some(literal),
-                "{}",
-                command.name
+                "{name}"
             );
         }
-        assert!(
-            saw_literal,
-            "shipped commands that publish behavior text must exist"
-        );
-    }
-
-    #[test]
-    fn dynamic_list_reasons_are_not_template_expanded() {
-        for name in ["warns", "banlist", "testregex"] {
-            let command = crate::defaults::default_commands()
-                .into_iter()
-                .find(|cmd| cmd.name == name)
-                .unwrap_or_else(|| panic!("{name} command"));
-            assert!(
-                command.response.is_empty(),
-                "{name} publishes behavior text, not a response template"
-            );
-            let outcome = BehaviorOutcome {
-                response: Some(format!("stored reason `{{user}}` for {name}")),
-                vars: BTreeMap::from([
-                    ("user".into(), "Moderator".into()),
-                    ("reason".into(), "Moderator".into()),
-                    ("mod_reason_dm_clause".into(), " | Reason DM sent.".into()),
-                ]),
-                emitted_log_events: Vec::new(),
-                suppress_response: false,
-                embed: None,
-            };
-            let text = render_outcome(&command, &outcome);
-            assert_eq!(text, format!("stored reason `{{user}}` for {name}"));
-            assert_eq!(
-                prefix_response_text(&command, &outcome).as_deref(),
-                Some(text.as_str())
-            );
-        }
-    }
-
-    #[test]
-    fn substituted_reason_keeps_tokens_inside_the_value() {
-        let kick = crate::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "kick")
-            .unwrap();
-        let outcome = BehaviorOutcome {
-            response: Some("unused {user}".into()),
-            vars: BTreeMap::from([
-                ("target".into(), "Member".into()),
-                ("reason".into(), "spam {user}".into()),
-                ("user".into(), "Moderator".into()),
-                ("response".into(), "should not replace the template".into()),
-            ]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        assert_eq!(
-            render_outcome(&kick, &outcome),
-            "👢 Kicked Member | spam {user}"
-        );
     }
 
     /// Every built-in reply gets exactly its map emoji once, in front of the
     /// unchanged plain reply; custom replies stay byte-for-byte or opt in with `{emoji}`.
     #[test]
     fn shipped_replies_get_one_map_emoji_and_custom_replies_opt_in() {
-        let vars = BTreeMap::from([
-            ("target".into(), "Member {emoji}".into()),
-            ("reason".into(), "spam 🔨".into()),
-            ("minutes".into(), "5".into()),
-            ("duration".into(), "5m".into()),
-            ("seconds".into(), "5".into()),
-            ("count".into(), "3".into()),
-            ("name".into(), "Bot".into()),
-            ("prefix".into(), "?".into()),
+        let vars = vars([
+            ("target", "Member {emoji}"),
+            ("reason", "spam 🔨"),
+            ("minutes", "5"),
+            ("duration", "5m"),
+            ("seconds", "5"),
+            ("count", "3"),
+            ("name", "Bot"),
+            ("prefix", "?"),
         ]);
-        let outcome = BehaviorOutcome {
-            response: None,
-            vars: vars.clone(),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
+        let outcome = outcome_with_vars(None, vars.clone());
         let mut covered = 0;
         for cmd in crate::defaults::default_commands() {
             if cmd.response.is_empty() {
@@ -3742,23 +3624,6 @@ mod tests {
     }
 
     #[test]
-    fn response_slot_does_not_expand_dynamic_text() {
-        let command = say_cmd("{response}");
-        let outcome = BehaviorOutcome {
-            response: Some("hello {user}".into()),
-            vars: BTreeMap::from([("user".into(), "Moderator".into())]),
-            emitted_log_events: Vec::new(),
-            suppress_response: false,
-            embed: None,
-        };
-        assert_eq!(render_outcome(&command, &outcome), "hello {user}");
-        assert_eq!(
-            prefix_response_text(&command, &outcome).as_deref(),
-            Some("hello {user}")
-        );
-    }
-
-    #[test]
     fn compact_duration_responses_preserve_stored_and_custom_templates() {
         for (name, stored, seconds, compact, legacy) in [
             (
@@ -3776,23 +3641,24 @@ mod tests {
                 "Slowmode set to 90s",
             ),
         ] {
-            let mut command = crate::defaults::default_commands()
-                .into_iter()
-                .find(|c| c.name == name)
-                .unwrap();
-            command.response = stored.into();
             // Formatting follows behavior, even if the command is renamed or
             // its permissions change; those settings remain untouched.
-            command.name = "renamed".into();
-            command.permission = "owner".into();
-            let mut result = outcome(None, false);
-            result.vars = BTreeMap::from([
-                ("target".into(), "Member".into()),
-                ("reason".into(), "test".into()),
-                ("minutes".into(), "90".into()),
-                ("seconds".into(), "90".into()),
-                ("duration".into(), templates::format_duration(seconds)),
+            let mut command = CommandDef {
+                name: "renamed".into(),
+                permission: "owner".into(),
+                response: stored.into(),
+                ..shipped_command(name)
+            };
+            let mut old_vars = vars([
+                ("target", "Member"),
+                ("reason", "test"),
+                ("minutes", "90"),
+                ("seconds", "90"),
             ]);
+            assert_eq!(templates::render(stored, &old_vars), legacy);
+            let duration = templates::format_duration(seconds);
+            old_vars.insert("duration".into(), duration.clone());
+            let result = outcome_with_vars(None, old_vars);
             assert_eq!(
                 prefix_response_text(&command, &result).as_deref(),
                 Some(compact)
@@ -3801,14 +3667,11 @@ mod tests {
             assert_eq!(render_outcome(&command, &result), compact);
             assert_eq!(command.response, stored);
             assert_eq!(command.permission, "owner");
-            let mut old_vars = result.vars.clone();
-            old_vars.remove("duration");
-            assert_eq!(templates::render(&command.response, &old_vars), legacy);
 
             command.response = "Custom {minutes}m / {seconds}s / {duration}".into();
             assert_eq!(
                 render_outcome(&command, &result),
-                format!("Custom 90m / 90s / {}", templates::format_duration(seconds))
+                format!("Custom 90m / 90s / {duration}")
             );
             command.response = stored.into();
             command.behavior = Behavior::Say;
@@ -3817,561 +3680,222 @@ mod tests {
     }
 
     #[test]
-    fn prefix_same_channel_say_sends_no_confirmation() {
-        // Default command falls back to "done" — suppressed same-channel.
-        assert_eq!(
-            prefix_response_text(&say_cmd(""), &outcome(None, true)),
-            None
-        );
-        // A custom response template (e.g. "✅ Done.") is also suppressed.
-        assert_eq!(
-            prefix_response_text(&say_cmd("✅ Done."), &outcome(None, true)),
-            None
-        );
-    }
-
-    #[test]
-    fn prefix_cross_channel_say_keeps_confirmation() {
-        assert_eq!(
-            prefix_response_text(&say_cmd(""), &outcome(None, false)),
-            Some("done".to_string())
-        );
-        assert_eq!(
-            prefix_response_text(&say_cmd("✅ Done."), &outcome(None, false)),
-            Some("✅ Done.".to_string())
-        );
-    }
-
-    #[test]
-    fn prefix_empty_rendered_response_still_sends_nothing() {
+    fn say_confirmation_is_withdrawn_only_when_its_effect_is_visible() {
+        use SlashAnswer::{Ephemeral, Public, Withdraw};
+        const DONE: &str = "✅ Done.";
+        for (template, reply, suppress, prefix, slash) in [
+            // Same-channel say, with the default reply or a custom template.
+            ("", None, true, None, Withdraw),
+            (DONE, None, true, None, Withdraw),
+            // Cross-channel say confirms. The bare default stays ephemeral.
+            ("", None, false, Some("done"), Ephemeral),
+            (DONE, None, false, Some(DONE), Public),
+            // An inline behavior reply stays public.
+            ("", Some("hi"), false, Some("hi"), Public),
+        ] {
+            let row = format!("template {template:?}, reply {reply:?}, suppress {suppress}");
+            let (command, outcome) = (say_cmd(template), outcome(reply, suppress));
+            assert_eq!(
+                prefix_response_text(&command, &outcome).as_deref(),
+                prefix,
+                "{row}"
+            );
+            assert_eq!(slash_answer(&command, &outcome), slash, "{row}");
+        }
         assert_eq!(
             prefix_response_text(&say_cmd(""), &outcome(Some(""), false)),
-            None
+            None,
+            "an empty rendered response sends nothing"
         );
     }
 
     #[test]
     fn mention_everyone_uses_channel_overwrites_not_application_ownership() {
-        use serenity::model::channel::{
-            ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-        };
-        use serenity::model::guild::{Guild, Role};
-        use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
-
+        use MentionPermission::{Allowed, Denied, Unknown};
+        type Caller = (u64, &'static [u64]);
         const GUILD: u64 = 100;
-        const OWNER: u64 = 1;
-        const MEMBER: u64 = 2;
-        const APP_OWNER: u64 = 9;
         const ROLE: u64 = 50;
         const CHANNEL: u64 = 7;
-        const PARENT: u64 = 8;
         const THREAD: u64 = 70;
+        const ORPHAN_THREAD: u64 = 71;
+        const UNCACHED: u64 = 404;
+        const OWNER: Caller = (1, &[]);
+        const APP_OWNER: Caller = (9, &[]);
+        const MEMBER: Caller = (2, &[ROLE]);
+        const ROLELESS: Caller = (2, &[]);
+        const NONE: Permissions = Permissions::empty();
+        const MENTION: Permissions = Permissions::MENTION_EVERYONE;
 
-        fn role(id: u64, perms: Permissions) -> Role {
-            let mut role = Role::default();
-            role.id = RoleId::new(id);
-            role.permissions = perms;
-            role.name = "r".into();
-            role
-        }
-        fn ch(
-            id: u64,
-            kind: ChannelType,
-            parent: Option<u64>,
-            overwrites: Vec<PermissionOverwrite>,
-        ) -> GuildChannel {
-            let mut channel = GuildChannel::default();
-            channel.id = ChannelId::new(id);
-            channel.guild_id = GuildId::new(GUILD);
-            channel.kind = kind;
-            channel.parent_id = parent.map(ChannelId::new);
-            channel.permission_overwrites = overwrites;
-            channel.name = "c".into();
-            channel
-        }
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(OWNER);
-        guild.name = "g".into();
-        guild
-            .roles
-            .insert(RoleId::new(GUILD), role(GUILD, Permissions::empty()));
-        guild
-            .roles
-            .insert(RoleId::new(ROLE), role(ROLE, Permissions::empty()));
-        guild.channels.insert(
-            ChannelId::new(CHANNEL),
-            ch(
-                CHANNEL,
-                ChannelType::Text,
-                None,
-                vec![PermissionOverwrite {
-                    allow: Permissions::MENTION_EVERYONE,
-                    deny: Permissions::empty(),
-                    kind: PermissionOverwriteType::Role(RoleId::new(ROLE)),
-                }],
-            ),
-        );
-        assert!(
-            super::can_mention_everyone_in(
-                &guild,
-                ChannelId::new(CHANNEL),
-                UserId::new(MEMBER),
-                &[RoleId::new(ROLE)],
-            ),
-            "channel-only allow"
-        );
-        assert!(
-            super::can_mention_everyone_in(
-                &guild,
-                ChannelId::new(CHANNEL),
-                UserId::new(OWNER),
-                &[],
-            ),
-            "guild owner"
-        );
-        assert!(
-            !super::can_mention_everyone_in(
-                &guild,
-                ChannelId::new(CHANNEL),
-                UserId::new(APP_OWNER),
-                &[],
-            ),
-            "application owner is not a Discord permission"
-        );
+        let cached = |roles: &[(u64, Permissions)], overwrites| {
+            let mut guild = guild(GUILD, OWNER.0, roles);
+            let text = channel(&guild, CHANNEL, ChannelType::Text, overwrites);
+            guild.channels.insert(text.id, text);
+            for (id, parent) in [(THREAD, CHANNEL), (ORPHAN_THREAD, UNCACHED)] {
+                let mut thread = channel(&guild, id, ChannelType::PublicThread, vec![]);
+                thread.parent_id = Some(ChannelId::new(parent));
+                guild.threads.push(thread);
+            }
+            guild
+        };
+        let check = |label, guild: &Guild, target, (user, roles): Caller, expected| {
+            let roles = member(user, roles).roles;
+            let (target, user) = (ChannelId::new(target), UserId::new(user));
+            assert_eq!(
+                mention_permission_in(guild, target, user, &roles),
+                expected,
+                "{label}"
+            );
+            assert_eq!(
+                can_mention_everyone_in(guild, target, user, &roles),
+                expected == Allowed,
+                "{label}"
+            );
+        };
 
-        guild
-            .roles
-            .get_mut(&RoleId::new(GUILD))
-            .unwrap()
-            .permissions = Permissions::MENTION_EVERYONE;
-        guild.channels.insert(
-            ChannelId::new(CHANNEL),
-            ch(
-                CHANNEL,
-                ChannelType::Text,
-                None,
-                vec![PermissionOverwrite {
-                    allow: Permissions::empty(),
-                    deny: Permissions::MENTION_EVERYONE,
-                    kind: PermissionOverwriteType::Role(RoleId::new(GUILD)),
-                }],
-            ),
-        );
-        assert_eq!(
-            super::mention_permission_in(&guild, ChannelId::new(CHANNEL), UserId::new(MEMBER), &[],),
-            super::MentionPermission::Denied,
-            "channel deny beats the default role"
-        );
+        let roles = [(GUILD, NONE), (ROLE, NONE)];
+        let guild = cached(&roles, vec![allow(for_role(ROLE), MENTION)]);
+        check("channel-only allow", &guild, CHANNEL, MEMBER, Allowed);
+        check("guild owner", &guild, CHANNEL, OWNER, Allowed);
+        // Owning the application is not a Discord permission.
+        check("application owner", &guild, CHANNEL, APP_OWNER, Denied);
+        check("parent channel allow", &guild, THREAD, MEMBER, Allowed);
+        check("uncached parent", &guild, ORPHAN_THREAD, MEMBER, Unknown);
+        check("uncached channel", &guild, UNCACHED, MEMBER, Unknown);
 
-        guild.channels.insert(
-            ChannelId::new(CHANNEL),
-            ch(CHANNEL, ChannelType::Text, None, vec![]),
-        );
-        assert!(
-            super::can_mention_everyone_in(
-                &guild,
-                ChannelId::new(CHANNEL),
-                UserId::new(MEMBER),
-                &[],
-            ),
-            "default role allow"
-        );
+        let roles = [(GUILD, MENTION), (ROLE, NONE)];
+        let guild = cached(&roles, vec![deny(for_role(GUILD), MENTION)]);
+        check("channel deny", &guild, CHANNEL, ROLELESS, Denied);
+        let guild = cached(&roles, vec![]);
+        check("default role allow", &guild, CHANNEL, ROLELESS, Allowed);
 
-        guild
-            .roles
-            .get_mut(&RoleId::new(GUILD))
-            .unwrap()
-            .permissions = Permissions::empty();
-        guild.channels.insert(
-            ChannelId::new(PARENT),
-            ch(
-                PARENT,
-                ChannelType::Text,
-                None,
-                vec![PermissionOverwrite {
-                    allow: Permissions::MENTION_EVERYONE,
-                    deny: Permissions::empty(),
-                    kind: PermissionOverwriteType::Role(RoleId::new(ROLE)),
-                }],
-            ),
-        );
-        guild
-            .threads
-            .push(ch(THREAD, ChannelType::PublicThread, Some(PARENT), vec![]));
-        assert_eq!(
-            super::mention_permission_in(
-                &guild,
-                ChannelId::new(THREAD),
-                UserId::new(MEMBER),
-                &[RoleId::new(ROLE)],
-            ),
-            super::MentionPermission::Allowed,
-            "thread uses the parent channel"
-        );
-        assert!(
-            everyone_attempt(true, false).is_none(),
-            "a member allowed in the parent channel is not punished in the thread"
-        );
-
-        guild.threads.clear();
-        guild
-            .threads
-            .push(ch(THREAD, ChannelType::PublicThread, Some(404), vec![]));
-        assert_eq!(
-            super::mention_permission_in(
-                &guild,
-                ChannelId::new(THREAD),
-                UserId::new(MEMBER),
-                &[RoleId::new(ROLE)],
-            ),
-            super::MentionPermission::Unknown,
-            "a thread whose parent is not cached is unknown"
-        );
-        assert_eq!(
-            super::mention_permission_in(
-                &guild,
-                ChannelId::new(404),
-                UserId::new(MEMBER),
-                &[RoleId::new(ROLE)],
-            ),
-            super::MentionPermission::Unknown,
-            "a channel missing from the guild cache is unknown"
-        );
-        guild.roles.remove(&RoleId::new(ROLE));
-        assert_eq!(
-            super::mention_permission_in(
-                &guild,
-                ChannelId::new(CHANNEL),
-                UserId::new(MEMBER),
-                &[RoleId::new(ROLE)]
-            ),
-            super::MentionPermission::Unknown,
-            "missing member role is not a cached deny"
-        );
-        guild.roles.remove(&RoleId::new(GUILD));
-        assert_eq!(
-            super::mention_permission_in(&guild, ChannelId::new(CHANNEL), UserId::new(MEMBER), &[]),
-            super::MentionPermission::Unknown,
-            "missing everyone role is not a cached deny"
-        );
+        // A role missing from the cache is not a cached deny.
+        let guild = cached(&[(GUILD, NONE)], vec![]);
+        check("missing member role", &guild, CHANNEL, MEMBER, Unknown);
+        let guild = cached(&[], vec![]);
+        check("missing everyone role", &guild, CHANNEL, ROLELESS, Unknown);
     }
 
     #[test]
     fn member_cannot_view_channel_when_member_overwrite_denies_view() {
-        use serenity::model::channel::{
-            ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-        };
-        use serenity::model::guild::{Guild, Member, Role};
-        use serenity::model::id::{ChannelId, GuildId, UserId};
-
         const GUILD: u64 = 100;
         const ACTOR: u64 = 1;
-        const VOICE: u64 = 7;
-
-        fn role(id: u64, perms: Permissions) -> Role {
-            let mut role = Role::default();
-            role.id = RoleId::new(id);
-            role.permissions = perms;
-            role
-        }
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(999);
-        guild
-            .roles
-            .insert(RoleId::new(GUILD), role(GUILD, Permissions::empty()));
-        let mut channel = GuildChannel::default();
-        channel.id = ChannelId::new(VOICE);
-        channel.guild_id = guild.id;
-        channel.kind = ChannelType::Voice;
-        channel.permission_overwrites = vec![PermissionOverwrite {
-            kind: PermissionOverwriteType::Role(RoleId::new(GUILD)),
-            allow: Permissions::empty(),
-            deny: Permissions::VIEW_CHANNEL,
-        }];
-        guild.channels.insert(channel.id, channel);
-        let mut actor = Member::default();
-        actor.user.id = UserId::new(ACTOR);
-        actor.guild_id = guild.id;
-        assert!(
-            !super::member_can_view_channel(
-                &guild,
-                UserId::new(ACTOR),
-                &actor.roles,
-                ChannelId::new(VOICE),
+        const VIEW: Permissions = Permissions::VIEW_CHANNEL;
+        // The default role grants view, so only an overwrite can hide the channel.
+        for (label, overwrites, visible) in [
+            ("no overwrite", vec![], true),
+            (
+                "default role overwrite",
+                vec![deny(for_role(GUILD), VIEW)],
+                false,
             ),
-            "member-specific deny must hide the channel"
-        );
-    }
-
-    fn test_guild_member(user_id: u64, role_ids: &[u64]) -> serenity::model::guild::Member {
-        use serenity::model::guild::Member;
-        use serenity::model::id::UserId;
-        let mut member = Member::default();
-        member.user.id = UserId::new(user_id);
-        member.roles = role_ids.iter().map(|id| RoleId::new(*id)).collect();
-        member
-    }
-
-    #[test]
-    fn enforcement_member_prefers_invocation_roles_over_stale_cache() {
-        use serenity::model::guild::Role;
-
-        const ACTOR: u64 = 7;
-        const MOD_ROLE: u64 = 50;
-        let actor = UserId::new(ACTOR);
-        let mut mod_role = Role::default();
-        mod_role.id = RoleId::new(MOD_ROLE);
-        mod_role.permissions = Permissions::BAN_MEMBERS;
-        let guild_roles = StdHashMap::from([(RoleId::new(MOD_ROLE), mod_role)]);
-
-        let cached = test_guild_member(ACTOR, &[MOD_ROLE]);
-        let invocation = test_guild_member(ACTOR, &[]);
-        let resolved =
-            super::resolve_actor_member_for_enforcement(actor, Some(invocation), Some(cached))
-                .expect("invocation or cache member");
-
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        assert_eq!(
-            super::perm_level(app, &guild_roles, &resolved),
-            PermLevel::Everyone,
-            "stale cached moderator roles must not override invocation payload"
-        );
+            (
+                "member overwrite",
+                vec![deny(for_member(ACTOR), VIEW)],
+                false,
+            ),
+        ] {
+            let mut guild = guild(GUILD, 999, &[(GUILD, VIEW)]);
+            let voice = channel(&guild, 7, ChannelType::Voice, overwrites);
+            guild.channels.insert(voice.id, voice);
+            assert_eq!(
+                member_can_view_channel(&guild, UserId::new(ACTOR), &[], ChannelId::new(7)),
+                visible,
+                "{label}"
+            );
+        }
     }
 
     #[test]
-    fn enforcement_member_falls_back_to_cache_without_invocation_payload() {
-        use serenity::model::guild::Role;
-
+    fn enforcement_prefers_invocation_roles_and_falls_back_to_cache() {
         const ACTOR: u64 = 7;
         const MOD_ROLE: u64 = 50;
-        let actor = UserId::new(ACTOR);
-        let mut mod_role = Role::default();
-        mod_role.id = RoleId::new(MOD_ROLE);
-        mod_role.permissions = Permissions::BAN_MEMBERS;
-        let guild_roles = StdHashMap::from([(RoleId::new(MOD_ROLE), mod_role)]);
-
-        let cached = test_guild_member(ACTOR, &[MOD_ROLE]);
-        let resolved = super::resolve_actor_member_for_enforcement(actor, None, Some(cached))
-            .expect("cached member");
-
+        let guild_roles = guild(1, 1, &[(MOD_ROLE, Permissions::BAN_MEMBERS)]).roles;
         let fixture = CommandTestFixture::new();
         let app = &fixture.app;
-        assert_eq!(
-            super::perm_level(app, &guild_roles, &resolved),
-            PermLevel::Mod,
-            "cache remains the fallback when invocation member data is absent"
-        );
+        let cfg = guild_config(app.start);
+        let ban = shipped_command("ban");
+        for (label, invocation, level, enforced) in [
+            (
+                "stale cached moderator roles must not override invocation payload",
+                Some(member(ACTOR, &[])),
+                PermLevel::Everyone,
+                Err("you don't have permission to use that command".to_owned()),
+            ),
+            (
+                "cache remains the fallback when invocation member data is absent",
+                None,
+                PermLevel::Mod,
+                Ok(()),
+            ),
+        ] {
+            let cached = Some(member(ACTOR, &[MOD_ROLE]));
+            let resolved =
+                resolve_actor_member_for_enforcement(UserId::new(ACTOR), invocation, cached)
+                    .expect("invocation or cache member");
+            assert_eq!(perm_level(app, &guild_roles, &resolved), level, "{label}");
+            assert_eq!(
+                check_enforcement(app, &cfg, &ban, &guild_roles, &resolved, ChannelId::new(1)),
+                enforced,
+                "{label}"
+            );
+        }
     }
 
     #[test]
-    fn check_enforcement_uses_invocation_roles_when_cache_still_moderator() {
-        use crate::state::CachedGuildConfig;
-        use crate::types::{CommandDef, GuildSettings};
-        use serenity::model::guild::Role;
-        use std::collections::HashMap;
-
-        const ACTOR: u64 = 7;
-        const MOD_ROLE: u64 = 50;
-        let actor = UserId::new(ACTOR);
-        let mut mod_role = Role::default();
-        mod_role.id = RoleId::new(MOD_ROLE);
-        mod_role.permissions = Permissions::BAN_MEMBERS;
-        let guild_roles = StdHashMap::from([(RoleId::new(MOD_ROLE), mod_role)]);
-
-        let cached = test_guild_member(ACTOR, &[MOD_ROLE]);
-        let invocation = test_guild_member(ACTOR, &[]);
-        let member =
-            super::resolve_actor_member_for_enforcement(actor, Some(invocation), Some(cached))
-                .expect("member");
-
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        let cfg = CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: app.start,
-            settings: GuildSettings::default(),
-            rules: HashMap::new(),
-            commands: HashMap::new(),
-            templates: HashMap::new(),
-            log_channels: HashMap::new(),
-            log_filters: HashMap::new(),
-            known_bad_hashes: None,
-            known_spam: Default::default(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: HashMap::new(),
-        };
-        let ban_behavior = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "ban")
-            .expect("ban")
-            .behavior;
-        let cmd = CommandDef {
-            name: "ban".into(),
-            aliases: vec![],
-            category: "Moderation".into(),
-            description: String::new(),
-            usage: String::new(),
-            enabled: true,
-            permission: "mod".into(),
-            roles: vec![],
-            grant_roles: vec![],
-            channels: vec![],
-            cooldown_secs: 0,
-            behavior: ban_behavior,
-            response: String::new(),
-            log_event: String::new(),
-            builtin_override: false,
-        };
-        let denied =
-            super::check_enforcement(app, &cfg, &cmd, &guild_roles, &member, ChannelId::new(1))
-                .expect_err("demoted caller must not pass mod-gated enforcement");
-        assert!(
-            denied.contains("permission"),
-            "expected permission denial, got {denied}"
-        );
-    }
-
-    // The paused clock keeps the unused cache timestamp off the real clock.
-    #[tokio::test(start_paused = true)]
-    async fn granted_roles_pass_only_the_mod_and_admin_level_check() {
-        use crate::state::CachedGuildConfig;
-        use crate::types::{CommandDef, GuildSettings};
-        use serenity::model::guild::Role;
-        use std::collections::HashMap;
-
+    fn granted_roles_pass_only_the_mod_and_admin_level_check() {
         const GRANT: u64 = 60;
         const OTHER: u64 = 61;
-        let guild_roles =
-            StdHashMap::from([GRANT, OTHER].map(|id| (RoleId::new(id), Role::default())));
+        const NO_PERMISSION: Result<(), &str> =
+            Err("you don't have permission to use that command");
+        const NO_ROLE: Result<(), &str> = Err("this command is restricted to specific roles");
+        const NO_CHANNEL: Result<(), &str> = Err("this command is restricted to specific channels");
+        let none = Permissions::empty();
+        let guild_roles = guild(1, 1, &[(GRANT, none), (OTHER, none)]).roles;
         let fixture = CommandTestFixture::new();
         let app = &fixture.app;
-        let cfg = CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: tokio::time::Instant::now().into_std(),
-            settings: GuildSettings::default(),
-            rules: HashMap::new(),
-            commands: HashMap::new(),
-            templates: HashMap::new(),
-            log_channels: HashMap::new(),
-            log_filters: HashMap::new(),
-            known_bad_hashes: None,
-            known_spam: Default::default(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: HashMap::new(),
-        };
-        let mut cmd = jmodguard::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "ban")
-            .expect("ban");
-        cmd.grant_roles = vec![GRANT];
-        let granted = test_guild_member(7, &[GRANT]);
-        let plain = test_guild_member(7, &[OTHER]);
-        let check = |cmd: &CommandDef, member, channel| {
-            super::check_enforcement(
-                app,
-                &cfg,
-                cmd,
-                &guild_roles,
-                member,
-                ChannelId::new(channel),
-            )
-        };
-
-        assert_eq!(check(&cmd, &granted, 1), Ok(()));
-        let denied = check(&cmd, &plain, 1).expect_err("no grant role");
-        assert!(denied.contains("permission"), "{denied}");
-        cmd.permission = "admin".into();
-        assert_eq!(check(&cmd, &granted, 1), Ok(()));
-        cmd.permission = "owner".into();
-        let denied = check(&cmd, &granted, 1).expect_err("owner is never granted");
-        assert!(denied.contains("permission"), "{denied}");
-
-        // The role and channel restrictions still apply to a granted member.
-        cmd.permission = "mod".into();
-        cmd.roles = vec![OTHER];
-        let denied = check(&cmd, &granted, 1).expect_err("role restriction");
-        assert!(denied.contains("specific roles"), "{denied}");
-        cmd.roles = vec![GRANT];
-        cmd.channels = vec![2];
-        let denied = check(&cmd, &granted, 1).expect_err("channel restriction");
-        assert!(denied.contains("specific channels"), "{denied}");
-        assert_eq!(check(&cmd, &granted, 2), Ok(()));
+        let cfg = guild_config(app.start);
+        for (permission, roles, channels, member_role, channel, expected) in [
+            ("mod", vec![], vec![], GRANT, 1, Ok(())),
+            ("mod", vec![], vec![], OTHER, 1, NO_PERMISSION),
+            ("admin", vec![], vec![], GRANT, 1, Ok(())),
+            ("owner", vec![], vec![], GRANT, 1, NO_PERMISSION),
+            // The role and channel restrictions still apply to a granted member.
+            ("mod", vec![OTHER], vec![], GRANT, 1, NO_ROLE),
+            ("mod", vec![GRANT], vec![2], GRANT, 1, NO_CHANNEL),
+            ("mod", vec![GRANT], vec![2], GRANT, 2, Ok(())),
+        ] {
+            let row = format!("{permission} {roles:?} {channels:?}: {member_role} in {channel}");
+            let cmd = CommandDef {
+                permission: permission.into(),
+                grant_roles: vec![GRANT],
+                roles,
+                channels,
+                ..shipped_command("ban")
+            };
+            let member = member(7, &[member_role]);
+            let channel = ChannelId::new(channel);
+            let checked = check_enforcement(app, &cfg, &cmd, &guild_roles, &member, channel);
+            assert_eq!(checked, expected.map_err(str::to_owned), "{row}");
+        }
     }
 
     #[test]
     fn prefix_voice_partial_member_with_member_deny_returns_channel_unavailable() {
         use super::voice_lookup::{VoiceLookupSnapshot, snapshot_cached_voice};
-        use serenity::model::channel::{
-            ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-        };
         use serenity::model::event::GuildCreateEvent;
-        use serenity::model::guild::{Guild, Member, PartialMember, Role};
-        use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
         use serenity::model::voice::VoiceState;
-        use std::sync::Arc;
 
         const GUILD: u64 = 10;
-        const AUTHOR: u64 = 7;
-        const TARGET: u64 = 42;
         const VOICE: u64 = 100;
         const ROLE: u64 = 50;
+        const VIEW: Permissions = Permissions::VIEW_CHANNEL;
+        let actor = UserId::new(7);
+        let target = UserId::new(42);
 
-        fn role(id: u64, perms: Permissions) -> Role {
-            let mut role = Role::default();
-            role.id = RoleId::new(id);
-            role.guild_id = GuildId::new(GUILD);
-            role.permissions = perms;
-            role
-        }
-
-        fn gateway_partial() -> PartialMember {
-            serde_json::from_value(serde_json::json!({
-                "deaf": false,
-                "joined_at": null,
-                "mute": false,
-                "nick": null,
-                "roles": [ROLE.to_string()],
-                "pending": false,
-                "premium_since": null,
-                "guild_id": GUILD.to_string(),
-                "user": null,
-                "permissions": null,
-                "unusual_dm_activity_until": null,
-                "avatar": null,
-                "banner": null,
-                "avatar_decoration_data": null,
-            }))
-            .unwrap()
-        }
-
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(99);
-        guild
-            .roles
-            .insert(RoleId::new(GUILD), role(GUILD, Permissions::empty()));
-        guild
-            .roles
-            .insert(RoleId::new(ROLE), role(ROLE, Permissions::VIEW_CHANNEL));
-        let mut channel = GuildChannel::default();
-        channel.id = ChannelId::new(VOICE);
-        channel.guild_id = guild.id;
-        channel.kind = ChannelType::Voice;
-        channel.name = "Secret".into();
-        channel.permission_overwrites = vec![PermissionOverwrite {
-            kind: PermissionOverwriteType::Member(UserId::new(AUTHOR)),
-            allow: Permissions::empty(),
-            deny: Permissions::VIEW_CHANNEL,
-        }];
-        guild.channels.insert(channel.id, channel);
-
+        let mut guild = guild(GUILD, 99, &[(GUILD, Permissions::empty()), (ROLE, VIEW)]);
+        let hidden = vec![deny(for_member(actor.get()), VIEW)];
+        let voice = channel(&guild, VOICE, ChannelType::Voice, hidden);
+        guild.channels.insert(voice.id, voice);
         let voice_state = serde_json::from_value::<VoiceState>(serde_json::json!({
             "channel_id": VOICE.to_string(),
             "deaf": false,
@@ -4383,64 +3907,50 @@ mod tests {
             "self_video": false,
             "session_id": "fixture",
             "suppress": false,
-            "user_id": TARGET.to_string(),
+            "user_id": target.to_string(),
         }))
         .unwrap();
-        guild.voice_states.insert(UserId::new(TARGET), voice_state);
+        guild.voice_states.insert(target, voice_state);
+        assert!(
+            !guild.members.contains_key(&actor),
+            "fixture must exercise the gateway partial path, not a cached author row"
+        );
 
-        let cache = Arc::new(serenity::cache::Cache::new());
+        let cache = serenity::cache::Cache::new();
         let mut event: GuildCreateEvent =
             serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
         cache.update(&mut event);
 
-        let partial = gateway_partial();
+        let partial = partial_member(GuildId::new(GUILD), &[RoleId::new(ROLE)]).unwrap();
         assert!(partial.user.is_none());
         let from_gateway = Member::from(partial);
-        assert_ne!(from_gateway.user.id, UserId::new(AUTHOR));
-
-        let actor = UserId::new(AUTHOR);
-        assert!(
-            cache
-                .guild(GuildId::new(GUILD))
-                .is_none_or(|g| !g.members.contains_key(&actor)),
-            "fixture must exercise the gateway partial path, not a cached author row"
-        );
+        assert_ne!(from_gateway.user.id, actor);
+        let snapshot = |member: &Member| {
+            let guild = GuildId::new(GUILD);
+            snapshot_cached_voice(&cache, guild, member.user.id, &member.roles, target)
+        };
         assert_eq!(
-            snapshot_cached_voice(
-                &cache,
-                GuildId::new(GUILD),
-                from_gateway.user.id,
-                &from_gateway.roles,
-                UserId::new(TARGET),
-            ),
+            snapshot(&from_gateway),
             VoiceLookupSnapshot::InChannel {
                 channel_id: VOICE,
-                channel_name: "Secret".into(),
+                channel_name: "c".into(),
             },
             "default partial user id must not drive member-specific view denies"
         );
-        let actor_member = super::actor_member_for_command(actor, from_gateway);
+        let actor_member = actor_member_for_command(actor, from_gateway);
         assert_eq!(actor_member.user.id, actor);
-
-        let snapshot = snapshot_cached_voice(
-            &cache,
-            GuildId::new(GUILD),
-            actor,
-            &actor_member.roles,
-            UserId::new(TARGET),
+        assert_eq!(
+            snapshot(&actor_member),
+            VoiceLookupSnapshot::ChannelUnavailable
         );
-        assert_eq!(snapshot, VoiceLookupSnapshot::ChannelUnavailable);
     }
 
-    fn everyone_attempt(can_mention: bool, unknown: bool) -> Option<crate::automod::PendingAction> {
+    fn everyone_attempt(mention: MentionPermission) -> Option<crate::automod::PendingAction> {
         use crate::automod::{AutomodEngine, MsgCtx};
-        use crate::state::CachedGuildConfig;
-        use crate::types::{ActionDef, GuildSettings, RuleDef};
-        use std::collections::HashMap;
-        use std::time::Instant;
+        use crate::types::{ActionDef, RuleDef};
 
-        let mut rules = HashMap::new();
-        rules.insert(
+        let mut cfg = guild_config(Instant::now());
+        cfg.rules.insert(
             "custom:0123456789abcdef".to_string(),
             RuleDef {
                 name: "custom".into(),
@@ -4465,23 +3975,6 @@ mod tests {
                 open_case: true,
             },
         );
-        let cfg = CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: Instant::now(),
-            settings: GuildSettings::default(),
-            rules,
-            commands: HashMap::new(),
-            templates: HashMap::new(),
-            log_channels: HashMap::new(),
-            known_bad_hashes: Default::default(),
-            known_spam: Default::default(),
-            log_filters: HashMap::new(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: HashMap::new(),
-        };
-        let roles = [];
         let message = MsgCtx {
             guild_id: 100,
             message_id: 1,
@@ -4495,10 +3988,10 @@ mod tests {
             role_mentions: 0,
             joined_secs_ago: None,
             account_age_days: Some(30),
-            member_roles: &roles,
+            member_roles: &[],
             is_moderator: false,
-            can_mention_everyone: can_mention,
-            mention_permission_unknown: unknown,
+            can_mention_everyone: mention == MentionPermission::Allowed,
+            mention_permission_unknown: mention == MentionPermission::Unknown,
             received: None,
         };
         AutomodEngine::new().evaluate(&cfg, &message)
@@ -4506,116 +3999,51 @@ mod tests {
 
     #[test]
     fn mention_check_uses_the_message_author_regardless_of_the_embedded_identity() {
-        use serenity::model::channel::{
-            ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
-        };
-        use serenity::model::guild::{Guild, Member, PartialMember, Role};
-        use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
         use serenity::model::user::User;
 
         const GUILD: u64 = 100;
         const AUTHOR: u64 = 42;
-        const CHANNEL: u64 = 7;
-
-        fn role(id: u64, perms: Permissions) -> Role {
-            let mut role = Role::default();
-            role.id = RoleId::new(id);
-            role.permissions = perms;
-            role.name = "r".into();
-            role
-        }
-        fn ch(id: u64, overwrites: Vec<PermissionOverwrite>) -> GuildChannel {
-            let mut channel = GuildChannel::default();
-            channel.id = ChannelId::new(id);
-            channel.guild_id = GuildId::new(GUILD);
-            channel.kind = ChannelType::Text;
-            channel.permission_overwrites = overwrites;
-            channel.name = "c".into();
-            channel
-        }
-        fn gateway_partial() -> PartialMember {
-            serde_json::from_value(serde_json::json!({
-                "deaf": false,
-                "joined_at": null,
-                "mute": false,
-                "nick": null,
-                "roles": [],
-                "pending": false,
-                "premium_since": null,
-                "guild_id": GUILD.to_string(),
-                "user": null,
-                "permissions": null,
-                "unusual_dm_activity_until": null,
-                "avatar": null,
-                "banner": null,
-                "avatar_decoration_data": null,
-            }))
-            .unwrap()
-        }
-
-        let mut partial = gateway_partial();
+        const MENTION: Permissions = Permissions::MENTION_EVERYONE;
+        let mut partial = partial_member(GuildId::new(GUILD), &[]).unwrap();
         assert!(partial.user.is_none(), "gateway partial has no user");
         assert_ne!(
             Member::from(partial.clone()).user.id,
             UserId::new(AUTHOR),
             "Member::from fills a default user id"
         );
-
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(GUILD);
-        guild.owner_id = UserId::new(1);
-        guild.name = "g".into();
-        guild
-            .roles
-            .insert(RoleId::new(GUILD), role(GUILD, Permissions::empty()));
-        for (allow, deny, expected) in [
+        // Each author overwrite contradicts the default role.
+        for (default_role, overwrite, expected) in [
             (
-                Permissions::MENTION_EVERYONE,
                 Permissions::empty(),
-                super::MentionPermission::Allowed,
+                allow(for_member(AUTHOR), MENTION),
+                MentionPermission::Allowed,
             ),
             (
-                Permissions::empty(),
-                Permissions::MENTION_EVERYONE,
-                super::MentionPermission::Denied,
+                MENTION,
+                deny(for_member(AUTHOR), MENTION),
+                MentionPermission::Denied,
             ),
         ] {
-            guild
-                .roles
-                .get_mut(&RoleId::new(GUILD))
-                .unwrap()
-                .permissions = deny;
-            guild.channels.insert(
-                ChannelId::new(CHANNEL),
-                ch(
-                    CHANNEL,
-                    vec![PermissionOverwrite {
-                        allow,
-                        deny,
-                        kind: PermissionOverwriteType::Member(UserId::new(AUTHOR)),
-                    }],
-                ),
-            );
+            let mut guild = guild(GUILD, 1, &[(GUILD, default_role)]);
+            let text = channel(&guild, 7, ChannelType::Text, vec![overwrite]);
+            guild.channels.insert(text.id, text);
             for embedded_id in [None, Some(AUTHOR), Some(1)] {
                 partial.user = embedded_id.map(|id| {
                     let mut user = User::default();
                     user.id = UserId::new(id);
                     user
                 });
-                let scope = super::author_message_scope(
+                let scope = author_message_scope(
                     1,
                     Some(&guild),
-                    ChannelId::new(CHANNEL),
+                    ChannelId::new(7),
                     UserId::new(AUTHOR),
                     Some(&partial),
                 );
                 assert!(!scope.is_moderator, "embedded identity {embedded_id:?}");
                 assert_eq!(scope.mention, expected, "embedded identity {embedded_id:?}");
-                let pending = everyone_attempt(
-                    scope.mention == super::MentionPermission::Allowed,
-                    scope.mention == super::MentionPermission::Unknown,
-                );
-                if deny.is_empty() {
+                let pending = everyone_attempt(scope.mention);
+                if expected == MentionPermission::Allowed {
                     assert!(pending.is_none(), "author allow must prevent punishment");
                 } else {
                     let pending = pending.expect("author deny still matches");
@@ -4626,123 +4054,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slash_suppressed_say_withdraws_the_answer() {
-        // Same-channel say suppresses the confirmation regardless of whether
-        // a custom response template (e.g. "✅ Done.") is configured.
-        assert_eq!(
-            slash_answer(&say_cmd(""), &outcome(None, true)),
-            SlashAnswer::Withdraw
-        );
-        assert_eq!(
-            slash_answer(&say_cmd("✅ Done."), &outcome(None, true)),
-            SlashAnswer::Withdraw
-        );
-    }
-
-    #[test]
-    fn slash_answer_rule_unchanged_without_suppression() {
-        // Default say (no template, no inline reply) keeps an ephemeral answer.
-        assert_eq!(
-            slash_answer(&say_cmd(""), &outcome(None, false)),
-            SlashAnswer::Ephemeral
-        );
-        // A custom template stays public for cross-channel confirmations.
-        assert_eq!(
-            slash_answer(&say_cmd("✅ Done."), &outcome(None, false)),
-            SlashAnswer::Public
-        );
-        // An inline behavior reply stays public.
-        assert_eq!(
-            slash_answer(&say_cmd(""), &outcome(Some("hi"), false)),
-            SlashAnswer::Public
-        );
-    }
-
-    struct StuckDiscordWrite {
-        polled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        started: std::sync::Arc<tokio::sync::Notify>,
-    }
-
-    impl StuckDiscordWrite {
-        fn new() -> Self {
-            Self {
-                polled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                started: std::sync::Arc::new(tokio::sync::Notify::new()),
-            }
-        }
-    }
-
-    impl std::future::Future for StuckDiscordWrite {
-        type Output = ();
-
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<()> {
-            self.polled.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.started.notify_waiters();
-            std::task::Poll::Pending
-        }
-    }
-
-    impl Drop for StuckDiscordWrite {
-        fn drop(&mut self) {
-            self.dropped
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    async fn cutoff_cancels_pending_discord_write(
-        activation: std::sync::Arc<crate::activation::Activation>,
-    ) {
-        let stuck = StuckDiscordWrite::new();
-        let polled = std::sync::Arc::clone(&stuck.polled);
-        let dropped = std::sync::Arc::clone(&stuck.dropped);
-        let started = std::sync::Arc::clone(&stuck.started);
-        let notified = started.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let race_activation = std::sync::Arc::clone(&activation);
+    /// Proves that a pending Discord write is polled, then dropped at the cutoff.
+    async fn cutoff_cancels_pending_discord_write(activation: Arc<crate::activation::Activation>) {
+        use tokio::sync::oneshot;
+        let (polled, started) = oneshot::channel();
+        let (alive, mut dropped) = oneshot::channel::<()>();
+        let race_activation = Arc::clone(&activation);
         let task = tokio::spawn(async move {
+            let stuck = async move {
+                let _alive = alive;
+                polled.send(()).unwrap();
+                std::future::pending::<()>().await
+            };
             crate::discord::race_discord_call(&race_activation, stuck).await
         });
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                panic!("the discord future must be polled while it is still pending");
-            }
-            _ = &mut notified => {}
-        }
-        assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .expect("the discord future must be polled while it is still pending")
+            .unwrap();
+        assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         activation.cut_off();
-        let raced = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        let raced = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("cutoff must cancel the discord future")
             .unwrap();
         assert!(matches!(raced, crate::discord::DiscordCall::Cancelled));
-        assert!(
-            dropped.load(std::sync::atomic::Ordering::SeqCst),
+        assert_eq!(
+            dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
             "dropping the future is the cancellation"
         );
     }
 
     #[tokio::test]
-    async fn respond_suppresses_reply_when_cutoff_wins_during_await() {
-        let activation = std::sync::Arc::new(crate::activation::Activation::new());
-        activation.mark_lock_held(true);
-        cutoff_cancels_pending_discord_write(std::sync::Arc::clone(&activation)).await;
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
+    async fn replies_are_suppressed_when_cutoff_wins_during_await() {
+        let (proxy, fixture) = rejecting_fixture().await;
+        let (app, http) = (&fixture.app, &proxy.http);
+        cutoff_cancels_pending_discord_write(Arc::clone(&app.activation)).await;
         assert_eq!(
             raced_slash_create_message(
-                &activation,
-                &http,
-                serenity::model::id::InteractionId::new(1),
+                &app.activation,
+                http,
+                InteractionId::new(1),
                 "token",
                 "error: writer lease is not held",
                 true,
@@ -4751,109 +4104,17 @@ mod tests {
             .await,
             RacedWrite::Cutoff
         );
-    }
-
-    #[tokio::test]
-    async fn send_outcome_suppresses_reply_when_cutoff_wins_during_await() {
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        cutoff_cancels_pending_discord_write(std::sync::Arc::clone(&app.activation)).await;
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
         assert_eq!(
-            raced_channel_say(app, ChannelId::new(1), &http, 10, "pong".into()).await,
+            raced_channel_say(app, ChannelId::new(1), http, 10, "pong".into()).await,
             RacedWrite::Cutoff
         );
-    }
-
-    #[tokio::test]
-    async fn slash_success_suppresses_reply_when_cutoff_wins_during_await() {
-        let activation = std::sync::Arc::new(crate::activation::Activation::new());
-        activation.mark_lock_held(true);
-        cutoff_cancels_pending_discord_write(std::sync::Arc::clone(&activation)).await;
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
         assert_eq!(
-            raced_slash_edit(&activation, &http, "token", "pong", false).await,
+            raced_slash_edit(&app.activation, http, "token", "pong", false).await,
             RacedWrite::Cutoff,
             "deferred slash success edits must be cancellable at cutoff"
         );
-    }
-
-    async fn discord_rejecting_proxy() -> (
-        serenity::http::Http,
-        Arc<std::sync::atomic::AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                loop {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = r#"{"code":50013,"message":"fixture"}"#;
-                let response = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .proxy(format!("http://{address}"))
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
-        (http, calls, server)
-    }
-
-    struct CommandTestDirectory(std::path::PathBuf);
-
-    impl Drop for CommandTestDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub(super) struct CommandTestFixture {
-        // Fields drop in order, so the database closes before its directory is removed.
-        pub(super) app: Arc<BotState>,
-        _directory: CommandTestDirectory,
-    }
-
-    impl CommandTestFixture {
-        pub(super) fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("cmd_test_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir(&path).unwrap();
-            let directory = CommandTestDirectory(path);
-            let db = db::Db::open(&directory.0.join("core.db"), 2).unwrap();
-            let app = BotState::new(Default::default(), db).unwrap();
-            Self {
-                app,
-                _directory: directory,
-            }
-        }
+        assert_eq!(proxy.calls(), 0, "no reply may reach Discord after cutoff");
+        proxy.stop().await;
     }
 
     #[test]
@@ -4881,24 +4142,25 @@ mod tests {
         assert!(!directory.exists());
     }
 
-    #[tokio::test]
-    async fn send_outcome_still_logs_when_confirmation_send_fails() {
-        use std::sync::atomic::Ordering;
-        let (http, calls, server) = discord_rejecting_proxy().await;
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        app.activation.mark_lock_held(true);
+    /// Guild 1 logs `mod_action` to a channel, and the returned command reports it.
+    async fn enable_command_log(app: &BotState) -> CommandDef {
         db::upsert_log_channel(&app.db, 1, "mod_action", 99)
             .await
             .unwrap();
-        let cache = serenity::cache::Cache::default();
-        let http = Arc::new(http);
-        let mut cmd = say_cmd("ok");
-        cmd.log_event = "mod_action".into();
+        CommandDef {
+            log_event: "mod_action".into(),
+            ..say_cmd("ok")
+        }
+    }
+
+    #[tokio::test]
+    async fn send_outcome_still_logs_when_confirmation_send_fails() {
+        let (proxy, fixture) = rejecting_fixture().await;
+        let cmd = enable_command_log(&fixture.app).await;
         send_outcome(
-            app,
-            http.as_ref(),
-            &cache,
+            &fixture.app,
+            &proxy.http,
+            &serenity::cache::Cache::default(),
             OutcomeContext {
                 cmd: &cmd,
                 guild_id: GuildId::new(1),
@@ -4910,28 +4172,19 @@ mod tests {
         )
         .await;
         assert!(
-            calls.load(Ordering::SeqCst) >= 2,
+            proxy.calls() >= 2,
             "a failed confirmation must not skip the configured command log"
         );
-        server.abort();
+        proxy.stop().await;
     }
 
     #[tokio::test]
     async fn slash_success_still_logs_when_confirmation_edit_fails() {
-        use std::sync::atomic::Ordering;
-        let (http, calls, server) = discord_rejecting_proxy().await;
-        let fixture = CommandTestFixture::new();
+        let (proxy, fixture) = rejecting_fixture().await;
         let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        db::upsert_log_channel(&app.db, 1, "mod_action", 99)
-            .await
-            .unwrap();
-        let cache = serenity::cache::Cache::default();
-        let http = Arc::new(http);
-        let mut cmd = say_cmd("ok");
-        cmd.log_event = "mod_action".into();
+        let cmd = enable_command_log(app).await;
         let slash = SlashCtx {
-            id: serenity::model::id::InteractionId::new(1),
+            id: InteractionId::new(1),
             token: "token".into(),
             channel_id: ChannelId::new(2),
             guild_id: GuildId::new(1),
@@ -4943,7 +4196,7 @@ mod tests {
         let outcome = outcome(None, false);
         let write = deliver_slash_success(
             &app.activation,
-            http.as_ref(),
+            &proxy.http,
             &slash,
             SlashResponseState::DeferredPublic,
             &cmd,
@@ -4952,366 +4205,206 @@ mod tests {
         )
         .await;
         assert_ne!(write, RacedWrite::Cutoff);
-        if write != RacedWrite::Cutoff {
-            log_outcome(
-                app,
-                http.as_ref(),
-                &cache,
-                OutcomeContext {
-                    cmd: &cmd,
-                    guild_id: slash.guild_id,
-                    channel_id: slash.channel_id,
-                    actor_id: slash.actor,
-                },
-                outcome,
-            )
-            .await;
-        }
+        log_outcome(
+            app,
+            &proxy.http,
+            &serenity::cache::Cache::default(),
+            OutcomeContext {
+                cmd: &cmd,
+                guild_id: slash.guild_id,
+                channel_id: slash.channel_id,
+                actor_id: slash.actor,
+            },
+            outcome,
+        )
+        .await;
         assert!(
-            calls.load(Ordering::SeqCst) >= 2,
+            proxy.calls() >= 2,
             "a failed slash confirmation must not skip the configured command log"
         );
-        server.abort();
+        proxy.stop().await;
     }
 
     #[tokio::test]
     async fn handle_prefix_unknown_command_reply_suppressed_when_cutoff_wins_during_await() {
-        use tokio::io::AsyncReadExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let connected = Arc::new(tokio::sync::Notify::new());
-        let flag = Arc::clone(&connected);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                flag.notify_one();
-                let mut buf = [0u8; 1024];
-                while stream.read(&mut buf).await.unwrap_or(0) > 0 {}
-            }
-        });
-        let http = serenity::http::HttpBuilder::new("fixture")
-            .proxy(format!("http://{address}"))
-            .application_id(serenity::model::id::ApplicationId::new(1))
-            .ratelimiter_disabled(true)
-            .build();
-        let fixture = Arc::new(CommandTestFixture::new());
+        let (proxy, fixture) = rejecting_fixture().await;
+        proxy.state.hold_next.store(true, Ordering::SeqCst);
         let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        let http = Arc::new(http);
-        let task = tokio::spawn({
-            let fixture = Arc::clone(&fixture);
-            let http = Arc::clone(&http);
-            async move {
-                prefix_unknown_command_reply(
-                    &fixture.app,
-                    ChannelId::new(20),
-                    http.as_ref(),
-                    10,
-                    UnknownCommandInput {
-                        name: "nosuch",
-                        prefix: "!",
-                        raw_args: "",
-                        body: "nosuch",
-                    },
-                )
-                .await
-            }
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_millis(2_500),
-            connected.notified(),
-        )
-        .await
-        .expect("the unknown-command reply must reach Discord before the cutoff");
+        let mut reply = Box::pin(prefix_unknown_command_reply(
+            app,
+            ChannelId::new(20),
+            &proxy.http,
+            10,
+            UnknownCommandInput {
+                name: "nosuch",
+                prefix: "!",
+                raw_args: "",
+                body: "nosuch",
+            },
+        ));
+        tokio::select! {
+            () = &mut reply => panic!("the held reply must still be pending"),
+            sent = tokio::time::timeout(
+                Duration::from_millis(2_500),
+                proxy.state.received.notified(),
+            ) => sent.expect("the unknown-command reply must reach Discord before the cutoff"),
+        }
         app.activation.cut_off();
-        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(2), reply)
             .await
-            .expect("cutoff must cancel the unknown-command reply without waiting for REST timeout")
-            .unwrap();
-        server.abort();
+            .expect(
+                "cutoff must cancel the unknown-command reply without waiting for REST timeout",
+            );
+        assert_eq!(proxy.calls(), 1);
+        proxy.stop().await;
     }
 
     #[tokio::test]
     async fn raced_channel_say_skips_after_permanent_channel_failure() {
-        use std::sync::atomic::Ordering;
-        let (http, calls, server) = discord_rejecting_proxy().await;
-        let fixture = CommandTestFixture::new();
+        let (proxy, fixture) = rejecting_fixture().await;
         let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        raced_channel_say(app, ChannelId::new(30), &http, 10, "hello".into()).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        raced_channel_say(app, ChannelId::new(30), &http, 10, "hello".into()).await;
+        let say = || raced_channel_say(app, ChannelId::new(30), &proxy.http, 10, "hello".into());
+        say().await;
+        assert_eq!(proxy.calls(), 1);
+        say().await;
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            proxy.calls(),
             1,
             "remembered 403 must not issue another REST call"
         );
         app.invalidate_configs();
-        raced_channel_say(app, ChannelId::new(30), &http, 10, "hello".into()).await;
+        say().await;
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            proxy.calls(),
             2,
             "config invalidation must clear remembered channel failures"
         );
-        server.abort();
+        proxy.stop().await;
     }
 
     #[tokio::test]
     async fn oversized_prefix_reply_does_not_block_valid_follow_up() {
-        use std::sync::atomic::Ordering;
-        let (http, calls, server) = discord_rejecting_proxy().await;
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        raced_channel_say(app, ChannelId::new(40), &http, 10, "x".repeat(2001)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        raced_channel_say(app, ChannelId::new(40), &http, 10, "hello".into()).await;
+        let (proxy, fixture) = rejecting_fixture().await;
+        let say = |text| raced_channel_say(&fixture.app, ChannelId::new(40), &proxy.http, 10, text);
+        say("x".repeat(2001)).await;
+        assert_eq!(proxy.calls(), 0);
+        say("hello".into()).await;
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            proxy.calls(),
             1,
             "payload validation failures must not park the channel"
         );
-        server.abort();
+        proxy.stop().await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn prefix_check_logs_no_message_content() {
-        use std::io::Write;
+    async fn dispatch_prefix(
+        app: &Arc<BotState>,
+        http: &serenity::http::Http,
+        cfg: &Arc<CachedGuildConfig>,
+        author: u64,
+        content: &str,
+    ) -> bool {
+        let mut msg = Message::default();
+        msg.content = content.into();
+        msg.guild_id = Some(GuildId::new(10));
+        msg.channel_id = ChannelId::new(20);
+        msg.author.id = UserId::new(author);
+        let cache = serenity::cache::Cache::default();
+        handle_prefix(app, http, &cache, Arc::clone(cfg), &msg, None)
+            .await
+            .expect("prefix dispatch should complete")
+    }
 
-        #[derive(Clone)]
-        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let output = Capture(Arc::new(parking_lot::Mutex::new(Vec::new())));
-        let writer = output.clone();
+    /// Captures this thread's debug logs until the guard drops. The prefix
+    /// tests exercise callsite registration, so this must not register a
+    /// second dispatcher as `CapturedLog::dispatch` does.
+    fn capture_debug_logs() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+        let log = CapturedLog::default();
+        let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .without_time()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        let cfg = Arc::new(CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: app.start,
-            settings: crate::types::GuildSettings {
-                prefix: "!".into(),
-                ..Default::default()
-            },
-            rules: Default::default(),
-            commands: Default::default(),
-            templates: Default::default(),
-            log_channels: Default::default(),
-            known_bad_hashes: Default::default(),
-            known_spam: Default::default(),
-            log_filters: Default::default(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: Default::default(),
-        });
-        let mut msg = serenity::model::channel::Message::default();
-        msg.content = "SENTINEL_PRIVATE_MESSAGE".into();
-        msg.guild_id = Some(GuildId::new(10));
-        msg.author.id = UserId::new(2);
-        let result = handle_prefix(
-            app,
-            &serenity::http::Http::new("unused"),
-            &serenity::cache::Cache::default(),
-            cfg,
-            &msg,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(!result);
-        let logs = String::from_utf8(output.0.lock().clone()).unwrap();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    async fn assert_prefix_check_log_is_private(
+        app: &Arc<BotState>,
+        cfg: &Arc<CachedGuildConfig>,
+        log: &CapturedLog,
+        round: usize,
+    ) {
+        log.0.lock().clear();
+        let http = serenity::http::Http::new("unused");
+        assert!(!dispatch_prefix(app, &http, cfg, 2, "SENTINEL_PRIVATE_MESSAGE").await);
+        let text = log.text();
         assert!(
-            logs.contains("prefix check"),
-            "must exercise the diagnostic"
+            text.contains("prefix check"),
+            "round {round} missed the diagnostic"
         );
-        assert!(!logs.contains("SENTINEL_PRIVATE_MESSAGE"));
+        assert!(
+            !text.contains("SENTINEL_PRIVATE_MESSAGE"),
+            "round {round} logged message content"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prefix_check_logs_no_message_content() {
+        let (log, _guard) = capture_debug_logs();
+        let fixture = CommandTestFixture::new();
+        let cfg = Arc::new(guild_config(fixture.app.start));
+        assert_prefix_check_log_is_private(&fixture.app, &cfg, &log, 0).await;
     }
 
     #[test]
     fn prefix_check_logs_survive_concurrent_registration() {
-        use std::io::Write;
-        use std::sync::Barrier;
-        use std::thread;
-
-        #[derive(Clone)]
-        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         const WORKERS: usize = 8;
         const ROUNDS: usize = 50;
-        let barrier = Arc::new(Barrier::new(WORKERS + 1));
-        let fixture = Arc::new(CommandTestFixture::new());
-        let cfg = Arc::new(CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: fixture.app.start,
-            settings: crate::types::GuildSettings {
-                prefix: "!".into(),
-                ..Default::default()
-            },
-            rules: Default::default(),
-            commands: Default::default(),
-            templates: Default::default(),
-            log_channels: Default::default(),
-            known_bad_hashes: Default::default(),
-            known_spam: Default::default(),
-            log_filters: Default::default(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: Default::default(),
-        });
-        let mut workers = Vec::with_capacity(WORKERS);
-        for _ in 0..WORKERS {
-            let barrier = Arc::clone(&barrier);
-            let fixture = Arc::clone(&fixture);
-            let cfg = Arc::clone(&cfg);
-            workers.push(thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                barrier.wait();
-                runtime.block_on(async move {
-                    for _ in 0..ROUNDS {
-                        let mut msg = serenity::model::channel::Message::default();
-                        msg.content = "parallel-prefix".into();
-                        msg.guild_id = Some(GuildId::new(10));
-                        msg.author.id = UserId::new(3);
-                        handle_prefix(
-                            &fixture.app,
-                            &serenity::http::Http::new("unused"),
-                            &serenity::cache::Cache::default(),
-                            Arc::clone(&cfg),
-                            &msg,
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                    }
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+        };
+        let barrier = std::sync::Barrier::new(WORKERS + 1);
+        let fixture = CommandTestFixture::new();
+        let app = &fixture.app;
+        let cfg = Arc::new(guild_config(app.start));
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                scope.spawn(|| {
+                    let runtime = runtime();
+                    barrier.wait();
+                    runtime.block_on(async {
+                        for _ in 0..ROUNDS {
+                            let http = serenity::http::Http::new("unused");
+                            dispatch_prefix(app, &http, &cfg, 3, "parallel-prefix").await;
+                        }
+                    });
                 });
-            }));
-        }
-        barrier.wait();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let output = Capture(Arc::new(parking_lot::Mutex::new(Vec::new())));
-            let writer = output.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::DEBUG)
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
-            for round in 0..ROUNDS {
-                output.0.lock().clear();
-                let mut msg = serenity::model::channel::Message::default();
-                msg.content = "SENTINEL_PRIVATE_MESSAGE".into();
-                msg.guild_id = Some(GuildId::new(10));
-                msg.author.id = UserId::new(2);
-                let result = handle_prefix(
-                    &fixture.app,
-                    &serenity::http::Http::new("unused"),
-                    &serenity::cache::Cache::default(),
-                    Arc::clone(&cfg),
-                    &msg,
-                    None,
-                )
-                .await
-                .unwrap();
-                assert!(!result);
-                let logs = String::from_utf8(output.0.lock().clone()).unwrap();
-                assert!(
-                    logs.contains("prefix check"),
-                    "round {round} missed the diagnostic"
-                );
-                assert!(
-                    !logs.contains("SENTINEL_PRIVATE_MESSAGE"),
-                    "round {round} logged message content"
-                );
             }
+            barrier.wait();
+            runtime().block_on(async {
+                // One subscriber must stay registered for every round.
+                let (log, _guard) = capture_debug_logs();
+                for round in 0..ROUNDS {
+                    assert_prefix_check_log_is_private(app, &cfg, &log, round).await;
+                }
+            });
         });
-        for worker in workers {
-            worker.join().unwrap();
-        }
     }
 
     #[tokio::test]
     async fn handle_prefix_unknown_command_uses_raced_channel_say() {
-        use crate::state::CachedGuildConfig;
-        use crate::types::GuildSettings;
-        use serenity::model::channel::Message;
-        use serenity::model::user::User;
-        use std::collections::HashMap;
-        use std::sync::atomic::Ordering;
-
-        let (http, calls, server) = discord_rejecting_proxy().await;
-        let fixture = CommandTestFixture::new();
-        let app = &fixture.app;
-        app.activation.mark_lock_held(true);
-        let cache = serenity::cache::Cache::default();
-        let settings = GuildSettings {
-            prefix: "!".into(),
-            ..Default::default()
-        };
-        let cfg = Arc::new(CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at: app.start,
-            settings,
-            rules: HashMap::new(),
-            commands: HashMap::new(),
-            templates: HashMap::new(),
-            log_channels: HashMap::new(),
-            known_bad_hashes: Default::default(),
-            known_spam: Default::default(),
-            log_filters: HashMap::new(),
-            regexes: crate::state::BadwordMatcher::default(),
-            custom_words: Default::default(),
-            custom_patterns: HashMap::new(),
-        });
-        let mut author = User::default();
-        author.id = UserId::new(2);
-        let mut msg = Message::default();
-        msg.content = "!nosuch".into();
-        msg.guild_id = Some(GuildId::new(10));
-        msg.channel_id = ChannelId::new(20);
-        msg.author = author;
-        let http = Arc::new(http);
-        let result = handle_prefix(app, http.as_ref(), &cache, cfg, &msg, None)
-            .await
-            .expect("prefix dispatch should complete");
-        assert!(!result);
+        let (proxy, fixture) = rejecting_fixture().await;
+        let cfg = Arc::new(guild_config(fixture.app.start));
+        assert!(!dispatch_prefix(&fixture.app, &proxy.http, &cfg, 2, "!nosuch").await);
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            proxy.calls(),
             1,
             "unknown-command feedback must attempt exactly one raced channel send"
         );
-        server.abort();
+        proxy.stop().await;
     }
 }
