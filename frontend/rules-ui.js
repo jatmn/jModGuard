@@ -58,6 +58,7 @@ const h = React.createElement;
  * @typedef {import("./id-picker-ui.js").PendingIdFlushFn} PendingIdFlushFn
  * @typedef {import("./id-picker-ui.js").RememberUserFn} RememberUserFn
  * @typedef {import("./id-picker-ui.js").ServerNamesState} ServerNamesState
+ * @typedef {import("./rule-model.js").RuleConfig} RuleConfig
  * @typedef {import("./rule-model.js").RuleParams} RuleParams
  * @typedef {import("./rule-model.js").RuleRecord} RuleRecord
  * @typedef {import("./rule-model.js").RuleTriggerField} RuleTriggerField
@@ -182,6 +183,7 @@ const h = React.createElement;
  *   FieldSelect: React.ComponentType<RulesFieldSelectProps>,
  *   IconButton: React.ComponentType<RulesIconButtonProps>,
  *   IdPicker: React.ComponentType<RulesIdPickerProps>,
+ *   PickerChip: React.ComponentType<{ kind: "role" | "channel" | "user", id: string, names: ServerNamesState }>,
  *   api: (path: string, method?: string, body?: unknown) => Promise<unknown>,
  *   applyConfigPatch: (patch: unknown) => boolean,
  *   canEditSettings: () => boolean,
@@ -210,7 +212,7 @@ const h = React.createElement;
  *   ) => React.ReactElement,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   trackDraft: (event: React.FormEvent<HTMLElement>) => void,
- *   useServerNames: (userIds: readonly string[]) => [ServerNamesState, RememberUserFn],
+ *   useServerNames: (userIds: readonly string[], readNames?: boolean) => [ServerNamesState, RememberUserFn],
  * }} RulesDeps
  */
 
@@ -404,6 +406,7 @@ export function createRulesTab(deps) {
     FieldSelect,
     IconButton,
     IdPicker,
+    PickerChip,
     api,
     applyConfigPatch,
     canEditSettings,
@@ -1611,8 +1614,41 @@ export function createRulesTab(deps) {
     );
   }
 
-  /** @param {{ record: RuleConfigRowWire | null }} props */
-  function RuleWorkbenchInspector({ record }) {
+  // Who and where a rule skips, one row per kind in use, under the rule editor's labels.
+  /** @param {{ rule: RuleConfig, names: ServerNamesState }} props */
+  function RuleExemptions({ rule, names }) {
+    const exempt = canonicalRuleExemptions(rule);
+    /** @type {readonly (readonly ["role" | "channel" | "user", string, readonly string[]])[]} */
+    const lists = [
+      ["role", "Skip roles", exempt.whitelist_roles],
+      ["channel", "Skip channels", exempt.whitelist_channels],
+      ["user", "Skip users", exempt.whitelist_users],
+      ["channel", "Only check these channels", exempt.include_channels],
+    ];
+    const used = lists.filter(([, , ids]) => ids.length > 0);
+    if (!exempt.skip_moderators && !used.length) return h("p", { className: "muted" }, "No exemptions configured.");
+    return h(
+      "ul",
+      { className: "sf-wb-steps" },
+      exempt.skip_moderators && h(
+        "li",
+        { className: "sf-wb-step" },
+        h("strong", null, "Skip moderators"),
+        h(Badge, { component: "span", className: "badge" }, "on"),
+      ),
+      ...used.map(([kind, label, ids]) =>
+        h(
+          "li",
+          { key: label, className: "sf-wb-step" },
+          h("strong", null, label),
+          h("ul", { className: "picker-chips" }, ids.map((id) => h(PickerChip, { key: id, kind, id, names }))),
+        ),
+      ),
+    );
+  }
+
+  /** @param {{ record: RuleConfigRowWire | null, names: ServerNamesState }} props */
+  function RuleWorkbenchInspector({ record, names }) {
     const [pane, setPane] = useState("preview");
     if (!record) return null;
     const eff = record.effective;
@@ -1755,7 +1791,7 @@ export function createRulesTab(deps) {
                   ),
                 ),
             h("div", { className: "sf-sub-heading" }, "Exemptions"),
-            h("p", { className: "muted" }, summarizeRuleExemptions(eff)),
+            h(RuleExemptions, { rule: eff, names }),
             h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
             h(
               "div",
@@ -1935,6 +1971,13 @@ export function createRulesTab(deps) {
       return `${r.name} ${r.description || ""} ${r.rule_id}`.toLowerCase().includes(needle);
     });
     const selected = filtered.length === 0 ? null : (filtered.find((r) => r.rule_id === selectedId) ?? filtered[0] ?? null);
+    const [names] = useServerNames(
+      selected?.effective.whitelist_users ?? [],
+      rules.some(({ effective }) => {
+        const { whitelist_roles, whitelist_channels, include_channels } = canonicalRuleExemptions(effective);
+        return whitelist_roles.length + whitelist_channels.length + include_channels.length > 0;
+      }),
+    );
     return h(
       "div",
       { className: "automod-rules" },
@@ -2020,7 +2063,7 @@ export function createRulesTab(deps) {
                 ),
               ),
         ),
-        selected && h(RuleWorkbenchInspector, { key: selected.rule_id, record: selected }),
+        selected && h(RuleWorkbenchInspector, { key: selected.rule_id, record: selected, names }),
       ),
     );
   }

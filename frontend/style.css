@@ -312,6 +312,7 @@ body { background: var(--bg); }
 .picker-chips { display: flex; flex-wrap: wrap; gap: .25rem; margin: .25rem 0 0; padding: 0; list-style: none; }
 .picker-chip { gap: .25rem; height: auto; min-height: var(--target-min); max-width: 100%; padding-inline: .5rem .125rem; }
 .picker-chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-chip-text:last-child { padding-inline-end: .375rem; }
 .picker-chip .icon { width: .875rem; height: .875rem; flex-shrink: 0; }
 .picker-chip-remove { display: inline-flex; align-items: center; justify-content: center; min-width: var(--target-min); min-height: var(--target-min); border-radius: 999px; color: var(--muted); cursor: pointer; }
 .picker-chip-remove:hover { color: var(--text); background: var(--panel); }
@@ -1100,6 +1101,8 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-select-btn:hover:not(:disabled) { color: var(--accent); text-decoration: underline; }
 .sf-wb-steps { display: flex; flex-direction: column; gap: .375rem; margin: 0; padding: 0; list-style: none; }
 .sf-wb-step { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .375rem .625rem; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); font-size: var(--ui-font-size-sm); }
+.sf-wb-step:has(> .picker-chips) { flex-wrap: wrap; gap: .25rem .75rem; }
+.sf-wb-step > .picker-chips { min-width: 0; margin: 0; }
 .sf-diff-table { width: 100%; font-size: var(--ui-font-size-sm); }
 .sf-diff-table td, .sf-diff-table th { vertical-align: top; overflow-wrap: anywhere; }
 .sf-diff-changed td { background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }

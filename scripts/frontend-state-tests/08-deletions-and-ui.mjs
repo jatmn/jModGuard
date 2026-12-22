@@ -427,6 +427,10 @@ const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelecto
 const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr')]
   .map(row => [row.querySelector('th').textContent, row.textContent]));
 
+// Row labels, each followed by its chips.
+const exemptions = h => [...[...inspector(h).querySelectorAll('.sf-sub-heading')].find(el => el.textContent === 'Exemptions')
+  .nextElementSibling.querySelectorAll('strong, span.badge, .picker-chip-text')].map(el => el.textContent);
+
 const railButtons = h => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
 
 const fleetHub = h => h.document.querySelector('#hub-nav [data-hub="fleet"]');
@@ -711,12 +715,16 @@ test('an unpinned server rail collapses only after changing workspace pages', as
 
 test('Automod Rules workbench selects rules via keyboard, compares underlying values, handles onboarding expected state, and hides empty search', async () => {
   const puts = [];
+  const nameReads = [];
   const h = harness(async (url, options) => {
     if (options?.method === 'PUT') {
       const body = JSON.parse(options.body);
       puts.push(body);
       return response({ config_patch: { kind: 'rule', id: 'onboarding_bot_trap', scope: 'guild', value: body.data } });
     }
+    if (url.endsWith('names')) nameReads.push(url.split('/').at(-2));
+    if (url.endsWith('/server-names')) return response({ roles: [{ id: '222', name: 'Helpers' }], channels: [{ id: '444', name: 'general', kind: 'text' }] });
+    if (url.endsWith('/members/names')) return response({ 666: 'Caro' });
     return response({});
   });
   const mention = (purge_last_hour, role, dry_run) => ruleValue({
@@ -724,7 +732,8 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   });
   const mentionOverride = mention(true, '222', false);
   const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 } });
-  const invite = ruleValue({ enabled: false, params: { allowlist_codes: [] }, actions: [ruleStep('delete')] });
+  const invite = ruleValue({ enabled: false, params: { allowlist_codes: [] }, actions: [ruleStep('delete')],
+    skip_moderators: true, whitelist_users: ['666', '777'], include_channels: ['444'] });
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-wb-1',
     rules: [
@@ -738,6 +747,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.ok(inspector(h), 'rule inspector renders beside the rule list');
   assert.equal(inspectedRule(h), 'Mention spam');
   assert.match(inspector(h).textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
+  assert.deepEqual(exemptions(h), ['Skip roles', '@Helpers']);
 
   // Switch to Global Diff tab inside the inline inspector: detects purge_last_hour, swapped role IDs, and labels matching fields.
   await fire([...inspector(h).querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff'), 'click');
@@ -754,6 +764,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.equal(trapSelectBtn.getAttribute('aria-pressed'), 'false');
   await fire(trapSelectBtn, 'click');
   assert.equal(inspectedRule(h), 'Onboarding bot trap');
+  assert.match(inspector(h).textContent, /No exemptions configured\./);
   await setInspectedMode(h, 'Onboarding bot trap', 'Off');
   assert.equal(puts.length, 1);
   assert.deepEqual(puts[0].expected, trap, 'onboarding trap inline toggle includes expected rule');
@@ -761,6 +772,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
 
   // Zero-match filter hides the inspector instead of leaving an unrelated rule editable.
   const search = h.document.querySelector('input[aria-label="Filter automod rules"]');
+  nameReads.length = 0;
   await setControl(search, 'no-matching-rule-xyz');
   assert.equal(h.app.isDirty(), false, 'rule search never marks drafts dirty');
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 0);
@@ -770,6 +782,11 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   await setControl(search, 'invite');
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 1);
   assert.equal(inspectedRule(h), 'Invite links');
+  await settle();
+  assert.deepEqual(exemptions(h),
+    ['Skip moderators', 'on', 'Skip users', 'Caro', 'User 777', 'Only check these channels', '#general']);
+  for (const text of ['', 'invite']) await setControl(search, text);
+  assert.deepEqual(nameReads, ['members'], 'each user list is looked up once and switching rules never rereads server names');
 });
 
 test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {

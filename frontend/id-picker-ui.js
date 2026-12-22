@@ -129,11 +129,15 @@ export function createIdPicker(deps) {
   // Role and channel names come from the bot's latest snapshot of this server
   // (POST /api/guilds/{id}/server-names); user names from the Members directory.
   // Global rules have no server, so their pickers take IDs only.
+  // Passing another `userIds` array looks up the users not yet asked about. An editor
+  // changes its array in place, so its edits send no read. `readNames` is false when a
+  // view shows no roles or channels.
   /**
    * @param {readonly string[]} userIds
+   * @param {boolean} [readNames]
    * @returns {[ServerNamesState, RememberUserFn]}
    */
-  function useServerNames(userIds) {
+  function useServerNames(userIds, readNames = true) {
     const guildId = getGuildId();
     const live = Boolean(guildId) && guildId !== "0";
     const [names, setNames] = useState(
@@ -145,8 +149,9 @@ export function createIdPicker(deps) {
         users: new Map(),
       })),
     );
+    const askedUsers = useRef(/** @type {Set<string>} */ (new Set())).current;
     useEffect(() => {
-      if (!live) return undefined;
+      if (!live || !readNames) return undefined;
       const controller = new AbortController();
       /** @type {Promise<ServerNamesResponseWire | null | undefined>} */ (
         apiRead(`/api/guilds/${guildId}/server-names`, controller.signal)
@@ -164,35 +169,40 @@ export function createIdPicker(deps) {
           if (!controller.signal.aborted) setNames((current) => ({ ...current, status: "failed" }));
         },
       );
-      const ids = [...new Set(userIds)].slice(0, 25);
-      if (ids.length) {
-        /** @type {Promise<Record<string, string> | null | undefined>} */ (
-          api(`/api/guilds/${guildId}/members/names`, "POST", { user_ids: ids }, controller.signal)
-        ).then(
-          (data) => {
-            if (controller.signal.aborted || getGuildId() !== guildId) return;
-            const labels = Object.entries(data ?? {});
-            if (labels.length) {
-              setNames((current) => ({ ...current, users: new Map([...labels, ...current.users]) }));
-            }
-          },
-          () => {},
-        );
-      }
       return () => controller.abort();
-    }, [guildId]);
+    }, [guildId, readNames]);
+    useEffect(() => {
+      const ids = [...new Set(userIds)].slice(0, 25).filter((id) => !askedUsers.has(id));
+      if (!live || !ids.length) return undefined;
+      const controller = new AbortController();
+      /** @type {Promise<Record<string, string> | null | undefined>} */ (
+        api(`/api/guilds/${guildId}/members/names`, "POST", { user_ids: ids }, controller.signal)
+      ).then(
+        (data) => {
+          if (controller.signal.aborted || getGuildId() !== guildId) return;
+          for (const id of ids) askedUsers.add(id);
+          const labels = Object.entries(data ?? {});
+          if (labels.length) {
+            setNames((current) => ({ ...current, users: new Map([...labels, ...current.users]) }));
+          }
+        },
+        () => {},
+      );
+      return () => controller.abort();
+    }, [guildId, userIds]);
     /** @type {RememberUserFn} */
     const rememberUser = (id, name) =>
       setNames((current) => ({ ...current, users: new Map(current.users).set(id, name) }));
     return [names, rememberUser];
   }
 
+  // A chip without `onRemove` only shows the name.
   /**
    * @param {{
    *   kind: "role" | "channel" | "user",
    *   id: string,
    *   names: ServerNamesState,
-   *   onRemove: () => void,
+   *   onRemove?: () => void,
    * }} props
    */
   function PickerChip({ kind, id, names, onRemove }) {
@@ -217,7 +227,7 @@ export function createIdPicker(deps) {
         ? h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, (Array.from(String(known || "?"))[0] || "?").toUpperCase())
         : null,
       h("span", { className: "picker-chip-text" }, text),
-      h(
+      onRemove && h(
         ActionButton,
         {
           component: UnstyledButton,
@@ -551,5 +561,5 @@ export function createIdPicker(deps) {
     return ok;
   }
 
-  return { useServerNames, IdPicker, flushPendingIds };
+  return { useServerNames, IdPicker, PickerChip, flushPendingIds };
 }
