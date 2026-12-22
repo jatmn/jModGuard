@@ -430,7 +430,7 @@ test('the ban dialog finds current members by name and says when the search fail
     assert.ok(page.dialog().querySelector('ul.picker-results [role="alert"]'));
   }
   members = () => { throw new TypeError('Failed to fetch'); };
-  await search('offline');
+  await search('j');
   assert.equal(results(), "Couldn't search members: Failed to fetch. Paste their ID instead.");
 
   members = heldSearch;
@@ -477,9 +477,11 @@ test('the member picker waits for typing to settle and drops searches on close o
   }
   await settleMemberSearch(h);
   assertSearches(0, ['jatmn'], 'only the final text is searched');
+  members = () => memberPage();
   await type('j');
   await settleMemberSearch(h);
   assertSearches(0, ['jatmn', 'j'], 'a single settled character still searches');
+  assert.equal(page.results(), 'No matching members.');
 
   // Enter while a name waits for typing to settle searches it at once instead of rejecting it as an ID.
   members = () => memberPage({ user_id: '4545', display_name: 'Kit' });
@@ -643,8 +645,8 @@ test('Bot actions names ban requests and explains their results', async () => {
     ['Ban 4444', 'failed', 'permission_revoked', ban('4444'), revoked],
     ['Unban 4444', 'failed', 'permission_revoked', { kind: 'unban', user_id: '4444', reason: 'x' }, revoked],
   ];
-  const h = harness(async () => response(requests.map(([id, state, outcome, action]) => (
-    { ...queuedAction(state), id, created_at: 1790000000, outcome, action }
+  const h = harness(async () => response(requests.map(([, state, outcome, action], index) => (
+    { ...queuedAction(state), id: `job-${index}`, created_at: 1790000000, outcome, action }
   ))));
   h.app.state.config = { enrollment_id: 'membership' };
   const panel = h.app.tabActions();
