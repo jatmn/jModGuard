@@ -648,7 +648,7 @@ function currentConfig() {
   return /** @type {WorkspaceConfig} */ (state.config);
 }
 
-const { useServerNames, IdPicker, flushPendingIds } = createIdPicker({
+const { useServerNames, IdPicker, PickerChip, flushPendingIds } = createIdPicker({
   ActionButton,
   FieldInput,
   FieldSelect,
@@ -665,6 +665,7 @@ const rulesUi = createRulesTab({
   FieldSelect,
   IconButton,
   IdPicker,
+  PickerChip,
   api,
   applyConfigPatch,
   canEditSettings,
