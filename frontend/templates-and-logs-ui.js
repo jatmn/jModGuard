@@ -168,7 +168,7 @@ function logPreviewText(text) {
  *   },
  * }} props
  */
-function LogEmbedPreview({ embed }) {
+export function LogEmbedPreview({ embed }) {
   return h(
     "div",
     {

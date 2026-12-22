@@ -1,7 +1,9 @@
 /**
  * Pure automod rule drafts, canonicalization, spam-rule threshold validation,
- * and plain-language summary helpers (#620, #621).
+ * plain-language summary helpers (#620, #621) and automod log samples.
  */
+import { renderEmbedText } from "./template-preview.js";
+import { TEMPLATE_VARIABLES } from "./template-variables.js";
 
 export const ONBOARDING_TRAP_RULE = "onboarding_bot_trap";
 export const ONBOARDING_TRAP_GUIDE = "https://github.com/jatmn/jModGuard/blob/main/docs/ONBOARDING-BOT-TRAP.md";
@@ -362,27 +364,35 @@ export function ruleActionName(step) {
 }
 
 /**
+ * @param {readonly RuleActionStep[]} actions
+ * @param {number} strike
+ */
+function stepForStrike(actions, strike) {
+  return actions.reduce(
+    /** @param {RuleActionStep | null} best */
+    (best, step) => ((step.at ?? 0) <= strike && (!best || (step.at ?? 0) >= (best.at ?? 0)) ? step : best),
+    null,
+  );
+}
+
+// Strikes start at 1, so a step at 0 first runs on strike 1.
+/** @param {readonly RuleActionStep[]} actions */
+function actionStrikes(actions) {
+  return [...new Set(actions.map((step) => Math.max(1, step.at ?? 0)))].sort((a, b) => a - b);
+}
+
+/**
  * @param {RuleConfig} rule
  * @param {(step: RuleActionStep) => string} [name]
  * @returns {string}
  */
 export function describeRuleActions(rule, name = ruleActionName) {
   const actions = rule.actions ?? [];
-  /** @param {RuleActionStep} step */
-  const at = (step) => step.at ?? 0;
-  /** @param {number} strike */
-  const forStrike = (strike) =>
-    actions.reduce(
-      /** @param {RuleActionStep | null} best */
-      (best, step) => (at(step) <= strike && (!best || at(step) >= at(best)) ? step : best),
-      null,
-    );
-  // Strikes start at 1, so a step at 0 first runs on strike 1.
-  const strikes = [...new Set(actions.map((step) => Math.max(1, at(step))))].sort((a, b) => a - b);
+  const strikes = actionStrikes(actions);
   return strikes.length
     ? strikes
         .map((strike) => {
-          const step = forStrike(strike);
+          const step = stepForStrike(actions, strike);
           return `Strike ${strike}: ${step ? name(step) : "No action"}`;
         })
         .join(" · ")
@@ -538,4 +548,112 @@ export function summarizeRuleExemptions(rule) {
   if (include.length) parts.push(`only channels: ${include.join(", ")}`);
   if (rule.skip_moderators) parts.push("skip moderators");
   return parts.length ? parts.join("; ") : "None";
+}
+
+// Weakest first; log and channel_reply rank below all of these (action_rank in src/custom_rules.rs).
+const ACTION_SEVERITY = ["delete", "warn", "timeout", "kick", "ban"];
+
+// What the bot posts to the automod log the first time a rule acts, as event-template variables:
+// one entry per report, none when it posts nothing. The wording follows execute_pending_with in
+// crates/bot/src/automod.rs, and spam_actions.rs and onboarding_trap.rs beside it. A variable the
+// bot leaves out is left out here too, so the preview shows it as typed, like the real post.
+/**
+ * @param {RuleRecord} record
+ * @returns {Record<string, string>[]}
+ */
+export function automodLogSamples(record) {
+  const rule = record.effective || {};
+  const actions = rule.actions ?? [];
+  const params = rule.params ?? {};
+  const dry = rule.dry_run;
+  if (!rule.enabled || !actions.length) return [];
+  const source = { source_channel_id: "987654321098765430" };
+  /** @param {readonly string[]} names */
+  const samples = (names) =>
+    Object.fromEntries(TEMPLATE_VARIABLES.filter((v) => names.includes(v.name)).map((v) => [v.name, v.example]));
+
+  // Exact image spam and Repeated text report their own fixed names and reasons, not the rule's.
+  if (spamRule(record.rule_id)) {
+    if (!spamConfigured(record.rule_id, rule)) return [];
+    const images = record.rule_id === "attachment_flood" ? Number(params.min_attachments) : 0;
+    const seconds = Number(params.window_secs);
+    const span = [seconds >= 60 && `${Math.floor(seconds / 60)}m`, seconds % 60 && `${seconds % 60}s`].filter(Boolean).join(" ");
+    const posts = Array.from({ length: Number(params.min_channels) }, (_, i) => [`98765432109876543${i}`, `12345678901234568${i}`]);
+    const name = images ? "Exact image spam" : "Repeated text";
+    return [{
+      ...samples(["mention", "user_id", "channel", "guild", "time"]),
+      ...source,
+      event: "automod",
+      rule: dry ? `${name} test` : name,
+      action: dry ? "log only; no punishment" : `ban Succeeded, deleted ${posts.length} messages`,
+      reason: images
+        ? `Verified identical image bytes: at least ${images} common distinct images across ${posts.length} channels in ${span}`
+        : `Exact trimmed text across ${posts.length} channels in ${span} (minimum ${params.min_length} scalars)`,
+      content: [
+        images && `sha256 ${Array.from({ length: images }, (_, i) => `${i}f86d081884c7d65`.repeat(4)).join(",")}`,
+        (images || dry) && posts.map(([channel, message]) => `channel ${channel}, message ${message}`).join("; "),
+        !dry && posts.map(([channel, message]) => `${channel}/${message} Succeeded`).join("; "),
+      ].filter(Boolean).join("; "),
+    }];
+  }
+
+  // A custom rule runs all its steps on every match; a built-in one runs the step for the strike.
+  const custom = isCustomRuleId(record.rule_id);
+  const trap = record.rule_id === ONBOARDING_TRAP_RULE;
+  const honeypot = params.kind === "honeypot_role";
+  // The two role rules act on a role, so there is no message to quote.
+  const message = !trap && !honeypot;
+  const strike = custom ? 1 : (actionStrikes(actions)[0] ?? 1);
+  const steps = custom ? actions : [stepForStrike(actions, strike) ?? { action: "log" }];
+  const vars = {
+    ...samples(["user", "mention", "user_id", "username", "time"]),
+    ...(message ? source : {}),
+    rule: rule.name || record.name || "",
+    strikes: String(strike),
+  };
+  /** @param {RuleActionStep} step */
+  const reason = (step) => renderEmbedText(step.reason || "", { ...vars, action: step.action }, Infinity);
+  /** @param {string} action @param {string} text */
+  const report = (action, text) => ({
+    ...vars,
+    ...samples(["guild"]),
+    event: "automod",
+    action,
+    reason: text,
+    content: message ? "@everyone FREE NITRO https://discord.gg/example" : "",
+  });
+  const removals = trap && Array.isArray(params.remove_role_ids) ? params.remove_role_ids.length : 0;
+  const cleanup = trap ? Number(params.cleanup_window_minutes ?? 0) : 0;
+
+  if (dry) {
+    /** @param {RuleActionStep} step */
+    const severity = (step) => ACTION_SEVERITY.indexOf(step.action);
+    const strongest = steps.reduce((best, step) => (severity(step) > severity(best) ? step : best));
+    return [report(
+      `[DRY RUN] ${removals ? "would attempt to remove selected roles, then " : ""}would ${
+        steps.map((step) => `${step.action}: ${step.reason || ""}`).join(", ")
+      }${cleanup ? ` and would clean tracked messages from the last ${cleanup} minutes` : ""}`,
+      reason(strongest),
+    )];
+  }
+  // A custom rule's own log step posts one report of the steps before it, instead of one per step.
+  const logStep = custom ? steps.find((step) => step.action === "log") : undefined;
+  if (logStep) {
+    const earlier = steps.slice(0, steps.indexOf(logStep));
+    const reasons = earlier.filter(reason).map((step) => `${step.action}: ${reason(step)}`);
+    if (reasons.length && reason(logStep)) reasons.push(`log: ${reason(logStep)}`);
+    return [report(
+      earlier.map((step) => `${step.action} (${honeypot && step.action === "delete" ? "skipped" : "succeeded"})`).join(", ") || "log",
+      reasons.join("; ") || reason(logStep),
+    )];
+  }
+  if (rule.log_automod === false) return [];
+  return steps.map((step) =>
+    report(
+      step.action === "ban" && (step.purge_last_hour || step.delete_days)
+        ? "ban, deleted 3 tracked messages"
+        : `${removals ? `roles removed (${removals}), unconfirmed or skipped (0); ` : ""}${step.action}${cleanup ? ", tracked messages deleted (3)" : ""}`,
+      reason(step),
+    ),
+  );
 }
