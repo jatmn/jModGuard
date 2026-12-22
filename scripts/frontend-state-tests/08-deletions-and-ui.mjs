@@ -724,7 +724,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
     }
     if (url.endsWith('names')) nameReads.push(url.split('/').at(-2));
     if (url.endsWith('/server-names')) return response({ roles: [{ id: '222', name: 'Helpers' }], channels: [{ id: '444', name: 'general', kind: 'text' }] });
-    if (url.endsWith('/members/names')) return response({ 666: 'Caro' });
+    if (url.endsWith('/members/names')) return response(JSON.parse(options.body).user_ids.includes('666') ? { 666: 'Caro' } : {});
     return response({});
   });
   const mention = (purge_last_hour, role, dry_run) => ruleValue({
@@ -733,7 +733,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   const mentionOverride = mention(true, '222', false);
   const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 } });
   const invite = ruleValue({ enabled: false, params: { allowlist_codes: [] }, actions: [ruleStep('delete')],
-    skip_moderators: true, whitelist_users: ['666', '777'], include_channels: ['444'] });
+    skip_moderators: true, whitelist_users: [...Array.from({ length: 25 }, (_, i) => `${7000 + i}`), '666'], include_channels: ['444'] });
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-wb-1',
     rules: [
@@ -783,10 +783,10 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 1);
   assert.equal(inspectedRule(h), 'Invite links');
   await settle();
-  assert.deepEqual(exemptions(h),
-    ['Skip moderators', 'on', 'Skip users', 'Caro', 'User 777', 'Only check these channels', '#general']);
+  assert.deepEqual(exemptions(h).filter(text => !/^User 70(?!00)/.test(text)),
+    ['Skip moderators', 'on', 'Skip users', 'Caro', 'User 7000', 'Only check these channels', '#general']);
   for (const text of ['', 'invite']) await setControl(search, text);
-  assert.deepEqual(nameReads, ['members'], 'each user list is looked up once and switching rules never rereads server names');
+  assert.deepEqual(nameReads, ['members', 'members'], 'each user is looked up once, 25 per request, and switching rules never rereads server names');
 });
 
 test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {

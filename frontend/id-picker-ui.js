@@ -172,22 +172,25 @@ export function createIdPicker(deps) {
       return () => controller.abort();
     }, [guildId, readNames]);
     useEffect(() => {
-      const ids = [...new Set(userIds)].slice(0, 25).filter((id) => !askedUsers.has(id));
+      const ids = [...new Set(userIds)].filter((id) => !askedUsers.has(id));
       if (!live || !ids.length) return undefined;
       const controller = new AbortController();
-      /** @type {Promise<Record<string, string> | null | undefined>} */ (
-        api(`/api/guilds/${guildId}/members/names`, "POST", { user_ids: ids }, controller.signal)
-      ).then(
-        (data) => {
+      // The API names at most 25 users per request. A failure leaves the rest as IDs.
+      const lookUp = async () => {
+        while (ids.length) {
+          const batch = ids.splice(0, 25);
+          const data = /** @type {Record<string, string> | null | undefined} */ (
+            await api(`/api/guilds/${guildId}/members/names`, "POST", { user_ids: batch }, controller.signal)
+          );
           if (controller.signal.aborted || getGuildId() !== guildId) return;
-          for (const id of ids) askedUsers.add(id);
+          for (const id of batch) askedUsers.add(id);
           const labels = Object.entries(data ?? {});
           if (labels.length) {
             setNames((current) => ({ ...current, users: new Map([...labels, ...current.users]) }));
           }
-        },
-        () => {},
-      );
+        }
+      };
+      lookUp().catch(() => {});
       return () => controller.abort();
     }, [guildId, userIds]);
     /** @type {RememberUserFn} */
