@@ -875,7 +875,7 @@ test('Log Channels routing nav preserves focused stream across refreshes and res
   assert.equal(cards().length, 2, 'guild switch resets focused log stream');
 });
 
-test('Workbench preserves filters across same-server refreshes, resets across server switches, and renders ban delete_days, invite allowlist, command behavior diff, and global/fenced rule toggles', async () => {
+test('Workbench preserves filters across same-server refreshes, resets across server switches, and renders the rule title header, ban delete_days, command behavior diff, and global/fenced rule toggles', async () => {
   const pendingSaves = [];
   const h = harness((url, options) => {
     if (options?.method === 'PUT') {
@@ -890,9 +890,9 @@ test('Workbench preserves filters across same-server refreshes, resets across se
   const ruleSearch = () => h.document.querySelector('input[aria-label="Filter automod rules"]');
   h.app.state.config = workspaceConfig({ enrollment_id: 'mem-s1', rules: inviteRules(), log_channels: [{ event: 'automod', effective: '555666777888999000' }] });
 
-  // Invite allowlist summary + ban delete_days preview + filter persistence across renderTab().
+  // Title header + ban delete_days preview + filter persistence across renderTab().
   await nav(h, 'rules');
-  assert.match(inspector(h).textContent, /isn't on the allowed list/, 'invite allowlist summary reflects allowlist_codes');
+  assert.match(inspector(h).textContent, /^Invite linksinherited from globalOffDryLiveSummary & Preview/, 'the title header leads straight into the view tabs');
   assert.match(inspector(h).textContent, /\(delete 3d\): Promo[\s\S]*Log channel: #555666777888999000/, 'the escalation step renders delete_days and an unnamed log channel shows its ID');
 
   await setControl(ruleSearch(), 'invite');

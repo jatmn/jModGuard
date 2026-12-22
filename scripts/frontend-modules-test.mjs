@@ -172,7 +172,6 @@ import {
   canonicalEqual,
   canonicalRuleExemptions,
   describeRuleActions,
-  formatRuleSummaryFor,
   isCustomRuleId,
   newCustomRuleDraft,
   newMediaRuleDraft,
@@ -611,13 +610,6 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
       ],
     }),
     "Strike 1: Warn · Strike 3: Timeout 10 min",
-  );
-  assert.match(
-    formatRuleSummaryFor({
-      rule_id: "mention_spam",
-      effective: { enabled: true, dry_run: true, params: { max_mentions_in_window: 5, window_secs: 10 }, actions: [{ at: 1, action: "warn" }] },
-    }),
-    /More than 5.*10 seconds.*Warn.*Dry-run/i,
   );
   assert.equal(summarizeRuleActions(spamRuleObj), "Strike 1: delete (spam match); Strike 1: ban (purge 1h, spam match)");
   assert.equal(summarizeRuleExemptions({ whitelist_roles: ["1"], skip_moderators: true }), "roles: 1; skip moderators");

@@ -495,28 +495,6 @@ export function ruleSummaryText(trigger, outcome, enabled, dryRun) {
   return `${trigger}: ${outcome}.${state}`;
 }
 
-/** @param {RuleRecord} record */
-export function formatRuleSummaryFor(record) {
-  const rule = record.effective || {};
-  const trigger = Object.hasOwn(RULE_TRIGGERS, record.rule_id)
-    ? RULE_TRIGGERS[/** @type {keyof typeof RULE_TRIGGERS} */ (record.rule_id)]
-    : undefined;
-  if (trigger) {
-    /** @type {Record<string, string>} */
-    const shown = {};
-    for (const f of trigger.fields || []) shown[f.key] = String(rule.params?.[f.key] ?? f.fallback);
-    if (record.rule_id === "invite") {
-      const codes = Array.isArray(rule.params?.allowlist_codes)
-        ? rule.params.allowlist_codes.filter((code) => typeof code === "string")
-        : [];
-      shown.allowlist_codes = codes.join(", ");
-    }
-    const outcome = ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule));
-    return ruleSummaryText(trigger.phrase(shown), outcome, rule.enabled, rule.dry_run);
-  }
-  return record.description || "Custom automod rule.";
-}
-
 /** @param {RuleConfig | null | undefined} rule */
 export function summarizeRuleActions(rule) {
   const list = rule?.actions ?? [];
