@@ -35,12 +35,14 @@ function ownBodyText(context, node) {
 }
 
 function looksLikeButtonLookup(text) {
+    const filtered = /\.filter\s*\(/.test(text);
+    const firstMatch = /(?:\[0\]|\.at\s*\(\s*0\s*\))/.test(text);
     // Collectors that keep every match are a different helper from button().
-    if (/\.filter\s*\(/.test(text)) return false;
+    if (filtered && !firstMatch) return false;
     const searchesRoot = /\bfindNode\s*\(/.test(text) || /\.querySelectorAll\s*\(\s*['"]button['"]\s*\)/.test(text);
     const buttonNode = /localName\s*===\s*['"]button['"]/.test(text) || /\.querySelectorAll\s*\(\s*['"]button['"]\s*\)/.test(text);
     const byText = /\btextContent\b/.test(text) || /\btextOf\s*\(/.test(text);
-    const singleMatch = /\bfindNode\s*\(/.test(text) || /\.find\s*\(/.test(text);
+    const singleMatch = /\bfindNode\s*\(/.test(text) || /\.find\s*\(/.test(text) || (filtered && firstMatch);
     return searchesRoot && buttonNode && byText && singleMatch;
 }
 

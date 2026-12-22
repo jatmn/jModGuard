@@ -239,7 +239,9 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     const git = (...args) => execFileSync("git", args, { cwd });
     const write = (file, source) => writeFileSync(join(cwd, file), source);
     const file = "scripts/frontend-clock-test.mjs";
+    const suite = "scripts/frontend-state-tests/06-owner-servers-and-cases.mjs";
     const mock = "    t.mock.timers.enable({ apis: ['Date'], now: 0 });\n";
+    const helper = "const btn = (root, text) => findNode(root, n => n.localName === 'button' && n.textContent === text);\n";
     const source = [
         "import test from 'node:test';",
         "test('clock', (t) => {",
@@ -249,6 +251,16 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
         "test('legacy', () => {",
         "    Date.now();",
         "});",
+        "",
+    ].join("\n");
+    const suiteSource = [
+        "import test from 'node:test';",
+        "import { findNode } from '../frontend-state-harness.mjs';",
+        helper.trimEnd(),
+        "test('legacy', () => {",
+        "    Date.now();",
+        "});",
+        "void btn; void findNode;",
         "",
     ].join("\n");
     const script = fileURLToPath(new URL("../../scripts/check-test-flakes.mjs", import.meta.url));
@@ -268,8 +280,9 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     mkdirSync(join(cwd, "tools"));
     write("tools/test-flake-allowlist.tsv", "");
     write(file, source);
-    write("scripts/frontend-state-harness.mjs", "");
-    write("scripts/frontend-state-tests/shared.mjs", "");
+    write(suite, suiteSource);
+    write("scripts/frontend-state-harness.mjs", "export function findNode() { return null; }\n");
+    write("scripts/frontend-state-tests/shared.mjs", "export const button = (root, label) => root;\n");
     write("scripts/administration-state-test.mjs", "");
     write("scripts/package-webui-test.mjs", "");
     git("add", ".");
@@ -281,6 +294,7 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     git("update-ref", "refs/remotes/origin/main", "HEAD");
     git("checkout", "-q", "review-head");
 
+    write(suite, suiteSource.replace(helper, "").replace("void btn; void findNode;\n", "void findNode;\n"));
     write(file, "\n" + source);
     const baseline = check();
     assert.equal(baseline.status, 0, baseline.stderr);
@@ -292,53 +306,6 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     assert.equal(removed.status, 1, removed.stderr);
     assert.match(removed.stderr, /^scripts\/frontend-clock-test\.mjs:3:5: clock in test clock/m);
     assert.match(removed.stderr, /Inherited test flake: .*clock in test legacy/);
-});
-
-test("the frontend gate ignores removed shared-helper copies when comparing inherited flakes", (t) => {
-    const cwd = mkdtempSync(join(tmpdir(), "test-flake-helper-"));
-    t.after(() => rmSync(cwd, { recursive: true, force: true }));
-    const git = (...args) => execFileSync("git", args, { cwd });
-    const write = (file, source) => writeFileSync(join(cwd, file), source);
-    const file = "scripts/frontend-state-tests/06-owner-servers-and-cases.mjs";
-    const helper = "const btn = (root, text) => findNode(root, n => n.localName === 'button' && n.textContent === text);\n";
-    const source = [
-        "import test from 'node:test';",
-        "import { findNode } from '../frontend-state-harness.mjs';",
-        helper.trimEnd(),
-        "test('legacy', () => {",
-        "    Date.now();",
-        "});",
-        "void btn; void findNode;",
-        "",
-    ].join("\n");
-    const script = fileURLToPath(new URL("../../scripts/check-test-flakes.mjs", import.meta.url));
-    git("init", "-q");
-    mkdirSync(join(cwd, "scripts/frontend-state-tests"), { recursive: true });
-    mkdirSync(join(cwd, "tools"));
-    write("tools/test-flake-allowlist.tsv", "");
-    write(file, source);
-    write("scripts/frontend-clock-test.mjs", "");
-    write("scripts/frontend-state-harness.mjs", "export function findNode() { return null; }\n");
-    write("scripts/frontend-state-tests/shared.mjs", "export const button = (root, label) => root;\n");
-    write("scripts/administration-state-test.mjs", "");
-    write("scripts/package-webui-test.mjs", "");
-    git("add", ".");
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qm", "base");
-    git("update-ref", "refs/remotes/origin/main", "HEAD");
-    write(file, source.replace(helper, "").replace("void btn; void findNode;\n", "void findNode;\n"));
-    const result = spawnSync(process.execPath, [script, "eslint"], {
-        cwd,
-        encoding: "utf8",
-        env: {
-            ...process.env,
-            GITHUB_EVENT_NAME: "pull_request",
-            JMODGUARD_DIFF_BASE: "",
-            JMODGUARD_DIFF_HEAD: "",
-            JMODGUARD_PREFLIGHT_BASE: "origin/main",
-        },
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /Inherited test flake: .*clock in test legacy/);
 });
 
 async function lintSharedHelpers(body, filePath = "scripts/frontend-state-tests/06-owner-servers-and-cases.mjs") {
@@ -357,12 +324,14 @@ test("rejects local copies of shared frontend state-test helpers", async () => {
         const clickButton = (root, label) => fire(buttonIn(root, label), 'click');
         const approvals = () => [...document.querySelectorAll('button')].filter(btn => btn.textContent === 'Approve');
         const matchingButtons = (root, label) => [...root.querySelectorAll('button')].filter(button => button.textContent === label);
-        void btn; void clickBtn; void buttonIn; void clickButton; void approvals; void matchingButtons;
+        const firstMatch = (root, label) => [...root.querySelectorAll('button')].filter(button => button.textContent === label)[0];
+        void btn; void clickBtn; void buttonIn; void clickButton; void approvals; void matchingButtons; void firstMatch;
     `), [
         ["jmodguard/no-local-shared-helper", "buttonLookup"],
         ["jmodguard/no-local-shared-helper", "buttonClick"],
         ["jmodguard/no-local-shared-helper", "buttonLookup"],
         ["jmodguard/no-local-shared-helper", "redefined"],
+        ["jmodguard/no-local-shared-helper", "buttonLookup"],
     ]);
 });
 
