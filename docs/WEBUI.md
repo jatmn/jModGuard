@@ -425,8 +425,8 @@ latest snapshot of the server (`guild_server_names`, refreshed on Gateway connec
 on every role or channel change), users from the Members directory search. Each choice
 is a removable chip; the saved rule still stores decimal ID strings. A channel in both
 **Skip channels** and **Only check these channels** turns red in both lists. The editor and
-the API refuse to save the rule, also from its Off, Dry and Live buttons, until the
-channel is removed from one list. Role and channel
+the API refuse to save the rule, also from its Dry and Live buttons, until the
+channel is removed from one list. **Off** still stops a rule stored that way. Role and channel
 choices use native selects (channels grouped by category; `@everyone` is not offered).
 Before the bot's first snapshot, for global rules, or if names fail to load, the pickers
 take pasted IDs, mentions or links instead. Commands keep

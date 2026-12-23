@@ -488,7 +488,7 @@ pub async fn get_rule(
 
 /// The bot skips a channel that is in both lists, so such a rule never checks
 /// a channel it says it checks. The dashboard shows this message as it is when
-/// Off, Dry or Live is refused, so it says where to fix the rule.
+/// Dry or Live is refused, so it says where to fix the rule.
 fn refuse_channel_conflicts(rule: &RuleDef) -> anyhow::Result<()> {
     let [skipped, checked] =
         [&rule.whitelist_channels, &rule.include_channels].map(BTreeSet::from_iter);
@@ -503,6 +503,32 @@ fn refuse_channel_conflicts(rule: &RuleDef) -> anyhow::Result<()> {
         both.join(", ")
     );
     Ok(())
+}
+
+/// Whether a save only stops the stored rule and leaves its channel lists alone.
+/// A rule stored with a channel in both lists still acts in its other channels,
+/// so Off must work before the lists are fixed.
+async fn switches_off_stored_channels(
+    app: &ApiState,
+    auth: &AuthCtx,
+    guild_id: u64,
+    rule_id: &str,
+    rule: &RuleDef,
+) -> ApiResult<bool> {
+    if rule.enabled {
+        return Ok(false);
+    }
+    let scope = super::configuration_scope(app, auth, guild_id)?;
+    let stored = if jmodguard::custom_rules::is_custom_id(rule_id) {
+        db::get_enrolled_rule(&app.db, scope, rule_id).await?.guild
+    } else {
+        let (layers, default) = db::get_enrolled_builtin_rule(&app.db, scope, rule_id).await?;
+        Some(db::resolve(&layers.guild, &layers.global, &default))
+    };
+    Ok(stored.is_some_and(|stored| {
+        stored.whitelist_channels == rule.whitelist_channels
+            && stored.include_channels == rule.include_channels
+    }))
 }
 
 #[tracing::instrument(name = "api.put_rule", skip_all, fields(guild_id = guild_id))]
@@ -528,7 +554,11 @@ pub async fn put_rule(
         jmodguard::custom_rules::validate_custom_rule_shape(scope, &rule_id, &body.data)
             .map_err(ApiError)?;
     }
-    refuse_channel_conflicts(&body.data)?;
+    if let Err(conflict) = refuse_channel_conflicts(&body.data)
+        && !switches_off_stored_channels(&app, &auth, guild_id, &rule_id, &body.data).await?
+    {
+        return Err(ApiError(conflict));
+    }
     if body.clear_guild_override && (scope != GLOBAL_SCOPE || guild_id == 0) {
         return Err(ApiError(anyhow::anyhow!(
             "override clearing requires a global rule save from a server"

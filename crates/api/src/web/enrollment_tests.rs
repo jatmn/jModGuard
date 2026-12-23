@@ -12007,13 +12007,17 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     db::upsert_rule(&bot.db, 10, id, &rule).await.unwrap();
     let save = |rule: &crate::types::RuleDef| json!({ "scope": "guild", "data": rule });
 
-    // No snapshot has arrived yet. Disabling an existing selection still works.
+    // Off can't add a channel to both lists, but it stops a rule stored that way.
     rule.enabled = false;
     rule.whitelist_channels.push(71);
     f.json_is("PUT", &path, &save(&rule), 400).await;
+    let mut stored = rule.clone();
+    stored.enabled = true;
+    db::upsert_rule(&bot.db, 10, id, &stored).await.unwrap();
+    f.json_ok("PUT", &path, &save(&rule)).await;
     rule.whitelist_channels.pop();
-    let stored = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
-    assert!(stored.enabled, "a channel in both lists is refused");
+
+    // No snapshot has arrived yet. Saving an existing selection as off still works.
     let body = f.json_ok("PUT", &path, &save(&rule)).await;
     assert_eq!(
         body["config_patch"]["value"]["include_channels"],
