@@ -408,8 +408,10 @@ Every automod rule editor uses one layout ([#621](https://github.com/jatmn/jModG
 Enabled and Dry-run toggles in the header, a one-line summary that updates as you edit
 (for example "When someone sends more than 5 @everyone, @here or role mentions within
 10 seconds: Ban (keep messages). Dry-run: only logs."), then **Trigger**, **Actions**,
-**Exceptions** and **Scope** sections, with the channel filter (and, for custom rules,
-log and case options) under a collapsed **Advanced**. Only Trigger differs between
+**Exceptions** and **Scope** (the channel filter) sections. For the bot owner, built-in
+rules end with a red **Administrator** box whose **Applies to** saves the rule for this
+server or globally; everyone else, including **View as**, saves for this server. Custom
+rules keep their log and case options under Actions. Only Trigger differs between
 rules; its inputs read as one short sentence. Escalation steps are compact rows that
 show only the chosen action's own setting: minutes for a timeout, the message choice
 for a ban. Save, Reset and Cancel stay visible while the editor scrolls.

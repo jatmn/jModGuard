@@ -269,7 +269,9 @@ body { background: var(--bg); }
 .escalation-reason { display: flex; align-items: center; gap: .5rem; }
 .escalation-reason .mantine-TextInput-root { flex: 1; min-width: 0; }
 .editor-section > .mantine-Button-root { align-self: flex-start; }
-.rule-scope .mantine-NativeSelect-root { width: min(20rem, 100%); }
+/* Bot-owner settings that reach beyond this server. */
+.admin-section { border-color: var(--bad-border); background: color-mix(in oklab, var(--bad) 8%, var(--panel)); }
+.admin-section > .editor-section-title { color: var(--bad); }
 .ban-options { display: inline-flex; align-items: center; gap: .25rem; }
 .ban-behavior { min-width: 0; }
 .access-role-row { align-items: flex-end; }

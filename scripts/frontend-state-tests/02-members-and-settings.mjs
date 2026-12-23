@@ -1906,7 +1906,7 @@ test('scoped reads send the loaded membership without rebinding global, foreign 
 const MAX_MESSAGES = 'Maximum messages in window', INVITE_CODES = 'Allowed invite codes (comma-separated)';
 
 // Mounts the production editor and records its actual configuration PUTs; `refuse` fails the first one.
-async function ruleEditor(rule_id, params, { effective = {}, record = {}, owner = false, refuse = false } = {}) {
+async function ruleEditor(rule_id, params, { effective = {}, record = {}, owner = false, preview = null, refuse = false } = {}) {
   const calls = [];
   const h = harness(async (url, options) => {
     if (options.method === 'PUT') {
@@ -1915,7 +1915,7 @@ async function ruleEditor(rule_id, params, { effective = {}, record = {}, owner 
     }
     return response(EMPTY_CONFIG);
   });
-  h.app.state.me.is_bot_owner = owner;
+  Object.assign(h.app.state.me, { is_bot_owner: owner, preview });
   const modal = await h.app.editRule({ ...editorRule(rule_id, rule_id, { dry_run: true, params, ...effective }), ...record });
   const field = label => pickerLabelled(modal, label);
   return { h, modal, calls, field, type: (label, value) => typeValue(field(label), value), save: () => clickButton(modal, 'Save') };
@@ -1997,11 +1997,21 @@ test('velocity promotion marks a replacement of the original browser number', as
   const { calls, field, type, save } = await ruleEditor('velocity', params, {
     owner: true, record: { guild_override: editorRule('velocity', 'velocity', { params }).effective },
   });
+  assert.equal(field('Applies to').closest('section').getAttribute('aria-label'), 'Administrator');
   field('Applies to').value = 'global';
   await type(MAX_MESSAGES, '1');
   await save();
   const [{ scope, clear_guild_override: cleared, replace_velocity_limit: replaced, data }] = calls;
   assert.deepEqual([scope, cleared, replaced, data.params.max_messages], ['global', true, true, 1]);
+});
+
+test('managers and View as get no Applies to picker and save for this server', async () => {
+  for (const options of [{}, { owner: true, preview: { profile: 'manage' } }]) {
+    const { modal, calls, save } = await ruleEditor('mention_spam', {}, options);
+    assert.doesNotMatch(textOf(modal), /Administrator|Applies to/);
+    await save();
+    assert.deepEqual(calls.map(({ scope }) => scope), ['guild']);
+  }
 });
 
 for (const [params, expected] of [

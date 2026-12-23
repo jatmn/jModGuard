@@ -1942,6 +1942,25 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
         400,
     )
     .await;
+    let stored = crate::defaults::default_rules().remove(0);
+    db::upsert_rule(&f.app.db, 0, "velocity", &stored)
+        .await
+        .unwrap();
+    let mut changed = stored.clone();
+    changed.enabled = !changed.enabled;
+    let body = json!({"scope":"global","data":changed});
+    for method in ["PUT", "DELETE"] {
+        let refused = f
+            .json_is(method, "/api/guilds/10/rules/velocity", &body, 400)
+            .await;
+        assert!(
+            refused
+                .to_string()
+                .contains("requires the configured bot owner")
+        );
+        let kept = db::get_rule(&f.app.db, 0, "velocity").await.unwrap();
+        assert_eq!(kept.as_ref(), Some(&stored), "{method}");
+    }
     assert!(
         db::get_badword_primary(&f.app.db, global)
             .await

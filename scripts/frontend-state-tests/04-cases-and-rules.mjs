@@ -954,6 +954,7 @@ test('escalation editor labels numeric fields and saves edited threshold, durati
 // #621: one plain-language summary per rule, in the bot's own terms (automod.rs).
 test('rule editor summary describes every built-in rule and custom rule and updates live', async () => {
   const h = harness(async () => response({ roles: [], channels: [] }));
+  h.app.state.me.is_bot_owner = true;
   const summary = (modal) => textOf(modal.querySelector('.rule-summary'));
   const ban = { at: 1, action: 'ban', delete_days: 0, purge_last_hour: false };
   for (const [rule_id, effective, expected] of [
@@ -980,10 +981,10 @@ test('rule editor summary describes every built-in rule and custom rule and upda
   ]) {
     const modal = await h.app.editRule({ name: rule_id, rule_id, effective });
     assert.equal(summary(modal), expected, rule_id);
-    // Every rule uses the same sections; only Trigger differs.
+    // Every rule uses the same sections; only Trigger differs. Custom rules cannot be global.
     assert.deepEqual([...modal.querySelectorAll('.editor-section-title')].map(textOf),
-      ['Trigger', 'Actions', 'Exceptions', 'Scope'], rule_id);
-    assert.ok(modal.querySelector('details.editor-advanced'), `${rule_id} keeps advanced options collapsed`);
+      ['Trigger', 'Actions', 'Exceptions', 'Scope', ...(rule_id.startsWith('custom:') ? [] : ['Administrator'])], rule_id);
+    assert.equal(pickerLabelled(modal, 'Only check these channels').closest('section, details').getAttribute('aria-label'), 'Scope', rule_id);
     await fire(findNode(modal, n => n.localName === 'button' && n.textContent === 'Cancel'), 'click');
   }
 
