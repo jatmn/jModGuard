@@ -438,7 +438,10 @@ choices use native selects (channels grouped by category; `@everyone` is not off
 Before the bot's first snapshot, for global rules, or if names fail to load, the pickers
 take pasted IDs, mentions or links instead. Commands keep
 names separate from their scope badges. Template cards pair a full-width editor with
-a preview and put scope and save controls together below. Log-channel cards separate
+a preview, with **Save** and **Reset to global** below. For the bot owner, each card also
+has a red **Administrator** box whose **Save to** saves the template for this server or
+globally; a global save leaves a server's own template in use. Everyone else saves for
+this server, and **View as** previews are read-only. Log-channel cards separate
 the destination from per-event ignore lists; each section keeps its own save action.
 These layouts adapt to narrow screens and use the selected light or dark theme.
 

@@ -675,6 +675,7 @@ test('template field labels exclude control values and appearance survives block
   picker.value = 'dark';
   await fire(picker, 'change');
   assert.deepEqual([h.document.documentElement.dataset.theme, h.document.documentElement.dataset.mantineColorScheme], ['dark', 'dark']);
+  h.app.state.me.is_bot_owner = true;
   h.app.state.config = { templates: [{ event: 'member_join', effective: 'Welcome {user}' }] };
   h.app.navigate('templates');
   await settle();

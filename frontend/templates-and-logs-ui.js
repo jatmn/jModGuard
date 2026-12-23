@@ -112,6 +112,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<TemplatesActionButtonProps>,
+ *   AdministratorSection: React.ComponentType<{ owner: boolean, hint: string, children?: React.ReactNode }>,
  *   FieldInput: React.ComponentType<TemplatesFieldInputProps>,
  *   api: (path: string, method?: string, body?: unknown, signal?: AbortSignal, reconcileRecovered?: () => Promise<unknown>) => Promise<unknown>,
  *   apiRead: (path: string, signal?: AbortSignal) => Promise<unknown>,
@@ -124,6 +125,7 @@ const h = React.createElement;
  *   getGuildId: () => string,
  *   getTab: () => string,
  *   getWorkbenchView: (guildId: string, enrollmentId: string | null) => WorkbenchViewState,
+ *   isBotOwner: () => boolean,
  *   loadConfig: () => Promise<boolean | undefined>,
  *   patchWorkbenchView: (guildId: string, enrollmentId: string | null, section: "logs", patch: { event: string }) => void,
  *   pauseLogChannelPolls: (invalidate?: boolean) => void,
@@ -198,6 +200,7 @@ export function LogEmbedPreview({ embed }) {
 export function createTemplatesAndLogsTabs(deps) {
   const {
     ActionButton,
+    AdministratorSection,
     FieldInput,
     api,
     apiRead,
@@ -210,6 +213,7 @@ export function createTemplatesAndLogsTabs(deps) {
     getGuildId,
     getTab,
     getWorkbenchView,
+    isBotOwner,
     loadConfig,
     patchWorkbenchView,
     pauseLogChannelPolls,
@@ -354,7 +358,7 @@ export function createTemplatesAndLogsTabs(deps) {
       defaultValue: t.effective,
     });
     const scopeSelRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
-    const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", true, `template:${t.event}:scope`);
+    const ownTemplate = getGuildId() !== "0" && t.guild_override != null;
     return h(
       DraftCard,
       { group: `template:${t.event}`, className: "template-card" },
@@ -380,9 +384,18 @@ export function createTemplatesAndLogsTabs(deps) {
           h(TemplatePreview, { record: t }),
         ),
         canEditSettings() && h(
+          AdministratorSection,
+          {
+            owner: isBotOwner(),
+            hint: `A global save changes this template on every server that has no template of its own for this event.${
+              ownTemplate ? " This server has its own, which stays in use until you choose Reset to global." : ""
+            }`,
+          },
+          field("Save to", scopeSelect(scopeSelRef, "This server", "Global", true, `template:${t.event}:scope`)),
+        ),
+        canEditSettings() && h(
           "div",
           { className: "editor-footer" },
-          field("Save to", scopeSel),
           h(
             "div",
             { className: "row" },
@@ -392,13 +405,13 @@ export function createTemplatesAndLogsTabs(deps) {
                 variant: "filled",
                 size: "sm",
                 onClick: async () => {
-                  const scopeEl = scopeSelRef.current;
                   const textEl = textRef.current;
-                  if (!scopeEl || !textEl) return;
+                  if (!textEl) return;
                   await reloadAfter(
                     () =>
                       api(`/api/guilds/${getGuildId()}/templates/${t.event}`, "PUT", {
-                        scope: scopeEl.value,
+                        // Without the owner's picker, a save is for this server.
+                        scope: scopeSelRef.current?.value ?? "guild",
                         template: textEl.value,
                       }),
                     () => toast("Template saved", "success"),
@@ -433,7 +446,7 @@ export function createTemplatesAndLogsTabs(deps) {
       {},
       pageHeader(
         "Event templates",
-        "Customize the messages sent to your log channels. Edit a template, review the sample, then save it for the selected scope.",
+        "Customize the messages sent to your log channels. Edit a template, review the sample, then save it.",
       ),
       h(
         "details",

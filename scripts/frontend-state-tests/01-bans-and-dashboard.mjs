@@ -23,6 +23,7 @@ import {
   builtinRecord,
   button,
   casesView,
+  chooseOption,
   clickButton,
   commandEditorHarness,
   commandFixture,
@@ -1262,12 +1263,12 @@ function templatesPanel(templates = []) {
   return h.app.tabTemplates();
 }
 
-// Opens one saved template in the workspace. `saved()` returns the text of its last save.
+// Opens one saved template in the workspace. `saved()` and `scope()` describe its last save.
 function templateEditor(event, original, extra = {}) {
-  let saved;
+  let saved, scope;
   const config = () => ({ enrollment_id: 'e', templates: [{ event, effective: saved ?? original, ...extra }] });
   const h = harness(async (url, options) => {
-    if (options.method === 'PUT' && url.endsWith(`/templates/${event}`)) saved = JSON.parse(options.body).template;
+    if (options.method === 'PUT' && url.endsWith(`/templates/${event}`)) ({ template: saved, scope } = JSON.parse(options.body));
     return response(url.endsWith('/config') ? config() : {});
   });
   h.app.state.config = config();
@@ -1280,6 +1281,7 @@ function templateEditor(event, original, extra = {}) {
     preview: () => h.document.querySelector('.log-embed-description').textContent,
     save: () => clickButton(card(), 'Save'),
     saved: () => saved,
+    scope: () => scope,
   };
 }
 
@@ -1321,6 +1323,7 @@ test('template keystrokes update the edited field and its preview without render
     { event: 'member_join', effective: 'Saved join' },
     { event: 'member_leave', effective: 'Saved leave' },
   ] };
+  app.state.me.is_bot_owner = true;
   app.state.tab = 'templates';
   app.renderTab();
   const fields = [...document.querySelectorAll('.template-card textarea')];
@@ -1507,6 +1510,25 @@ test('a variable chip inserts at the cursor as an unsaved edit that previews and
   assert.equal(preview(), 'Hi 1w 1d123456789012345678Alice!');
   await save();
   assert.equal(saved(), 'Hi {account_age}{user_id}{user}!');
+});
+
+test('only the bot owner picks where a template is saved; anyone else saves for this server', async () => {
+  const { h, card, save, scope } = templateEditor('member_join', 'Hi', { guild_override: 'Hi' });
+  const viewAs = me => { Object.assign(h.app.state.me, me); h.app.renderTab(); };
+  const picker = () => pickerLabelled(card(), 'Save to');
+  viewAs({ is_bot_owner: true });
+  const admin = picker().closest('section');
+  assert.equal(admin?.getAttribute('aria-label'), 'Administrator');
+  assert.match(textOf(admin), /This server has its own, which stays in use/);
+  await chooseOption(picker(), 'Global');
+  await save();
+  assert.deepEqual([scope(), picker().value], ['global', 'guild']);
+  for (const me of [{ preview: { profile: 'manage' } }, { preview: null, is_bot_owner: false }]) {
+    viewAs(me);
+    assert.doesNotMatch(textOf(card()), /Administrator|Save to/);
+  }
+  await save();
+  assert.equal(scope(), 'guild');
 });
 
 test('workspace validates membership, tab, user identity and malformed storage', () => {
