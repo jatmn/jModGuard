@@ -557,7 +557,9 @@ pub async fn put_rule(
         jmodguard::custom_rules::validate_custom_rule_shape(scope, &rule_id, &body.data)
             .map_err(ApiError)?;
     }
-    if let Err(conflict) = refuse_channel_conflicts(&body.data)
+    // The onboarding trap acts on joins, not in channels, and its editor shows neither list to fix.
+    if rule_id != jmodguard::onboarding_trap::RULE_ID
+        && let Err(conflict) = refuse_channel_conflicts(&body.data)
         && !switches_off_stored_channels(
             &app,
             &auth,

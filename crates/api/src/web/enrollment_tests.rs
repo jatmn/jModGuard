@@ -3515,6 +3515,9 @@ async fn onboarding_role_removal_manage_server_can_enable_and_change_roles() {
         next.dry_run = false;
         next.params["role_id"] = json!("20");
         next.params["remove_role_ids"] = roles;
+        // The trap acts in no channel, so one in both lists can't block its save.
+        next.whitelist_channels = vec![70];
+        next.include_channels = vec![70];
         let saved = f
             .json_ok(
                 "PUT",
@@ -12021,7 +12024,8 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     assert!(stored.enabled, "the refused save stored nothing");
     stored.whitelist_channels.push(71);
     db::upsert_rule(&bot.db, 10, id, &stored).await.unwrap();
-    f.json_is("PUT", &path, &save(&stored), 400).await;
+    let error = f.json_is("PUT", &path, &save(&stored), 400).await["error"].to_string();
+    assert!(error.contains("(under Scope): 71."), "{error}");
     f.json_ok("PUT", &path, &save(&rule)).await;
     rule.whitelist_channels.pop();
 
