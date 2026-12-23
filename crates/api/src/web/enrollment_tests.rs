@@ -3686,10 +3686,16 @@ async fn invite_description_save_patch_uses_canonical_rule() {
         db::upsert_rule(&bot.db, target, "invite", &rule)
             .await
             .unwrap();
-        // A channel in both lists is refused in either scope and nothing is stored.
+        // A channel in both lists is refused in either scope and nothing is stored,
+        // even as Off when only the server's own rule already has it.
         let mut conflicting = rule.clone();
+        conflicting.enabled = false;
         conflicting.whitelist_channels = vec![70, 71];
         conflicting.include_channels = vec![71];
+        if guild != target {
+            let own = db::upsert_rule(&bot.db, guild, "invite", &conflicting);
+            own.await.unwrap();
+        }
         let body = json!({"scope": scope, "data": conflicting, "clear_guild_override": clear});
         let error = f.json_is("PUT", &path, &body, 400).await["error"].to_string();
         assert!(error.contains("(under Scope): 71."), "{error}");
@@ -12011,8 +12017,9 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     rule.enabled = false;
     rule.whitelist_channels.push(71);
     f.json_is("PUT", &path, &save(&rule), 400).await;
-    let mut stored = rule.clone();
-    stored.enabled = true;
+    let mut stored = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
+    assert!(stored.enabled, "the refused save stored nothing");
+    stored.whitelist_channels.push(71);
     db::upsert_rule(&bot.db, 10, id, &stored).await.unwrap();
     f.json_ok("PUT", &path, &save(&rule)).await;
     rule.whitelist_channels.pop();

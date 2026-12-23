@@ -514,6 +514,7 @@ async fn switches_off_stored_channels(
     guild_id: u64,
     rule_id: &str,
     rule: &RuleDef,
+    global: bool,
 ) -> ApiResult<bool> {
     if rule.enabled {
         return Ok(false);
@@ -523,7 +524,9 @@ async fn switches_off_stored_channels(
         db::get_enrolled_rule(&app.db, scope, rule_id).await?.guild
     } else {
         let (layers, default) = db::get_enrolled_builtin_rule(&app.db, scope, rule_id).await?;
-        Some(db::resolve(&layers.guild, &layers.global, &default))
+        // A global save replaces the global rule, not this server's own one.
+        let own = layers.guild.filter(|_| !global);
+        Some(db::resolve(&own, &layers.global, &default))
     };
     Ok(stored.is_some_and(|stored| {
         stored.whitelist_channels == rule.whitelist_channels
@@ -555,7 +558,15 @@ pub async fn put_rule(
             .map_err(ApiError)?;
     }
     if let Err(conflict) = refuse_channel_conflicts(&body.data)
-        && !switches_off_stored_channels(&app, &auth, guild_id, &rule_id, &body.data).await?
+        && !switches_off_stored_channels(
+            &app,
+            &auth,
+            guild_id,
+            &rule_id,
+            &body.data,
+            scope == GLOBAL_SCOPE,
+        )
+        .await?
     {
         return Err(ApiError(conflict));
     }
