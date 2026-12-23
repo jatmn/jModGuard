@@ -1,3 +1,4 @@
+import { memberTime } from '../../frontend/members-model.js';
 import {
   React,
   assertPasswordManagerHints,
@@ -662,7 +663,8 @@ test('Bot actions names requests and people and explains results', async () => {
   for (const [index, [name, target, , , , result]] of requests.entries()) {
     const [time, ...cells] = rows[index].cells;
     assert.deepEqual(cells.slice(0, 4).map(textOf), [name, target, 'KKit Mod123456789012345678', result]);
-    assert.match(textOf(time.querySelector('.time-exact')), /2026/, 'the exact time needs no hover');
+    assert.match(time.firstElementChild.textContent, / ago$/);
+    assert.equal(time.querySelector('.time-exact').textContent, memberTime(1790000000000), 'the exact time needs no hover');
   }
   assert.deepEqual(lookups, [['4242', '123456789012345678', '4343']], 'one read names everyone');
 });

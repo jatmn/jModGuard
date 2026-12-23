@@ -65,7 +65,6 @@ import {
   MANAGED_SERVER_ROLES,
   MANAGED_SERVER_STATUS,
   MANAGED_SERVER_STATUS_RANK,
-  MANAGED_SERVER_STATUS_TONE,
   managedServerRoleLabel,
   rankedManagedServerPage,
 } from "../frontend/enrollment-model.js";
@@ -1165,7 +1164,6 @@ test("session, access roles, and server enrollments wire contracts match fronten
     denied: true,
   });
   assertUnion("MANAGED_SERVER_STATUS", enrollments.managed_server_statuses, MANAGED_SERVER_STATUS);
-  assertUnion("MANAGED_SERVER_STATUS_TONE", enrollments.managed_server_statuses, MANAGED_SERVER_STATUS_TONE);
   assertUnion("MANAGED_SERVER_STATUS_RANK", enrollments.managed_server_statuses, MANAGED_SERVER_STATUS_RANK);
   assertUnion("MANAGED_SERVER_ROLES", enrollments.managed_guild_roles, MANAGED_SERVER_ROLES);
   assertUnion("AdminReviewDecision", enrollments.admin_reviews, {

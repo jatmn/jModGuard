@@ -539,30 +539,49 @@ export function ListSortHeading({ column, controls }) {
 }
 
 /**
- * The one row a list shows instead of records: canceled, failed, loading or empty.
+ * What a list says instead of its records: canceled, failed, loading or empty.
  *
- * @param {{
- *   colSpan: number,
+ * @typedef {{
  *   what: string,
  *   empty: import("react").ReactNode,
  *   filtered?: import("react").ReactNode,
  *   controls?: ListControlsHandle,
  *   result?: { canceled?: boolean, error?: { message: string } | null, loading?: boolean },
- * }} props
+ * }} ListStateProps
  */
-export function ListStateRow({ colSpan, what, empty, filtered, controls, result = {} }) {
+
+/** @param {ListStateProps} props */
+function listState({ what, empty, filtered, controls, result = {} }) {
   const failed = !result.canceled && result.error;
-  return h(Table.Tr, null, h(Table.Td, {
-    colSpan,
+  return {
     className: failed ? "err" : "muted",
     role: failed ? "alert" : result.canceled || result.loading ? "status" : undefined,
-  }, result.canceled
-    ? "Loading canceled. Refresh to try again."
-    : failed
-      ? `Could not load ${what}: ${failed.message}`
-      : result.loading
-        ? `Loading ${what}…`
-        : controls?.filtered() ? filtered : empty));
+    children: result.canceled
+      ? "Loading canceled. Refresh to try again."
+      : failed
+        ? `Could not load ${what}: ${failed.message}`
+        : result.loading
+          ? `Loading ${what}…`
+          : controls?.filtered() ? filtered : empty,
+  };
+}
+
+/**
+ * The state as a table's only row.
+ *
+ * @param {ListStateProps & { colSpan: number }} props
+ */
+export function ListStateRow({ colSpan, ...state }) {
+  return h(Table.Tr, null, h(Table.Td, { colSpan, ...listState(state) }));
+}
+
+/**
+ * The state in a card that lists its records without a table.
+ *
+ * @param {ListStateProps} props
+ */
+export function ListStateText(props) {
+  return h("p", listState(props));
 }
 
 /**

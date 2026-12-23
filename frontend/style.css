@@ -303,6 +303,7 @@ body { background: var(--bg); }
 .list-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: .5rem 1rem; }
 .list-entry { display: flex; flex-direction: column; gap: .25rem; }
 .list-entry .field-help, .list-card .field-help { margin: 0; }
+.list-card > .sf-card-body > .form-actions { margin-bottom: 0; }
 .list-entry .good-to-know { margin: .125rem 0 0; }
 .list-form-submit { display: flex; align-items: flex-end; flex-wrap: wrap; gap: .5rem 1rem; }
 .list-form-submit > .field, .list-form-submit > .mantine-TextInput-root { flex: 1 1 16rem; }
@@ -310,6 +311,7 @@ body { background: var(--bg); }
 .list-toolbar { display: flex; flex-wrap: wrap; gap: .5rem; }
 .list-toolbar > .mantine-TextInput-root { flex: 2 1 14rem; width: auto; }
 .list-toolbar > .mantine-NativeSelect-root { flex: 1 1 10rem; width: auto; }
+.list-toolbar > .entry-count { align-self: center; }
 .list-table .table-scroll { border: 1px solid var(--shell-border); }
 .list-entry-cell { overflow-wrap: anywhere; min-width: 12rem; }
 .list-entry-cell > .badge { margin-inline-start: .375rem; }
@@ -699,6 +701,18 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .record-table .ban-person { min-width: 11.5rem; }
 .time-exact { display: block; text-wrap: balance; }
 
+/* ==== Fleet and Access pages (#1459) ==== */
+.ban-person > .server-icon { width: 1.5rem; height: 1.5rem; }
+.server-picker > .field:first-child { flex: 0 1 26rem; }
+.limit-form { flex-wrap: nowrap; gap: .5rem; }
+.limit-form > .mantine-TextInput-root { width: 6.5rem; }
+.server-table .time-exact { min-width: 6rem; }
+.record-table tbody th { vertical-align: top; color: inherit; font-weight: inherit; }
+/* A server admin's server: its badge and revoke button share the line when there is room. */
+.server-access { display: flex; flex-wrap: wrap; gap: .25rem .5rem; }
+.server-access > .ban-person { flex: 1 1 11.5rem; }
+.server-access > div:last-child { display: flex; align-items: flex-start; gap: .5rem; }
+
 /* ==== Cases (#624): list rows and the case file dialog ==== */
 .case-row { cursor: pointer; }
 .case-row:hover > td { background: var(--panel2); }
@@ -787,7 +801,6 @@ svg.icon-neutral { color: var(--icon-neutral); }
 /* ==== end Bans (#625) ==== */
 
 /* ==== Deletions: per-user data erasure workflow ==== */
-.deletion-record { margin-bottom: 0; }
 .deletion-controls { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; min-width: 14rem; }
 .deletion-controls > .field { width: 100%; margin-bottom: 0; }
 .deletion-preview { width: 100%; padding: .625rem .75rem; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); display: flex; flex-direction: column; gap: .375rem; font-size: var(--ui-font-size-sm); }
@@ -1180,11 +1193,6 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-enrollment-notice { border-left: 3px solid var(--status-tone); flex-wrap: wrap; align-items: flex-start; }
 .sf-enrollment-notice > .icon { margin-top: .125rem; }
 .sf-enrollment-notice-copy { display: flex; flex-direction: column; gap: .125rem; flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
-.sf-enrollment-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .625rem; }
-.sf-enrollment-search { flex: 2 1 14rem; min-width: 0; }
-.sf-enrollment-sort { flex: 0 1 12.5rem; min-width: 9.5rem; }
-.sf-enrollment-count { font-size: .75rem; font-variant-numeric: tabular-nums; margin-inline-start: auto; white-space: nowrap; }
-.sf-enrollment-list { display: flex; flex-direction: column; }
 .sf-enrollment-row { align-items: center; gap: .75rem 1rem; padding: .75rem 1rem; }
 .sf-enrollment-identity { display: flex; align-items: center; gap: .75rem; flex: 1 1 16rem; min-width: 0; }
 .sf-enrollment-row .server-icon { width: 2.5rem; height: 2.5rem; border: 1px solid var(--shell-border); }
@@ -1198,14 +1206,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-enrollment-detail { overflow-wrap: anywhere; }
 .sf-enrollment-detail.err { color: var(--bad); }
 .sf-enrollment-actions { margin-inline-start: auto; }
-.sf-enrollment-state { align-items: flex-start; gap: .5rem; }
-.sf-enrollment-state-head { display: flex; align-items: center; gap: .5rem; }
 .sf-enrollment-filtered-empty { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; padding: 1rem; border: 1px dashed var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); }
 @media (max-width: 720px) {
   .sf-enrollment-row { padding: .75rem; align-items: flex-start; }
   .sf-enrollment-identity { flex: 1 1 100%; }
   .sf-enrollment-actions { width: 100%; margin-inline-start: 0; }
-  .sf-enrollment-search { flex: 1 1 100%; }
-  .sf-enrollment-sort { flex: 1 1 100%; max-width: none; }
-  .sf-enrollment-count { margin-inline-start: 0; }
 }

@@ -598,38 +598,6 @@ async function switchGuild(guildId) {
   await showWorkspacePage(previousGuild, previousTab);
 }
 
-const {
-  TabOwnerServers,
-  TabSystemAdmins,
-  TabSystemLogChannels,
-  TabServerApprovals,
-  TabServerEnrollment,
-  TabServerAdmins,
-  canRequestServerEnrollment,
-} = createEnrollmentTabs({
-  ActionButton,
-  FieldInput,
-  FieldSelect,
-  IconButton,
-  api,
-  apiRequest,
-  confirmAction,
-  getGuildId: currentGuildId,
-  getMe: () => state.me,
-  handleAuthLoss,
-  handleEvent,
-  init,
-  isBotOwner,
-  isPreview,
-  isSystemAdmin,
-  navigate,
-  reportApiError,
-  toast,
-  useApiRead,
-  useCachedApiRead,
-  workspaceKey,
-});
-
 /**
  * @param {Parameters<typeof formatMemberDirectoryBadge>[0]} directory
  * @param {string} guildId
@@ -731,6 +699,40 @@ const { BanDialog, BanPersonCell, IdChip, tabEvents, tabBans, tabActions } = cre
   useApiRead,
   useCachedApiRead,
   useServerNames,
+});
+
+const {
+  TabOwnerServers,
+  TabSystemAdmins,
+  TabSystemLogChannels,
+  TabServerApprovals,
+  TabServerEnrollment,
+  TabServerAdmins,
+  canRequestServerEnrollment,
+} = createEnrollmentTabs({
+  ActionButton,
+  BanPersonCell,
+  FieldInput,
+  FieldSelect,
+  IconButton,
+  IdChip,
+  api,
+  apiRequest,
+  confirmAction,
+  getGuildId: currentGuildId,
+  getMe: () => state.me,
+  handleAuthLoss,
+  handleEvent,
+  init,
+  isBotOwner,
+  isPreview,
+  isSystemAdmin,
+  navigate,
+  reportApiError,
+  toast,
+  useApiRead,
+  useCachedApiRead,
+  workspaceKey,
 });
 
 const { TabDeletions, TabOwnerDeletions } = createDeletionTabs({
@@ -1564,7 +1566,7 @@ function getSetupSteps() {
   if (canManageServer() && status && status !== "set_up" && Object.hasOwn(MANAGED_SERVER_STATUS, status)) {
     steps.push({
       tab: "server-enrollment",
-      label: `${MANAGED_SERVER_STATUS[status]} · Your servers`,
+      label: `${MANAGED_SERVER_STATUS[status].label} · Your servers`,
     });
   }
   if (canEditSettings()) {

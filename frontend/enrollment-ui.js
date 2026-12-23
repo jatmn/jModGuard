@@ -4,32 +4,60 @@
  */
 import React, { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Badge, Button, NativeSelect, Table, TextInput } from "../tools/webui/mantine.js";
+import { Button, NativeSelect, Table, TextInput } from "../tools/webui/mantine.js";
 import { apiErrorCode, apiErrorStatus, botActionPhase } from "./api-client.js";
-import {
-  MANAGED_SERVER_STATUS,
-  MANAGED_SERVER_STATUS_TONE,
-  rankedManagedServerPage,
-} from "./enrollment-model.js";
+import { banPerson } from "./case-format.js";
+import { MANAGED_SERVER_STATUS, rankedManagedServerPage } from "./enrollment-model.js";
 import { Icon } from "./icons.js";
+import { ListStateRow, ListStateText } from "./list-controls.js";
 import { noAutofill } from "./no-autofill.js";
 import { setSessionItemWithReadCacheFallback } from "./read-cache.js";
 import {
   DataTable,
+  EntryBadge,
   LastUpdated,
+  ListCard,
+  NoPersonCell,
+  NotesCard,
   SentinelCard,
   ServerIcon,
-  directoryTime,
+  TimeCell,
   emptyPanel,
+  field,
   ownerAccessRequired,
   pageHeader,
   renderPagedTable,
-  serverIconUrl,
 } from "./ui-primitives.js";
 import { actionReconcileDelays } from "./workspace-model.js";
 
 const h = React.createElement;
 const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot", finish: "Finish enrollment" };
+
+/** @typedef {import("./case-format.js").CaseActionStyle} CaseActionStyle */
+
+/** @type {Record<"active" | "unnamed" | "departed" | "removing", CaseActionStyle>} */
+const DIRECTORY_STATES = {
+  active: { label: "Active", badge: "badge-success", icon: "check-circle" },
+  unnamed: { label: "Active (details pending)", badge: "badge-success", icon: "clock" },
+  departed: { label: "Departed", badge: "", icon: "log-out" },
+  removing: { label: "Removing…", badge: "badge-warning", icon: "clock" },
+};
+
+/** @type {Partial<Record<string, CaseActionStyle>>} */
+const ASSIGNMENT_STATES = {
+  pending: { label: "Pending approval", badge: "badge-warning", icon: "clock" },
+  ready: { label: "Approved, ready to install", badge: "badge-info", icon: "bot" },
+  approved: { label: "Approved, awaiting completion", badge: "badge-info", icon: "user-check" },
+  active: { label: "Active", badge: "badge-success", icon: "check-circle" },
+  ended: { label: "Membership ended", badge: "", icon: "log-out" },
+};
+
+/** @type {Record<"approved" | "waiting" | "inactive", CaseActionStyle>} */
+const DESTINATION_STATES = {
+  approved: { label: "Approved", badge: "badge-success", icon: "check-circle" },
+  waiting: { label: "Needs approval", badge: "badge-warning", icon: "clock" },
+  inactive: { label: "Inactive server", badge: "", icon: "x-circle" },
+};
 
 /**
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
@@ -42,6 +70,7 @@ const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot
  * @typedef {import("./api-types.d.ts").OwnerServerRowWire} OwnerServerRowWire
  * @typedef {import("./api-types.d.ts").ServerAdminsListResponseWire} ServerAdminsListResponseWire
  * @typedef {import("./api-types.d.ts").ServerEnrollmentReviewQueueWire} ServerEnrollmentReviewQueueWire
+ * @typedef {import("./api-types.d.ts").SystemAdminGrantWire} SystemAdminGrantWire
  * @typedef {import("./api-types.d.ts").SystemAdminsListResponseWire} SystemAdminsListResponseWire
  * @typedef {import("./api-types.d.ts").SystemLogDestinationRowWire} SystemLogDestinationRowWire
  * @typedef {import("./api-types.d.ts").SystemLogDestinationsResponseWire} SystemLogDestinationsResponseWire
@@ -76,6 +105,8 @@ const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot
  * @typedef {{
  *   size?: string,
  *   type?: string,
+ *   inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"],
+ *   placeholder?: string,
  *   min?: number,
  *   max?: number,
  *   step?: number,
@@ -110,9 +141,11 @@ const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<EnrollmentActionButtonProps>,
+ *   BanPersonCell: React.ComponentType<{ person: ReturnType<typeof banPerson>, label: string }>,
  *   FieldInput: React.ComponentType<EnrollmentFieldInputProps>,
  *   FieldSelect: React.ComponentType<EnrollmentFieldSelectProps>,
  *   IconButton: React.ComponentType<EnrollmentIconButtonProps>,
+ *   IdChip: React.ComponentType<{ id: string, label: string }>,
  *   api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T>,
  *   apiRequest: <T = unknown>(path: string, method?: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>) => Promise<T>,
  *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
@@ -137,17 +170,22 @@ const ENROLLMENT_ACTIONS = { request: "Request enrollment", install: "Invite bot
 
 /**
  * @param {OwnerServerRowWire} server
- * @param {BotActionRecord | undefined} receipt
- * @returns {[string, string]}
+ * @param {boolean} removing
+ * @returns {keyof typeof DIRECTORY_STATES}
  */
-function directoryStatusLabel(server, receipt) {
-  if (receipt) {
-    if (botActionPhase(receipt) === "active") return ["Removing…", "badge-warning"];
-    return [`Removal ${receipt.state}`, "badge-error"];
-  }
-  if (!server.active) return ["Departed", ""];
-  return server.name ? ["Active", "badge-success"] : ["Active (details pending)", "badge-success"];
+function directoryState(server, removing) {
+  if (removing) return "removing";
+  if (!server.active) return "departed";
+  return server.name ? "active" : "unnamed";
 }
+
+/**
+ * A server as one line of text, for a select.
+ *
+ * @param {string} id
+ * @param {string | null} name
+ */
+const serverLabel = (id, name) => (name ? `${name} (${id})` : id);
 
 /**
  * @param {string} value
@@ -168,9 +206,11 @@ function parseEnrollmentLimit(value) {
 export function createEnrollmentTabs(deps) {
   const {
     ActionButton,
+    BanPersonCell,
     FieldInput,
     FieldSelect,
     IconButton,
+    IdChip,
     api,
     apiRequest,
     confirmAction,
@@ -189,6 +229,31 @@ export function createEnrollmentTabs(deps) {
     useCachedApiRead,
     workspaceKey,
   } = deps;
+
+  /**
+   * A server in the shape of the person cell: its icon, its name and a copyable ID.
+   *
+   * @param {{ id: string, name?: string | null, icon?: string | null, children?: React.ReactNode }} props
+   */
+  function ServerCell({ id, name = null, icon = null, children }) {
+    return h("div", { className: "ban-person" },
+      h(ServerIcon, { guild: { id, name, icon }, size: 24 }),
+      h("div", { className: "ban-person-text" },
+        h("strong", { className: "ban-person-name" }, name || "Unknown server"),
+        h(IdChip, { id, label: "server" }),
+        children,
+      ),
+    );
+  }
+
+  /**
+   * The access reads return a Discord ID without a name.
+   *
+   * @param {{ id: string }} props
+   */
+  function AccountCell({ id }) {
+    return h(BanPersonCell, { person: banPerson(id, null, "Discord user", null), label: "user" });
+  }
 
   // A departure's request identity is saved before the first submission and kept
   // across lost responses, reloads and navigation. Resubmitting with that same
@@ -395,12 +460,8 @@ export function createEnrollmentTabs(deps) {
             rel: "noreferrer noopener",
             "aria-label": "Add server (opens Discord in a new tab)",
           }, "Add server"),
+        owner && h(ActionButton, { variant: "default", size: "sm", onClick: () => navigate("server-admins") }, "Manage server access"),
         h(ActionButton, { variant: "default", size: "sm", onClick: () => result.refresh() }, "Refresh"),
-        owner && h(ActionButton, {
-          variant: "default",
-          size: "sm",
-          onClick: () => navigate("server-admins"),
-        }, "Manage server access"),
       ),
       h(
         SentinelCard,
@@ -408,87 +469,38 @@ export function createEnrollmentTabs(deps) {
         h(
           "div",
           { className: "sf-card-body" },
-          h(
-            "div",
-            { className: "row" },
-            installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
+          result.data && h("div", { className: "row list-pagination" },
+            h("span", { className: "muted", role: "status" }, `${servers.length.toLocaleString()} ${servers.length === 1 ? "server" : "servers"}`),
             h(LastUpdated, { result }),
           ),
-          h(
-            DataTable,
-            { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", ...(owner ? ["Manage"] : [])] },
-            result.loading || result.error || !servers.length
-              ? h(
-                  Table.Tr,
-                  null,
-                  h(
-                    Table.Td,
-                    { colSpan: owner ? 7 : 6, className: result.error ? "err" : result.loading ? "" : "muted" },
-                    result.loading
-                      ? "Loading…"
-                      : result.error
-                        ? "Could not load the directory: " + result.error.message
-                        : "No servers yet. The bot appears here when someone adds it to a server.",
-                  ),
-                )
-              : servers.map((server) => {
-                  const [status, statusClass] = directoryStatusLabel(server, receipts[server.guild_id]);
-                  const icon = serverIconUrl(server);
-                  return h(
-                    Table.Tr,
-                    { key: server.guild_id },
-                    h(
-                      Table.Td,
-                      null,
-                      h(
-                        "div",
-                        { style: { display: "flex", alignItems: "center", gap: ".5rem" } },
-                        icon &&
-                          h("img", {
-                            src: icon,
-                            alt: "",
-                            width: 24,
-                            height: 24,
-                            style: { width: "1.5rem", height: "1.5rem", borderRadius: "50%" },
-                          }),
-                        h("span", null, server.name || "Unknown server"),
-                      ),
-                    ),
-                    h(Table.Td, { className: "mono" }, server.guild_id),
-                    h(
-                      Table.Td,
-                      null,
-                      server.added_by
-                        ? `${server.added_by_name || "Unknown name"} (${server.added_by})`
-                        : "Unknown",
-                    ),
-                    h(
-                      Table.Td,
-                      null,
-                      server.member_count == null ? "Unknown" : Number(server.member_count).toLocaleString(),
-                    ),
-                    h(Table.Td, null, directoryTime(server.joined_at_ns)),
-                    h(
-                      Table.Td,
-                      null,
-                      h(Badge, { component: "span", className: `badge${statusClass ? ` ${statusClass}` : ""}` }, status),
-                    ),
-                    owner && h(
-                      Table.Td,
-                      null,
-                      server.active &&
-                        h(IconButton, {
-                          action: "leave",
-                          label: "Remove",
-                          disabled: Boolean(receipts[server.guild_id]),
-                          onClick: () => requestRemoval(server),
-                        }),
-                    ),
-                  );
-                }),
-          ),
+          renderPagedTable({
+            className: "record-table server-table",
+            headings: ["Server", "Added by", "Members", "Added", "Status", ...(owner ? ["Actions"] : [])],
+            rows: servers.length ? servers : null,
+            fallback: h(ListStateRow, {
+              result, colSpan: owner ? 6 : 5, what: "the directory", empty: "No servers yet. The bot appears here when someone adds it to a server.",
+            }),
+            renderRow: (server) => h(
+              Table.Tr,
+              { key: server.guild_id },
+              h(Table.Td, null, h(ServerCell, { id: server.guild_id, name: server.name, icon: server.icon_hash })),
+              h(Table.Td, null, server.added_by
+                ? h(BanPersonCell, { person: banPerson(server.added_by, null, server.added_by_name, null), label: "user" })
+                : h(NoPersonCell, { text: "Unknown" })),
+              h(Table.Td, null, server.member_count == null ? h("span", { className: "muted" }, "Unknown") : Number(server.member_count).toLocaleString()),
+              h(TimeCell, { ms: server.joined_at_ns ? Number(server.joined_at_ns) / 1e6 : null }),
+              h(Table.Td, null, h(EntryBadge, { table: DIRECTORY_STATES, value: directoryState(server, Boolean(receipts[server.guild_id])) })),
+              owner && h(Table.Td, null, server.active && h(IconButton, {
+                action: "leave",
+                label: "Remove",
+                disabled: Boolean(receipts[server.guild_id]),
+                onClick: () => requestRemoval(server),
+              })),
+            ),
+          }),
         ),
       ),
+      installUrl && h(NotesCard, { notes: ["After adding a server in Discord, refresh this list to see it."] }),
     );
   }
 
@@ -504,13 +516,12 @@ export function createEnrollmentTabs(deps) {
     const [userId, setUserId] = useState("");
     return h(
       "div", { className: "row form-actions", "data-no-draft": true },
-      h("label", null, "Discord user ID",
-        h(TextInput, noAutofill({
-          inputMode: "numeric",
-          value: userId,
-          onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => setUserId(event.target.value),
-        })),
-      ),
+      field("Discord user ID", h(FieldInput, {
+        inputMode: "numeric",
+        placeholder: "123456789012345678",
+        value: userId,
+        onChange: (event) => setUserId(event.target.value),
+      })),
       h(ActionButton, {
         variant: "filled",
         disabled: !/^[1-9]\d{0,18}$/.test(userId.trim()),
@@ -551,11 +562,11 @@ export function createEnrollmentTabs(deps) {
       refresh();
       toast(decision === "approve" ? label + " approved." : label + " denied.", "success");
     };
-    return h("div", { className: "row form-actions" },
+    return h("div", { className: "sf-list-actions" },
       h(ActionButton, {
-        size: "sm", disabled: blocked, onClick: () => review("approve"),
+        variant: "filled", size: "sm", disabled: blocked, onClick: () => review("approve"),
       }, "Approve"),
-      h(ActionButton, { size: "sm", onClick: () => review("deny") }, "Deny"),
+      h(ActionButton, { variant: "default", size: "sm", onClick: () => review("deny") }, "Deny"),
     );
   }
 
@@ -568,27 +579,18 @@ export function createEnrollmentTabs(deps) {
   function ServerAdminApplications({ result, onReview }) {
     const applications = result.error ? [] : result.data?.admin_requests || [];
     if (!applications.length) return null;
-    return h(
-      SentinelCard,
-      { component: "section" },
-      h(
-        "div",
-        { className: "sf-card-body" },
-        h("h3", { className: "sf-card-title" }, "Server admin requests"),
-        h("ul", { className: "sf-list" }, ...applications.map((application) =>
-          h("li", { key: application.request_id, className: "sf-list-row" },
-            h("div", { className: "sf-list-main" }, h("span", null, `Discord user ${application.user_id}`)),
-            h("div", { className: "sf-list-actions" },
-              h(EnrollmentReviewButtons, {
-                requestId: application.request_id,
-                path: `/api/server-admin-requests/${application.user_id}`,
-                refresh: () => { result.refresh(); onReview?.(); },
-                label: "Server admin request",
-              }),
-            ),
-          ),
-        )),
-      ),
+    return h(ListCard, { title: "Server admin requests" },
+      h("ul", { className: "sf-list" }, applications.map((application) =>
+        h("li", { key: application.request_id, className: "sf-list-row" },
+          h("div", { className: "sf-list-main" }, h(AccountCell, { id: application.user_id })),
+          h(EnrollmentReviewButtons, {
+            requestId: application.request_id,
+            path: `/api/server-admin-requests/${application.user_id}`,
+            refresh: () => { result.refresh(); onReview?.(); },
+            label: "Server admin request",
+          }),
+        ),
+      )),
     );
   }
 
@@ -600,90 +602,65 @@ export function createEnrollmentTabs(deps) {
    */
   function ServerEnrollmentApprovals({ result, onApprove }) {
     const requests = result.error ? [] : result.data?.requests || [];
-    return h(
-      SentinelCard,
-      { component: "section" },
-      h(
-        "div",
-        { className: "sf-card-body" },
-        h("h3", { className: "sf-card-title" }, "Enrollment requests"),
-        result.error && h("p", { className: "err", role: "alert" }, result.error.message),
-        result.loading && h("p", { className: "muted", role: "status" }, "Loading enrollment requests…"),
-        !result.loading && !result.error && !requests.length && h("p", { className: "muted" }, "No requests awaiting approval."),
-        requests.length > 0 && h("ul", { className: "sf-list" }, ...requests.map((request) =>
+    return h(ListCard, { title: "Enrollment requests" }, requests.length
+      ? h("ul", { className: "sf-list" }, requests.map((request) =>
           h("li", { key: request.request_id, className: "sf-list-row" },
             h("div", { className: "sf-list-main" },
-              h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
-              request.needs_admin_approval && h("p", { className: "muted" }, "Approve the server admin request first."),
-            ),
-            h("div", { className: "sf-list-actions" },
-              h(EnrollmentReviewButtons, {
-                requestId: request.request_id,
-                path: `/api/server-enrollments/${request.guild_id}`,
-                blocked: request.needs_admin_approval,
-                refresh: () => { result.refresh(); onApprove?.(); },
-                label: "Server enrollment",
-              }),
-            ),
+              h(ServerCell, { id: request.guild_id, name: request.guild_name },
+                request.needs_admin_approval && h("span", { className: "muted" }, "Approve the server admin request first."))),
+            h("div", { className: "sf-list-main" }, h(AccountCell, { id: request.user_id })),
+            h(EnrollmentReviewButtons, {
+              requestId: request.request_id,
+              path: `/api/server-enrollments/${request.guild_id}`,
+              blocked: request.needs_admin_approval,
+              refresh: () => { result.refresh(); onApprove?.(); },
+              label: "Server enrollment",
+            }),
           ),
-        )),
-      ),
-    );
+        ))
+      : h(ListStateText, { result, what: "enrollment requests", empty: "No requests awaiting approval." }));
   }
 
   function TabSystemAdmins() {
     /** @type {ApiReadResult<SystemAdminsListResponseWire>} */
     const grants = useCachedApiRead("/api/system-admins", "admins", { cache: false });
-    const admins = grants.data?.admins || [];
+    const admins = grants.error ? [] : grants.data?.admins || [];
+    /** @param {SystemAdminGrantWire} admin */
+    const revoke = async (admin) => {
+      if (
+        !(await confirmAction(`Revoke system admin access for Discord user ${admin.user_id}?`, {
+          title: "Revoke system admin",
+          confirmLabel: "Revoke access",
+          destructive: true,
+        }))
+      )
+        return;
+      /** @type {ChangedResponseWire} */
+      const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
+      grants.refresh();
+      if (result.changed) toast("System admin access revoked.", "success");
+      else toast("That grant changed. Review the refreshed list.");
+    };
     return h("div", null,
       pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
-        h(ActionButton, { size: "sm", onClick: grants.refresh }, "Refresh")),
-      h(SentinelCard, { component: "section" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Grant system admin access"),
-          h(AccessGrantForm, {
-            endpoint: "/api/system-admins/grant",
-            grantedMessage: "System admin access granted.",
-            existingMessage: "That system admin already has access.",
-            onGrant: grants.refresh,
-          }),
-        ),
+        h(ActionButton, { variant: "default", size: "sm", onClick: grants.refresh }, "Refresh")),
+      h(ListCard, { title: "Grant system admin access" },
+        h(AccessGrantForm, {
+          endpoint: "/api/system-admins/grant",
+          grantedMessage: "System admin access granted.",
+          existingMessage: "That system admin already has access.",
+          onGrant: grants.refresh,
+        }),
       ),
-      h(SentinelCard, { component: "section" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Current system admins"),
-          grants.loading && h("p", { className: "muted", role: "status" }, "Loading system admins…"),
-          grants.error && h("p", { className: "err", role: "alert" }, grants.error.message),
-          !grants.loading && !grants.error && !admins.length && h("p", { className: "muted" }, "No system admins."),
-          admins.length > 0 && h("ul", { className: "sf-list" }, admins.map((admin) =>
+      h(ListCard, { title: "Current system admins" }, admins.length
+        ? h("ul", { className: "sf-list" }, admins.map((admin) =>
             h("li", { key: admin.grant_id, className: "sf-list-row" },
-              h("div", { className: "sf-list-main" }, h("span", null, `Discord user ${admin.user_id}`)),
+              h("div", { className: "sf-list-main" }, h(AccountCell, { id: admin.user_id })),
               h("div", { className: "sf-list-actions" },
-                h(ActionButton, {
-                  size: "sm",
-                  variant: "outline",
-                  color: "red",
-                  onClick: async () => {
-                    if (
-                      !(await confirmAction(`Revoke system admin access for Discord user ${admin.user_id}?`, {
-                        title: "Revoke system admin",
-                        confirmLabel: "Revoke access",
-                        destructive: true,
-                      }))
-                    )
-                      return;
-                    /** @type {ChangedResponseWire} */
-                    const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
-                    grants.refresh();
-                    if (result.changed) toast("System admin access revoked.", "success");
-                    else toast("That grant changed. Review the refreshed list.");
-                  },
-                }, "Revoke access"),
-              ),
+                h(ActionButton, { size: "sm", variant: "outline", color: "red", onClick: () => revoke(admin) }, "Revoke access")),
             ),
-          )),
-        ),
-      ),
+          ))
+        : h(ListStateText, { result: grants, what: "system admins", empty: "No system admins." })),
     );
   }
 
@@ -711,20 +688,19 @@ export function createEnrollmentTabs(deps) {
       refresh();
       toast(destination ? "System log channel approved." : "System log destination removed.", "success");
     };
-    return h("div", { className: "row form-actions" },
-      h("label", null, "Discord channel ID",
-        h(TextInput, noAutofill({
-          inputMode: "numeric",
-          value: channelId,
-          onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => setChannelId(event.target.value),
-        })),
-      ),
+    return h(React.Fragment, null,
+      field("Discord channel ID", h(FieldInput, {
+        inputMode: "numeric",
+        placeholder: "123456789012345678",
+        value: channelId,
+        onChange: (event) => setChannelId(event.target.value),
+      })),
       h(ActionButton, {
         variant: "filled",
         disabled: !/^[1-9][0-9]{0,18}$/.test(channel) || (row.approved && row.channel_id === channel),
         onClick: () => save(channel),
       }, "Approve channel"),
-      row.channel_id && h(ActionButton, { variant: "default", onClick: () => save(null) },
+      row.channel_id && h(ActionButton, { variant: "outline", color: "red", onClick: () => save(null) },
         "Remove destination"),
     );
   }
@@ -736,50 +712,45 @@ export function createEnrollmentTabs(deps) {
     const destinations = result.data?.destinations || [];
     const enrolled = destinations.filter((row) => Boolean(row.enrollment));
     const selected = enrolled.find((row) => row.guild_id === guildId);
-    /** @param {SystemLogDestinationRowWire} row */
-    const serverLabel = (row) => row.guild_name ? `${row.guild_name} (${row.guild_id})` : row.guild_id;
     const configured = destinations.filter((row) => Boolean(row.channel_id));
     return h("div", null,
-      pageHeader("System log channels", "Approve a Discord text or announcement channel where the bot can view the channel, send messages, and embed links.",
-        h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh")),
-      h("p", { className: "muted" }, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
-      result.loading && h("p", { className: "muted", role: "status" }, "Loading system log destinations…"),
-      result.error && h("p", { className: "err", role: "alert" }, result.error.message),
-      result.data && h(SentinelCard, { component: "section", "data-no-draft": true },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Configure destination"),
-          enrolled.length ? h("label", null, "Server",
-            h(FieldSelect, {
-              value: selected?.guild_id || "",
-              onChange: (event) => setGuildId(event.target.value),
-            },
-              h("option", { value: "" }, "Choose a server"),
-              enrolled.map((row) => h("option", { key: row.guild_id, value: row.guild_id }, serverLabel(row))),
-            ),
-          ) : h("p", { className: "muted" }, "The bot has no active servers."),
+      pageHeader("System log channels", "Approve where each server gets the bot's own system logs.",
+        h(ActionButton, { variant: "default", size: "sm", onClick: result.refresh }, "Refresh")),
+      result.data && h(ListCard, { title: "Configure destination" },
+        enrolled.length ? h("div", { className: "row form-actions server-picker", "data-no-draft": true },
+          field("Server", h(FieldSelect, {
+            value: selected?.guild_id || "",
+            onChange: (event) => setGuildId(event.target.value),
+          },
+            h("option", { value: "" }, "Choose a server"),
+            enrolled.map((row) => h("option", { key: row.guild_id, value: row.guild_id }, serverLabel(row.guild_id, row.guild_name))),
+          )),
           selected && selected.enrollment && h(SystemLogDestinationEditor, {
             key: JSON.stringify([selected.enrollment.id, selected.channel_id, selected.approved]),
             row: { ...selected, enrollment: selected.enrollment },
             refresh: result.refresh,
           }),
+        ) : h("p", { className: "muted" }, "The bot has no active servers."),
+      ),
+      h(ListCard, { title: "Saved destinations" },
+        h(DataTable, { className: "record-table", headings: ["Server", "Channel", "Status"] },
+          configured.length
+            ? configured.map((row) => h(Table.Tr, { key: row.guild_id },
+                h(Table.Td, null, h(ServerCell, { id: row.guild_id, name: row.guild_name })),
+                h(Table.Td, null, h(IdChip, { id: String(row.channel_id), label: "channel" })),
+                h(Table.Td, null, h(EntryBadge, {
+                  table: DESTINATION_STATES, value: row.approved ? "approved" : row.enrollment ? "waiting" : "inactive",
+                })),
+              ))
+            : h(ListStateRow, { result, colSpan: 3, what: "system log destinations", empty: "No saved destinations." }),
         ),
       ),
-      result.data && h(SentinelCard, { component: "section" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Saved destinations"),
-          configured.length ? h("ul", { className: "sf-list" }, configured.map((row) =>
-            h("li", { key: row.guild_id, className: "sf-list-row" },
-              h("div", { className: "sf-list-main" }, h("span", null, `${serverLabel(row)} · Channel ${row.channel_id}`)),
-              h("div", { className: "sf-list-actions" },
-                h(Badge, {
-                  component: "span",
-                  className: `badge${row.approved ? " badge-success" : row.enrollment ? " badge-warning" : ""}`,
-                }, row.approved ? "Approved" : row.enrollment ? "Needs approval" : "Inactive server"),
-              ),
-            ),
-          )) : h("p", { className: "muted" }, "No saved destinations."),
-        ),
-      ),
+      h(NotesCard, {
+        notes: [
+          "Use a text or announcement channel where the bot can view the channel, send messages and embed links.",
+          "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs.",
+        ],
+      }),
     );
   }
 
@@ -788,13 +759,8 @@ export function createEnrollmentTabs(deps) {
     const pending = useCachedApiRead("/api/server-enrollments/pending", "requests", { cache: false });
     return h("div", null,
       pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
-        h(ActionButton, { size: "sm", onClick: pending.refresh }, "Refresh")),
-      h(SentinelCard, { component: "section" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Grant server admin access"),
-          h(ServerAdminGrantForm, { onGrant: pending.refresh }),
-        ),
-      ),
+        h(ActionButton, { variant: "default", size: "sm", onClick: pending.refresh }, "Refresh")),
+      h(ListCard, { title: "Grant server admin access" }, h(ServerAdminGrantForm, { onGrant: pending.refresh })),
       h(ServerAdminApplications, { result: pending }),
       h(ServerEnrollmentApprovals, { result: pending }),
     );
@@ -817,7 +783,6 @@ export function createEnrollmentTabs(deps) {
 
   const ManagedServerCard = React.memo(/** @param {ManagedServerCardProps} props */ function ManagedServerCard({ entry, refresh, requestEnrollment, removeEnrollment }) {
     const { guild, request, approved, status, detail, role, memberCount, canRequest, canInstall, canFinish, canRemove } = entry;
-    const statusTone = approved ? "badge-info" : (MANAGED_SERVER_STATUS_TONE[status] || "");
     /** @type {Array<{ key: string, node: React.ReactElement }>} */
     const metaItems = [];
     if (role) {
@@ -891,11 +856,10 @@ export function createEnrollmentTabs(deps) {
             "div",
             { className: "sf-enrollment-head" },
             h("strong", { className: "sf-enrollment-name" }, guild.name),
-            h(
-              Badge,
-              { component: "span", className: `badge${statusTone ? ` ${statusTone}` : ""}` },
-              MANAGED_SERVER_STATUS[status] || status,
-            ),
+            h(EntryBadge, {
+              table: approved ? { [status]: { ...MANAGED_SERVER_STATUS[status], badge: "badge-info" } } : MANAGED_SERVER_STATUS,
+              value: status,
+            }),
           ),
           metaItems.length > 0 && h("div", { className: "sf-enrollment-meta" }, ...metaItems.map((item, index) =>
             h(React.Fragment, { key: item.key },
@@ -996,13 +960,13 @@ export function createEnrollmentTabs(deps) {
       pageHeader(
         "Your servers",
         "Manage Discord servers where you have permission to enroll or remove jModGuard.",
-        h(ActionButton, { size: "sm", onClick: refresh }, "Refresh"),
+        h(ActionButton, { variant: "default", size: "sm", onClick: refresh }, "Refresh"),
       ),
       selected && h(
         "section",
         { className: "alert alert-warning setup-guidance", "aria-label": "Server enrollment" },
         h("strong", null, selected.guild.name),
-        h("span", null, selected.detail || MANAGED_SERVER_STATUS[selected.status]),
+        h("span", null, selected.detail || MANAGED_SERVER_STATUS[selected.status]?.label),
         h(ActionButton, {
           size: "sm",
           variant: "default",
@@ -1025,118 +989,68 @@ export function createEnrollmentTabs(deps) {
           ),
         ),
       ),
-      result.error && h(
-        "div",
-        { className: "alert alert-error sf-enrollment-notice", role: "alert" },
-        h(Icon, { name: "alert-circle", intent: "danger" }),
-        h(
-          "div",
-          { className: "sf-enrollment-notice-copy" },
-          h("strong", null, "Could not load your servers"),
-          h("span", null, result.error.message),
-        ),
-        h(ActionButton, { size: "sm", variant: "default", onClick: refresh }, "Try again"),
-      ),
-      result.loading && !entries.length && h(
-        SentinelCard,
-        { component: "section" },
-        h(
-          "div",
-          { className: "sf-card-body sf-enrollment-state", role: "status" },
-          h(
-            "div",
-            { className: "sf-enrollment-state-head" },
-            h(Icon, { name: "clock", intent: "info" }),
-            h("strong", null, "Loading your servers…"),
-          ),
-          h("p", { className: "muted" }, "Checking your Discord permissions and server enrollment status."),
-        ),
-      ),
-      !result.loading && !result.error && result.data && !entries.length && h(
-        SentinelCard,
-        { component: "section", className: "sf-empty-panel" },
-        h(
-          "div",
-          { className: "sf-empty-panel-copy" },
-          h(
-            "div",
-            { className: "sf-enrollment-state-head" },
-            h(Icon, { name: "server", intent: "info" }),
-            h("h3", { className: "sf-card-title" }, "No manageable Discord servers found"),
-          ),
-          h(
-            "p",
-            null,
-            "jModGuard lists Discord servers where you are the server owner or have Manage Server permission. If you were recently granted permissions in Discord, refresh this list to check again.",
-          ),
-          h(ActionButton, { variant: "default", size: "sm", onClick: refresh }, "Check again"),
-        ),
-      ),
-      entries.length > 0 && h(
-        SentinelCard,
-        { component: "section" },
-        h(
-          "div",
-          { className: "sf-card-body" },
-          h(
-            "div",
-            { className: "sf-enrollment-toolbar", "data-no-draft": true },
-            h(TextInput, noAutofill({
-              ref: searchInputRef,
-              size: "sm",
-              type: "search",
-              className: "sf-enrollment-search",
-              placeholder: "Search servers by name…",
-              "aria-label": "Search servers by name",
-              value: query,
-              onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => setQuery(event.target.value),
-            })),
-            h(
-              NativeSelect,
-              {
-                size: "sm",
-                className: "sf-enrollment-sort",
-                "aria-label": "Sort servers",
-                value: effectiveSort,
-                onChange: (/** @type {React.ChangeEvent<HTMLSelectElement>} */ event) => setSort(event.target.value),
-              },
-              h("option", { value: "actionable" }, "Actionable first"),
-              h("option", { value: "name" }, "Name (A–Z)"),
-              h("option", { value: "status" }, "Status"),
-              hasMemberCounts && h("option", { value: "members" }, "Most members"),
-            ),
-            h(
-              "span",
-              { className: "sf-enrollment-count muted", role: "status" },
-              needle
-                ? `${visible.length} of ${entries.length} ${entries.length === 1 ? "server" : "servers"}`
-                : `${entries.length} ${entries.length === 1 ? "server" : "servers"}`,
-            ),
-          ),
-          visible.length === 0
-            ? h(
-                "div",
-                { className: "sf-enrollment-filtered-empty", role: "status" },
-                h("p", null, `No servers match “${query.trim()}”.`),
-                h(
-                  Button,
-                  {
-                    type: "button",
-                    variant: "default",
-                    size: "sm",
-                    onClick: () => {
-                      setQuery("");
-                      searchInputRef.current?.focus();
-                    },
-                  },
-                  "Clear search",
-                ),
-              )
-            : h(
-                "ul",
-                { className: "sf-list sf-enrollment-list" },
-                ...visible.map((entry) => h(ManagedServerCard, { key: entry.guild.id, entry, refresh, requestEnrollment, removeEnrollment })),
+      h(
+        ListCard,
+        { title: "Discord servers" },
+        entries.length === 0
+          ? h(ListStateText, {
+              result,
+              what: "your servers",
+              empty: "No manageable Discord servers found. jModGuard lists the servers you own or where you have Manage Server permission. Refresh after your permissions change in Discord.",
+            })
+          : h(
+              "div",
+              { className: "list-toolbar", "data-no-draft": true },
+              h(TextInput, noAutofill({
+                ref: searchInputRef,
+                type: "search",
+                placeholder: "Search servers by name…",
+                "aria-label": "Search servers by name",
+                value: query,
+                onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => setQuery(event.target.value),
+              })),
+              h(
+                NativeSelect,
+                {
+                  "aria-label": "Sort servers",
+                  value: effectiveSort,
+                  onChange: (/** @type {React.ChangeEvent<HTMLSelectElement>} */ event) => setSort(event.target.value),
+                },
+                h("option", { value: "actionable" }, "Actionable first"),
+                h("option", { value: "name" }, "Name (A–Z)"),
+                h("option", { value: "status" }, "Status"),
+                hasMemberCounts && h("option", { value: "members" }, "Most members"),
               ),
+              h(
+                "span",
+                { className: "entry-count muted", role: "status" },
+                needle
+                  ? `${visible.length} of ${entries.length} ${entries.length === 1 ? "server" : "servers"}`
+                  : `${entries.length} ${entries.length === 1 ? "server" : "servers"}`,
+              ),
+            ),
+        entries.length > 0 && visible.length === 0 && h(
+          "div",
+          { className: "sf-enrollment-filtered-empty", role: "status" },
+          h("p", null, `No servers match “${query.trim()}”.`),
+          h(
+            Button,
+            {
+              type: "button",
+              variant: "default",
+              size: "sm",
+              onClick: () => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              },
+            },
+            "Clear search",
+          ),
+        ),
+        visible.length > 0 && h(
+          "ul",
+          { className: "sf-list" },
+          ...visible.map((entry) => h(ManagedServerCard, { key: entry.guild.id, entry, refresh, requestEnrollment, removeEnrollment })),
         ),
       ),
     );
@@ -1204,43 +1118,36 @@ export function createEnrollmentTabs(deps) {
       refresh();
     };
     return h(Table.Tr, { "aria-rowindex": ariaRowIndex },
-      h(Table.Th, { scope: "row", className: "mono" }, admin.user_id),
+      h(Table.Th, { scope: "row" }, h(AccountCell, { id: admin.user_id })),
       h(Table.Td, null, !Array.isArray(admin.guilds) ? "Server details unavailable"
         : admin.guilds.length ? h("ul", { className: "sf-inline-list" }, admin.guilds.map((guild) => {
-          const name = guild.guild_name || `Server ${guild.guild_id}`;
-          const status = guild.status === "pending"
-            ? "Pending approval"
-            : guild.status === "active"
-              ? "Active"
-              : guild.status === "ended"
-                ? "Membership ended"
-                : guild.status === "approved"
-                  ? (guild.needs_install ? "Approved, ready to install" : "Approved, awaiting completion")
-                  : undefined;
-          const label = `Revoke access to ${name}`;
-          return h("li", { key: guild.guild_id, className: "row" },
-            h("span", null, name, guild.guild_name && h("small", { className: "muted" }, ` (${guild.guild_id})`), ` · ${status}`),
-            h(IconButton, {
-              action: "remove",
-              label,
-              type: "button",
-              onClick: async () => {
-                if (
-                  !(await confirmAction(`${label} for Discord user ${admin.user_id}?`, {
-                    title: "Revoke server access",
-                    confirmLabel: "Revoke access",
-                    destructive: true,
-                  }))
-                )
-                  return;
-                await change(`/servers/${guild.guild_id}`, "DELETE", { request_id: guild.request_id }, "Server access revoked.");
-              },
-            }),
+          const label = `Revoke access to ${guild.guild_name || `Server ${guild.guild_id}`}`;
+          return h("li", { key: guild.guild_id, className: "server-access" },
+            h(ServerCell, { id: guild.guild_id, name: guild.guild_name }),
+            h("div", null,
+              h(EntryBadge, { table: ASSIGNMENT_STATES, value: guild.status === "approved" && guild.needs_install ? "ready" : guild.status }),
+              h(IconButton, {
+                action: "remove",
+                label,
+                type: "button",
+                onClick: async () => {
+                  if (
+                    !(await confirmAction(`${label} for Discord user ${admin.user_id}?`, {
+                      title: "Revoke server access",
+                      confirmLabel: "Revoke access",
+                      destructive: true,
+                    }))
+                  )
+                    return;
+                  await change(`/servers/${guild.guild_id}`, "DELETE", { request_id: guild.request_id }, "Server access revoked.");
+                },
+              }),
+            ),
           );
-        })) : "No servers"),
+        })) : h("span", { className: "muted" }, "No servers")),
       h(Table.Td, null,
         h("form", {
-          className: "row",
+          className: "row limit-form",
           "data-no-draft": true,
           onSubmit: (/** @type {React.FormEvent<HTMLFormElement>} */ event) => {
             event.preventDefault();
@@ -1264,6 +1171,7 @@ export function createEnrollmentTabs(deps) {
           },
         }),
         h(ActionButton, {
+          variant: "default",
           size: "sm",
           type: "submit",
           disabled: !Array.isArray(admin.guilds) || !validLimit || limitValue === admin.server_limit,
@@ -1329,34 +1237,25 @@ export function createEnrollmentTabs(deps) {
     };
     return h("div", null,
       pageHeader("Server admins", "Review server access and set enrollment limits.",
-        h(ActionButton, { size: "sm", onClick: refresh }, "Refresh")),
-      h(SentinelCard, { component: "section" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Grant server admin access"),
-          h(ServerAdminGrantForm, { onGrant: refresh }),
-        ),
-      ),
+        h(ActionButton, { variant: "default", size: "sm", onClick: refresh }, "Refresh")),
+      h(ListCard, { title: "Grant server admin access" }, h(ServerAdminGrantForm, { onGrant: refresh })),
       h(ServerAdminApplications, { result: pending, onReview: result.refresh }),
-      h(SentinelCard, { component: "section", className: "sf-data-card" },
-        h("div", { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Granted server admins"),
-          result.loading ? h("p", { className: "muted", role: "status" }, "Loading server admins…")
-            : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
-            : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
-            : renderPagedTable({
-              headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
-              rows: admins,
-              renderRow: (admin) => h(ServerAdminRow, {
-                key: admin.grant_id,
-                admin,
-                refresh,
-                limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
-                setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
-              }),
-            }),
-        ),
-      ),
       h(ServerEnrollmentApprovals, { result: pending, onApprove: result.refresh }),
+      h(ListCard, { title: "Granted server admins" },
+        renderPagedTable({
+          className: "record-table",
+          headings: ["Server admin", "Servers", "Enrollment limit", "Access"],
+          rows: admins?.length ? admins : null,
+          fallback: h(ListStateRow, { result, colSpan: 4, what: "server admins", empty: "No server admins have been granted access." }),
+          renderRow: (admin) => h(ServerAdminRow, {
+            key: admin.grant_id,
+            admin,
+            refresh,
+            limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
+            setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
+          }),
+        }),
+      ),
     );
   }
 
