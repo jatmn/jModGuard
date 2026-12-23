@@ -4,9 +4,9 @@ import {
 import assert from '../frontend-test-assert.mjs';
 import {
   CASE_AUTHOR, CASE_ID, CASE_MODERATOR, CASE_SUBJECT, assertShortHelp, banRows, bansView, builtinRecord,
-  button, caseDialog, caseFixture, caseHistory, caseNames, caseRecord, casesView, clickButton, commandFixture,
+  button, caseDialog, caseFixture, caseHistory, caseNames, caseRecord, caseRoles, casesView, clickButton, commandFixture,
   directoryServer, flushMembers, iconAction, memberLabelled, memberView, nav, ownerHarness, queuedAction,
-  readFailure, setControl, settleMemberSearch, switcherGuilds, switcherHarness, visibility,
+  readFailure, setCaseRoles, setControl, settleMemberSearch, switcherGuilds, switcherHarness, visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
 
@@ -78,7 +78,7 @@ async function openServerDirectory(h, wait = true) {
   if (wait) await settle();
 }
 
-async function settingsRolesHarness({ roles = [{ role_id: '111111111111111111', level: 'dashboard' }], caseDeleteRoles = [], revision = 'r1', ttlSecs = 240, enrollmentId, holdAccessPut = false, useRenderTab = false, secondAccess } = {}) {
+async function settingsRolesHarness({ roles = [{ role_id: '111111111111111111', level: 'dashboard' }], caseDeleteRoles = [], revision = 'r1', ttlSecs = 240, enrollmentId, holdAccessPut = false, useRenderTab = false, secondAccess, owner = false } = {}) {
   const calls = [];
   const cfg = { settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '/' }, ...(enrollmentId ? { enrollment_id: enrollmentId } : {}) };
   let revNum = 1;
@@ -95,12 +95,13 @@ async function settingsRolesHarness({ roles = [{ role_id: '111111111111111111', 
       return holdAccessPut && url.endsWith('/access-roles') ? new Promise(resolve => { ackPut = () => resolve(reply()); }) : reply();
     }
     if (url.endsWith('/settings') && options.method === 'PUT') {
-      cfg.settings.prefix = body.prefix;
-      return response({ ok: true, config_patch: { kind: 'settings', scope: 'guild', settings: cfg.settings, prefix_present: true, prefix: body.prefix } });
+      const scope = url.includes('/0/') ? 'global' : 'guild';
+      return response({ ok: true, config_patch: { kind: 'settings', scope, settings: { ...cfg.settings, prefix: body.prefix }, prefix_present: true, prefix: body.prefix } });
     }
     return response(cfg);
   });
   if (secondAccess) h.app.state.guilds[1].access = secondAccess;
+  h.app.state.me.is_bot_owner = owner;
   h.app.state.config = cfg;
   h.app.state.tab = 'settings';
   (useRenderTab ? h.app.renderTab : h.app.tabSettings)();
@@ -109,6 +110,8 @@ async function settingsRolesHarness({ roles = [{ role_id: '111111111111111111', 
     h, calls,
     panel: () => h.document.querySelector('.test-panel') ?? h.document,
     rows: () => [...h.document.querySelectorAll('.access-role-row')],
+    values: () => [...h.document.querySelectorAll('.access-role-row')].map(row =>
+      [row.querySelector('.picker-chips > li')?.getAttribute('title') ?? '', row.querySelector('select').value]),
     puts: (suffix) => calls.filter(c => c.method === 'PUT' && (!suffix || c.url.endsWith(suffix))),
     ackPut: () => ackPut,
   };
@@ -510,6 +513,7 @@ test('workspace access and preview profiles match navigation and available contr
     await visit('settings', true);
     const settingsText = h.nodes.get('#content').textContent;
     for (const [cond, name] of [[hasBtn('Save'), 'settings save'], [settingsText.includes('Web UI access by role'), 'access roles'], [hasBtn('Save case-removal roles'), 'case removal'], [hasBtn('Copy'), 'copy']]) pushIf(cond, name);
+    assert.doesNotMatch(settingsText, /Global (defaults|prefix)/, label);
     if (label === 'settings') {
       assert.match(settingsText, /This server/);
       assert.doesNotMatch(settingsText, /Copy configuration|Web UI access by role|Case removal/);
@@ -570,10 +574,14 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   ]);
   assert.doesNotMatch(panel.textContent, /case removal[^.]*need Manage Server/);
   assertIconAction(iconAction(first.rows()[0], 'Remove role'), 'remove', 'Remove role');
-  for (const b of panel.querySelectorAll('.access-role-row button')) assert.ok(b.classList.contains('mantine-ActionIcon-root'));
+  for (const b of panel.querySelectorAll('.access-role-row button:not(.picker-chip-remove)')) assert.ok(b.classList.contains('mantine-ActionIcon-root'));
 
   await fire(button(panel, 'Add role'), 'click', {});
-  assert.deepEqual([first.rows().length, first.rows()[0].querySelector('input').value], [2, '111111111111111111']);
+  assert.deepEqual(first.values(), [['111111111111111111', 'dashboard'], ['', 'dashboard']]);
+  await fire(button(panel, 'Save access roles'), 'click', {});
+  assert.match(first.h.toast().textContent, /Choose a role in every row, or remove the empty row\./);
+  // Save takes the IDs still typed in both rows' boxes.
+  await setControl(first.rows()[0].querySelector('input'), '333333333333333333');
   await setControl(first.rows()[1].querySelector('input'), '<@&222222222222222222>');
   await setControl(first.rows()[1].querySelector('select'), 'settings', 'change');
   await fire(button(panel, 'Save access roles'), 'click', {});
@@ -581,7 +589,7 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   assert.equal(puts.length, 1);
   assert.equal(puts[0].url, '/api/guilds/987654321098765432/access-roles');
   assert.deepEqual(puts[0].body, {
-    roles: [{ role_id: '111111111111111111', level: 'dashboard' }, { role_id: '222222222222222222', level: 'settings' }],
+    roles: [{ role_id: '333333333333333333', level: 'dashboard' }, { role_id: '222222222222222222', level: 'settings' }],
     revision: 'revision-1',
   });
 
@@ -591,13 +599,12 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   assert.ok(!shared.h.elements.filter(n => n.localName === 'option').map(n => n.textContent).includes('Second'));
 
   const sp = shared.panel();
-  const caseInput = shared.h.elements.find(n => n.localName === 'input' && /comma-separated/.test(n.getAttribute('placeholder') || ''));
-  assert.equal(caseInput.value, '777');
-  await setControl(caseInput, '778');
+  assert.equal(caseRoles(shared.h), '777');
+  await setCaseRoles(shared.h, '778');
   await fire(button(sp, 'Add role'), 'click', {});
   await setControl(shared.rows()[0].querySelector('input'), '555');
   await fire(button(sp, 'Save access roles'), 'click', {});
-  assert.deepEqual([caseInput.value, Object.keys(shared.h.app.currentDrafts())], ['778', ['settings:roles']]);
+  assert.deepEqual([caseRoles(shared.h), Object.keys(shared.h.app.currentDrafts())], ['778', ['settings:roles']]);
   await fire(button(sp, 'Save case-removal roles'), 'click', {});
   assert.deepEqual({
     revisions: shared.puts().map(c => c.body.revision),
@@ -610,21 +617,45 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
   });
 });
 
+test('Settings roles put back or typed and cleared leave nothing unsaved', async () => {
+  const s = await settingsRolesHarness({ caseDeleteRoles: ['7', '8'], useRenderTab: true });
+  const box = () => s.rows()[0].querySelector('input');
+  await setCaseRoles(s.h, '8, 7');
+  assert.equal(s.h.app.isDirty(), false);
+  await setControl(box(), '55');
+  assert.equal(s.h.app.isDirty(), true);
+  await setControl(box(), '');
+  assert.equal(s.h.app.isDirty(), false);
+  // A removed row takes its typed text along, and new rows are separate.
+  await setControl(box(), '55');
+  await fire(button(s.panel(), 'Add role'), 'click');
+  await fire(button(s.panel(), 'Add role'), 'click');
+  await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
+  await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
+  assert.deepEqual([s.values(), Object.keys(s.h.app.currentDrafts())], [[['', 'dashboard']], ['settings:access-roles']]);
+});
+
 test('access-role drafts survive unrelated Settings saves and stay locked during delayed saves', async () => {
-  for (const removeAll of [false, true]) {
-    const s = await settingsRolesHarness({ enrollmentId: 'membership', useRenderTab: true });
+  const pickRole = async (row, id) => {
+    await setControl(row.querySelector('input'), id);
+    await fire(row.querySelector('input'), 'keydown', { key: 'Enter' });
+  };
+  // The bot owner's global prefix is its own draft group, so its save keeps the server's edits too.
+  for (const [removeAll, prefix, save] of [[false, '!', 'Save'], [true, '/', 'Save global prefix']]) {
+    const s = await settingsRolesHarness({ enrollmentId: 'membership', useRenderTab: true, owner: true });
     if (removeAll) {
-      await fire(s.rows()[0].querySelector('button'), 'click');
+      await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
     } else {
-      await setControl(s.rows()[0].querySelector('input'), '222222222222222222');
+      await pickRole(s.rows()[0], '222222222222222222');
       await setControl(s.rows()[0].querySelector('select'), 'settings', 'change');
       await fire(button(s.h.document, 'Add role'), 'click');
-      await setControl(s.rows()[1].querySelector('input'), '333333333333333333');
+      await pickRole(s.rows()[1], '333333333333333333');
     }
     assert.equal(s.h.app.isDirty(), true);
-    await setControl(s.h.elements.find(n => n.localName === 'input' && n.value === '!'), '?');
-    await fire(button(s.h.document, 'Save'), 'click');
-    assert.deepEqual(s.rows().map(r => [r.querySelector('input').value, r.querySelector('select').value]),
+    await setControl(s.h.elements.find(n => n.localName === 'input' && n.value === prefix), '?');
+    await fire(button(s.h.document, save), 'click');
+    assert.equal(s.puts('/settings')[0].url, `/api/guilds/${removeAll ? '0' : '987654321098765432'}/settings`);
+    assert.deepEqual(s.values(),
       removeAll ? [] : [['222222222222222222', 'settings'], ['333333333333333333', 'dashboard']]);
     assert.equal(s.h.app.isDirty(), true);
     await clickButton(s.h.document, 'Save access roles');
@@ -636,7 +667,7 @@ test('access-role drafts survive unrelated Settings saves and stay locked during
   const locked = await settingsRolesHarness({ holdAccessPut: true, useRenderTab: true });
   const role = () => locked.rows()[0].querySelector('input');
   const level = () => locked.rows()[0].querySelector('select');
-  await setControl(role(), '222222222222222222');
+  await pickRole(locked.rows()[0], '222222222222222222');
   await setControl(level(), 'settings', 'change');
   assert.equal(locked.h.app.isDirty(), true);
   await fire(button(locked.h.document, 'Save access roles'), 'click');
@@ -653,8 +684,8 @@ test('access-role drafts survive unrelated Settings saves and stay locked during
   }
   assert.deepEqual({
     busy: locked.h.app.isBusy(), roleDisabled: role().disabled, levelDisabled: level().disabled,
-    role: role().value, level: level().value, dirty: locked.h.app.isDirty(),
-  }, { busy: false, roleDisabled: false, levelDisabled: false, role: '222222222222222222', level: 'settings', dirty: false });
+    values: locked.values(), dirty: locked.h.app.isDirty(),
+  }, { busy: false, roleDisabled: false, levelDisabled: false, values: [['222222222222222222', 'settings']], dirty: false });
 });
 
 test('log action cancel controls and incomplete server discovery recovery match role access', async () => {

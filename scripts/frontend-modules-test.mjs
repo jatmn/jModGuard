@@ -191,7 +191,7 @@ import {
   memoryLimitBytes,
   resourceFreshness,
 } from "../frontend/resource-format.js";
-import { parseLogFilterId, parseSnowflake, splitIds } from "../frontend/snowflake.js";
+import { parseLogFilterId, parseSnowflake } from "../frontend/snowflake.js";
 
 test("api-client builds API and cross-origin auth URLs cleanly", () => {
   assert.equal(apiBase({ JMODGUARD_API_BASE: "" }), "");
@@ -269,7 +269,7 @@ test("api-client canonicalizes save bodies, scopes enrollment headers, and class
   assert.equal(botActionPhase(null), "invalid");
 });
 
-test("snowflake parses raw IDs, mentions, channel URLs, and comma-separated lists", () => {
+test("snowflake parses raw IDs, mentions, and channel URLs", () => {
   assert.equal(parseSnowflake(" 1234567890 "), "1234567890");
   assert.equal(parseSnowflake("<@!987654321>"), "987654321");
   assert.equal(parseSnowflake("<#555666777>"), "555666777");
@@ -281,9 +281,6 @@ test("snowflake parses raw IDs, mentions, channel URLs, and comma-separated list
   assert.equal(parseLogFilterId("<#123>", "user"), "");
   assert.equal(parseLogFilterId("https://ptb.discord.com/channels/1/999/", "channel"), "999");
   assert.equal(parseLogFilterId("0000", "user"), "");
-
-  assert.deepEqual(splitIds("111, <@222>, https://discord.com/channels/1/333 , "), ["111", "222", "333"]);
-  assert.throws(() => splitIds("111, nope"), /Enter Discord IDs/);
 });
 
 test("resource-format computes scaling, freshness and memory units", () => {

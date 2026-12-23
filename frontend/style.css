@@ -271,7 +271,22 @@ body { background: var(--bg); }
 .admin-section > .editor-section-title { color: var(--bad); }
 .ban-options { display: inline-flex; align-items: center; gap: .25rem; }
 .ban-behavior { min-width: 0; }
-.access-role-row { align-items: flex-end; }
+/* Settings: short cards share a line, sized in rem so enlarged text stacks them. The access-role list and the
+   Administrator box take a whole line. */
+.settings-cards { display: flex; flex-wrap: wrap; gap: var(--ui-gap); }
+.settings-cards > * { flex: 1 1 20rem; min-width: 0; }
+.settings-cards > :is(.settings-wide, .admin-section) { flex-basis: 100%; margin-block: 0; }
+.settings-cards > :only-child { max-width: 44rem; }
+.settings-cards :is(.form-row, .form-actions, .good-to-know) { margin-bottom: 0; }
+.settings-cards .field > .field-help { margin-top: .25rem; }
+.settings-cards .id-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: .25rem .625rem; }
+.settings-cards .id-picker .fieldset-legend { margin-bottom: .25rem; }
+.settings-cards .picker-chips { margin: 0; }
+.prefix-input { max-width: 7rem; }
+.access-role-row + .access-role-row { padding-top: .625rem; border-top: 1px solid var(--shell-border); }
+.access-role-row > .id-picker { flex-grow: 3; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr)); align-items: end; }
+.access-role-row .err { grid-column: 1 / -1; }
+.access-role-level { display: flex; align-items: center; gap: .5rem; }
 .last-updated { font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; }
 .id-picker .fieldset { padding: 0; gap: .25rem; }
 .id-picker .mantine-InputWrapper-root { width: 100%; }

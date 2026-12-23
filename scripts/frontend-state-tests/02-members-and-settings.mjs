@@ -15,6 +15,7 @@ import {
   bansView,
   button,
   caseDialog,
+  caseRoles,
   casesView,
   chooseOption,
   clickButton,
@@ -27,6 +28,7 @@ import {
   queuedAction,
   ruleSaveHarness,
   runMemberPoll,
+  setCaseRoles,
   settingsHarness,
   visibility,
 } from './shared.mjs';
@@ -1056,7 +1058,6 @@ test('partial settings actions preserve dirty sibling fields in the same card', 
   assert.equal(h.app.isDirty(), true);
 });
 
-const roleInput = h => h.elements.find(n => n.localName === 'input' && /role id.*comma-separated/i.test(n.getAttribute('placeholder') || ''));
 const ROLE_READ = '/access-roles?include_case_delete_roles=true';
 
 // Opens Settings and answers each role request as `${method} ${path after the guild}`.
@@ -1093,11 +1094,11 @@ test('legacy role reads keep each card paired with its own revision', async () =
   assert.ok(contentButton(h, 'Save access roles'));
 
   assert.equal(Object.keys(h.app.currentDrafts()).length, 0, 'server-loaded roles must become the saved baseline');
-  await typeValue(roleInput(h), '1, 2');
+  await setCaseRoles(h, '1, 2');
   await clickContent(h, 'Save case-removal roles');
   assert.equal(h.app.isDirty(), false, 'an acknowledged role save must not remain unsaved');
   await typeValue(inputWithValue(h, '!'), '?');
-  await typeValue(roleInput(h), '2');
+  await setCaseRoles(h, '2');
   await clickContent(h, 'Save case-removal roles');
   assert.equal(h.app.isDirty(), true, 'an unrelated settings draft must remain dirty');
   assert.deepEqual(sent('PUT /case-delete-roles').map(c => c.body.revision), ['revision-2', 'revision-3']);
@@ -1119,8 +1120,9 @@ for (const [status, code] of [[503, 'unavailable'], [401, 'auth_lost'], [403, 'g
     const caseReads = sent('POST /case-delete-roles');
     assert.equal(caseReads.length, status === 503 ? 1 : 0);
     if (status !== 503) return;
-    assert.equal(roleInput(h).value, '777');
-    await typeValue(roleInput(h), '778');
+    assert.equal(caseRoles(h), '777');
+    assert.match(h.document.querySelector('#content').textContent, /Couldn't load the roles\. Reload the page to try again\./);
+    await setCaseRoles(h, '778');
     await clickContent(h, 'Save case-removal roles');
     const [save] = sent('PUT /case-delete-roles');
     assert.deepEqual(save.body, { roles: ['778'], revision: 'case-revision' });
@@ -1131,10 +1133,10 @@ for (const [status, code] of [[503, 'unavailable'], [401, 'auth_lost'], [403, 'g
 
 test('case-delete-role save rejects invalid IDs instead of clearing roles', async () => {
   const { h, sent } = await rolesPage(() => response({ roles: [], case_delete_roles: ['1'], revision: 'revision-1' }));
-  roleInput(h).value = 'moderators';
+  await setCaseRoles(h, 'moderators');
   await clickContent(h, 'Save case-removal roles');
   assert.equal(sent('PUT /case-delete-roles').length, 0);
-  assert.match(h.toast().textContent, /digits, mentions, or channel URLs/);
+  assert.match(h.toast().textContent, /Fix the ID fields marked in red/);
 });
 
 const logRow = (event = 'member_join', channel = '111', extra = {}) => ({ event, effective: channel, guild_override: channel, global: null, ...extra });
@@ -1151,7 +1153,8 @@ const lostSaves = {
   ignore: {
     tab: 'logchannels', path: '/logfilters/message_edit', button: 'Save ignores', typed: '9007199254740993', current: '9007199254740995', initialReads: 0,
     config: () => ignoreConfig(),
-    field: h => h.elements.find(n => n.localName === 'textarea'),
+    enter: (h, ids) => typeValue(h.elements.find(n => n.localName === 'textarea'), ids),
+    shown: h => h.elements.find(n => n.localName === 'textarea').value,
     acknowledged: { ignore: { users: ['9007199254740993'], channels: [] } },
     read(url) {
       assert.ok(url.endsWith('/config'), url);
@@ -1161,7 +1164,8 @@ const lostSaves = {
   role: {
     tab: 'settings', path: '/case-delete-roles', button: 'Save case-removal roles', typed: '2', current: '3', initialReads: 1,
     config: () => ({ enrollment_id: 'membership', settings: { prefix: '!', bot_name: '' }, settings_override: {}, global_settings: { prefix: '/' } }),
-    field: roleInput,
+    enter: setCaseRoles,
+    shown: caseRoles,
     acknowledged: { revision: 'revision-2' },
     read(url, first) {
       assert.ok(url.endsWith(first ? ROLE_READ : '/case-delete-roles'), url);
@@ -1180,6 +1184,7 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
         if (++writes === 1) throw new Error('acknowledgement lost');
         return response({ revision: 'revision-4' });
       }
+      if (url.endsWith('/server-names')) return response({});
       const initial = ++reads <= editor.initialReads;
       const current = editor.read(url, initial);
       if (unavailable && !initial) throw new Error('current value unavailable');
@@ -1190,13 +1195,13 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
     h.app.state.tab = editor.tab;
     h.app.renderTab();
     await settle();
-    await typeValue(editor.field(h), editor.typed);
+    await editor.enter(h, editor.typed);
     await clickContent(h, editor.button);
     await clickContent(h, editor.button);
     assert.deepEqual(lookups(puts), ['0', '1']);
     assert.equal(reads, editor.initialReads + 1, 'recovery must read the current value');
     if (failRead) {
-      assert.equal(editor.field(h).value, editor.typed);
+      assert.equal(editor.shown(h), editor.typed);
       assert.equal(h.app.isDirty(), true);
       assert.match(h.toast().textContent, /current value unavailable/);
       assert.equal(heldSaves(), 1);
@@ -1207,14 +1212,14 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
     assert.equal(new Set(saveIds(puts)).size, 1, 'every lookup names the original save');
     assert.ok(puts.every(({ url }) => url === `/api/guilds/${GUILD}${editor.path}`));
     assert.equal(writes, 1, 'reconciliation must never submit a new mutation');
-    assert.equal(editor.field(h).value, editor.current);
+    assert.equal(editor.shown(h), editor.current);
     assert.equal(h.app.isDirty(), false);
     assert.equal(heldSaves(), 0);
     if (kind === 'ignore') {
       assert.deepEqual([...h.app.state.config.log_channels[0].ignore.users], ['9007199254740995']);
       return;
     }
-    await typeValue(editor.field(h), '4');
+    await editor.enter(h, '4');
     await clickContent(h, editor.button);
     assert.equal(writes, 2);
     assert.equal(puts.at(-1).body.revision, 'revision-3', 'next mutation must use the reconciled revision');

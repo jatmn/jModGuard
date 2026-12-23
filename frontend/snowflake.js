@@ -31,20 +31,3 @@ export function parseLogFilterId(raw, kind) {
   const id = match?.[1] || url?.[1] || (/^\d+$/.test(value) ? value : "");
   return id && /[1-9]/.test(id) ? id : "";
 }
-
-/**
- * @param {unknown} s
- * @returns {string[]}
- */
-export function splitIds(s) {
-  /** @type {string[]} */
-  const ids = [];
-  for (const raw of String(s ?? "").split(",")) {
-    const token = raw.trim();
-    if (!token) continue;
-    const id = parseSnowflake(token);
-    if (!id) throw new Error("Enter Discord IDs as digits, mentions, or channel URLs");
-    ids.push(id);
-  }
-  return ids;
-}

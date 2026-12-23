@@ -651,7 +651,7 @@ function currentConfig() {
   return /** @type {WorkspaceConfig} */ (state.config);
 }
 
-const { useServerNames, IdPicker, PickerChip, flushPendingIds } = createIdPicker({
+const { useServerNames, IdPicker, PickerChip, flushPendingIds, useDraftIds } = createIdPicker({
   ActionButton,
   FieldInput,
   FieldSelect,
@@ -660,6 +660,7 @@ const { useServerNames, IdPicker, PickerChip, flushPendingIds } = createIdPicker
   getGuildId: currentGuildId,
   markDirty,
   toast,
+  ui,
 });
 
 const rulesUi = createRulesTab({
@@ -817,15 +818,19 @@ const { tabAnalytics, clearAnalyticsCache } = createCommandCenterTab({
 
 const { tabSettings } = createSettingsTab({
   ActionButton,
+  AdministratorSection,
   FieldInput,
   FieldSelect,
   IconButton,
+  IdPicker,
   ListCard,
+  PickerChip,
   api,
   apiRead,
   canManageServer,
   confirmAction,
   currentDrafts,
+  flushPendingIds,
   getConfig: currentConfig,
   getGuildId: currentGuildId,
   getGuilds: () => /** @type {readonly import("./api-types.d.ts").MeGuildWire[]} */ (state.guilds),
@@ -838,6 +843,8 @@ const { tabSettings } = createSettingsTab({
   selectedGuild: () => /** @type {import("./api-types.d.ts").MeGuildWire | undefined} */ (selectedGuild()),
   toast,
   ui,
+  useDraftIds,
+  useServerNames,
 });
 
 const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({

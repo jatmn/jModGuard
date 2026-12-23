@@ -1149,6 +1149,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     events: { events: [], names: {} },
     members: { members: [] },
     'member-sync': { status: 'not_started', coverage: 'not_started' },
+    'server-names': { roles: [{ id: '9001', name: 'Helpers', color: 0 }], channels: [] },
     analytics: { series: [], heatmap: [], top_rules: [], mod_action_kinds: [], moderators: [] },
   };
   const h = harness(async (url) => {
@@ -1187,10 +1188,15 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     }
   }
 
-  // Preview mode AccessRolesCard uses Sentinel .sf-list instead of a raw <ul>.
-  h.app.state.me = { user: { id: '1' }, preview: { profile: 'administrator', guild_id: h.app.state.guildId } };
+  // The bot owner's global settings close the page in the Administrator box.
   await nav(h, 'settings');
-  assert.ok(h.document.querySelector('#content .sf-card .sf-list .sf-list-row'), 'preview AccessRolesCard renders .sf-list');
+  assert.match(contentOf(h).querySelector('.settings-cards > :last-child.admin-section').textContent, /Administrator.*Global defaults \(applies to all servers\).*Global prefix/);
+
+  // Preview mode AccessRolesCard uses Sentinel .sf-list instead of a raw <ul>, with role names, and hides the owner's box.
+  h.app.state.me = { user: { id: '1' }, is_bot_owner: true, preview: { profile: 'administrator', guild_id: h.app.state.guildId } };
+  await nav(h, 'settings');
+  assert.match(h.document.querySelector('#content .sf-card .sf-list .sf-list-row').textContent, /@Helpers.*Dashboard/);
+  assert.doesNotMatch(contentOf(h).textContent, /Global (defaults|prefix)/);
 });
 
 // Runs `script` in the built app, with `wait` and `editSettings` in scope, and returns the value it reports.

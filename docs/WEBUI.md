@@ -310,7 +310,8 @@ or access Updates, recovery, and global configuration.
 
 In an installation that retains Discord-based access, a Manage Server admin can
 let moderators use the WebUI without Manage Server. **Settings → Web UI access
-by role** maps Discord role IDs to a permission level in that server.
+by role** maps Discord roles to a permission level in that server. Roles are picked
+by name or by pasted ID or mention, as in the rule editor.
 
 | Level | Includes |
 |---|---|
@@ -322,7 +323,7 @@ Manage Server stays required for commands (a command plan can grant roles and ru
 bans, kicks and timeouts through the bot, and a command's allowed roles change who
 can run it), copying configuration, member import controls
 (Pause, Resume, Retry, **Reconcile from Discord**), case notes and the role list
-itself. Case removal, the Removed records view and case-removal role IDs stay with
+itself. Case removal, the Removed records view and case-removal roles stay with
 Administrators and the server owner. Global configuration, Administration (Updates),
 the Owner sections (including Bot Resources, Database Usage and Platform analytics) and **View as…**
 stay with the configured bot owner. Ban, unban and ban-reason edits keep
@@ -511,7 +512,7 @@ the workspace then refreshes current configuration. If that refresh fails, use
 | **Cases** | filter by action, outcome, subject and moderator (names from the stored member directory); select a row to open its case file in a dialog: header badges, who (subject and moderator or automod, with links to their Members page and other cases), why, a readable timeline, evidence as message cards with image previews and downloads, and Add note / Remove case record (removal never undoes Discord) |
 | **Deletions** | moderators of the server record, verify, preview, confirm and retry [deletion requests](DELETION-REQUESTS.md), and copy a private result for the requester. Shown to the server owner, Discord moderators (Kick, Ban, Manage Messages, Timeout Members, Manage Server or Administrator) and `moderator` or `settings` roles; a moderation permission alone shows only this tab. **Deletions (all servers)** is the bot owner's private version across every hosted server |
 | **Bot actions** | latest queued ban/unban/log-channel receipts with readable ban results; cancel unstarted work; force-cancel a stuck log-channel request so a new save can run (does not undo Discord) |
-| **Settings** | prefix, bot nickname (persisted immediately, then asynchronously applied/cleared on Discord by the bot; transient failures use persisted bounded backoff and permanent failures are shown for operator action; empty / `!setname` with no args / `/setname` without `name` all clear); global prefix (owner only); **copy config from another server** |
+| **Settings** | prefix, bot nickname (persisted immediately, then asynchronously applied/cleared on Discord by the bot; transient failures use persisted bounded backoff and permanent failures are shown for operator action; empty / `!setname` with no args / `/setname` without `name` all clear); delegated case-removal roles, picked by name; **copy config from another server**; Web UI access by role; for the bot owner, a red **Administrator** box at the end with the global prefix. Role edits open once the saved roles have loaded. Short cards sit side by side and stack on narrow screens or with enlarged text |
 
 In the **Server access** sidebar group, **Bot servers** lists the bot's servers
 for the configured owner and system admins. The **Owner** group appears only
