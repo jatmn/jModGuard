@@ -681,11 +681,11 @@ test('template field labels exclude control values and appearance survives block
   assert.deepEqual(
     [
       picker.isConnected,
-      h.document.querySelector('select[aria-label="Appearance"]').value,
+      h.document.querySelector('[aria-label="Appearance"] [aria-pressed="true"]').getAttribute('aria-label'),
       h.document.documentElement.dataset.theme,
       h.document.documentElement.dataset.mantineColorScheme,
     ],
-    [false, 'dark', 'dark', 'dark'],
+    [false, 'Dark theme', 'dark', 'dark'],
   );
   for (const label of h.nodes.get('#content').querySelectorAll('.field > label')) {
     assert.ok(['Message template', 'Save to'].includes(label.textContent));

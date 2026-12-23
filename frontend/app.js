@@ -1,5 +1,5 @@
 import { createState, useStore } from "./state.js";
-import { Appearance, useAppearance, WebuiTheme } from "./appearance.js";
+import { Appearance, AppearanceToggle, useAppearance, WebuiTheme } from "./appearance.js";
 import {
   API_WARMUP_BUDGET_MS,
   ORIGIN_REACHABILITY_BUDGET_MS,
@@ -1300,7 +1300,7 @@ function Workspace({ appearance }) {
                 "div",
                 { className: "sf-rail-bottom" },
                 h(OwnerTools, { expanded: railExpanded }),
-                h(Appearance, { ...appearance, compact: true }),
+                h(AppearanceToggle, appearance),
                 h(
                   ActionButton,
                   {
@@ -1315,7 +1315,7 @@ function Workspace({ appearance }) {
                   h(
                     "span",
                     { className: railExpanded ? "sf-srv-meta" : "sr-only" },
-                    h("span", { id: "user-chip" }, account),
+                    h("span", { id: "user-chip", className: railExpanded ? "sf-srv-name" : undefined }, account),
                     h("span", { className: "sf-srv-status" }, "Sign out"),
                   ),
                 ),

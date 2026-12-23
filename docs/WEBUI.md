@@ -373,8 +373,8 @@ workspace pages or reload. Switching servers on the same page keeps it open.
 Other browser tabs return to icons as soon as you unpin the rail.
 **Collapse server rail** returns to icons immediately.
 
-At the end of the rail, use the sun icon to change **Appearance** or select your
-account card to **Sign out**. Bot owners also have **Administration** and, for
+At the end of the rail, the monitor, sun and moon buttons set **Appearance** to
+System, Light or Dark. Select your account card to **Sign out**. Bot owners also have **Administration** and, for
 servers they manage, a profile picker and **View as…**. In a preview, use
 **Exit preview** there. On narrow screens, you can scroll the server icons
 sideways while the rail controls stay in view. Open **Fleet & Access** from
@@ -813,7 +813,7 @@ matching, dry-run/enforcement behavior and hash-only retention.
 
 ### Appearance
 
-Choose Light, Dark, or System from the Appearance selector on the sign-in screen or sidebar. Light uses a pale blue workspace. Dark uses layered slate surfaces and muted dividers. Blue highlights keyboard focus, selections, and primary actions. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. Mantine components use the same panel, text, border, and blue accent tokens as the workspace.
+Choose Light, Dark, or System from the Appearance selector on the sign-in screen or the icon buttons in the server rail. Light uses a pale blue workspace. Dark uses layered slate surfaces and muted dividers. Blue highlights keyboard focus, selections, and primary actions. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. Mantine components use the same panel, text, border, and blue accent tokens as the workspace.
 
 ### Icons
 
@@ -843,7 +843,8 @@ icons appear beside their labels, including a purple bar chart for Command Cente
 for Members. Sidebar icons sit on small tiles to stay readable on the highlighted item and
 keep their labels for screen readers when collapsed. The server rail uses the same icon set for
 **Administration** (crown, blue), **View as…** (eye, blue), **Exit preview** (back arrow,
-gray) and **Sign out** (door with arrow, gray).
+gray) and **Sign out** (door with arrow, gray). Its **Appearance** buttons (monitor, sun,
+moon) use the text color and highlight the current choice.
 
 Icon colors are their own `--icon-*` palette in `frontend/style.css`, separate from the theme's
 primary and accent colors. Light and Dark use a lighter or darker shade of the same color, and

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "./icons.js";
-import { MantineProvider, NativeSelect, Notifications, Tooltip } from "../tools/webui/mantine.js";
+import { MantineProvider, NativeSelect, Notifications, UnstyledButton } from "../tools/webui/mantine.js";
 
 /** @type {import("@mantine/core").MantineColorSchemeManager} */
 const colorSchemeManager = {
@@ -354,12 +354,17 @@ function isAppearancePreference(value) {
 }
 
 export function useAppearance() {
-  const [preference, setPreference] = useState(/** @returns {AppearancePreference} */ () => {
+  const [preference, setSelected] = useState(/** @returns {AppearancePreference} */ () => {
     /** @type {string | null | undefined} */
     let saved;
     try { saved = window.localStorage.getItem("jmodguard.theme"); } catch (_) {}
     return isAppearancePreference(saved) ? saved : "system";
   });
+  /** @param {AppearancePreference} value */
+  const setPreference = value => {
+    setSelected(value);
+    try { window.localStorage.setItem("jmodguard.theme", value); } catch (_) {}
+  };
   const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
   const scheme = resolvedAppearance(appearanceSelection(preference), systemDark);
   useEffect(() => {
@@ -379,25 +384,32 @@ export function useAppearance() {
   return { preference, setPreference, scheme };
 }
 
-/** @param {{ preference: AppearancePreference, setPreference: (value: AppearancePreference) => void, compact?: boolean }} props */
-export function Appearance({ preference, setPreference, compact = false }) {
-  const picker = React.createElement(NativeSelect, {
-    size: "sm", "aria-label": "Appearance", value: preference,
-    ...(compact && {
-      className: "sf-icon-select",
-      withAria: false, // Let the tooltip supply aria-describedby instead of the field wrapper.
-      rightSection: React.createElement(Icon, { name: "sun", intent: "warning", className: "nav-icon" }),
-    }),
-    onChange: event => {
-      const value = event.target.value;
-      if (!isAppearancePreference(value)) return;
-      setPreference(value);
-      try { window.localStorage.setItem("jmodguard.theme", value); } catch (_) {}
-    },
-  }, ...["system", "light", "dark"].map(value =>
-    React.createElement("option", { key: value, value }, value.slice(0, 1).toUpperCase() + value.slice(1))));
-  return React.createElement("label", { className: "theme-picker" }, !compact && "Appearance ",
-    compact ? React.createElement(Tooltip, {
-      label: `Appearance — choose the System, Light or Dark theme (currently ${preference})`,
-    }, picker) : picker);
+/** @typedef {{ preference: AppearancePreference, setPreference: (value: AppearancePreference) => void }} AppearanceProps */
+/** @type {readonly [AppearancePreference, string, import("./icons.js").IconName][]} */
+const APPEARANCES = [["system", "System", "monitor"], ["light", "Light", "sun"], ["dark", "Dark", "moon"]];
+
+/** @param {AppearanceProps} props */
+export function Appearance({ preference, setPreference }) {
+  return React.createElement("label", { className: "theme-picker" }, "Appearance ",
+    React.createElement(NativeSelect, {
+      size: "sm", "aria-label": "Appearance", value: preference,
+      onChange: event => {
+        const value = event.target.value;
+        if (isAppearancePreference(value)) setPreference(value);
+      },
+    }, ...APPEARANCES.map(([value, label]) => React.createElement("option", { key: value, value }, label))));
+}
+
+// The same choice as icon buttons for the server rail.
+/** @param {AppearanceProps} props */
+export function AppearanceToggle({ preference, setPreference }) {
+  return React.createElement("div", { className: "sf-tri", role: "group", "aria-label": "Appearance" },
+    ...APPEARANCES.map(([value, label, icon]) => React.createElement(UnstyledButton, {
+      key: value,
+      type: "button",
+      "aria-label": `${label} theme`,
+      "aria-pressed": value === preference,
+      title: value === "system" ? "System theme (follows your device)" : `${label} theme`,
+      onClick: () => setPreference(value),
+    }, React.createElement(Icon, { name: icon }))));
 }
