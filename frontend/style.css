@@ -371,9 +371,12 @@ body { background: var(--bg); }
 .template-preview .discord-markdown a { color: var(--accent); text-decoration: underline; }
 .preview-spoiler { display: inline-block; }
 .preview-spoiler summary { cursor: pointer; }
-/* One box per event, so the owner's scope choice sits beside its hint to stay short. */
-.template-card .admin-section { display: grid; grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 15.625rem); gap: .25rem 1rem; margin-block: 0; }
-.template-card .admin-section > .field { grid-area: 1 / 2 / span 2; }
+.template-card .admin-section { margin-block: 0; }
+/* One box per event, so the owner's scope choice sits beside its hint to stay short. In rem, so enlarged text stacks them. */
+@media (min-width: 48rem) {
+  .template-card .admin-section { display: grid; grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 15.625rem); gap: .25rem 1rem; }
+  .template-card .admin-section > .field { grid-area: 1 / 2 / span 2; }
+}
 .editor-footer { display: flex; justify-content: flex-end; padding-top: .75rem; border-top: 1px solid var(--shell-border); }
 .routing-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; align-items: end; gap: .75rem; }
 .routing-fields .field { margin: 0; }
@@ -404,7 +407,6 @@ body { background: var(--bg); }
   .sf-confirm-footer .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center; line-height: 1.25; }
   .editor-columns { grid-template-columns: minmax(0, 1fr); }
   .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
-  .template-card .admin-section { display: flex; gap: .5rem; }
   .editor-footer { justify-content: flex-start; }
   .editor-footer .row { flex-wrap: wrap; }
 }
