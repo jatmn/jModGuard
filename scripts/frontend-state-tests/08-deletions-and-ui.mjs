@@ -1174,7 +1174,12 @@ test('workspace cards and emptyPanel render Sentinel Paper cards without daisy c
 test('in-app Sentinel confirmation modal handles Cancel, Close, Accept, destructive tone and never calls native confirm', async () => {
   const deleted = [];
   const h = harness(async (url, opts) => {
-    if (url === '/api/system-admins') return response({ admins: [{ grant_id: 'g1', user_id: '555000111' }] });
+    if (url === '/api/system-admins') {
+      return response({
+        admins: [{ grant_id: 'g1', user_id: '555000111' }, { grant_id: 'g2', user_id: '555000222' }],
+        names: { 555000111: { display_name: 'Kit', username: 'kit.mod' } },
+      });
+    }
     if (url.startsWith('/api/system-admins/') && opts?.method === 'DELETE') {
       deleted.push(url);
       return response({ changed: true });
@@ -1183,6 +1188,7 @@ test('in-app Sentinel confirmation modal handles Cancel, Close, Accept, destruct
   }, new Map(), new Map(), null);
   h.app.state.me = { user: { id: '1' }, is_bot_owner: true };
   await nav(h, 'system-admins');
+  assert.deepEqual([...contentOf(h).querySelectorAll('.ban-person-text')].map(n => n.textContent), ['Kit@kit.mod555000111', 'Discord user555000222']);
   const dialog = () => h.document.querySelector('[data-confirm-dialog]');
   async function openDialog() {
     await clickButton(contentOf(h), 'Revoke access');
@@ -1202,7 +1208,7 @@ test('in-app Sentinel confirmation modal handles Cancel, Close, Accept, destruct
   assert.equal(h.document.getElementById(dialog().getAttribute('aria-labelledby')), titleEl, 'aria-labelledby resolves to Modal.Title');
   assert.equal(h.document.getElementById(dialog().getAttribute('aria-describedby'))?.textContent, msgEl.textContent, 'aria-describedby resolves to the confirmation message only (excluding footer buttons)');
   assert.match(titleEl.textContent, /Revoke system admin/);
-  assert.match(msgEl.textContent, /555000111/);
+  assert.equal(msgEl.textContent, 'Revoke system admin access for Kit (@kit.mod), Discord user 555000111?');
   assert.equal(dialog().querySelector('[data-confirm-accept]').style.getPropertyValue('--button-bg'), 'var(--bad)', 'destructive confirm uses red filled button');
   await closeDialog('Cancel', '[data-confirm-cancel]', []);
 
@@ -1226,6 +1232,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     '/api/server-enrollments/pending': {
       admin_requests: [{ request_id: 'ar1', user_id: '333' }],
       requests: [{ request_id: 'er1', guild_id: '444', guild_name: 'Alpha', user_id: '333', needs_admin_approval: false }],
+      names: { 333: { display_name: 'Ada', username: null } },
     },
     '/api/server-admins': { admins: [{ grant_id: 'ga1', user_id: '333', server_limit: 2, guilds: [grantedServer] }] },
     '/api/owner-servers': { servers: [{ guild_id: '987654321098765432', name: 'First', active: true, member_count: 5, enrollment_id: 'e1' }] },
@@ -1268,6 +1275,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     assert.ok(contentOf(h).querySelector('.page-header h2'), `${tab} renders .page-header h2`);
     assert.ok(contentOf(h).querySelector('.sf-card :is(.sf-list .sf-list-row, .record-table tbody .ban-person)'), `${tab} renders its records inside SentinelCard`);
     assert.equal(contentOf(h).querySelector('.list, .list-row, .list-col-grow'), null, `${tab} has no bare .list/.list-row/.list-col-grow`);
+    if (tab === 'server-approvals') assert.deepEqual([...contentOf(h).querySelectorAll('.ban-person-name')].map(n => n.textContent), ['Ada', 'Alpha', 'Ada'], 'both request lists name the applicant');
   }
 
   for (const tab of ['cases', 'bans', 'members', 'events', 'actions', 'servers', 'badwords', 'known-spam', 'known-bad-images', 'templates', 'commands', 'logchannels', 'settings', 'deletions', 'owner-deletions', 'analytics']) {

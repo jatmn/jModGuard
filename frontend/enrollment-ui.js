@@ -6,7 +6,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button, NativeSelect, Table, TextInput } from "../tools/webui/mantine.js";
 import { apiErrorCode, apiErrorStatus, botActionPhase } from "./api-client.js";
-import { banPerson } from "./case-format.js";
+import { banPerson, banPersonText } from "./case-format.js";
 import { MANAGED_SERVER_STATUS, rankedManagedServerPage } from "./enrollment-model.js";
 import { Icon } from "./icons.js";
 import { ListStateRow, ListStateText } from "./list-controls.js";
@@ -62,6 +62,7 @@ const DESTINATION_STATES = {
 /**
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
  * @typedef {import("./api-types.d.ts").ChangedResponseWire} ChangedResponseWire
+ * @typedef {Readonly<Record<string, import("./api-types.d.ts").DirectoryNameEntryWire>>} AccountNames
  * @typedef {import("./api-types.d.ts").DirectoryOverviewResponseWire} DirectoryOverviewResponseWire
  * @typedef {import("./api-types.d.ts").EnrollmentsResponseWire} EnrollmentsResponseWire
  * @typedef {import("./api-types.d.ts").InstallUrlResponseWire} InstallUrlResponseWire
@@ -247,12 +248,24 @@ export function createEnrollmentTabs(deps) {
   }
 
   /**
-   * The access reads return a Discord ID without a name.
+   * The access reads name only the people jModGuard has a name saved for.
    *
-   * @param {{ id: string }} props
+   * @param {{ id: string, names: AccountNames | undefined }} props
    */
-  function AccountCell({ id }) {
-    return h(BanPersonCell, { person: banPerson(id, null, "Discord user", null), label: "user" });
+  function AccountCell({ id, names }) {
+    const person = banPerson(id, null, null, names);
+    return h(BanPersonCell, { person: { ...person, name: person.name || "Discord user" }, label: "user" });
+  }
+
+  /**
+   * An account in a confirmation. The ID always shows: it is what the action uses.
+   *
+   * @param {string} id
+   * @param {AccountNames | undefined} names
+   */
+  function accountText(id, names) {
+    const person = banPerson(id, null, null, names);
+    return person.name ? `${banPersonText(person)}, Discord user ${id}` : `Discord user ${id}`;
   }
 
   // A departure's request identity is saved before the first submission and kept
@@ -583,7 +596,7 @@ export function createEnrollmentTabs(deps) {
     return h(ListCard, { title: "Server admin requests" },
       h("ul", { className: "sf-list" }, applications.map((application) =>
         h("li", { key: application.request_id, className: "sf-list-row" },
-          h("div", { className: "sf-list-main" }, h(AccountCell, { id: application.user_id })),
+          h("div", { className: "sf-list-main" }, h(AccountCell, { id: application.user_id, names: result.data?.names })),
           h(EnrollmentReviewButtons, {
             requestId: application.request_id,
             path: `/api/server-admin-requests/${application.user_id}`,
@@ -609,7 +622,7 @@ export function createEnrollmentTabs(deps) {
             h("div", { className: "sf-list-main" },
               h(ServerCell, { id: request.guild_id, name: request.guild_name },
                 request.needs_admin_approval && h("span", { className: "muted" }, "Approve the server admin request first."))),
-            h("div", { className: "sf-list-main" }, h(AccountCell, { id: request.user_id })),
+            h("div", { className: "sf-list-main" }, h(AccountCell, { id: request.user_id, names: result.data?.names })),
             h(EnrollmentReviewButtons, {
               requestId: request.request_id,
               path: `/api/server-enrollments/${request.guild_id}`,
@@ -629,7 +642,7 @@ export function createEnrollmentTabs(deps) {
     /** @param {SystemAdminGrantWire} admin */
     const revoke = async (admin) => {
       if (
-        !(await confirmAction(`Revoke system admin access for Discord user ${admin.user_id}?`, {
+        !(await confirmAction(`Revoke system admin access for ${accountText(admin.user_id, grants.data?.names)}?`, {
           title: "Revoke system admin",
           confirmLabel: "Revoke access",
           destructive: true,
@@ -656,7 +669,7 @@ export function createEnrollmentTabs(deps) {
       h(ListCard, { title: "Current system admins" }, admins.length
         ? h("ul", { className: "sf-list" }, admins.map((admin) =>
             h("li", { key: admin.grant_id, className: "sf-list-row" },
-              h("div", { className: "sf-list-main" }, h(AccountCell, { id: admin.user_id })),
+              h("div", { className: "sf-list-main" }, h(AccountCell, { id: admin.user_id, names: grants.data?.names })),
               h("div", { className: "sf-list-actions" },
                 h(ActionButton, { size: "sm", variant: "outline", color: "red", onClick: () => revoke(admin) }, "Revoke access")),
             ),
@@ -1091,13 +1104,14 @@ export function createEnrollmentTabs(deps) {
   /**
    * @param {{
    *   admin: ManagedServerAdminWire,
+   *   names: AccountNames | undefined,
    *   refresh: () => void,
    *   limit: string,
    *   setLimitDraft: (value: string | null) => void,
    *   "aria-rowindex"?: number,
    * }} props
    */
-  function ServerAdminRow({ admin, refresh, limit, setLimitDraft, "aria-rowindex": ariaRowIndex }) {
+  function ServerAdminRow({ admin, names, refresh, limit, setLimitDraft, "aria-rowindex": ariaRowIndex }) {
     const limitValue = parseEnrollmentLimit(limit);
     const validLimit = limitValue !== null;
     const path = `/api/server-admins/${admin.user_id}`;
@@ -1119,7 +1133,7 @@ export function createEnrollmentTabs(deps) {
       refresh();
     };
     return h(Table.Tr, { "aria-rowindex": ariaRowIndex },
-      h(Table.Th, { scope: "row" }, h(AccountCell, { id: admin.user_id })),
+      h(Table.Th, { scope: "row" }, h(AccountCell, { id: admin.user_id, names })),
       h(Table.Td, null, !Array.isArray(admin.guilds) ? "Server details unavailable"
         : admin.guilds.length ? h("ul", { className: "sf-inline-list" }, admin.guilds.map((guild) => {
           const label = `Revoke access to ${guild.guild_name || `Server ${guild.guild_id}`}`;
@@ -1133,7 +1147,7 @@ export function createEnrollmentTabs(deps) {
                 type: "button",
                 onClick: async () => {
                   if (
-                    !(await confirmAction(`${label} for Discord user ${admin.user_id}?`, {
+                    !(await confirmAction(`${label} for ${accountText(admin.user_id, names)}?`, {
                       title: "Revoke server access",
                       confirmLabel: "Revoke access",
                       destructive: true,
@@ -1185,7 +1199,7 @@ export function createEnrollmentTabs(deps) {
         type: "button",
         onClick: async () => {
           if (
-            !(await confirmAction(`Revoke this server admin grant for Discord user ${admin.user_id}?`, {
+            !(await confirmAction(`Revoke this server admin grant for ${accountText(admin.user_id, names)}?`, {
               title: "Revoke server admin grant",
               confirmLabel: "Revoke grant",
               destructive: true,
@@ -1251,6 +1265,7 @@ export function createEnrollmentTabs(deps) {
           renderRow: (admin) => h(ServerAdminRow, {
             key: admin.grant_id,
             admin,
+            names: result.data?.names,
             refresh,
             limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
             setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),

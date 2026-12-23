@@ -1915,11 +1915,13 @@ export interface ManagedServerAdminWire extends ServerAdminGrantWire {
 
 export interface ServerAdminsListResponseWire {
   readonly admins: readonly ManagedServerAdminWire[];
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
 }
 
 export interface ServerEnrollmentReviewQueueWire {
   readonly admin_requests: readonly ServerAdminRequestWire[];
   readonly requests: readonly ServerEnrollmentRequestWire[];
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
 }
 
 export interface AdminRequestSummaryWire {
@@ -1966,6 +1968,7 @@ export interface SystemAdminGrantWire {
 
 export interface SystemAdminsListResponseWire {
   readonly admins: readonly SystemAdminGrantWire[];
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
 }
 
 export interface SystemAdminGrantBodyWire {

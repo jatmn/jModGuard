@@ -261,10 +261,11 @@ test('the Server admins page uses the reviewed grant and request when updating a
   const unused = { user_id: '444444444444444444', grant_id: 'd'.repeat(32), server_limit: 1, guilds: [] };
   let admins = [admin, unused];
   let pending = [{ ...second, user_id: userId }];
+  const names = { [userId]: { display_name: 'Ada', username: null } };
   const changes = [];
   const h = ownerHarness(async (url, options) => {
-    if (url === '/api/server-admins') return response({ admins });
-    if (url === '/api/server-enrollments/pending') return response({ requests: pending });
+    if (url === '/api/server-admins') return response({ admins, names });
+    if (url === '/api/server-enrollments/pending') return response({ requests: pending, names });
     const body = JSON.parse(options.body);
     changes.push([url, options.method, body]);
     if (url.endsWith('/approve')) { pending = []; second.status = 'active'; unused.server_limit = 5; }
@@ -273,13 +274,15 @@ test('the Server admins page uses the reviewed grant and request when updating a
     else admins = [unused];
     return response(null);
   });
+  const asked = [];
+  h.app.confirmUi.subscribe(() => asked.push(h.app.confirmUi.getSnapshot().dialog?.message));
   await nav(h, 'server-admins');
   const content = () => h.document.querySelector('#content');
   const row = () => [...content().querySelectorAll('tbody tr')].find(n => n.textContent.includes(userId));
   const rowInput = () => row().querySelector('input');
   const submit = () => row().querySelector('[type="submit"]');
-  assert.match(row().textContent, /Alpha.*Active.*Beta.*Pending approval/);
-  assert.match(content().textContent, /444444444444444444No servers/);
+  assert.match(row().textContent, /^AAda222222222222222222.*Alpha.*Active.*Beta.*Pending approval/);
+  assert.match(content().textContent, /Discord user444444444444444444No servers/);
   assert.ok(submit().disabled);
   for (const [val, disabled, msg] of [['-1', true, 'negative limit'], ['0', false, 'zero pauses requests'], ['3', false, 'positive limit']]) {
     await setControl(rowInput(), val);
@@ -303,6 +306,10 @@ test('the Server admins page uses the reviewed grant and request when updating a
   await clickButton(row(), 'Revoke grant');
   assert.equal(row(), undefined);
   assert.match(content().textContent, /444444444444444444/);
+  assert.deepEqual(asked.filter(Boolean), [
+    `Revoke access to Alpha for Ada, Discord user ${userId}?`,
+    `Revoke this server admin grant for Ada, Discord user ${userId}?`,
+  ]);
   assert.deepEqual(changes, [
     [`/api/server-enrollments/${second.guild_id}/approve`, 'POST', { request_id: second.request_id }],
     [`/api/server-admins/${userId}`, 'PUT', { grant_id: grantId, server_limit: 3 }],

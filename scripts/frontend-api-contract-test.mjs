@@ -1222,6 +1222,7 @@ test("session, access roles, and server enrollments wire contracts match fronten
     assert.ok(managedServerRoleLabel(role) !== null);
   }
   assert.equal(enrollments.sample_review_queue.admin_requests[0]?.origin_guild_id, "123456789012345678");
+  assert.equal(enrollments.sample_review_queue.names["9007199254740993"]?.display_name, "Moderator");
   assert.equal(enrollments.sample_admins_list.admins[0]?.user_id, "9007199254740993");
   assert.equal(enrollments.sample_admins_list.admins[0]?.server_limit, 5);
   assert.equal(enrollments.sample_admins_list.admins[0]?.guilds[0]?.status, "approved");

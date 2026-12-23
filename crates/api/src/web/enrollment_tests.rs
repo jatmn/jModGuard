@@ -10087,7 +10087,10 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
     assert_eq!(profile["guilds"][0]["id"], "10");
     f.owner_post_is(queue, "", 403).await;
     let empty = f.as_post_ok(&owner, queue, "").await;
-    assert_eq!(empty, json!({"admin_requests":[], "requests":[]}));
+    assert_eq!(
+        empty,
+        json!({"admin_requests":[], "requests":[], "names":{}})
+    );
 
     f.owner_post_is("/api/server-enrollments/30/request", "{}", 403)
         .await;
@@ -10319,7 +10322,7 @@ async fn server_enrollment_application_limits_successful_new_requests_for_preadd
     assert_eq!(
         f.as_post_ok(&owner, "/api/server-enrollments/pending", "")
             .await,
-        json!({"admin_requests":[], "requests":[]})
+        json!({"admin_requests":[], "requests":[], "names":{}})
     );
     assert!(
         db::query_events(&f.app.db, 20, None, None, 25)
@@ -10612,6 +10615,17 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     db::record_guild_join_info(&f.app.db, 55, "Observed server", None, None, 100)
         .await
         .unwrap();
+    // The newer name comes from a server the bot has since left.
+    db::enroll_guild(&f.app.db, 57, 200).await.unwrap();
+    db::record_guild_join_info(&f.app.db, 57, "Left server", None, None, 200)
+        .await
+        .unwrap();
+    for (guild, joined, name) in [(55, 100, "Old name"), (57, 200, "Ada")] {
+        db::record_guild_adder(&f.app.db, guild, joined, &actor.to_string(), name)
+            .await
+            .unwrap();
+    }
+    f.retire(57, 200).await;
 
     // This server joined directly after migration, without enrollment approval.
     db::enroll_guild(&f.app.db, 56, 100).await.unwrap();
@@ -10638,6 +10652,11 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     assert_eq!(rows[0]["guilds"][0]["guild_name"], "Observed server");
     assert_eq!(rows[0]["guilds"][0]["status"], "active");
     assert_eq!(rows[1]["guilds"], json!([]));
+    // The second admin has no saved name and stays in the list without one.
+    assert_eq!(
+        directory["names"],
+        json!({actor.to_string(): {"display_name": "Ada", "username": null}})
+    );
 
     let limit = |n| json!({ "grant_id": revision, "server_limit": n }).to_string();
     f.owner_ok("PUT", &actor_path, &limit(0)).await;
@@ -12490,6 +12509,8 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     let list = f.as_post_ok(&owner, "/api/system-admins", "").await;
     assert_eq!(list["admins"].as_array().unwrap().len(), 1);
     assert_eq!(list["admins"][0]["user_id"], "42");
+    let profile = json!({"display_name": "tester", "username": "tester"});
+    assert_eq!(list["names"], json!({"42": profile}), "the last sign-in");
     let revoke_body = json!({"grant_id": list["admins"][0]["grant_id"]}).to_string();
 
     let me = f.owner_post("/api/me", "").await;
@@ -12522,6 +12543,33 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     let pending = f.owner_post("/api/server-enrollments/pending", "").await;
     assert_eq!(pending["requests"][0]["guild_id"], "10");
     assert_eq!(pending["requests"][0]["user_id"], "55");
+    // A system admin gets the name Bot servers already shows for the applicant,
+    // never the one in a server's member directory.
+    f.activate(10).await;
+    let (store, scope) = f.live(10).await;
+    store
+        .initialize_member_directory(scope.clone(), 42, 1_000)
+        .await
+        .unwrap();
+    let member = (Some("member.name"), Some("Member"), Some("Server nickname"));
+    observe_test_member(&store, &scope, 55, member, (900, 1_500)).await;
+    db::record_guild_join_info(&f.app.db, 10, "Pending guild", None, None, 100)
+        .await
+        .unwrap();
+    // The bot saves the ID when Discord sent no name for whoever added it.
+    for (saved, shown) in [("55", Value::Null), ("Ada", json!("Ada"))] {
+        db::record_guild_adder(&f.app.db, 10, 100, "55", saved)
+            .await
+            .unwrap();
+        let named = f.owner_post("/api/server-enrollments/pending", "").await;
+        assert_eq!(named["names"]["55"]["display_name"], shown);
+    }
+    f.exec_batch("ALTER TABLE guild_join_info RENAME TO private_fixture_table")
+        .await;
+    let unnamed = f.owner_post("/api/server-enrollments/pending", "").await;
+    assert_eq!(unnamed, pending, "a failed lookup keeps the whole queue");
+    f.exec_batch("ALTER TABLE private_fixture_table RENAME TO guild_join_info")
+        .await;
     let review_body = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
     f.owner_post("/api/server-enrollments/10/approve", &review_body)
         .await;

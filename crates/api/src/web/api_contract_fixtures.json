@@ -4021,7 +4021,8 @@
           "server_limit": 5,
           "user_id": "9007199254740993"
         }
-      ]
+      ],
+      "names": {}
     },
     "sample_enrollments": {
       "admin_request": {
@@ -4130,6 +4131,16 @@
           "user_id": "234567890123456789"
         }
       ],
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      },
       "requests": [
         {
           "guild_id": "234567890123456789",
@@ -4986,7 +4997,17 @@
           "grant_id": "0123456789abcdef0123456789abcdef",
           "user_id": "9007199254740993"
         }
-      ]
+      ],
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      }
     },
     "sample_system_log_bodies": {
       "clear": {

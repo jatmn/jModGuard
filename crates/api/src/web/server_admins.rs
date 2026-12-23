@@ -1,4 +1,6 @@
 //! Instance-owner grants and the approved server enrollment flow.
+use super::cases::DirectoryNameEntry;
+use super::directory::account_names;
 use super::{
     ApiResult, AuthLost, NotAuthenticated, SessionStoreUnavailable, preview, require_auth,
     require_auth_for_guilds, session_owner, session_user_id, system_admins, trusted_web_origin,
@@ -9,6 +11,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -126,6 +129,14 @@ pub struct RequestRevision {
 #[derive(Debug, Serialize)]
 pub(super) struct ServerAdminsListResponse {
     pub(super) admins: Vec<db::ManagedServerAdmin>,
+    pub(super) names: BTreeMap<String, DirectoryNameEntry>,
+}
+
+#[derive(Serialize)]
+pub struct EnrollmentReviewResponse {
+    #[serde(flatten)]
+    pub(super) queue: db::ServerEnrollmentReviewQueue,
+    pub(super) names: BTreeMap<String, DirectoryNameEntry>,
 }
 
 pub(super) async fn grants(
@@ -134,9 +145,9 @@ pub(super) async fn grants(
     headers: HeaderMap,
 ) -> ApiResult<Json<ServerAdminsListResponse>> {
     owner_manage_grants(&app, &session, &headers).await?;
-    Ok(Json(ServerAdminsListResponse {
-        admins: db::list_server_admins(&app.db).await?,
-    }))
+    let admins = db::list_server_admins(&app.db).await?;
+    let names = account_names(&app, admins.iter().map(|admin| admin.grant.user_id)).await;
+    Ok(Json(ServerAdminsListResponse { admins, names }))
 }
 
 pub(super) async fn grant(
@@ -179,9 +190,13 @@ pub async fn pending(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<db::ServerEnrollmentReviewQueue>> {
+) -> ApiResult<Json<EnrollmentReviewResponse>> {
     enrollment_approver(&app, &session, &headers).await?;
-    Ok(Json(db::server_enrollment_review_queue(&app.db).await?))
+    let queue = db::server_enrollment_review_queue(&app.db).await?;
+    let admins = queue.admin_requests.iter().map(|request| request.user_id);
+    let servers = queue.requests.iter().map(|request| request.user_id);
+    let names = account_names(&app, admins.chain(servers)).await;
+    Ok(Json(EnrollmentReviewResponse { queue, names }))
 }
 
 pub(super) async fn approve(
