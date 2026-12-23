@@ -79,16 +79,6 @@ export function afterAllowed(result, next) {
 }
 
 /**
- * @param {string | number | null | undefined} joinedAtNs
- * @returns {string}
- */
-export function directoryTime(joinedAtNs) {
-  if (joinedAtNs === null || joinedAtNs === undefined || joinedAtNs === "") return "Unknown";
-  const date = new Date(Number(joinedAtNs) / 1e6);
-  return Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString(undefined, { timeZoneName: "short" });
-}
-
-/**
  * @param {{ guild_id?: string | number | null, icon_hash?: string | null }} server
  * @returns {string | null}
  */

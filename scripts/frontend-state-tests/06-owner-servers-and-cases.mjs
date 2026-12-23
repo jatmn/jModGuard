@@ -22,7 +22,7 @@ const tabIds = (h) => [...h.document.querySelectorAll('#tabs [data-tab]')].map(n
 const readCacheKeys = (session) => [...session.keys()].filter(key => key.startsWith('jmodguard.read:'));
 const readRefreshTimers = (h) => [...h.timers].filter(([, timer]) => timer.delay === 180000);
 const listTable = (root) => root.querySelector('table:has(th[aria-sort])');
-const directoryName = (h) => h.nodes.get('#content tbody tr td:first-child').textContent;
+const directoryName = (h) => h.nodes.get('#content tbody tr :is(.ban-person-name, td[colspan])').textContent;
 const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
 const triggerDebounce = (h) => [...h.timers.values()].find(timer => timer.delay === 300).fn();
 const setVis = async (h, state) => { visibility(h, state); await settle(); };
@@ -315,13 +315,15 @@ test('Bot servers directory renders facts, leave icon, and repeat enrollment acr
   const departed = { ...directoryServer, guild_id: '333333333333333333', name: null, icon_hash: null, member_count: null, added_by: null, added_by_name: null, active: false };
   const dir = await ownerDirectoryHarness({ servers: [directoryServer, departed] });
   assertShortHelp(dir.panel, 'Bot servers');
-  assertMatches(textOf(dir.panel), [/Every server the bot is in or has left, who added it and when\./, /Alpha/, /111111111111111111/, /Admin Ada \(222222222222222222\)/, /Unknown server/, /Departed/, /Active/]);
+  assertMatches(textOf(dir.panel), [/Every server the bot is in or has left, who added it and when\./, /Alpha/, /111111111111111111/, /Admin Ada222222222222222222/, /Unknown server333333333333333333/, /Departed/, /Active/]);
   assert.ok(dir.calls.every(c => c.url.endsWith('/api/owner-servers')));
   assertIconAction(iconAction(dir.panel, 'Remove'), 'leave', 'Remove');
-  assert.equal(assertIconRows(dir.panel), 1);
+  assert.equal(dir.panel.querySelectorAll('button[aria-label="Remove"]').length, 1, 'a departed server has nothing to remove');
 
-  let servers = [directoryServer];
+  let servers = Array.from({ length: 500 }, (_, index) => ({ ...directoryServer, guild_id: String(index + 1) }));
   const enroll = await ownerDirectoryHarness({ servers: () => servers, installUrl: INSTALL_URL });
+  assert.equal(enroll.panel.querySelectorAll('tbody tr').length, 500, 'the browser can find any server on the page');
+  servers = [directoryServer];
   const addServer = (root) => findNode(root, n => n.localName === 'a' && n.textContent === 'Add server');
   const link = addServer(enroll.panel);
   assert.deepEqual([enroll.calls[0].method, link?.getAttribute('href'), link.target, link.relList.contains('noopener')], ['POST', INSTALL_URL, '_blank', true]);
@@ -1816,7 +1818,7 @@ test('Bot servers cache revalidates on return, reload, schedule, visibility, and
   const other = harness(mock.fetchImpl, new Map(), session);
   other.app.state.me = { user: { id: '223456789012345678' } };
   await openServerDirectory(other);
-  assert.equal(directoryName(other), 'Loading…');
+  assert.equal(directoryName(other), 'Loading the directory…');
   await mock.releaseAndSettle();
   assert.equal(readCacheKeys(session).length, 2);
   other.app.handleAuthLoss(new Error('not authenticated'));
@@ -2076,7 +2078,7 @@ test('sign-out, enrollment changes, guild denials, rate limits, and malformed re
   hMal.session.set(key, JSON.stringify({ at: fixtureClockEpoch(), data: { servers: 'invalid' } }));
   const restored = harness(async () => { throw new Error('offline'); }, new Map(), hMal.session);
   await openServerDirectory(restored, false);
-  assert.equal(directoryName(restored), 'Loading…');
+  assert.equal(directoryName(restored), 'Loading the directory…');
   await settle();
   assert.match(directoryName(restored), /offline/);
 });

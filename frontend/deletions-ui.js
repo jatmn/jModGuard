@@ -17,6 +17,7 @@ import { parseSnowflake } from "./snowflake.js";
 import {
   DataTable,
   EntryBadge,
+  ListCard,
   NotesCard,
   SentinelCard,
   TimeCell,
@@ -130,14 +131,17 @@ const h = React.createElement;
  */
 
 /**
- * @param {{ request: Pick<DeletionRequest, "state" | "attention"> }} props
+ * @param {{ request: Pick<DeletionRequest, "state" | "attention">, servers?: number }} props
  */
-function DeletionStatus({ request }) {
+function DeletionStatus({ request, servers }) {
   const attentionText = request.attention ? DELETION_ATTENTION[request.attention] : null;
   return h(
     React.Fragment,
     null,
-    h(EntryBadge, { table: DELETION_STATES, value: request.state }),
+    h("div", { className: "row" },
+      h(EntryBadge, { table: DELETION_STATES, value: request.state }),
+      servers && h("span", null, `${servers} server${servers === 1 ? "" : "s"}`),
+    ),
     request.state === "attention" && h("p", { className: "err" }, attentionText || "The erasure stopped before finishing. Retry."),
   );
 }
@@ -285,6 +289,46 @@ function DeletionRequestControls({ request, call, onPreview, preview, where, dep
 }
 
 /**
+ * The form that starts a request, for one server or for every hosted server.
+ *
+ * @param {{
+ *   deps: DeletionsDeps,
+ *   title: string,
+ *   subject: string,
+ *   setSubject: (value: string) => void,
+ *   disabled?: boolean,
+ *   onRecord: () => Promise<void>,
+ *   children?: React.ReactNode,
+ * }} props
+ */
+function DeletionRecordCard({ deps, title, subject, setSubject, disabled, onRecord, children }) {
+  const { ActionButton, FieldInput } = deps;
+  return h(ListCard, { title },
+    h("div", { className: "row form-actions", "data-no-draft": true },
+      field("Requester's Discord user ID", h(FieldInput, {
+        type: "text",
+        inputMode: "numeric",
+        value: subject,
+        placeholder: "123456789012345678",
+        onChange: (event) => setSubject(event.target.value),
+      })),
+      h(ActionButton, { variant: "filled", disabled, onClick: onRecord }, "Record request"),
+    ),
+    children,
+  );
+}
+
+/**
+ * @param {{ deps: DeletionsDeps, id: string, account: string | null | undefined }} props
+ */
+function DeletionReference({ deps, id, account }) {
+  return h(React.Fragment, null,
+    h("div", null, `Reference ${deletionReference(id)}`),
+    account ? h(deps.IdChip, { id: account, label: "account" }) : h("small", { className: "muted" }, "Account ID removed"),
+  );
+}
+
+/**
  * @param {{ retention?: DeletionRetentionWire | null, operator?: boolean }} props
  */
 function DeletionNotes({ retention, operator }) {
@@ -428,7 +472,7 @@ function isDeletionConflict(error) {
  * @param {DeletionsDeps} deps
  */
 export function createDeletionTabs(deps) {
-  const { ActionButton, FieldInput, IdChip, apiRequest, getGuildId, isBotOwner, isPreview, selectedGuild, toast, useApiRead } = deps;
+  const { ActionButton, apiRequest, getGuildId, isBotOwner, isPreview, selectedGuild, toast, useApiRead } = deps;
 
   function TabDeletions() {
     const guildId = getGuildId();
@@ -484,25 +528,7 @@ export function createDeletionTabs(deps) {
         "Requests to remove someone's data from this server.",
         h(ActionButton, { variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      !isPreview() && h(
-        SentinelCard,
-        { component: "section" },
-        h(
-          "div",
-          { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Record a request"),
-          h("div", { className: "row form-actions deletion-record", "data-no-draft": true },
-            field("Requester's Discord user ID", h(FieldInput, {
-              type: "text",
-              inputMode: "numeric",
-              value: subject,
-              placeholder: "123456789012345678",
-              onChange: (event) => setSubject(event.target.value),
-            })),
-            h(ActionButton, { variant: "filled", disabled: !enrollment, onClick: record }, "Record request"),
-          ),
-        ),
-      ),
+      !isPreview() && h(DeletionRecordCard, { deps, title: "Record a request", subject, setSubject, disabled: !enrollment, onRecord: record }),
       h(
         SentinelCard,
         { component: "section", className: "sf-data-card" },
@@ -518,9 +544,7 @@ export function createDeletionTabs(deps) {
                 Table.Tr,
                 { key: request.request_id },
                 h(TimeCell, { ms: request.created_at_ms }),
-                h(Table.Td, null,
-                  h("div", null, `Reference ${deletionReference(request.request_id)}`),
-                  request.subject_id ? h(IdChip, { id: request.subject_id, label: "account" }) : h("small", { className: "muted" }, "Account ID removed")),
+                h(Table.Td, null, h(DeletionReference, { deps, id: request.request_id, account: request.subject_id })),
                 h(Table.Td, null, h(DeletionStatus, { request })),
                 h(Table.Td, null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where, deps })),
               )),
@@ -635,33 +659,16 @@ export function createDeletionTabs(deps) {
       pageHeader(
         "Deletions (all servers)",
         "Private requests that cover every server the bot hosts. Server moderators never see them.",
-        h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
+        h(ActionButton, { variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      unavailable.length > 0 &&
-        h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${unavailable.join(", ")}`),
       h(
-        SentinelCard,
-        { component: "section" },
-        h(
-          "div",
-          { className: "sf-card-body" },
-          h("h3", { className: "sf-card-title" }, "Record a request for every server"),
-          h("div", { className: "row form-actions", "data-no-draft": true },
-            field("Requester's Discord user ID", h(FieldInput, {
-              type: "text",
-              inputMode: "numeric",
-              value: subject,
-              placeholder: "123456789012345678",
-              onChange: (event) => setSubject(event.target.value),
-            })),
-            h(ActionButton, { variant: "filled", onClick: record }, "Record request"),
-          ),
-          pendingCreate && h(
-            "p",
-            { className: "muted" },
-            `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
-            h(Button, { type: "button", variant: "subtle", size: "xs", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
-          ),
+        DeletionRecordCard,
+        { deps, title: "Record a request for every server", subject, setSubject, onRecord: record },
+        pendingCreate && h(
+          "p",
+          { className: "muted" },
+          `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
+          h(Button, { type: "button", variant: "subtle", size: "xs", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
         ),
       ),
       h(
@@ -670,12 +677,13 @@ export function createDeletionTabs(deps) {
         h(
           "div",
           { className: "sf-card-body" },
+          unavailable.length > 0 &&
+            h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${unavailable.join(", ")}`),
           h(
             DataTable,
-            { headings: ["Request", "Servers", "Next step"] },
+            { className: "record-table", headings: ["Recorded", "Request", "Servers", "Next step"] },
             result.loading || result.error || !groups.length
-              ? h(Table.Tr, null, h(Table.Td, { colSpan: 3, className: result.error ? "err" : "muted" },
-                result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No operator deletion requests."))
+              ? h(ListStateRow, { result, colSpan: 4, what: "deletion requests", empty: "No operator deletion requests." })
               : groups.map((group) => {
                   const rows = group.guilds.map((guild) => guild.request);
                   // A hosted server with no row, or one that could not be read, has not
@@ -733,14 +741,11 @@ export function createDeletionTabs(deps) {
                   return h(
                     Table.Tr,
                     { key: group.request_id },
-                    h(Table.Td, null,
-                      h("div", null, `Reference ${deletionReference(group.request_id)}`),
-                      leadSubjectId ? h("small", { className: "mono" }, `Account ${leadSubjectId}`) : h("small", { className: "muted" }, "Account ID removed")),
+                    h(TimeCell, { ms: recordedAt }),
+                    h(Table.Td, null, h(DeletionReference, { deps, id: group.request_id, account: leadSubjectId })),
                     h(Table.Td, null,
                       ...[...counts].map(([key, { row, count }]) =>
-                        h("div", { key }, h(DeletionStatus, {
-                          request: { ...lead, state: row.state, attention: row.attention ?? null },
-                        }), ` ${count} server${count === 1 ? "" : "s"}`)),
+                        h(DeletionStatus, { key, request: { ...lead, state: row.state, attention: row.attention ?? null }, servers: count })),
                       missing.length > 0 && h("p", { className: "err" }, `Not recorded in ${missing.length} server${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.${stillOpen(lead) ? "" : " Record a new request to cover them."}`),
                       missing.length > 0 && stillOpen(lead) && leadSubjectId && !isPreview() && h(ActionButton, {
                         size: "sm",

@@ -1032,6 +1032,28 @@ test('Records pages share one header, card layout and list state rows', async ()
   }
 });
 
+test('Fleet & Access pages share one header, card layout and list states', async () => {
+  const lists = {
+    servers: 'the directory', 'server-enrollment': 'your servers', 'server-approvals': 'enrollment requests', 'system-log-channels': 'system log destinations',
+    'server-admins': 'server admins', 'owner-deletions': 'deletion requests', 'system-admins': 'system admins',
+  };
+  const nothing = { servers: [], managed_servers: [], requests: [], destinations: [], admins: [], hosted_guilds: [], unavailable_guilds: [] };
+  for (const [tab, what] of Object.entries(lists)) for (const down of [false, true]) {
+    const h = harness(async () => (down ? readFailure(503, 'store is down') : response(nothing)));
+    const owner = tab !== 'server-approvals';
+    h.app.state.me = { user: { id: '1' }, is_bot_owner: owner, is_system_admin: !owner, can_request_server_enrollment: true };
+    h.app.navigate(tab);
+    const states = () => [...contentOf(h).querySelectorAll('.sf-card :is(p, td[colspan])')].map(n => n.textContent);
+    assert.ok(states().includes(`Loading ${what}…`), tab);
+    await settle();
+    assert.ok(states().some(text => (down ? text === `Could not load ${what}: store is down` : text.startsWith('No '))), tab);
+    const header = contentOf(h).querySelector('.page-header');
+    assert.deepEqual([...header.parentElement.children].filter(n => n !== header && !n.matches('.sf-card, .admin-section')), [], `${tab}: everything sits in a card`);
+    const refresh = [...header.querySelectorAll('button')].at(-1);
+    assert.deepEqual([refresh.textContent, refresh.dataset.variant, refresh.dataset.size], ['Refresh', 'default', 'sm'], tab);
+  }
+});
+
 test('DataTables use Mantine striping and row borders without daisy classes', async () => {
   const { fetchImpl } = caseFixture();
   const h = harness(fetchImpl);
@@ -1225,7 +1247,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
   for (const tab of ['system-admins', 'system-log-channels', 'server-approvals', 'server-admins', 'server-enrollment']) {
     await nav(h, tab);
     assert.ok(contentOf(h).querySelector('.page-header h2'), `${tab} renders .page-header h2`);
-    assert.ok(contentOf(h).querySelector('.sf-card .sf-list .sf-list-row'), `${tab} renders Sentinel list inside SentinelCard`);
+    assert.ok(contentOf(h).querySelector('.sf-card :is(.sf-list .sf-list-row, .record-table tbody .ban-person)'), `${tab} renders its records inside SentinelCard`);
     assert.equal(contentOf(h).querySelector('.list, .list-row, .list-col-grow'), null, `${tab} has no bare .list/.list-row/.list-col-grow`);
   }
 

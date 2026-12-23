@@ -10371,8 +10371,10 @@ async fn server_admin_enrollment_is_reviewed_and_revocable_on_the_dashboard_rout
 
     f.owner_post_is("/api/server-enrollments/10/install", &review_body, 409)
         .await;
-    f.owner_post_is("/api/server-enrollments/10/approve", &review_body, 403)
-        .await;
+    for path in ["10/approve", "30/install", "30/finish"] {
+        let path = format!("/api/server-enrollments/{path}");
+        f.owner_post_is(&path, &review_body, 403).await;
+    }
     f.as_post_ok(&owner, "/api/server-enrollments/10/approve", &review_body)
         .await;
     let install = f
@@ -12596,8 +12598,10 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     assert_eq!(f.owner_post("/api/me", "").await["is_system_admin"], false);
     for (path, body) in [
         ("/api/server-admins/grant", r#"{"user_id":"56"}"#),
+        ("/api/server-admin-requests/55/deny", review_body.as_str()),
         ("/api/server-enrollments/pending", ""),
         ("/api/server-enrollments/10/approve", review_body.as_str()),
+        ("/api/server-enrollments/10/deny", review_body.as_str()),
     ] {
         f.owner_post_is(path, body, 403).await;
     }

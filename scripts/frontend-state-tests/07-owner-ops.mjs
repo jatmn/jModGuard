@@ -1040,6 +1040,8 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.match(guide().textContent, /Pending community.*Awaiting approval/);
   assert.equal(guide().querySelector('button').textContent, 'Show server');
+  assert.deepEqual([...content.querySelectorAll('.alert')].filter(n => !n.closest('.list-card')), [], 'notices sit in the card');
+  assert.ok(row(pending).querySelector(`[aria-label="Copy server ID ${pending.id}"]`));
   assert.match(row(pending).textContent, /Awaiting approval/);
   assert.match(row(notInvited).textContent, /Bot not invited.*Request enrollment/);
   assert.match(row(notEnrolled).textContent, /Not enrolled.*Request enrollment/);
@@ -1171,7 +1173,7 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
   const search = content.querySelector('input[aria-label="Search servers by name"]');
   await setControl(search, 'alpha');
   assert.deepEqual(rowNames(), ['Alpha Unenrolled']);
-  assert.match(content.querySelector('.sf-enrollment-count').textContent, /1 of 5 servers/);
+  assert.match(content.querySelector('.entry-count').textContent, /1 of 5 servers/);
   assert.equal(h.app.state.dirty, undefined);
 
   await setControl(search, 'no-such-server');
@@ -1243,7 +1245,7 @@ test('Your servers default sort agrees with the available actions across grants 
         ? [['Request enrollment'], ['Request enrollment'], ['Remove from system'], [], []]
         : [['Remove from system'], [], [], [], []];
       assert.deepEqual(rows.map(row => row.querySelector('.sf-enrollment-name').textContent), names);
-      assert.deepEqual(rows.map(row => [...row.querySelectorAll('button')].map(btn => btn.textContent)), buttons);
+      assert.deepEqual(rows.map(row => [...row.querySelectorAll('.sf-enrollment-actions button')].map(btn => btn.textContent)), buttons);
     }
   }
 });
@@ -1251,13 +1253,12 @@ test('Your servers default sort agrees with the available actions across grants 
 test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {
   const { reads, hold } = heldReads();
   const { content } = await enrollmentView({ enrollments: hold });
-  assert.ok(content.querySelector('.sf-enrollment-state[role="status"]'), 'renders designed loading state');
-  assert.match(content.textContent, /Loading your servers/);
+  const state = () => content.querySelector('.list-card p:not(.alert)');
+  assert.deepEqual([state().getAttribute('role'), state().textContent], ['status', 'Loading your servers…']);
 
   // Resolve to empty list + denied admin notice.
   await answer(reads[0], { grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] });
-  assert.ok(content.querySelector('.sf-empty-panel'), 'renders designed empty panel');
-  assert.match(content.textContent, /No manageable Discord servers found/);
+  assert.match(state().textContent, /^No manageable Discord servers found/);
   const deniedNotice = content.querySelector('.sf-enrollment-notice.alert-error[role="status"]');
   assert.ok(deniedNotice, 'renders denied admin notice with status role and error callout');
   assert.match(deniedNotice.textContent, /Your server admin request was denied/);
@@ -1266,13 +1267,10 @@ test('Your servers omits Most members sort when no server provides member_count 
   await clickButton(content, 'Refresh');
   reads[1].resolve(readFailure(500, 'Discord temporarily unavailable'));
   await settle();
-  const alert = content.querySelector('.sf-enrollment-notice[role="alert"]');
-  assert.ok(alert, 'renders designed error alert');
-  assert.match(alert.textContent, /Could not load your servers/);
-  assert.match(alert.textContent, /Discord temporarily unavailable/);
+  assert.deepEqual([state().getAttribute('role'), state().textContent], ['alert', 'Could not load your servers: Discord temporarily unavailable']);
 
-  // Recover via Try again into a list without member_count.
-  await clickButton(alert, 'Try again');
+  // Refresh recovers into a list without member_count.
+  await clickButton(content, 'Refresh');
   await answer(reads[2], {
     grant: null,
     managed_servers: [{ id: '10', name: 'No Count Server', status: 'bot_not_invited', role: 'owner', member_count: null, can_request: true }],
@@ -1331,7 +1329,7 @@ test('a system admin without a server admin grant can add a bot server', async (
   observed = true;
   await clickButton(content, 'Refresh');
   assert.match(content.textContent, /Alpha/);
-  assert.doesNotMatch(content.textContent, /Manage server access/);
+  assert.doesNotMatch(content.textContent, /Actions|Manage server access/);
   assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
 
   directoryUnavailable = true;

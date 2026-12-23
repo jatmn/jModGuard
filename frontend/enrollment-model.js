@@ -45,20 +45,12 @@ export const ACCESS_LEVELS = [
   ["settings", "Dashboard, deletion requests and settings"],
 ];
 
-/** @type {Record<ManagedServerStatus, string>} */
+/** @type {Record<ManagedServerStatus, import("./case-format.js").CaseActionStyle>} */
 export const MANAGED_SERVER_STATUS = {
-  set_up: "Set up",
-  pending: "Enrollment pending",
-  bot_not_invited: "Bot not invited",
-  not_enrolled: "Not enrolled",
-};
-
-/** @type {Record<ManagedServerStatus, string>} */
-export const MANAGED_SERVER_STATUS_TONE = {
-  set_up: "badge-success",
-  pending: "badge-warning",
-  bot_not_invited: "badge-info",
-  not_enrolled: "",
+  set_up: { label: "Set up", badge: "badge-success", icon: "check-circle" },
+  pending: { label: "Enrollment pending", badge: "badge-warning", icon: "clock" },
+  bot_not_invited: { label: "Bot not invited", badge: "badge-info", icon: "bot" },
+  not_enrolled: { label: "Not enrolled", badge: "", icon: "server" },
 };
 
 /** @type {Record<ManagedGuildRole, string>} */

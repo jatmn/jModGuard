@@ -399,9 +399,9 @@ and **Database Usage** from the Command Center tabs.
 
 Use **Configuration** for automod rules, spam lists, commands, templates, log
 channels and settings. **Records** includes the Audit Log, Bans, Members,
-Bot actions, Cases and Deletions. These pages keep Refresh in the header and
-their notes in a **Good to know** card below the table. Navigation shows only the
-pages you can access. On small screens the navigation bar and tables scroll horizontally.
+Bot actions, Cases and Deletions. These pages and those in **Fleet & Access** keep
+Refresh in the header and their notes in a **Good to know** card below the table.
+Navigation shows only the pages you can access. On small screens the navigation bar and tables scroll horizontally.
 
 The **Server setup** bar links to the steps still needed for the selected
 server. If a log channel change is pending, open **Log Channels** to check
