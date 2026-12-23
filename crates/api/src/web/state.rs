@@ -1,6 +1,7 @@
 //! API-owned dashboard state without moderation or compiled guild caches.
 //! Discord mutations are admitted to the bot queue; this state has no bot token/client.
 use super::GuildList;
+use super::discovery::LoggedFailure;
 use super::display_cache::DisplayCache;
 use super::oauth::{DiscordUser, OAuthClient};
 use crate::config::ApiProcessConfig;
@@ -310,6 +311,8 @@ pub struct ApiState {
     pub(super) retired_auth_sessions: DashMap<tower_sessions::session::Id, Instant>,
     pub(super) auth_sessions_swept_at: parking_lot::Mutex<Option<Instant>>,
     pub(super) user_cache: DisplayCache<DiscordUser>,
+    /// Unfinished access checks already logged for a user of `/api/me`.
+    pub(super) discovery_failures: DisplayCache<Vec<LoggedFailure>>,
     /// Discord role IDs per (user, guild) for Web UI access roles. Each slot is
     /// filled by one request at a time, expires after `MEMBER_ROLES_TTL` and is
     /// dropped early by a newer gateway access mark for that user or guild.
@@ -377,6 +380,7 @@ impl ApiState {
             retired_auth_sessions: DashMap::with_shard_amount(8),
             auth_sessions_swept_at: parking_lot::Mutex::new(None),
             user_cache: DisplayCache::profiles(),
+            discovery_failures: DisplayCache::logged_failures(),
             member_roles: parking_lot::Mutex::new(std::collections::HashMap::new()),
             preview: DashMap::with_shard_amount(8),
             usage_cache: crate::web::usage::UsageCache::default(),

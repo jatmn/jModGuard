@@ -1,6 +1,7 @@
 // Pure workspace navigation, rule quick-switch, analytics projection, and
 // bot-action cancellation helpers shared by frontend/app.js and unit tests.
 import { GUILD_ACCESS_RANK } from "./enrollment-model.js";
+import { READ_REFRESH_MS } from "./read-cache.js";
 import {
   MEDIA_RULE_PRESET,
   ONBOARDING_TRAP_RULE,
@@ -11,6 +12,8 @@ import {
 
 /**
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
+ * @typedef {import("./api-types.d.ts").DiscoveryFailureReason} DiscoveryFailureReason
+ * @typedef {import("./api-types.d.ts").MeDiscoveryFailureWire} MeDiscoveryFailureWire
  * @typedef {import("./api-types.d.ts").MeGuildAccess} MeGuildAccess
  * @typedef {import("./api-types.d.ts").RuleDefWire} RuleDefWire
  * @typedef {MeGuildAccess | "deletions" | "bot-servers" | "enrollment" | "approver" | "system-logs" | "owner"} WorkspaceTabAccess
@@ -154,6 +157,51 @@ export function workspaceStatusFor({ activity, edits }, { preview, access, canEd
   if (activity === "busy") return "Working…";
   if (edits === "dirty") return "Unsaved changes";
   return "Changes saved with each action";
+}
+
+/** @type {Readonly<Record<DiscoveryFailureReason, string>>} */
+export const DISCOVERY_REASONS = {
+  rate_limited: "Discord is limiting requests",
+  timed_out: "no answer in time",
+  discord_unavailable: "Discord did not answer",
+  database_unavailable: "the database did not answer",
+  internal: "the check stopped unexpectedly",
+};
+const DISCOVERY_NAMES_SHOWN = 5;
+
+/**
+ * One line per kind of unfinished access check and its reason.
+ *
+ * @param {readonly MeDiscoveryFailureWire[]} [failures]
+ */
+export function discoveryFailureLines(failures = []) {
+  /** @type {Map<string, { failure: MeDiscoveryFailureWire, names: string[] }>} */
+  const groups = new Map();
+  for (const failure of failures) {
+    const key = `${failure.check}:${failure.reason}`;
+    const group = groups.get(key) ?? { failure, names: [] };
+    const name = failure.guild_name || failure.guild_id;
+    if (name) group.names.push(name);
+    groups.set(key, group);
+  }
+  return [...groups.values()].map(({ failure, names }) => {
+    const more = names.length - DISCOVERY_NAMES_SHOWN;
+    const servers = names.slice(0, DISCOVERY_NAMES_SHOWN).join(", ") + (more > 0 ? ` and ${more} more` : "");
+    const check = failure.check === "server_list" ? "Your Discord server list" : `Your roles in ${servers || "your servers"}`;
+    return `${check}: ${DISCOVERY_REASONS[failure.reason]}.`;
+  });
+}
+
+/**
+ * Wait before the access checks run again: doubling from five seconds, and no
+ * sooner than Discord takes at least one of the refused requests.
+ *
+ * @param {readonly MeDiscoveryFailureWire[]} [failures]
+ * @param {number} [attempt]
+ */
+export function discoveryRecheckMs(failures = [], attempt = 0) {
+  const retryAfter = failures.length ? Math.min(...failures.map((failure) => failure.retry_after ?? 0)) : 0;
+  return Math.max(Math.min(5000 * 2 ** attempt, READ_REFRESH_MS), retryAfter * 1000);
 }
 
 // One enabled automod rule, one enabled command and one routed log channel: one

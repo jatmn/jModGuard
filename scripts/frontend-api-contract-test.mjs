@@ -112,6 +112,7 @@ import {
   usageLimits,
   usageTitle,
 } from "../frontend/usage-model.js";
+import { DISCOVERY_REASONS, discoveryFailureLines, discoveryRecheckMs } from "../frontend/workspace-model.js";
 
 /**
  * Compile-time structural contract check (direction 1: every key declared in
@@ -1153,6 +1154,9 @@ test("session, access roles, and server enrollments wire contracts match fronten
     member: true,
   });
 
+  assertUnion("DiscoveryCheck", session.discovery_checks, { server_list: true, role_access: true });
+  assertUnion("DISCOVERY_REASONS", session.discovery_failure_reasons, DISCOVERY_REASONS);
+
   assertUnion("ServerEnrollmentStatus", enrollments.enrollment_statuses, {
     pending: true,
     approved: true,
@@ -1184,6 +1188,9 @@ test("session, access roles, and server enrollments wire contracts match fronten
   assert.equal(session.sample_me.enrollment_guilds[0]?.enrollment_status, "pending");
   assert.equal(session.sample_me.enrollment_statuses["123456789012345678"], "set_up");
   assert.equal(session.sample_me.preview?.profile, "moderator");
+  const failures = session.sample_me.discovery_failures;
+  assert.deepEqual(discoveryFailureLines(failures), ["Your roles in Role Server: Discord is limiting requests."]);
+  assert.equal(discoveryRecheckMs(failures), 30_000, "a rate-limited check waits as long as Discord asks");
   assert.deepEqual(session.sample_access_roles.case_delete_roles, ["567890123456789012"]);
   assert.equal("case_delete_roles" in session.sample_access_roles_without_delete, false);
   assert.equal(session.sample_access_roles_save.roles[0]?.level, "settings");

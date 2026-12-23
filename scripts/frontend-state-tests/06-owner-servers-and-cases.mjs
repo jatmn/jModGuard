@@ -1,5 +1,5 @@
 import {
-  React, createIconSet, findNode, fire, fixtureClockEpoch, harness, mantine, response, settle, test, textOf,
+  React, createIconSet, findNode, fire, fixtureClockEpoch, harness, mantine, openTooltip, response, settle, test, textOf,
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
 import {
@@ -671,9 +671,13 @@ test('log action cancel controls and incomplete server discovery recovery match 
   }
 
   let attempts = 0;
-  const guild = { id: '987654321098765432', name: 'First', access: 'dashboard' };
+  const guild = { id: '987654321098765432', name: 'First', access: 'settings' };
+  const other = { ...guild, id: '987654321098765433', name: 'Second' };
+  const failed = { check: 'role_access', guild_id: guild.id, guild_name: 'First', reason: 'discord_unavailable', retry_after: null };
+  // First stays unfinished until the fourth answer; Second's access is confirmed gone in the third.
+  const answers = [[], [guild, other], [], [other], [{ ...guild, access: 'dashboard' }]];
   const h = harness(async (url) => url.endsWith('/api/me')
-    ? response({ user: { id: '123456789012345678' }, guilds: ++attempts === 1 ? [] : [guild], role_discovery_incomplete: attempts < 3 })
+    ? response({ user: { id: '123456789012345678' }, guilds: answers[attempts++], role_discovery_incomplete: attempts < 4, discovery_failures: attempts < 4 ? [failed] : [] })
     : response(url.endsWith('/config') ? { enrollment_id: 'membership', settings: { prefix: '!' }, rules: [], commands: [], log_channels: [], badwords: [] } : {}));
   await h.app.init();
   h.app.renderTab();
@@ -685,8 +689,33 @@ test('log action cancel controls and incomplete server discovery recovery match 
   const incompleteBanner = () => h.document.body.textContent.includes('Some server access checks could not finish');
   await fire(retry(), 'click');
   assert.deepEqual({ attempts, guildId: h.app.state.guildId, banner: incompleteBanner(), hasRetry: Boolean(retry()) }, { attempts: 2, guildId: guild.id, banner: true, hasRetry: true });
-  await fire(retry(), 'click');
-  assert.deepEqual({ attempts, name: h.document.querySelector('#workspace-name').textContent, banner: incompleteBanner(), retry: retry() }, { attempts: 3, name: guild.name, banner: false, retry: null });
+  assert.match((await openTooltip(h.document.querySelector('[aria-label="About these server access checks"]'))).textContent, /Your roles in First: Discord did not answer\./);
+  // The page checks again by itself, only while visible, and leaves the open server and its unsaved work alone.
+  h.app.navigate('badwords');
+  await settle();
+  h.app.markDirty();
+  const page = h.document.querySelector('#content').firstElementChild;
+  const shown = () => ({
+    attempts, servers: h.app.state.guilds.map(entry => entry.name), guildId: h.app.state.guildId, tab: h.app.state.tab,
+    linked: new URLSearchParams(h.location.search).get('tab'), banner: incompleteBanner(),
+  });
+  const kept = { servers: ['First'], guildId: guild.id, tab: 'badwords', linked: 'badwords', banner: true };
+  await setVis(h, 'hidden');
+  h.advanceTime(5000);
+  assert.equal(attempts, 2);
+  await setVis(h, 'visible');
+  assert.deepEqual(shown(), { ...kept, attempts: 3 });
+  await runTimer(h, 10000);
+  await settle();
+  assert.deepEqual(shown(), { ...kept, attempts: 4, banner: false }, 'a removed server waits for the unsaved work, the finished warning does not');
+  assert.deepEqual([h.app.isDirty(), h.document.querySelector('#content').firstElementChild === page], [true, true]);
+  h.app.resetDirty();
+  await runTimer(h, 20000);
+  await settle();
+  assert.deepEqual(shown(), { attempts: 5, servers: ['First'], guildId: guild.id, tab: 'analytics', linked: 'analytics', banner: false });
+  assert.equal(retry(), null);
+  await setVis(h, 'visible');
+  assert.equal(attempts, 5, 'a finished discovery is not read again');
 });
 
 // --- Shared SVG icon system, row actions, and sidebar navigation ---

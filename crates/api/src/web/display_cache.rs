@@ -1,4 +1,5 @@
-//! Bounded process-local display data for Discord profiles and guild lists.
+//! Bounded process-local display data for Discord profiles, guild lists and
+//! unfinished server access checks.
 
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
@@ -6,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::GuildList;
+use super::discovery::LoggedFailure;
 use super::oauth::{DiscordUser, PermissionsField};
 
 // A typical profile uses hundreds of bytes and guild lists vary by orders of
@@ -163,6 +165,18 @@ impl DisplayCache<DiscordUser> {
                 + user.username.capacity()
                 + user.global_name.as_ref().map_or(0, String::capacity)
                 + user.avatar.as_ref().map_or(0, String::capacity)
+        })
+    }
+}
+
+impl DisplayCache<Vec<LoggedFailure>> {
+    pub(super) fn logged_failures() -> Self {
+        Self::new(MAX_USERS, PROFILE_PAYLOAD_BUDGET, |failures| {
+            failures.capacity() * size_of::<LoggedFailure>()
+                + failures
+                    .iter()
+                    .map(|(_, guild_id, _)| guild_id.as_ref().map_or(0, String::capacity))
+                    .sum::<usize>()
         })
     }
 }

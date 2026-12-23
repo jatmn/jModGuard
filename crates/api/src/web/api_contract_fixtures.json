@@ -4788,6 +4788,17 @@
       "moderator",
       "settings"
     ],
+    "discovery_checks": [
+      "server_list",
+      "role_access"
+    ],
+    "discovery_failure_reasons": [
+      "rate_limited",
+      "timed_out",
+      "discord_unavailable",
+      "database_unavailable",
+      "internal"
+    ],
     "guild_access_levels": [
       "none",
       "dashboard",
@@ -4852,6 +4863,15 @@
     "sample_me": {
       "can_enroll_server": true,
       "can_request_server_enrollment": true,
+      "discovery_failures": [
+        {
+          "check": "role_access",
+          "guild_id": "456789012345678901",
+          "guild_name": "Role Server",
+          "reason": "rate_limited",
+          "retry_after": 30
+        }
+      ],
       "enrollment_guilds": [
         {
           "enrolled": false,
@@ -4885,7 +4905,7 @@
         "guild_id": "123456789012345678",
         "profile": "moderator"
       },
-      "role_discovery_incomplete": false,
+      "role_discovery_incomplete": true,
       "role_scope_missing": false,
       "user": {
         "avatar_url": "https://cdn.discordapp.com/avatars/9007199254740993/abcdef0123456789.png",
