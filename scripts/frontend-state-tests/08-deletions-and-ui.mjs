@@ -550,7 +550,7 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
   ro.app.state.config = h.app.state.config;
   await nav(ro, 'rules');
   assert.equal(ro.app.state.tab, 'analytics');
-  assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
+  assert.equal(ro.document.querySelector('#content .sf-tri'), null, 'read-only access hides inline rule switches');
 });
 
 test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbon ignores disabled dry-run rules', async () => {
@@ -642,11 +642,12 @@ test('expandable server rail shows enlarged icons, names, status, account contro
   assert.equal(h.document.querySelector('.workspace-header :is(#owner-tools, select, #user-chip, #logout-btn)'), null);
   assert.match(account().getAttribute('aria-label'), /Sign out.*owner/);
   assert.match(account().title, /Sign out.*owner/);
-  const appearance = railOf(h).querySelector('select[aria-label="Appearance"]');
-  assert.ok(appearance.closest('.theme-picker').querySelector('svg[aria-hidden="true"]'));
-  assert.match((await openTooltip(appearance)).textContent, /Appearance.*theme/);
-  assert.deepEqual([...appearance.options].map(option => option.text), ['System', 'Light', 'Dark']);
-  await setControl(appearance, 'dark', 'change');
+  const themes = () => [...railOf(h).querySelectorAll('[role="group"][aria-label="Appearance"] button')]
+    .map(choice => [choice.getAttribute('aria-label'), choice.getAttribute('aria-pressed')]);
+  assert.deepEqual(themes(), [['System theme', 'true'], ['Light theme', 'false'], ['Dark theme', 'false']]);
+  assert.match((await openTooltip(railOf(h).querySelector('[aria-label="System theme"]'))).textContent, /System theme.*device/);
+  await fire(railOf(h).querySelector('[aria-label="Dark theme"]'), 'click');
+  assert.deepEqual(themes(), [['System theme', 'false'], ['Light theme', 'false'], ['Dark theme', 'true']]);
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
   assert.equal(storage.get('jmodguard.theme'), 'dark');
 
@@ -1240,9 +1241,7 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
 
       const checks = {};
       for (const theme of ['light', 'dark']) {
-        const picker = document.querySelector('select[aria-label="Appearance"]');
-        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(picker, theme);
-        picker.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('[aria-label="Appearance"] [aria-label="' + (theme === 'dark' ? 'Dark' : 'Light') + ' theme"]').click();
         await wait(() => document.documentElement.dataset.theme === theme, 'theme ' + theme);
 
         document.querySelector('#hub-nav [data-hub="command"]').click();

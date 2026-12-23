@@ -864,26 +864,32 @@ svg.icon-neutral { color: var(--icon-neutral); }
   cursor: pointer;
   transition: border-color .14s ease, background-color .14s ease;
 }
-.sf-rail-toggle[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
+.sf-rail-toggle[aria-pressed="true"], .sf-rail-bottom .sf-tri button[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
 .sf-rail-toggle[aria-pressed="false"] svg { transform: rotate(45deg); }
 .sf-rail-toggle:hover:not(:disabled) { border-color: var(--accent); background: var(--side-hover); }
 .sf-rail-div { width: 1.75rem; height: 1px; background: var(--side-border); flex-shrink: 0; }
 .sf-rail-expanded .sf-rail-div { width: 100%; }
 .sf-rail-guilds { display: flex; flex-direction: column; align-items: center; gap: .375rem; width: 100%; }
 .sf-rail-expanded .sf-rail-guilds { align-items: stretch; gap: .25rem; }
-.sf-rail-bottom { display: flex; flex-direction: column; align-items: center; gap: .375rem; margin-top: auto; padding-top: .5rem; border-top: 1px solid var(--side-border); width: 100%; }
-.sf-rail-expanded .sf-rail-bottom { align-items: stretch; }
+/* Utilities share one height, a step below the server buttons. */
+.sf-rail-bottom { --compact-height: 2rem; --radius-field: .6875rem; display: flex; flex-direction: column; align-items: center; gap: .375rem; margin-top: auto; padding-top: .5rem; border-top: 1px solid var(--side-border); width: 100%; }
+.sf-rail-expanded .sf-rail-bottom { align-items: stretch; gap: .25rem; }
 .sf-rail-bottom :is(button, select, a) { scroll-margin: 1.25rem; }
-/* Keep Sign out in view on keyboard focus even when the account name wraps. */
+/* Keep Sign out in view on keyboard focus even when a touch screen wraps the account name. */
 .sf-rail-expanded #logout-btn { scroll-margin-block: 4rem; }
 .owner-tools { display: flex; flex-direction: inherit; align-items: inherit; gap: inherit; min-width: 0; }
-.sf-rail-expanded .owner-tools select { padding-inline-start: .25rem; }
-.sf-rail-bottom .theme-picker { align-self: center; }
-#user-chip { overflow-wrap: anywhere; font-size: var(--ui-font-size-sm); font-weight: 600; }
+.sf-rail-expanded .owner-tools { margin-block-end: .375rem; }
+.owner-tools select { padding-inline-start: .5rem; }
 /* Keep the native select and focus ring. Only cover its closed value with the icon. */
-.sf-icon-select { width: 2.375rem; flex: none; }
-.sf-icon-select .mantine-Input-input { height: 2.375rem; padding: 0; }
-.sf-icon-select .mantine-Input-section { inset: 1px; width: auto; background: var(--input); border-radius: var(--radius-field); }
+.sf-icon-select { width: var(--compact-height); flex: none; }
+.sf-icon-select .mantine-Input-input { padding-inline: 8px 0; }
+.sf-icon-select .mantine-Input-section { inset: 1px; width: auto; background: var(--panel); border-radius: var(--radius-field); }
+/* Appearance choices form a row, or a column in the collapsed desktop rail. */
+.sf-rail-bottom .sf-tri { flex-direction: inherit; align-items: stretch; min-width: var(--compact-height); min-height: var(--compact-height); }
+.sf-rail-expanded .sf-rail-bottom .sf-tri { flex-direction: row; }
+.sf-rail-bottom .sf-tri button { display: grid; place-items: center; flex: 1; min-width: var(--target-min); padding: 0; border-radius: .5rem; }
+.sf-rail-bottom .sf-tri button[aria-pressed="true"] { color: var(--selected-text); }
+@media (forced-colors: active) { .sf-rail-bottom .sf-tri button[aria-pressed="true"] { background: SelectedItem; color: SelectedItemText; } }
 .sf-srv-btn {
   position: relative;
   display: inline-flex;
@@ -913,6 +919,8 @@ svg.icon-neutral { color: var(--icon-neutral); }
   border-radius: .6875rem;
   text-align: start;
 }
+.sf-rail-bottom .sf-srv-btn { width: var(--compact-height); height: var(--compact-height); min-height: var(--compact-height); border-radius: var(--radius-field); }
+.sf-rail-expanded .sf-rail-bottom .sf-srv-btn { width: 100%; height: auto; }
 .sf-srv-btn:hover:not(:disabled) { border-radius: .6875rem; border-color: var(--accent); background: var(--side-hover); }
 .sf-srv-active { border-radius: .6875rem; background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 .sf-srv-active:hover:not(:disabled) { background: var(--accent-hover); color: var(--accent-text); }
@@ -921,7 +929,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-srv-btn .server-icon { width: 2rem; height: 2rem; }
 .sf-rail-expanded .sf-srv-btn .server-icon { width: 1.625rem; height: 1.625rem; }
 .sf-srv-btn .server-icon-letter { font-size: .875rem; }
-.sf-srv-btn svg.nav-icon { width: 1.5rem; height: 1.5rem; padding: .25rem; border-radius: .5rem; }
+:is(.sf-srv-btn, .sf-icon-select) svg.nav-icon { width: 1.5rem; height: 1.5rem; max-width: 100%; max-height: 100%; padding: .25rem; border-radius: .5rem; }
 .sf-srv-dot { position: absolute; right: -.125rem; bottom: -.125rem; width: .625rem; height: .625rem; border-radius: 50%; border: 2px solid var(--sidebar); background: var(--good); }
 .sf-srv-dot-pending { background: var(--warn); }
 .sf-srv-meta { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; gap: .0625rem; line-height: 1.25; }
@@ -1031,10 +1039,12 @@ svg.icon-neutral { color: var(--icon-neutral); }
   /* Scroll just the server icons. Keep account and owner actions in view. */
   .sidebar:not(.sf-rail-expanded) .sf-rail-guilds { flex: 1 1 min(9rem, 40%); overflow-x: auto; padding: 4px; }
   .sidebar:not(.sf-rail-expanded) .sf-rail-bottom { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
-  .sidebar:not(.sf-rail-expanded) .sf-srv-btn { width: min(2.75rem, 48px); height: min(2.75rem, 48px); }
+  .sidebar:not(.sf-rail-expanded) .sf-rail-guilds .sf-srv-btn { width: min(2.75rem, 48px); height: min(2.75rem, 48px); }
   .sidebar:not(.sf-rail-expanded) .sf-srv-btn .server-icon { width: min(2rem, 34px); height: min(2rem, 34px); }
   .sidebar:not(.sf-rail-expanded) .sf-rail-toggle,
   .sidebar:not(.sf-rail-expanded) .brand-mark { width: min(2rem, 34px); height: min(2rem, 34px); }
+  .sidebar:not(.sf-rail-expanded) .sf-rail-bottom { --compact-height: clamp(1.5rem, 34px, 2rem); }
+  .sidebar:not(.sf-rail-expanded) .sf-tri button { min-width: clamp(1.5rem, 30px, 1.75rem); }
   .sf-rail-head { flex-direction: row; align-items: center; width: auto; flex-shrink: 0; }
   .sf-rail-toggle[data-rail-toggle] svg { transform: rotate(90deg); }
   .sf-rail-div { width: 1px; height: 1.5rem; }

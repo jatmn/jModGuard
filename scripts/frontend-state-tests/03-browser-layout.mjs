@@ -429,7 +429,6 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     const headerRect = document.querySelector('.sf-hub-bar').getBoundingClientRect();
     const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
     const longName = buttons[1].querySelector('.sf-srv-name');
-    const appearance = rail.querySelector('select[aria-label="Appearance"]');
     const account = rail.querySelector('#logout-btn');
     const tops = buttons.map(b => Math.round(b.getBoundingClientRect().top));
     return JSON.stringify({
@@ -458,7 +457,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       signOutColor: getComputedStyle(account.querySelector('.sf-srv-status')).color,
       accountColor: getComputedStyle(account).color,
       longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
-      themeWidth: appearance.getBoundingClientRect().width,
+      utilities: [...rail.querySelectorAll('#owner-tools > *, .sf-rail-bottom > :not(#owner-tools)')].map(el => el.getBoundingClientRect().toJSON()),
       pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
       stored: localStorage.getItem('jmodguard.railExpanded'),
     });
@@ -499,6 +498,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopCollapsed.ariaExpanded, 'false');
   assert.ok(desktopCollapsed.railIconWidth >= 32 * ROOT_UI_SCALE - 1 && desktopCollapsed.railIconHeight >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
   assert.equal(desktopCollapsed.firstName, null);
+  assert.ok(desktopCollapsed.utilities.every(({ width }) => width >= 24 && width < desktopCollapsed.rowHeights[0]),
+    `collapsed utilities are smaller than the server buttons: ${JSON.stringify(desktopCollapsed.utilities)}`);
   assert.equal(desktopCollapsed.pageOverflowX, false);
   await checkSwitching();
 
@@ -519,7 +520,12 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopExpanded.secondStatus, 'Pending');
   assert.equal(desktopExpanded.signOutColor, desktopExpanded.accountColor, 'Sign out keeps the account color');
   assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
-  assert.ok(desktopExpanded.themeWidth >= 24 && desktopExpanded.themeWidth <= 48, 'theme switcher stays compact when expanded');
+  const [firstUtility] = desktopExpanded.utilities;
+  assert.equal(desktopExpanded.utilities.length, 5, 'Administration, View as, its role, Appearance and the account');
+  for (const { left, width, height } of desktopExpanded.utilities) {
+    assert.ok(Math.abs(left - firstUtility.left) < 1 && Math.abs(width - firstUtility.width) < 1 && height <= Math.max(...desktopExpanded.rowHeights) + 0.5,
+      `every utility fills one row no taller than a server: ${JSON.stringify(desktopExpanded.utilities)}`);
+  }
   assert.equal(desktopExpanded.stored, 'true');
   assert.equal(desktopExpanded.pageOverflowX, false);
 
