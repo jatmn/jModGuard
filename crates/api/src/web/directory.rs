@@ -188,20 +188,21 @@ pub(super) async fn account_names(
     if unnamed.is_empty() {
         return names;
     }
-    let started = tokio::time::Instant::now();
-    // Half the time, so a slow read here still leaves some for the next source.
-    let saved = db::saved_account_names(&app.db);
-    for (id, name) in names_before(started + NAME_LOOKUP_DEADLINE / 2, saved).await {
+    // Both reads share the limit, so a slow one doesn't cost the other's names.
+    let deadline = tokio::time::Instant::now() + NAME_LOOKUP_DEADLINE;
+    let (saved, mut servers) = tokio::join!(
+        names_before(deadline, db::saved_account_names(&app.db)),
+        names_before(
+            deadline,
+            db::owner_guild_directory(&app.db, DIRECTORY_LIMIT)
+        ),
+    );
+    for (id, name) in saved {
         let id = id.to_string();
         if unnamed.remove(&id) {
             names.insert(id, name_entry(name));
         }
     }
-    if unnamed.is_empty() {
-        return names;
-    }
-    let read = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT);
-    let mut servers = names_before(started + NAME_LOOKUP_DEADLINE, read).await;
     // The newest name wins, even from a server the bot has since left.
     servers.sort_by_key(|server| Reverse(server.joined_at_ns));
     for server in servers {
