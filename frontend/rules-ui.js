@@ -196,7 +196,7 @@ const h = React.createElement;
  *   canEditSettings: () => boolean,
  *   canManageServer: () => boolean,
  *   closeOverlay: () => void,
- *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
+ *   confirmReset: (message: string, title: string) => Promise<boolean>,
  *   flushPendingIds: (pending: Set<PendingIdFlushFn>) => boolean,
  *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules"> & { readonly log_channels?: readonly { readonly event: string, readonly effective: string | null }[], readonly templates?: GuildConfigResponseWire["templates"] },
  *   getGuildId: () => string,
@@ -433,7 +433,7 @@ export function createRulesTab(deps) {
     canEditSettings,
     canManageServer,
     closeOverlay,
-    confirmAction,
+    confirmReset,
     flushPendingIds,
     getConfig,
     getGuildId,
@@ -1596,6 +1596,7 @@ export function createRulesTab(deps) {
               variant: "filled",
               color: "red",
               onClick: async () => {
+                if (!(await confirmRuleReset(r))) return;
                 await reloadAfter(
                   () => api(`/api/guilds/${getGuildId()}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }),
                   () => {
@@ -1654,6 +1655,10 @@ export function createRulesTab(deps) {
       ),
     );
   }
+
+  /** @param {RuleConfigRowWire} record */
+  const confirmRuleReset = (record) =>
+    confirmReset(`Reset ${record.name} to the global defaults? This discards this server's own settings for the rule.`, "Reset rule");
 
   // A rule's steps, one row each. A step other than a ban can store ban options too: a spam rule keeps
   // its choice on the log step in dry-run. `banOptions` names those as well, for the comparison.
@@ -1907,15 +1912,7 @@ export function createRulesTab(deps) {
                 const reqEnrollmentId = getConfig()?.enrollment_id ?? null;
                 const reqId = ++quickRuleRequest;
                 const stale = () => reqId !== quickRuleRequest || getGuildId() !== reqGuildId || (getConfig()?.enrollment_id ?? null) !== reqEnrollmentId;
-                if (
-                  !(await confirmAction(`Reset ${record.name} to the global defaults? This discards this server's own settings for the rule.`, {
-                    title: "Reset rule",
-                    confirmLabel: "Reset to global",
-                    destructive: true,
-                  }))
-                )
-                  return;
-                if (stale()) return;
+                if (!(await confirmRuleReset(record)) || stale()) return;
                 const saved = await api(`/api/guilds/${reqGuildId}/rules/${record.rule_id}`, "DELETE", { scope: "guild" });
                 if (stale()) return;
                 if (!applyConfigPatch(saved) && !(await loadConfig())) return;

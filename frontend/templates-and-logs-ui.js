@@ -129,6 +129,7 @@ const h = React.createElement;
  *   apiRead: (path: string, signal?: AbortSignal) => Promise<unknown>,
  *   applyQueuedLogChannel: (job: BotActionRecord) => boolean,
  *   canEditSettings: () => boolean,
+ *   confirmReset: (message: string, title: string) => Promise<boolean>,
  *   draftBaseline: (snapshot: TemplatesUiSnapshot, key: string, fallback: string, multiline?: boolean) => string,
  *   flushPendingIds: (pending: Set<PendingIdFlushFn>) => boolean,
  *   getConfig: () => TemplatesLogsGuildConfig,
@@ -221,6 +222,7 @@ export function createTemplatesAndLogsTabs(deps) {
     apiRead,
     applyQueuedLogChannel,
     canEditSettings,
+    confirmReset,
     draftBaseline,
     flushPendingIds,
     getConfig,
@@ -443,6 +445,8 @@ export function createTemplatesAndLogsTabs(deps) {
               {
                 size: "sm",
                 onClick: async () => {
+                  const question = `Reset ${eventLabel(t.event)} to the global template? This discards this server's own template.`;
+                  if (!(await confirmReset(question, "Reset template"))) return;
                   await reloadAfter(
                     () =>
                       api(`/api/guilds/${getGuildId()}/templates/${t.event}`, "DELETE", { scope: "guild" }),

@@ -286,6 +286,13 @@ const ui = createState(/** @type {AppUiSnapshot} */ ({
 const confirmUi = createState(/** @type {{ dialog: ConfirmDialogState | null }} */ ({ dialog: null }));
 /** @type {((accepted: boolean) => void) | null} */
 let pendingConfirm = null;
+/**
+ * The Escape presses that already closed a dialog. Answering a confirmation unlocks the editor below
+ * before that dialog hears the same press.
+ *
+ * @type {WeakSet<KeyboardEvent>}
+ */
+const usedEscapes = new WeakSet();
 let leaveDiscardSeq = 0;
 /** @param {boolean} accepted */
 function resolveConfirm(accepted) {
@@ -313,6 +320,19 @@ function confirmAction(message, options = {}) {
       },
     });
   });
+}
+/**
+ * Ask before the selected server drops its own version of a setting for the global one. A change
+ * of server or bot membership while the dialog is open counts as Cancel.
+ *
+ * @param {string} message
+ * @param {string} title
+ * @param {string} [confirmLabel]
+ */
+async function confirmReset(message, title, confirmLabel = "Reset to global") {
+  const { guildId } = state, enrollmentId = state.config?.enrollment_id;
+  return (await confirmAction(message, { title, confirmLabel, destructive: true })) &&
+    state.guildId === guildId && state.config?.enrollment_id === enrollmentId;
 }
 function confirmLeave() {
   return confirmAction("Discard unsaved changes?", {
@@ -361,6 +381,7 @@ function ConfirmDialog() {
     {
       opened: Boolean(dialog),
       onClose: () => resolveConfirm(false),
+      __handledEscapeEvents: usedEscapes,
       centered: true,
       radius: "md",
       size: "28rem",
@@ -643,7 +664,7 @@ const rulesUi = createRulesTab({
   canEditSettings,
   canManageServer,
   closeOverlay,
-  confirmAction,
+  confirmReset,
   flushPendingIds,
   getConfig: currentConfig,
   getGuildId: currentGuildId,
@@ -836,6 +857,7 @@ const { tabSettings } = createSettingsTab({
   apiRead,
   canManageServer,
   confirmAction,
+  confirmReset,
   currentDrafts,
   flushPendingIds,
   getConfig: currentConfig,
@@ -863,6 +885,7 @@ const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   apiRead,
   applyQueuedLogChannel,
   canEditSettings,
+  confirmReset,
   draftBaseline,
   flushPendingIds,
   getConfig: currentConfig,
@@ -1514,6 +1537,7 @@ function Workspace({ appearance }) {
           opened: !!display.editor,
           onClose: dismissOverlay,
           closeOnEscape: !confirmOpen,
+          __handledEscapeEvents: usedEscapes,
           closeOnClickOutside: !confirmOpen,
           centered: true,
           radius: "md",
