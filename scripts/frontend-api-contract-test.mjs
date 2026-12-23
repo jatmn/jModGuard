@@ -96,7 +96,6 @@ import {
   RULE_TRIGGERS,
   canonicalRuleExemptions,
   describeRuleActions,
-  formatRuleSummaryFor,
   spamThresholds,
   summarizeRuleActions,
   summarizeRuleExemptions,
@@ -701,10 +700,6 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
     include_channels: ["345678901234567890"],
     skip_moderators: true,
   });
-  assert.match(
-    formatRuleSummaryFor({ rule_id: "mention_spam", effective: config.sample_rule }),
-    /More than 5.*10 seconds.*Strike 1: Warn/i,
-  );
   assert.match(summarizeRuleActions(config.sample_rule), /Strike 3: timeout \(10m, Repeated mention spam\)/);
   assert.match(summarizeRuleExemptions(config.sample_rule), /skip moderators/);
 

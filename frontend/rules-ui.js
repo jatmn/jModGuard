@@ -22,7 +22,6 @@ import {
   canonicalEqual,
   canonicalRuleExemptions,
   canonicalValue,
-  formatRuleSummaryFor,
   isCustomRuleId,
   newCustomRuleDraft,
   newMediaRuleDraft,
@@ -1669,7 +1668,6 @@ export function createRulesTab(deps) {
     const logDest = automodLog ? `#${names.channels.find((c) => c.id === automodLog)?.name ?? automodLog}` : "Not routed";
     const automodTemplate = (getConfig()?.templates ?? []).find((t) => t.event === "automod");
     const logSamples = automodLogSamples(record);
-    const summary = formatRuleSummaryFor(record);
     const actions = eff.actions ?? [];
     /** @type {readonly (readonly [string, string, string, boolean])[]} */
     const diffRows = [
@@ -1716,7 +1714,6 @@ export function createRulesTab(deps) {
           ),
         ),
       ),
-      h("p", { className: "rule-summary" }, summary),
       h(
         "div",
         { className: "sf-bento-head" },

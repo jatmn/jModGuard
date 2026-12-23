@@ -1,4 +1,4 @@
-import { formatRuleSummaryFor } from '../../frontend/rule-model.js';
+import { ruleOutcome } from '../../frontend/rule-model.js';
 import { clipEmbedText, templateEmbedPreview } from '../../frontend/template-preview.js';
 import {
   findNode,
@@ -2227,8 +2227,7 @@ test('Badwords handles literal and regex adds, automatic disguise chips, tester 
     [[{ at: 0, action: 'warn' }, { at: 1, action: 'kick' }], 'Kick'],
     [[], 'no action'],
   ]) {
-    assert.equal(formatRuleSummaryFor({ rule_id: 'badword', effective: { enabled: true, dry_run: false, params: {}, actions } }), `${when}${expected}.`);
-    assert.equal(formatRuleSummaryFor({ rule_id: 'badword', effective: { enabled: true, dry_run: true, params: {}, actions } }), `${when}${expected}. Dry-run: only logs.`);
+    assert.equal(ruleOutcome({ actions }), expected);
   }
 });
 
