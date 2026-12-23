@@ -10615,7 +10615,17 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     db::record_guild_join_info(&f.app.db, 55, "Observed server", None, None, 100)
         .await
         .unwrap();
-    db::record_guild_adder(&f.app.db, 55, 100, &actor.to_string(), "Ada")
+    // The newer name comes from a server the bot has since left.
+    db::enroll_guild(&f.app.db, 57, 200).await.unwrap();
+    db::record_guild_join_info(&f.app.db, 57, "Left server", None, None, 200)
+        .await
+        .unwrap();
+    for (guild, joined, name) in [(55, 100, "Old name"), (57, 200, "Ada")] {
+        db::record_guild_adder(&f.app.db, guild, joined, &actor.to_string(), name)
+            .await
+            .unwrap();
+    }
+    db::retire_guild_enrollment(&f.app.db, 57, 200)
         .await
         .unwrap();
 

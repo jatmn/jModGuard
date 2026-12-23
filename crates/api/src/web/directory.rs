@@ -12,6 +12,7 @@ use jmodguard::bot_actions::Action;
 use jmodguard::db::{self, GuildEnrollment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tower_sessions::Session;
@@ -135,13 +136,15 @@ pub(super) async fn account_names(
         return names;
     }
     let read = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT);
-    let servers = tokio::time::timeout(NAME_LOOKUP_DEADLINE, read)
+    let mut servers = tokio::time::timeout(NAME_LOOKUP_DEADLINE, read)
         .await
         .unwrap_or_else(|elapsed| Err(elapsed.into()))
         .unwrap_or_else(|error| {
             tracing::warn!("saved account names are unavailable: {error:#}");
             Vec::new()
         });
+    // The newest name wins, even from a server the bot has since left.
+    servers.sort_by_key(|server| Reverse(server.joined_at_ns));
     for server in servers {
         // The bot saves the ID as the name when Discord sent none.
         if let (Some(id), Some(display_name)) = (server.added_by, server.added_by_name)
