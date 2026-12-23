@@ -1041,8 +1041,7 @@ async fn load_auth(
     // can use the signed-in identity even when the display entry was evicted.
     let (user, source) = profile_for_guilds(app, user_id, token, cached_user).await?;
     if source == ProfileSource::Live {
-        app.user_cache
-            .insert(user_id, (Instant::now(), user.clone()));
+        remember_profile(app, user_id, Instant::now(), user.clone());
     }
     // Publish a successful guild lookup even if the profile is cooling down.
     // A profile fallback alone does not refill a missing guild cache entry.
@@ -1137,7 +1136,7 @@ fn start_guild_refresh(
             }
         }
         if let Some((observed_at, user)) = user {
-            app.user_cache.insert(user_id, (observed_at, user));
+            remember_profile(&app, user_id, observed_at, user);
         }
     });
 }
@@ -1174,7 +1173,7 @@ async fn guild_access_mark(app: &ApiState, user_id: u64, guilds: &[u64]) -> ApiR
 }
 
 async fn finish_guild_list(
-    app: &ApiState,
+    app: &Arc<ApiState>,
     guild_mode: GuildListMode,
     user_id: u64,
     token: &str,
@@ -1190,7 +1189,7 @@ async fn finish_guild_list(
 }
 
 async fn display_auth(
-    app: &ApiState,
+    app: &Arc<ApiState>,
     user_id: u64,
     token: &str,
     cached_user: Option<DiscordUser>,
@@ -1199,8 +1198,7 @@ async fn display_auth(
 ) -> ApiResult<AuthCtx> {
     let (user, source) = profile_for_guilds(app, user_id, token, cached_user).await?;
     if source == ProfileSource::Live {
-        app.user_cache
-            .insert(user_id, (Instant::now(), user.clone()));
+        remember_profile(app, user_id, Instant::now(), user.clone());
     }
     let mut auth = AuthCtx {
         user,
@@ -1226,6 +1224,15 @@ fn guild_list_failure(user_id: u64, error: oauth::GuildListError) -> ApiError {
             tracing::warn!("webui auth: guilds fetch failed for user {user_id}: {error:#}");
             ApiError(error)
         }
+    }
+}
+
+/// Keeps a profile Discord just returned for this person's own login. The access
+/// lists keep the name in it longer if this person is on one.
+fn remember_profile(app: &Arc<ApiState>, user_id: u64, observed_at: Instant, user: DiscordUser) {
+    app.user_cache.insert(user_id, (observed_at, user));
+    if let Ok(user_id) = i64::try_from(user_id) {
+        directory::save_account_name(app, user_id);
     }
 }
 
@@ -1591,7 +1598,7 @@ async fn callback_response(
     session: Session,
     cfg: &crate::config::ApiProcessConfig,
     oauth: &oauth::OAuthClient,
-    app: Option<&ApiState>,
+    app: Option<&Arc<ApiState>>,
     headers: HeaderMap,
     query: CallbackQuery,
 ) -> Response {
@@ -1641,7 +1648,7 @@ async fn callback_response(
         return finish(error_page("failed to rotate session"));
     }
     if let Some(app) = app {
-        app.user_cache.insert(uid, (profile_observed_at, user));
+        remember_profile(app, uid, profile_observed_at, user);
         // Only a complete guild list enters either cache. A 429 leaves any
         // previous display list intact and the cooldown guides the next /api/me.
         let epoch = current_access_epoch(app).await;
@@ -3773,7 +3780,7 @@ mod tests {
         ));
         assert_eq!(
             html.matches(r#"<li class="legal-retention-card">"#).count(),
-            7
+            8
         );
     }
 

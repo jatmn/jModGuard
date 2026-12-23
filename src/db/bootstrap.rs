@@ -332,7 +332,7 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                 u64::try_from(bans)?
                     .saturating_mul(256)
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
-            } else if matches!(target, 28 | 29 | 31 | 33 | 36 | 39) {
+            } else if matches!(target, 28 | 29 | 31 | 33 | 36 | 39 | 40) {
                 // Triggers, empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {

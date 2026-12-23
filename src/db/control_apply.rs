@@ -237,6 +237,11 @@ pub enum ControlOp {
     StoreRetryDeadlines {
         json: String,
     },
+    SaveAccountName {
+        user_id: i64,
+        username: String,
+        display_name: Option<String>,
+    },
     StoreBunnyCostSnapshot {
         service: bunny_costs::BunnyService,
         source_digest: bunny_costs::SourceDigest,
@@ -621,6 +626,7 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         ControlOp::EnqueueBotAction { .. }
         | ControlOp::CancelBotAction { .. }
         | ControlOp::StoreRetryDeadlines { .. }
+        | ControlOp::SaveAccountName { .. }
         | ControlOp::StoreBunnyCostSnapshot { .. }
         | ControlOp::ClaimUpdateLease { .. }
         | ControlOp::RenewUpdateLease { .. }
@@ -1438,6 +1444,19 @@ async fn apply_control_inner(
         ControlOp::StoreRetryDeadlines { json } => {
             store_retry_deadlines(db, json).await?;
             saved_null()
+        }
+        ControlOp::SaveAccountName {
+            user_id,
+            username,
+            display_name,
+        } => {
+            let name = AccountName {
+                username,
+                display_name,
+            };
+            Ok(access_change_reply(
+                save_account_name(db, user_id, name).await?,
+            ))
         }
         ControlOp::StoreBunnyCostSnapshot {
             service,

@@ -10132,6 +10132,7 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
     assert_eq!(pending["admin_requests"][0]["user_id"], "42");
     assert_eq!(pending["requests"][0]["guild_id"], "10");
     assert_eq!(pending["requests"][0]["needs_admin_approval"], true);
+    account_name_saved(&f.app, 42, "tester").await;
 
     let application = json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
     let guild = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
@@ -10151,6 +10152,8 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
         .await["changed"],
         true
     );
+    let saved = db::saved_account_names(&f.app.db).await.unwrap();
+    assert_eq!(saved.len(), 1, "the approved request leaves its name");
     let profile = f.owner_post(intake, "").await;
     assert!(profile["admin_request"].is_null());
     assert_eq!(
@@ -10242,11 +10245,13 @@ async fn server_enrollment_application_denial_releases_only_the_reviewed_reserva
         .await;
     let application = json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
     let guild = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    account_name_saved(&f.app, 42, "tester").await;
     assert_eq!(
         f.as_post_ok(&owner, "/api/server-admin-requests/42/deny", &application)
             .await["changed"],
         true
     );
+    assert_eq!(db::saved_account_names(&f.app.db).await.unwrap(), []);
     assert_eq!(
         f.as_post_ok(&owner, "/api/server-admin-requests/42/deny", &application)
             .await["changed"],
@@ -10657,6 +10662,13 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
         directory["names"],
         json!({actor.to_string(): {"display_name": "Ada", "username": null}})
     );
+    // The bot saves the name of someone who has signed in, and the API still
+    // prefers it once its own copy is gone.
+    tests::seed_auth_caches(&f.app, actor as u64, Vec::new());
+    let grant = json!({"user_id": actor.to_string()}).to_string();
+    f.owner_ok("POST", "/api/server-admins/grant", &grant).await;
+    account_name_saved(&f.app, actor, "tester").await;
+    f.app.user_cache.clear();
 
     let limit = |n| json!({ "grant_id": revision, "server_limit": n }).to_string();
     f.owner_ok("PUT", &actor_path, &limit(0)).await;
@@ -10709,6 +10721,10 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
 
     f.owner_ok("PUT", &actor_path, &limit(1)).await;
     let directory = f.owner_post("/api/server-admins", "").await;
+    assert_eq!(
+        directory["names"],
+        json!({actor.to_string(): {"display_name": "tester", "username": "tester"}})
+    );
     let guilds = directory["admins"][0]["guilds"].as_array().unwrap();
     assert_eq!(
         guilds.len(),
@@ -10805,6 +10821,10 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
     assert_eq!(second_requests.len(), 2);
     assert!(second_requests.iter().any(|r| r.guild_id == accepted));
     assert!(!second_requests.iter().any(|r| r.guild_id == free));
+
+    let revoke = json!({"grant_id": revision}).to_string();
+    f.owner_ok("DELETE", &actor_path, &revoke).await;
+    assert_eq!(db::saved_account_names(&bot.db).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -12484,6 +12504,25 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
     ANALYTICS_PROBE.with(|slot| *slot.borrow_mut() = None);
 }
 
+/// Waits for the API's own task to save this sign-in name.
+async fn account_name_saved(app: &ApiState, user_id: i64, username: &str) {
+    let saved = async {
+        loop {
+            let names = db::saved_account_names(&app.db).await.unwrap();
+            if names
+                .iter()
+                .any(|(id, name)| *id == user_id && name.username == username)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), saved)
+        .await
+        .expect("the sign-in name was saved");
+}
+
 #[tokio::test]
 async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_updates() {
     let f = Fixture::new(false).await;
@@ -12511,6 +12550,19 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     assert_eq!(list["admins"][0]["user_id"], "42");
     let profile = json!({"display_name": "tester", "username": "tester"});
     assert_eq!(list["names"], json!({"42": profile}), "the last sign-in");
+    account_name_saved(&f.app, 42, "tester").await;
+    // A save already queued uses a newer profile that arrives before it runs.
+    let mut newer = (*f.app.user_cache.get(&42).unwrap()).clone();
+    newer.0 += std::time::Duration::from_nanos(1);
+    newer.1.username = "renamed".into();
+    super::directory::save_account_name(&f.app, 42);
+    f.app.user_cache.insert(42, newer);
+    account_name_saved(&f.app, 42, "renamed").await;
+    callback_login(&f, Session::new(None, Arc::new(f.store.clone()), None)).await;
+    account_name_saved(&f.app, 42, "live-profile").await;
+    f.app.user_cache.clear();
+    let restarted = f.as_post_ok(&owner, "/api/system-admins", "").await;
+    assert_eq!(restarted["names"]["42"]["username"], "live-profile");
     let revoke_body = json!({"grant_id": list["admins"][0]["grant_id"]}).to_string();
 
     let me = f.owner_post("/api/me", "").await;
@@ -12564,11 +12616,17 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
         let named = f.owner_post("/api/server-enrollments/pending", "").await;
         assert_eq!(named["names"]["55"]["display_name"], shown);
     }
+    f.exec_batch("ALTER TABLE account_names RENAME TO missing_account_names")
+        .await;
+    let named = f.owner_post("/api/server-enrollments/pending", "").await;
+    assert_eq!(named["names"]["55"]["display_name"], "Ada");
     f.exec_batch("ALTER TABLE guild_join_info RENAME TO private_fixture_table")
         .await;
     let unnamed = f.owner_post("/api/server-enrollments/pending", "").await;
     assert_eq!(unnamed, pending, "a failed lookup keeps the whole queue");
     f.exec_batch("ALTER TABLE private_fixture_table RENAME TO guild_join_info")
+        .await;
+    f.exec_batch("ALTER TABLE missing_account_names RENAME TO account_names")
         .await;
     let review_body = json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
     f.owner_post("/api/server-enrollments/10/approve", &review_body)
@@ -12643,6 +12701,7 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
             .await["changed"],
         true
     );
+    assert_eq!(db::saved_account_names(&f.app.db).await.unwrap(), []);
     assert_eq!(f.owner_post("/api/me", "").await["is_system_admin"], false);
     for (path, body) in [
         ("/api/server-admins/grant", r#"{"user_id":"56"}"#),

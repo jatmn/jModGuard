@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use jmodguard::bot_actions::Action;
-use jmodguard::db::{self, GuildEnrollment};
+use jmodguard::db::{self, AccountName, ControlOp, GuildEnrollment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -100,12 +100,75 @@ pub async fn overview(
     Ok(Json(DirectoryOverviewResponse { servers }))
 }
 
+/// The name Discord sent for this person's last dashboard sign-in since the API
+/// started.
+fn signed_in_name(app: &ApiState, id: i64) -> Option<AccountName> {
+    let profile = app.user_cache.get(&u64::try_from(id).ok()?)?;
+    let user = &profile.1;
+    (!user.username.is_empty()).then(|| AccountName {
+        username: user.username.clone(),
+        display_name: user.global_name.clone().filter(|name| !name.is_empty()),
+    })
+}
+
+/// Saves the sign-in name of someone on an access list, so the lists still show
+/// it after a restart. Runs on its own task and only logs a failure: signing in
+/// and access changes neither wait for it nor fail with it. It reads first, so
+/// a sign-in by anyone else sends the bot nothing.
+pub(super) fn save_account_name(app: &Arc<ApiState>, user_id: i64) {
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        let saved = async {
+            // Overlapping saves can land in any order. The cache keeps the newest
+            // profile, so read it for each save and check it again afterwards.
+            let mut sent = None;
+            while let Some(name) = signed_in_name(&app, user_id)
+                && sent.as_ref() != Some(&name)
+                && db::account_name_needs_save(&app.db, user_id, name.clone()).await?
+            {
+                let op = ControlOp::SaveAccountName {
+                    user_id,
+                    username: name.username.clone(),
+                    display_name: name.display_name.clone(),
+                };
+                app.commit_json(op).await?;
+                sent = Some(name);
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = saved.await {
+            tracing::warn!("account name was not saved: {error:#}");
+        }
+    });
+}
+
+fn name_entry(name: AccountName) -> DirectoryNameEntry {
+    DirectoryNameEntry {
+        display_name: name.display_name.unwrap_or_else(|| name.username.clone()),
+        username: Some(name.username),
+    }
+}
+
+/// The rows of one name source, or none if it fails or is too slow.
+async fn names_before<T>(
+    deadline: tokio::time::Instant,
+    read: impl Future<Output = anyhow::Result<Vec<T>>>,
+) -> Vec<T> {
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|elapsed| Err(elapsed.into()))
+        .unwrap_or_else(|error| {
+            tracing::warn!("saved account names are unavailable: {error:#}");
+            Vec::new()
+        })
+}
+
 /// Display names for the people in the owner and system admin access lists,
 /// keyed by string ID: the profile from their last dashboard sign-in, else the
-/// name this directory already shows the same callers for who added the bot.
-/// Neither caller may open every server's Members page, so names saved in a
-/// server's member directory are not used. A person without a saved name, or a
-/// failed or slow read, is left out.
+/// name saved from an earlier one, else the name this directory already shows
+/// the same callers for who added the bot. Neither caller may open every
+/// server's Members page, so names saved in a server's member directory are not
+/// used. A person without a name, or a failed or slow read, is left out.
 pub(super) async fn account_names(
     app: &ApiState,
     ids: impl IntoIterator<Item = i64>,
@@ -113,21 +176,11 @@ pub(super) async fn account_names(
     let mut names = BTreeMap::new();
     let mut unnamed = HashSet::new();
     for id in ids {
-        let profile = u64::try_from(id)
-            .ok()
-            .and_then(|id| app.user_cache.get(&id));
-        match profile.as_deref() {
-            Some((_, user)) if !user.username.is_empty() => {
-                let display_name = user.global_name.clone().filter(|name| !name.is_empty());
-                names.insert(
-                    id.to_string(),
-                    DirectoryNameEntry {
-                        display_name: display_name.unwrap_or_else(|| user.username.clone()),
-                        username: Some(user.username.clone()),
-                    },
-                );
+        match signed_in_name(app, id) {
+            Some(name) => {
+                names.insert(id.to_string(), name_entry(name));
             }
-            _ => {
+            None => {
                 unnamed.insert(id.to_string());
             }
         }
@@ -135,14 +188,21 @@ pub(super) async fn account_names(
     if unnamed.is_empty() {
         return names;
     }
-    let read = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT);
-    let mut servers = tokio::time::timeout(NAME_LOOKUP_DEADLINE, read)
-        .await
-        .unwrap_or_else(|elapsed| Err(elapsed.into()))
-        .unwrap_or_else(|error| {
-            tracing::warn!("saved account names are unavailable: {error:#}");
-            Vec::new()
-        });
+    // Both reads share the limit, so a slow one doesn't cost the other's names.
+    let deadline = tokio::time::Instant::now() + NAME_LOOKUP_DEADLINE;
+    let (saved, mut servers) = tokio::join!(
+        names_before(deadline, db::saved_account_names(&app.db)),
+        names_before(
+            deadline,
+            db::owner_guild_directory(&app.db, DIRECTORY_LIMIT)
+        ),
+    );
+    for (id, name) in saved {
+        let id = id.to_string();
+        if unnamed.remove(&id) {
+            names.insert(id, name_entry(name));
+        }
+    }
     // The newest name wins, even from a server the bot has since left.
     servers.sort_by_key(|server| Reverse(server.joined_at_ns));
     for server in servers {

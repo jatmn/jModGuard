@@ -42,8 +42,8 @@ modified or used to establish provider-specific behavior.
 Use a new local SQLite path or an empty remote libSQL database, with matching bot/API
 binaries. Start the bot to initialize it, then the API. Core migration
 `0023_baseline.sql` creates the v0.2.0 schema. Migrations 0024–0033 follow,
-then 0035 takes core schema 33 (v0.2.3) directly to 35. Migrations 0036–0039
-bring the database to **core schema 39**.
+then 0035 takes core schema 33 (v0.2.3) directly to 35. Migrations 0036–0040
+bring the database to **core schema 40**.
 Guild stores start from `0016_baseline.sql` at schema version 17. Migrations
 0017–0025 bring them to **guild schema 26**.
 
@@ -360,3 +360,21 @@ to core schema 39. The guild schema stays at 26. While a move is fenced,
 follow the [writer restrictions](GUILD-STORES.md#settings-writers-during-an-upgrade)
 and recover forward. Outside a move, rollback requires matching older binaries
 and a pre-upgrade backup.
+
+## Names on the access lists
+
+Migration 0040 adds `account_names`, an empty table for the Discord username
+and display name of people on the **System admins**, **Server admins** and
+**Server approvals** pages. The `access_accounts` view defines who that is: a
+row in `system_admins` or `server_admins`, or one in `server_admin_requests`
+that has not been denied. The API reads the view first and asks the bot to save
+a name only for a person in it. The bot checks again in the write transaction.
+
+Triggers on those three tables delete the name in the transaction that removes
+the person's last row or denies their request. An approval keeps the name
+because it inserts the grant before it deletes the request. Names are display
+data and never authorize access.
+
+Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
+to core schema 40. The guild schema stays at 26. Rollback requires matching
+older binaries and a pre-upgrade backup.

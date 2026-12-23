@@ -154,6 +154,9 @@ The erasure does not change:
 - Short-lived work queues: dashboard bot actions, gateway ban deliveries and
   automod cleanup journal entries. They finish or expire on their own schedule.
 - Other servers' data. The operator handles other hosted servers separately.
+- The saved username and display name of someone with system admin or server
+  admin access, or with a pending application. They are deleted when the last of
+  these ends; see [Names on the access lists](DATABASE-BASELINE.md#names-on-the-access-lists).
 
 ## Immutability exceptions
 
