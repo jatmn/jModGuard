@@ -1987,6 +1987,33 @@ async fn dashboard_profile_reads_both_admin_grants_in_one_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_name_is_saved_only_while_a_grant_lists_the_person() {
+    let h = TmpRemote::sqlite("remote_account_names").await;
+    let db = &h.remote;
+    let save = |username: &str| {
+        let name = AccountName {
+            username: username.into(),
+            display_name: None,
+        };
+        account_names::save_account_name(db, 42, name)
+    };
+    assert!(!save("ada").await.unwrap(), "nobody lists this person");
+    grant_server_admin(db, 42).await.unwrap();
+    system_admins::grant_system_admin(db, 42).await.unwrap();
+    assert!(save("ada").await.unwrap());
+    assert!(!save("ada").await.unwrap(), "already saved");
+
+    let system = list_system_admins(db).await.unwrap().remove(0).grant_id;
+    system_admins::revoke_system_admin(db, 42, system)
+        .await
+        .unwrap();
+    assert_eq!(saved_account_names(db).await.unwrap().len(), 1);
+    let (server, _) = server_admin_enrollments(db, 42).await.unwrap();
+    revoke_server_admin(db, 42, server.grant_id).await.unwrap();
+    assert_eq!(saved_account_names(db).await.unwrap(), []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
     let mut h = TmpRemote::modeled(
         "remote_slow_action_due",

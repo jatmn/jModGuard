@@ -99,6 +99,8 @@ mod server_admins;
 pub use server_admins::*;
 mod system_admins;
 pub use system_admins::*;
+mod account_names;
+pub use account_names::*;
 mod guild_join_info;
 pub use guild_join_info::*;
 mod system_log_destinations;
@@ -182,6 +184,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         39,
         include_str!("../migrations/0039_settings_move_fences.sql"),
     ),
+    (40, include_str!("../migrations/0040_account_names.sql")),
 ];
 
 /// Completed core schema required by service startup and release observations.

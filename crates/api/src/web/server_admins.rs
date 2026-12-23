@@ -1,6 +1,6 @@
 //! Instance-owner grants and the approved server enrollment flow.
 use super::cases::DirectoryNameEntry;
-use super::directory::account_names;
+use super::directory::{account_names, save_account_name};
 use super::{
     ApiResult, AuthLost, NotAuthenticated, SessionStoreUnavailable, preview, require_auth,
     require_auth_for_guilds, session_owner, session_user_id, system_admins, trusted_web_origin,
@@ -98,11 +98,21 @@ pub(super) struct InstallUrlResponse {
 }
 
 pub(super) async fn commit(
-    app: &ApiState,
+    app: &Arc<ApiState>,
     actor: i64,
     op: ControlOp,
 ) -> ApiResult<Json<ChangedResponse>> {
+    // These put the person on an access list, which can then keep their name.
+    let listed = match &op {
+        ControlOp::GrantSystemAdmin { user_id }
+        | ControlOp::GrantServerAdmin { user_id }
+        | ControlOp::ApplyForServerEnrollment { user_id, .. } => Some(*user_id),
+        _ => None,
+    };
     let (unchanged, _) = app.commit_json_actor(actor, op).await?;
+    if let Some(user_id) = listed {
+        save_account_name(app, user_id);
+    }
     Ok(Json(ChangedResponse {
         changed: !unchanged,
     }))

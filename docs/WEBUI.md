@@ -307,11 +307,16 @@ admin grants, change their limits or assignments, remove the bot from servers,
 or access Updates, recovery, and global configuration.
 
 **System admins**, **Server admins** and **Server approvals** show each person's
-ID, with a name when jModGuard has one: the profile from their last sign-in since
-the API started, or the name **Bot servers** shows for who added the bot. Anyone
-else shows as "Discord user". Names never come from a server's member directory,
-because the owner and system admins may not have access to that server. Grants,
-approvals and revokes always use the ID.
+ID, with a name when jModGuard has one: the profile from their last sign-in, or
+the name **Bot servers** shows for who added the bot. Anyone else shows as
+"Discord user" until they sign in. Names never come from a server's member
+directory, because the owner and system admins may not have access to that
+server. Grants, approvals and revokes always use the ID.
+
+The bot saves the sign-in username and display name of the people on these lists
+in the core database, so the names survive an API restart. A later sign-in
+replaces a changed name. The name is deleted when the person's last grant or
+pending application ends. Names of other people who sign in are never saved.
 
 ### Access by Discord role
 
