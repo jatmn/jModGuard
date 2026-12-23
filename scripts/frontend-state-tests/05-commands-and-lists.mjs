@@ -144,11 +144,11 @@ test('command switches submit only enabled, disable during save, and roll back o
   assert.match(h.nodes.get('.sf-ribbon').textContent, /Commands1\/2/);
 });
 
-test('command state stays read-only without the permission to change its scope', async () => {
+test('command state stays read-only without the permission to change its scope, and only the bot owner gets global controls', async () => {
   const global = greetCmd({ enabled: false });
   const commands = [
     builtinRecord(banCmd()),
-    { name: global.name, scope: 'global', effective: global, global, guild_override: null },
+    { name: global.name, scope: 'global', effective: global, global, default: global, guild_override: null },
   ];
   const writes = [];
   const { h, toggle } = commandsTabHarness(commands, (url, options) => {
@@ -162,12 +162,25 @@ test('command state stays read-only without the permission to change its scope',
 
   h.app.state.guilds[0].access = 'manage';
   h.app.renderTab();
-  assert.deepEqual([toggle('greet').disabled, toggle('ban').disabled], [true, false]);
+  await fire(iconAction(h.nodes.get('#content'), 'Inspect greet'), 'click');
+  const admin = () => h.document.querySelector('.sf-wb-inspector section[aria-label="Administrator"]');
+  assert.deepEqual([toggle('greet'), toggle('ban').disabled, admin()], [null, false, null], 'a switch in the list changes only this server');
   h.app.state.me.is_bot_owner = true;
   h.app.renderTab();
-  assert.equal(toggle('greet').disabled, false);
-  await setChecked(toggle('greet'), true);
-  assert.deepEqual(JSON.parse(writes[0].options.body), { scope: 'global', enabled: true });
+  assert.deepEqual([toggle('greet'), Boolean(admin())], [null, true]);
+  const own = greetCmd();
+  commands[1] = { ...commands[1], effective: own, guild_override: own };
+  h.app.renderTab();
+  const everywhere = admin().querySelector('input[role="switch"]');
+  assert.deepEqual([toggle('greet').checked, everywhere.checked], [true, false], 'the global switch shows the global command, not this server\'s version');
+  assert.match(textOf(admin()), /This server keeps its own version/);
+  await setChecked(everywhere, true);
+  await clickButton(admin(), 'Delete global command');
+  assert.deepEqual(writes.map(({ options }) => [options.method, JSON.parse(options.body)]),
+    [['PUT', { scope: 'global', enabled: true }], ['DELETE', { scope: 'global' }]]);
+  h.app.state.me.preview = { profile: 'manage' };
+  h.app.renderTab();
+  assert.deepEqual([admin(), h.nodes.get('input[role="switch"]')], [null, null], 'a preview shows no control');
 });
 
 test('built-in commands edit every behavior field type through typed fields and round-trip', async () => {
@@ -234,9 +247,8 @@ test('built-in commands enforce permission floor, expose owner raw view, and sta
   assert.match(textOf(modal), /BUILT-IN COMMAND/);
   assert.equal(labelled(modal, 'Name').readOnly, true, 'built-in names stay fixed');
   assert.deepEqual([...labelled(modal, 'Permission').options].map(textOf), ['Admins and up', 'Bot owner only']);
-  assert.deepEqual([...labelled(modal, 'Applies to').options].map(o => o.value), ['guild']);
-  const noOverride = findNode(modal, n => n.localName === 'button' && /^(Delete|Reset to default)$/.test(n.textContent));
-  assert.equal(noOverride?.hidden, true, 'nothing to reset without an override');
+  assert.equal(labelled(modal, 'Applies to'), undefined, 'a built-in is never global');
+  assert.equal(findNode(modal, n => n.localName === 'button' && /^(Delete|Reset to default)$/.test(n.textContent)), null, 'nothing to reset without an override');
   await chooseOption(labelled(modal, 'Permission'), 'Bot owner only');
   await clickSave(modal);
   assert.deepEqual([writes.at(-1).body.data.permission, writes.at(-1).body.scope], ['owner', 'guild']);
@@ -261,8 +273,10 @@ test('built-in commands enforce permission floor, expose owner raw view, and sta
 test('command deletion and reset send no request until confirmed', async () => {
   const setname = commandFixture('setname', { kind: 'setname' }, { permission: 'admin' });
   const greet = commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hello' }] } });
-  for (const [record, label, prompt, toastMatch] of [
-    [builtinRecord(setname, { guild_override: setname }), 'Reset to default', 'Reset setname to its default?', /Reset to default/],
+  const own = "This discards this server's own settings for it.";
+  for (const [record, label, prompt, toastMatch, inspector] of [
+    [builtinRecord(setname, { guild_override: setname }), 'Reset to default', `Reset setname to its default? ${own}`, /reset to default/],
+    [{ name: 'greet', scope: 'global', effective: greet, guild_override: greet, global: greet, default: greet }, 'Reset to global', `Reset greet to the global command? ${own}`, /reset to global/, true],
     [{ name: 'greet', scope: 'guild', effective: greet, guild_override: greet }, 'Delete', 'Delete command greet?', null],
   ]) {
     let allowed = false;
@@ -270,12 +284,13 @@ test('command deletion and reset send no request until confirmed', async () => {
     const { h, writes, reads } = commandEditorHarness({
       commands: [record], confirm(message) { prompts.push(message); return allowed; },
     });
-    const modal = await h.app.editCommand(record);
-    const action = button(modal, label);
-    assert.ok(action && !action.hidden, label);
+    h.app.renderTab();
+    const root = inspector ? h.document.querySelector('.sf-wb-inspector') : await h.app.editCommand(record);
+    const action = button(root, label);
+    assert.ok(action, label);
     const before = structuredClone(h.app.state.config.commands);
     await fire(action, 'click');
-    assert.deepEqual({ prompts, writes, reads, open: modal.isConnected, commands: h.app.state.config.commands },
+    assert.deepEqual({ prompts, writes, reads, open: root.isConnected, commands: h.app.state.config.commands },
       { prompts: [prompt], writes: [], reads: [], open: true, commands: before }, `declining ${label}`);
 
     allowed = true;
@@ -590,6 +605,7 @@ test('allowed roles are picked per server, summarized, kept by edits, and follow
   const record = { name: 'greet', scope: 'guild', effective: greet, guild_override: greet, global: null };
   modal = await owner.h.app.editCommand(record);
   assert.deepEqual(pickerChips(modal, grantLabel), ['@Moderators']);
+  assert.equal(labelled(modal, 'Applies to').closest('section'), [...modal.querySelectorAll('.editor-section')].at(-1));
   await chooseOption(labelled(modal, 'Applies to'), 'Global (all servers)');
   assert.equal(labelled(modal, grantLabel), undefined);
   assert.doesNotMatch(commandSummary(modal), /allowed role/);

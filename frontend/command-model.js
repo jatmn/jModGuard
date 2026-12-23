@@ -2,7 +2,7 @@
  * Pure command behavior metadata, validation, action-plan step projection,
  * and plain-language command summary helpers (#623).
  */
-import { canonicalValue } from "./rule-model.js";
+import { canonicalIdList } from "./rule-model.js";
 
 /**
  * @typedef {import("./api-types.d.ts").BuiltinCommandBehaviorKind} BuiltinCommandBehaviorKind
@@ -10,6 +10,7 @@ import { canonicalValue } from "./rule-model.js";
  * @typedef {import("./api-types.d.ts").CommandDefWire} CommandDefWire
  * @typedef {import("./api-types.d.ts").PlanStepType} PlanStepType
  * @typedef {import("./api-types.d.ts").PlanStepWire} PlanStepWire
+ * @typedef {import("./rule-model.js").DetailRow} DetailRow
  * @typedef {{ key: string, type: "text", label: string, hint?: string }} CommandTextFieldSpec
  * @typedef {{ key: string, type: "days", label: string, hint?: string }} CommandDaysFieldSpec
  * @typedef {{ key: string, type: "number", label: string, unit: string, min: number, max: number, hint?: string }} CommandNumberFieldSpec
@@ -190,18 +191,6 @@ export function numberValue(raw) {
   return text === "" ? NaN : Number(text);
 }
 
-/** @param {unknown} step */
-export function summarizePlanStep(step) {
-  if (!step || typeof step !== "object") return "step";
-  const record = /** @type {Record<string, unknown>} */ (step);
-  const type = String(record.type || "step");
-  const canonical = /** @type {Record<string, unknown>} */ (canonicalValue(record));
-  const details = Object.entries(canonical)
-    .filter(([k, v]) => k !== "type" && v != null && v !== "")
-    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
-  return details.length ? `${type}(${details.join(", ")})` : type;
-}
-
 /**
  * @param {CommandBehavior | null | undefined} behavior
  * @returns {{ steps?: readonly PlanStep[], delete_days?: number, [key: string]: unknown }}
@@ -223,20 +212,84 @@ function commandBehaviorSpec(kind) {
     : undefined;
 }
 
-/** @param {{ behavior?: CommandBehavior | null } | null | undefined} def */
-export function summarizeCommandBehavior(def) {
-  const behavior = def?.behavior;
-  if (!behavior || typeof behavior !== "object") return "Default";
-  const kind = String(behavior.kind || "custom");
-  const params = behaviorParams(behavior);
-  if (kind === "plan") {
-    const steps = Array.isArray(params.steps) ? params.steps : [];
-    if (!steps.length) return "plan (0 steps)";
-    return `plan (${steps.length}): ${steps.map(summarizePlanStep).join("; ")}`;
+/** @param {string | undefined} permission */
+export function permissionLabel(permission = "") {
+  return (Object.hasOwn(COMMAND_PERMISSIONS, permission) ? COMMAND_PERMISSIONS[permission] : undefined) || permission || "Everyone";
+}
+
+/**
+ * @param {PlanStep} step
+ * @returns {Omit<DetailRow, "label">}
+ */
+function planStepDetail(step) {
+  switch (step.type) {
+    case "log": return { text: [step.event && logEventLabel(step.event), step.template].filter(Boolean).join(": ") };
+    case "add_role":
+    case "remove_role": return { ids: step.role_id ? [String(step.role_id)] : [], empty: "Not set" };
+    case "timeout": return { text: countShown(step.minutes, " min") };
+    case "ban": return { text: deleteDaysLabel(step.delete_days ?? 0) };
+    case "wait": return { text: countShown(step.secs, "s") };
+    default: return { text: step.template || step.emoji };
   }
-  const canonical = /** @type {Record<string, unknown>} */ (canonicalValue(params));
-  const entries = Object.entries(canonical).filter(([, v]) => v != null && v !== "");
-  return entries.length ? `${kind} (${entries.map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")})` : kind;
+}
+
+// What a command does as labelled rows: its plan steps or a built-in behavior and its settings, then its reply.
+/**
+ * @param {Pick<CommandFormData, "behavior" | "response">} def
+ * @returns {DetailRow[]}
+ */
+export function commandDoesRows(def) {
+  const params = behaviorParams(def.behavior);
+  const reply = def.response ? [{ label: "Chat reply", text: def.response }] : [];
+  if (def.behavior?.kind === "plan") {
+    const steps = (params.steps ?? []).map((step, i) => {
+      const type = String(step.type ?? "");
+      const label = Object.hasOwn(PLAN_STEP_LABELS, type) ? PLAN_STEP_LABELS[/** @type {PlanStepType} */ (type)] : type;
+      return { label: `${i + 1}. ${label}`, ...planStepDetail(step) };
+    });
+    return steps.length + reply.length ? [...steps, ...reply] : [{ label: "Nothing yet" }];
+  }
+  const spec = commandBehaviorSpec(def.behavior?.kind);
+  const does = spec?.does ?? `runs the ${def.behavior?.kind || "unknown"} behavior`;
+  return [
+    { label: does.charAt(0).toUpperCase() + does.slice(1) },
+    ...(spec?.fields ?? []).map((field) => {
+      const value = params[field.key];
+      const text = field.type === "number"
+        ? countShown(value, field.unit === "s" ? "s" : ` ${field.unit}`)
+        : field.type === "days" ? deleteDaysLabel(Number(value) || 0) : String(value ?? "");
+      return { label: field.label, text, empty: "Not set" };
+    }),
+    ...reply,
+  ];
+}
+
+// Who can use a command and where, under the editor's labels.
+/**
+ * @param {CommandDefWire} def
+ * @returns {DetailRow[]}
+ */
+export function commandAccessRows(def) {
+  return [
+    { label: "Permission", text: permissionLabel(def.permission) },
+    { label: "Cooldown", text: def.cooldown_secs ? `${def.cooldown_secs}s` : "", empty: "None" },
+    { label: "Also allow these roles", ids: canonicalIdList(def.grant_roles), empty: "None" },
+    { label: "Only these roles", ids: canonicalIdList(def.roles), empty: "Any role" },
+    { label: "Only in these channels", kind: "channel", ids: canonicalIdList(def.channels), empty: "Any channel" },
+  ];
+}
+
+/**
+ * @param {CommandDefWire} def
+ * @returns {DetailRow[]}
+ */
+export function commandDetailRows(def) {
+  return [
+    { label: "Aliases", text: canonicalIdList(def.aliases).join(", "), empty: "None", mono: true },
+    { label: "Usage", text: def.usage, empty: "None", mono: true },
+    { label: "Description", text: def.description, empty: "None" },
+    { label: "Log event", text: def.log_event && logEventLabel(def.log_event), empty: "None" },
+  ];
 }
 
 /**
@@ -294,9 +347,7 @@ export function commandSummaryText(data, names, prefix = "!") {
   const call = String(data.usage || "").trim() || `${prefix}${String(data.name || "").trim().toLowerCase() || "…"}`;
   const parts = commandDoesParts(data, names);
   if (String(data.response || "").trim()) parts.push(`replies ${quoted(data.response)}`);
-  const permKey = data.permission || "";
-  const permLabel = (Object.hasOwn(COMMAND_PERMISSIONS, permKey) ? COMMAND_PERMISSIONS[permKey] : undefined) || data.permission || "Everyone";
-  const who = [permLabel];
+  const who = [permissionLabel(data.permission)];
   const grantRoles = data.grant_roles || [];
   const grants = grantRoles.length;
   if (grants && (data.permission === "mod" || data.permission === "admin")) {

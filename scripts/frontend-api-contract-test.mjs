@@ -36,11 +36,11 @@ import {
 import {
   COMMAND_BEHAVIORS,
   PLAN_STEP_LABELS,
+  commandDoesRows,
   commandFormError,
   commandSummaryText,
   planStepFor,
   planStepPhrase,
-  summarizeCommandBehavior,
 } from "../frontend/command-model.js";
 import { applyConfigMutationPatch } from "../frontend/config-patch.js";
 import {
@@ -726,11 +726,11 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
   assert.equal(config.sample_settings_override.prefix, "?");
   assert.equal(commandFormError(config.sample_builtin_command), null);
   assert.equal(commandFormError(config.sample_plan_command), null);
-  assert.equal(
-    summarizeCommandBehavior(config.sample_builtin_command),
-    "ban (default_reason=Rule violation, delete_days=1)",
+  assert.deepEqual(
+    commandDoesRows(config.sample_builtin_command).slice(0, 3).map((row) => [row.label, row.text]),
+    [["Bans the target", undefined], ["Default reason", "Rule violation"], ["Delete messages", "Delete 1 day"]],
   );
-  assert.match(summarizeCommandBehavior(config.sample_plan_command), /^plan \(11\): reply/);
+  assert.equal(commandDoesRows(config.sample_plan_command).filter((row) => /^\d+\. /.test(row.label)).length, 11);
   assert.match(
     commandSummaryText(config.sample_builtin_command, names, config.default_settings.prefix),
     /^!ban <user> \[reason\]: bans the target, deletes 1 day of messages and replies “Banned \{target\}”\. Mods and up or 1 allowed role, with 1 chosen role, in 1 channel, 5s cooldown\. Logs Member ban\.$/,

@@ -965,8 +965,8 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
         filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
       };
     });
-    [...document.querySelectorAll('.sf-wb-inspector [role="tab"]')].at(-1).click();
-    await element('.sf-wb-inspector [role="tab"]:last-child[aria-selected="true"]');
+    document.querySelector('.sf-wb-inspector [aria-label="Rule inspector view"] button:last-child').click();
+    await element('.sf-wb-inspector [aria-label="Rule inspector view"] button:last-child[aria-pressed="true"]');
     const lines = Object.fromEntries([...document.querySelectorAll('.sf-wb-inspector :is(h4, strong)')].map(label => {
       const text = document.createRange();
       text.selectNodeContents(label);
