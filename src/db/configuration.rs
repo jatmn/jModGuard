@@ -2358,12 +2358,6 @@ pub(super) async fn set_enrolled_command_enabled(
         if guild_id == GLOBAL_SCOPE && request_guild != GLOBAL_SCOPE {
             // The Audit log entry is recorded in the server that made the edit.
             super::guild_stores::refuse_fenced_write(&tx, request_guild)?;
-            let has_override = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE guild_id = ?1 AND name = ?2)",
-                params![request_guild, name.as_str()],
-                |row| Ok(row.get::<bool>(0)?),
-            )?;
-            anyhow::ensure!(!has_override, "command scope changed; refresh the page");
         }
         let rows = load_rows_conn_with(
             &tx,

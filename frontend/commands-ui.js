@@ -196,7 +196,7 @@ const h = React.createElement;
  *   FieldTextarea: React.ComponentType<CommandsFieldTextareaProps>,
  *   IconButton: React.ComponentType<CommandsIconButtonProps>,
  *   IdPicker: React.ComponentType<CommandsIdPickerProps>,
- *   InspectorTabs: React.ComponentType<{ label: string, summary: string, pane: string, setPane: (pane: string) => void }>,
+ *   InspectorViews: React.ComponentType<{ label: string, summary: string, pane: string, setPane: (pane: string) => void }>,
  *   RuleSummary: React.ComponentType<RuleSummaryProps>,
  *   api: (path: string, method?: string, body?: unknown) => Promise<unknown>,
  *   canManageServer: () => boolean,
@@ -256,7 +256,7 @@ export function createCommandsTab(deps) {
     FieldTextarea,
     IconButton,
     IdPicker,
-    InspectorTabs,
+    InspectorViews,
     RuleSummary,
     api,
     canManageServer,
@@ -303,8 +303,8 @@ export function createCommandsTab(deps) {
     return h(Badge, { component: "span", className: `badge ${enabled ? "badge-success" : "badge-error"}` }, enabled ? "enabled" : "disabled");
   }
 
-  /** @param {{ record: CommandConfigRowWire, scope: "guild" | "global", label?: string }} props */
-  function CommandEnabledSwitch({ record, scope, label }) {
+  /** @param {{ record: CommandConfigRowWire, enabled: boolean, scope: "guild" | "global", label?: string }} props */
+  function CommandEnabledSwitch({ record, enabled, scope, label }) {
     const [pending, setPending] = useState(/** @type {boolean | null} */ (null));
     const [error, setError] = useState("");
     return h(
@@ -313,7 +313,7 @@ export function createCommandsTab(deps) {
       h(FieldSwitch, {
         ...(label ? { label, className: "toggle-label" } : { "aria-label": `Enable /${record.name}` }),
         "data-no-draft": true,
-        checked: pending ?? record.effective.enabled,
+        checked: pending ?? enabled,
         disabled: pending !== null,
         onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => {
           const nextEnabled = event.target.checked;
@@ -419,7 +419,7 @@ export function createCommandsTab(deps) {
       h(
         "div",
         { className: "sf-bento-head" },
-        h(InspectorTabs, { label: "Command inspector view", summary: "Summary", pane, setPane }),
+        h(InspectorViews, { label: "Command inspector view", summary: "Summary", pane, setPane }),
         h(
           "div",
           { className: "row" },
@@ -469,13 +469,15 @@ export function createCommandsTab(deps) {
               ])),
             ),
           ),
-      h(
+      !record.builtin && record.global && h(
         AdministratorSection,
         {
-          owner: isBotOwner() && canManage && !record.builtin && Boolean(record.global) && !record.guild_override,
-          hint: "This command is global. These controls change it on every server without its own version.",
+          owner: isBotOwner() && canManage,
+          hint: `This command is global. These controls change it on every server without its own version.${
+            serverRow(record) ? " This server keeps its own version." : ""
+          }`,
         },
-        h(CommandEnabledSwitch, { record, scope: "global", label: "Enabled on every server" }),
+        h(CommandEnabledSwitch, { record, enabled: record.global.enabled, scope: "global", label: "Enabled on every server" }),
         h(ActionButton, { variant: "outline", color: "red", size: "sm", onClick: () => clearCommand(record, "global") }, "Delete global command"),
       ),
     );
@@ -613,7 +615,7 @@ export function createCommandsTab(deps) {
               Table.Td,
               {},
               canManage && (c.builtin ? guildId !== "0" : c.guild_override)
-                ? h(CommandEnabledSwitch, { record: c, scope: "guild" })
+                ? h(CommandEnabledSwitch, { record: c, enabled: d.enabled, scope: "guild" })
                 : h(StateBadge, { enabled: d.enabled }),
             ),
             h(

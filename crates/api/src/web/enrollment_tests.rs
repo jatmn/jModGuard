@@ -4645,36 +4645,26 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
         ("greet", "guild", "guild_override"),
         ("ban", "guild", "guild_override"),
         ("global-only", "global", "global"),
+        // The bot owner's global switch leaves this server's own version alone.
+        ("greet", "global", "global"),
     ] {
         let path = format!("/api/guilds/10/commands/{name}");
         let mut expected = f.get_ok(&path).await;
-        let previous = expected["effective"]["enabled"].as_bool().unwrap();
+        let previous = expected[layer]["enabled"].as_bool().unwrap();
         assert_eq!(
             f.json_ok("PUT", &path, &json!({"scope": scope, "enabled": !previous}))
                 .await,
             json!({"ok": true})
         );
-        expected["effective"]["enabled"] = (!previous).into();
         expected[layer]["enabled"] = (!previous).into();
-        assert_eq!(f.get_ok(&path).await, expected, "{name}");
+        if scope == "guild" || expected["guild_override"].is_null() {
+            expected["effective"]["enabled"] = (!previous).into();
+        }
+        assert_eq!(f.get_ok(&path).await, expected, "{name} {scope}");
     }
     assert_eq!(
         f.get_ok("/api/guilds/10/commands/ban").await["effective"]["grant_roles"],
         json!(["6"])
-    );
-    f.req_is(
-        "PUT",
-        "/api/guilds/10/commands/greet",
-        r#"{"scope":"global","enabled":false}"#,
-        400,
-    )
-    .await;
-    assert!(
-        db::get_command_row(&f.app.db, 0, "greet")
-            .await
-            .unwrap()
-            .unwrap()
-            .enabled
     );
 }
 

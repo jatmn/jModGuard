@@ -693,7 +693,7 @@ const rulesUi = createRulesTab({
   trackDraft,
   useServerNames,
 });
-const { tabRules, DetailRows, DetailValue, InspectorTabs, RuleStatusCard } = rulesUi;
+const { tabRules, DetailRows, DetailValue, InspectorViews, RuleStatusCard } = rulesUi;
 
 const { TabDatabaseUsage, TabPlatformAnalytics, TabBotResources } = createOwnerOpsTabs({
   ActionButton,
@@ -898,7 +898,7 @@ const { CommandEditor, tabCommands } = createCommandsTab({
   FieldTextarea,
   IconButton,
   IdPicker,
-  InspectorTabs,
+  InspectorViews,
   RuleSummary,
   api,
   canManageServer,

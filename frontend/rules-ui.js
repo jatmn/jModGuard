@@ -118,10 +118,8 @@ const h = React.createElement;
  *   size?: string,
  *   className?: string,
  *   disabled?: boolean,
- *   role?: string,
  *   "aria-label"?: string,
  *   "aria-pressed"?: "true" | "false",
- *   "aria-selected"?: "true" | "false",
  *   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => unknown,
  *   children?: React.ReactNode,
  * }} RulesActionButtonProps
@@ -1670,10 +1668,10 @@ export function createRulesTab(deps) {
 
   // Switches an inspector between its summary and what this server changed.
   /** @param {{ label: string, summary: string, pane: string, setPane: (pane: string) => void }} props */
-  function InspectorTabs({ label, summary, pane, setPane }) {
+  function InspectorViews({ label, summary, pane, setPane }) {
     return h(
       "div",
-      { className: "sf-tri", role: "tablist", "aria-label": label },
+      { className: "sf-tri", role: "group", "aria-label": label },
       ...[["preview", summary, "sf-tri-on"], ["diff", "Changes", "sf-tri-dry"]].map(([value = "", text, active]) =>
         h(
           ActionButton,
@@ -1681,9 +1679,8 @@ export function createRulesTab(deps) {
             component: UnstyledButton,
             key: value,
             type: "button",
-            role: "tab",
             className: pane === value ? active : "",
-            "aria-selected": pane === value ? "true" : "false",
+            "aria-pressed": pane === value ? "true" : "false",
             onClick: () => setPane(value),
           },
           text,
@@ -1851,7 +1848,7 @@ export function createRulesTab(deps) {
       h(
         "div",
         { className: "sf-bento-head" },
-        h(InspectorTabs, { label: "Rule inspector view", summary: "Summary & Preview", pane, setPane }),
+        h(InspectorViews, { label: "Rule inspector view", summary: "Summary & Preview", pane, setPane }),
         h(
           "div",
           { className: "row" },
@@ -2153,5 +2150,5 @@ export function createRulesTab(deps) {
     );
   }
 
-  return { tabRules, ruleCard, editRule, RuleStatusCard, DetailRows, DetailValue, InspectorTabs };
+  return { tabRules, ruleCard, editRule, RuleStatusCard, DetailRows, DetailValue, InspectorViews };
 }

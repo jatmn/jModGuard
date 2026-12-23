@@ -167,8 +167,14 @@ test('command state stays read-only without the permission to change its scope, 
   assert.deepEqual([toggle('greet'), toggle('ban').disabled, admin()], [null, false, null], 'a switch in the list changes only this server');
   h.app.state.me.is_bot_owner = true;
   h.app.renderTab();
-  assert.equal(toggle('greet'), null);
-  await setChecked(admin().querySelector('input[role="switch"]'), true);
+  assert.deepEqual([toggle('greet'), Boolean(admin())], [null, true]);
+  const own = greetCmd();
+  commands[1] = { ...commands[1], effective: own, guild_override: own };
+  h.app.renderTab();
+  const everywhere = admin().querySelector('input[role="switch"]');
+  assert.deepEqual([toggle('greet').checked, everywhere.checked], [true, false], 'the global switch shows the global command, not this server\'s version');
+  assert.match(textOf(admin()), /This server keeps its own version/);
+  await setChecked(everywhere, true);
   await clickButton(admin(), 'Delete global command');
   assert.deepEqual(writes.map(({ options }) => [options.method, JSON.parse(options.body)]),
     [['PUT', { scope: 'global', enabled: true }], ['DELETE', { scope: 'global' }]]);
