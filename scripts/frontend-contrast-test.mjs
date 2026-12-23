@@ -549,7 +549,7 @@ test("Mantine Table maps stripe, hover, border and header tokens to Sentinel pal
 
 test("Mantine button migration preserves .link underline specificity and filter chip wrapping", () => {
   assert.match(controls, /^a:where\(:not\(\.mantine-Button-root, \.mantine-ActionIcon-root\)\)\s*\{[^}]*text-decoration:\s*none;/m);
-  const chipLabel = rule(".list-filter-chips .mantine-Button-inner, .list-filter-chips .mantine-Button-label");
+  const chipLabel = rule(":is(.list-filter-chips, .page-header-actions, .member-import) :is(.mantine-Button-inner, .mantine-Button-label)");
   assert.match(chipLabel, /white-space:\s*normal/);
   assert.match(chipLabel, /overflow:\s*visible/);
   assert.match(chipLabel, /overflow-wrap:\s*anywhere/);

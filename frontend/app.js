@@ -706,21 +706,7 @@ const { TabDatabaseUsage, TabPlatformAnalytics, TabBotResources } = createOwnerO
   memberDirectoryBadge,
 });
 
-const { TabDeletions, TabOwnerDeletions } = createDeletionTabs({
-  ActionButton,
-  FieldInput,
-  FieldSelect,
-  apiRequest,
-  confirmAction,
-  getGuildId: () => state.guildId,
-  isBotOwner,
-  isPreview,
-  selectedGuild,
-  toast,
-  useApiRead,
-});
-
-const { BanDialog, tabEvents, tabBans, tabActions } = createModerationListTabs({
+const { BanDialog, BanPersonCell, IdChip, tabEvents, tabBans, tabActions } = createModerationListTabs({
   ActionButton,
   FieldInput,
   FieldSelect,
@@ -744,10 +730,27 @@ const { BanDialog, tabEvents, tabBans, tabActions } = createModerationListTabs({
   toast,
   useApiRead,
   useCachedApiRead,
+  useServerNames,
+});
+
+const { TabDeletions, TabOwnerDeletions } = createDeletionTabs({
+  ActionButton,
+  FieldInput,
+  FieldSelect,
+  IdChip,
+  apiRequest,
+  confirmAction,
+  getGuildId: () => state.guildId,
+  isBotOwner,
+  isPreview,
+  selectedGuild,
+  toast,
+  useApiRead,
 });
 
 const { CaseView, tabCases } = createCasesTab({
   ActionButton,
+  BanPersonCell,
   FieldTextarea,
   IconButton,
   IdPicker,
@@ -786,7 +789,9 @@ const { CaseView, tabCases } = createCasesTab({
 
 const { tabMembers } = createMembersTab({
   ActionButton,
+  BanPersonCell,
   IconButton,
+  IdChip,
   apiRead,
   canManageServer,
   confirmAction,

@@ -7,9 +7,9 @@ import {
   CASE_ACTIONS,
   CASE_OUTCOMES,
   EVIDENCE_PREVIEW_BYTES,
+  banPerson,
   caseAutomatic,
   caseCleanupState,
-  caseEntry,
   casePerson,
   caseSourceKind,
   evidenceSize,
@@ -18,21 +18,23 @@ import {
 import { ACTION_ICONS, Icon } from "./icons.js";
 import {
   ListControls,
-  ListEmptyRow,
   ListLoadProgress,
   ListSortHeading,
+  ListStateRow,
   caseListQuery,
   listLoadProgress,
   readListPage,
   useListControls,
 } from "./list-controls.js";
 import {
-  CasePersonCell,
   CaseTime,
-  GoodToKnow,
+  EntryBadge,
   LetterAvatar,
   ModalDialogShell,
+  NoPersonCell,
+  NotesCard,
   SentinelCard,
+  TimeCell,
   pageHeader,
   renderPagedTable,
 } from "./ui-primitives.js";
@@ -63,7 +65,6 @@ const h = React.createElement;
  *   size?: string,
  *   className?: string,
  *   title?: string,
- *   style?: React.CSSProperties,
  *   disabled?: boolean,
  *   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => unknown,
  *   children?: React.ReactNode,
@@ -145,6 +146,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<CaseActionButtonProps>,
+ *   BanPersonCell: React.ComponentType<{ person: ReturnType<typeof banPerson>, label: string }>,
  *   FieldTextarea: React.ComponentType<CaseFieldTextareaProps>,
  *   IconButton: React.ComponentType<CaseIconButtonProps>,
  *   IdPicker: React.ComponentType<import("./list-controls.js").ListUserPickerProps>,
@@ -180,19 +182,6 @@ const h = React.createElement;
 const CASE_HISTORY_MAX_ENTRIES = 64;
 
 /**
- * @param {{ kind: "action" | "outcome", value: string | null | undefined }} props
- */
-function CaseBadge({ kind, value }) {
-  const known = caseEntry(kind === "action" ? CASE_ACTIONS : CASE_OUTCOMES, value);
-  return h(
-    Badge,
-    { component: "span", className: `badge case-badge${known ? ` ${known.badge}` : ""}` },
-    known ? h(Icon, { name: known.icon }) : null,
-    known ? known.label : String(value || "Unknown").replaceAll("_", " "),
-  );
-}
-
-/**
  * @param {{ items: readonly CaseTimelineItem[] }} props
  */
 function CaseTimeline({ items }) {
@@ -225,6 +214,7 @@ function CaseTimeline({ items }) {
 export function createCasesTab(deps) {
   const {
     ActionButton,
+    BanPersonCell,
     FieldTextarea,
     IconButton,
     IdPicker,
@@ -547,8 +537,8 @@ export function createCasesTab(deps) {
         ? h(
             "div",
             { className: "case-tags" },
-            h(CaseBadge, { kind: "action", value: view.c.action }),
-            h(CaseBadge, { kind: "outcome", value: view.c.outcome }),
+            h(EntryBadge, { table: CASE_ACTIONS, value: view.c.action }),
+            h(EntryBadge, { table: CASE_OUTCOMES, value: view.c.outcome }),
             h("span", { className: "muted" }, h(CaseTime, { ms: view.c.occurred_at_ms })),
             h(Badge, { component: "span", className: "badge" }, getGuildName(guildId) || "This server"),
           )
@@ -786,14 +776,9 @@ export function createCasesTab(deps) {
           setTotal(payload.total ?? null);
           if (!ids.length) {
             setRows({
-              fallback: listMode === "removed"
-                ? h(Table.Tr, null, h(Table.Td, { colSpan: 6, className: "muted" }, "No more removed records."))
-                : h(ListEmptyRow, {
-                    controls,
-                    colSpan: 6,
-                    empty: "No selected cases on this page.",
-                    filtered: "No cases match these filters.",
-                  }),
+              fallback: h(ListStateRow, listMode === "removed"
+                ? { colSpan: 7, what: "cases", empty: "No more removed records." }
+                : { controls, colSpan: 7, what: "cases", empty: "No cases recorded.", filtered: "No cases match these filters." }),
             });
             return;
           }
@@ -802,10 +787,10 @@ export function createCasesTab(deps) {
             ? (id) => h(
                   Table.Tr,
                   { key: id },
-                  h(Table.Td, {}, id),
+                  h(Table.Td, { colSpan: 6, className: "mono" }, id),
                   h(
                     Table.Td,
-                    { colSpan: 5 },
+                    {},
                     !isPreview() && h(
                       IconButton,
                       {
@@ -837,36 +822,27 @@ export function createCasesTab(deps) {
                     if (event.target instanceof Element && !event.target.closest("button, a, input, select, textarea")) selectCase(id);
                   },
                 },
-                h(
-                  Table.Td,
-                  {},
-                  h("span", { className: "mono", title: id }, id.slice(0, 8)),
-                  " ",
-                  h(IconButton, { action: "view", label: `Open case ${id}`, onClick: () => selectCase(id) }),
-                ),
-                h(Table.Td, {}, c ? h(CaseBadge, { kind: "action", value: c.action }) : "Summary unavailable"),
-                h(Table.Td, {}, c?.outcome ? h(CaseBadge, { kind: "outcome", value: c.outcome }) : ""),
-                h(Table.Td, {}, c?.subject_redacted ? h("span", { className: "muted" }, "Removed on request") : c?.subject_id ? h(CasePersonCell, { id: String(c.subject_id), names }) : ""),
-                h(Table.Td, {}, c ? h(CasePersonCell, { id: c.actor_id ? String(c.actor_id) : null, names, empty: c.actor_redacted ? "Removed on request" : caseAutomatic(c.actor_id, c.source_kind) ? "jModGuard automod" : "Not recorded" }) : ""),
-                h(Table.Td, { className: "muted" }, c?.occurred_at_ms ? h(CaseTime, { ms: c.occurred_at_ms }) : ""),
+                h(Table.Td, {}, h("span", { className: "mono", title: id }, id.slice(0, 8))),
+                h(Table.Td, {}, c ? h(EntryBadge, { table: CASE_ACTIONS, value: c.action }) : "Summary unavailable"),
+                h(Table.Td, {}, c?.outcome ? h(EntryBadge, { table: CASE_OUTCOMES, value: c.outcome }) : ""),
+                h(Table.Td, {}, c?.subject_redacted ? h(NoPersonCell, { text: "Removed on request" }) : c?.subject_id ? h(BanPersonCell, { person: banPerson(String(c.subject_id), null, null, names), label: "user" }) : ""),
+                h(Table.Td, {}, !c
+                  ? ""
+                  : c.actor_id
+                    ? h(BanPersonCell, { person: banPerson(String(c.actor_id), null, null, names), label: "moderator" })
+                    : caseAutomatic(c.actor_id, c.source_kind) && !c.actor_redacted
+                      ? h(NoPersonCell, { bot: true, text: "jModGuard automod" })
+                      : h(NoPersonCell, { text: c.actor_redacted ? "Removed on request" : "Not recorded" })),
+                c?.occurred_at_ms ? h(TimeCell, { ms: c.occurred_at_ms }) : h(Table.Td),
+                h(Table.Td, {}, h(IconButton, { action: "view", label: `Open case ${id}`, onClick: () => selectCase(id) })),
               );
             };
           setRows({ rows: ids, renderRow });
         } catch (e) {
           if (lifecycle === "disposed" || current !== request || getGuildId() !== guildId) return;
           setPagination({ first: !after, next: true });
-          const message = e instanceof Error ? e.message : String(e);
-          setRows({
-            fallback: h(
-              Table.Tr,
-              {},
-              h(
-                Table.Td,
-                { colSpan: 6, className: "err", role: "alert" },
-                "Could not load cases: " + message,
-              ),
-            ),
-          });
+          const error = e instanceof Error ? e : new Error(String(e));
+          setRows({ fallback: h(ListStateRow, { result: { error }, colSpan: 7, what: "cases", empty: null }) });
         } finally {
           if (lifecycle === "active" && current === request && getGuildId() === guildId) {
             setLoading(false);
@@ -882,9 +858,7 @@ export function createCasesTab(deps) {
           setLoading(false);
           setProgress(null);
           setPagination({ first: !after, next: true });
-          setRows({
-            fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading canceled. Refresh to try again.")),
-          });
+          setRows({ fallback: h(ListStateRow, { result: { canceled: true }, colSpan: 7, what: "cases", empty: null }) });
         },
         first: () => {
           after = "";
@@ -916,26 +890,14 @@ export function createCasesTab(deps) {
       null,
       pageHeader(
         "Cases",
-        "Moderation cases for this server. Select a case to open its file.",
-        h(ActionButton, { variant: "default", size: "sm", onClick: () => handlers.current.run?.() }, "Refresh"),
-        h(
+        "Moderation cases for this server.",
+        canDelete && h(
           ActionButton,
-          {
-            variant: "default",
-            size: "sm",
-            style: { display: canDelete ? "" : "none" },
-            onClick: () => handlers.current.recovery?.(),
-          },
+          { variant: "default", size: "sm", onClick: () => handlers.current.recovery?.() },
           removedView ? "Back to cases" : "Removed records / retry cleanup",
         ),
+        h(ActionButton, { variant: "default", size: "sm", onClick: () => handlers.current.run?.() }, "Refresh"),
       ),
-      h(GoodToKnow, {
-        items: [
-          "Only moderation details are kept, never ordinary messages.",
-          "Removing a record doesn't undo the ban, kick, timeout or warning in Discord.",
-          "Removed records can retry cleanup. Their private content stays deleted.",
-        ],
-      }),
       h(
         SentinelCard,
         { component: "section", className: "sf-data-card" },
@@ -949,7 +911,7 @@ export function createCasesTab(deps) {
           }),
           h(
             "div",
-            { className: "row" },
+            { className: "row list-pagination" },
             h(
               ActionButton,
               { variant: "default", size: "sm", disabled: pagination.first, onClick: () => handlers.current.first?.() },
@@ -965,20 +927,29 @@ export function createCasesTab(deps) {
               : null,
           ),
           progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
-          rows === null
-            ? h("p", { className: "muted", role: "status", "aria-live": "polite" }, "Loading cases…")
-            : renderPagedTable({
-                headings: CASE_LIST.columns.map((column) =>
-                  removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
-                className: "case-table",
-                rows: loading ? null : rows.rows,
-                renderRow: rows.renderRow ?? (() => h(Table.Tr, null)),
-                fallback: loading
-                  ? h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading cases…"))
-                  : rows.fallback,
-              }),
+          renderPagedTable({
+            headings: [
+              ...CASE_LIST.columns.map((column) =>
+                removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
+              "Actions",
+            ],
+            className: "record-table",
+            rows: loading ? null : rows?.rows,
+            renderRow: rows?.renderRow ?? (() => h(Table.Tr, null)),
+            fallback: loading
+              ? h(ListStateRow, { result: { loading }, colSpan: 7, what: "cases", empty: null })
+              : rows?.fallback,
+          }),
         ),
       ),
+      h(NotesCard, {
+        notes: [
+          "Select a case to open its file.",
+          "Only moderation details are kept, never ordinary messages.",
+          "Removing a record doesn't undo the ban, kick, timeout or warning in Discord.",
+          "Removed records can retry cleanup. Their private content stays deleted.",
+        ],
+      }),
     );
   }
 

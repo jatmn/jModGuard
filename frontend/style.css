@@ -181,7 +181,7 @@ body { background: var(--bg); }
 .page-header { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem .75rem; min-width: 0; }
 #content .page-header h2 { margin: 0; }
 .page-header-detail { min-width: 0; overflow-wrap: anywhere; font-size: var(--ui-font-size-sm); }
-.page-header-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
+.page-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-inline-start: auto; }
 /* Info tooltip: focusable trigger paired with Mantine Tooltip (WCAG 1.4.13). */
 .tooltip-trigger { min-height: var(--target-min); display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--accent); font-size: .8125rem; line-height: 1; cursor: help; }
 .tooltip-trigger:hover { background: var(--panel2); border-color: var(--control-border); }
@@ -677,25 +677,33 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .du-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 /* ==== end Database usage (#613) ==== */
 /* ==== Shared dashboard list controls ==== */
-.list-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .5rem .75rem; }
-.list-filters > .field, .list-filters > .id-picker { flex: 1 1 10rem; min-width: 0; max-width: 16rem; margin: 0; }
+.list-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(9rem, 100%), 1fr)); align-items: start; gap: .5rem .75rem; }
+.list-filters > .field, .list-filters > .id-picker { min-width: 0; margin: 0; }
+.list-filters > .id-picker .fieldset-legend { margin-bottom: .25rem; }
+.list-filters > .mantine-Button-root { place-self: end start; }
+.list-filters > .field > label { display: block; font-size: var(--ui-font-size-sm); font-weight: 650; }
 .list-filters .mantine-NativeSelect-root { width: 100%; }
-.list-sort { display: inline-flex; align-items: center; gap: .35rem; color: inherit; font: inherit; cursor: pointer; }
-.list-sort-order { font-size: var(--ui-font-size-sm); font-weight: 400; }
+.list-sort { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 .35rem; color: inherit; font: inherit; cursor: pointer; }
+.list-sort-order { font-size: var(--ui-font-size-sm); font-weight: 400; white-space: nowrap; }
 .list-sort-mark { width: 1rem; height: 1rem; flex: none; }
 .list-person-filter { text-align: start; text-decoration: underline; cursor: pointer; }
-.list-pagination { margin-block: .75rem; }
-.list-filter-chips { flex-basis: 100%; }
-.list-filter-chips button { height: auto; overflow-wrap: anywhere; white-space: normal; }
-.list-filter-chips .mantine-Button-inner, .list-filter-chips .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.list-pagination .muted { font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; }
+.list-filter-chips { grid-column: 1 / -1; }
+/* A filter chip, page action or import control longer than its row wraps instead of running past the page. */
+:is(.list-filter-chips, .page-header-actions, .member-import) button { height: auto; overflow-wrap: anywhere; white-space: normal; }
+:is(.list-filter-chips, .page-header-actions, .member-import) :is(.mantine-Button-inner, .mantine-Button-label) { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+/* The Records tables: tall cells line up at the top, IDs keep one line and names keep a readable width. */
+.record-table :is(th, td) { padding-inline: .5rem; }
+.record-table td { vertical-align: top; }
+.record-table .id-chip code { white-space: nowrap; }
+.record-table .ban-person { min-width: 11.5rem; }
+.time-exact { display: block; text-wrap: balance; }
 
 /* ==== Cases (#624): list rows and the case file dialog ==== */
-.case-table td { vertical-align: middle; }
 .case-row { cursor: pointer; }
 .case-row:hover > td { background: var(--panel2); }
 .case-badge { gap: .25rem; white-space: nowrap; }
 .case-badge .icon { width: .875rem; height: .875rem; flex-shrink: 0; }
-.case-person { display: inline-flex; align-items: center; gap: .375rem; min-width: 0; max-width: 100%; }
 .case-person-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .case-avatar { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 1.5rem; height: 1.5rem; border-radius: 999px; background: var(--selected); color: var(--selected-text); font-size: .75rem; font-weight: 700; }
 .case-avatar-lg { width: 2.5rem; height: 2.5rem; font-size: 1rem; }
@@ -746,22 +754,19 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-remove { margin-inline-start: auto; }
 @media (max-width: 720px) {
   .case-who { grid-template-columns: minmax(0, 1fr); }
-  .list-filters > .field, .list-filters > .id-picker { flex-basis: 100%; max-width: none; }
   .case-file { width: 100%; }
 }
 /* ==== end Cases (#624) ==== */
 /* ==== Audit log (#649): readable details with an owner-only Raw toggle ==== */
-.audit-table td { vertical-align: top; }
 .audit-details { display: flex; flex-wrap: wrap; align-items: baseline; gap: .125rem .5rem; min-width: 12rem; max-width: 32rem; overflow-wrap: anywhere; }
 .audit-raw { flex-basis: 100%; }
 .audit-raw summary { cursor: pointer; color: var(--muted); font-size: var(--ui-font-size-sm); }
 .audit-raw pre { margin: .25rem 0 0; font-size: .6875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* ==== Bans (#625): person cells, ID chips, clamped reasons and the ban dialog ==== */
-.ban-table td { vertical-align: top; }
 .ban-person { display: flex; align-items: flex-start; gap: .5rem; min-width: 0; }
 .ban-person-text { display: flex; flex-direction: column; align-items: flex-start; gap: .125rem; min-width: 0; }
 .ban-person-name { overflow-wrap: anywhere; }
-.ban-person-text .muted { font-size: var(--ui-font-size-sm); }
+.ban-person-text .muted { font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
 .ban-moderator { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
 .ban-moderator-rule { font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
 .id-chip { display: inline-flex; align-items: center; gap: .125rem; max-width: 100%; padding-inline-start: .375rem; border: 1px solid var(--shell-border); border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: .6875rem; line-height: 1.4; }
@@ -782,6 +787,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 /* ==== end Bans (#625) ==== */
 
 /* ==== Deletions: per-user data erasure workflow ==== */
+.deletion-record { margin-bottom: 0; }
 .deletion-controls { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; min-width: 14rem; }
 .deletion-controls > .field { width: 100%; margin-bottom: 0; }
 .deletion-preview { width: 100%; padding: .625rem .75rem; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); display: flex; flex-direction: column; gap: .375rem; font-size: var(--ui-font-size-sm); }

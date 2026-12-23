@@ -582,7 +582,7 @@ test('Members dates use one time zone label across a DST change', async () => {
       reconciliation_needed: true, reconciliation_reason: 'gateway continuity interrupted', gap_at: winter, as_of: winter,
     }, { members: [member('10002', 'Summer Join', { joined_at_ms: summer }), member('10003', 'Winter Join', { joined_at_ms: winter })] });
     const zone = text => text.match(/\d{1,2}:\d{2}(?:\s*[AP]M)?\s+(\S.*)$/)?.[1];
-    const joined = [...directoryBody(panel).rows].map(row => textOf(row.cells[2]));
+    const joined = [...directoryBody(panel).rows].map(row => row.cells[2].querySelector('time').title);
     assert.ok(zone(joined[0]), `zone label in ${joined[0]}`);
     assert.equal(zone(joined[1]), zone(joined[0]), 'summer and winter joins share one zone label');
     const checked = findNode(memberImport(panel), n => n.localName === 'dt' && textOf(n) === 'Status checked');
@@ -819,10 +819,9 @@ test('Members labels its filters and counts first, middle, last and empty pages'
   assert.equal(memberLabelled(panel, 'Joined from (UTC)').type, 'date');
   assert.equal(memberLabelled(panel, 'Joined to (UTC)').type, 'date');
   assert.equal(status.selectedOptions[0].textContent, 'Current members');
-  assert.match(textOf(panel), /Default order is newest join first/);
   assert.match(panel.querySelector('th[aria-sort="descending"]').textContent, /JoinedNewest first/);
   assert.deepEqual([...panel.querySelectorAll('thead button')].map(node => node.firstChild.textContent), ['Member', 'User ID', 'Joined', 'Status']);
-  const count = () => textOf(findNode(panel, n => n.getAttribute?.('aria-live') === 'polite'));
+  const count = () => textOf(panel.querySelector('.list-pagination [role="status"]'));
   assert.equal(count(), 'Page 1 · 1–50');
   await clickButton(panel, 'Next page');
   assert.equal(count(), 'Page 2 · 51–100');

@@ -12,6 +12,7 @@ import {
   DraftCard,
   GoodToKnow,
   ListCard,
+  NotesCard,
   SentinelCard,
   field,
   pageHeader,
@@ -290,12 +291,7 @@ export function createSpamListTabs(deps) {
         { className: "sf-workbench sf-workbench-list" },
         h(RuleStatusCard, { record: rule, trigger: rule ? trigger(rule.effective) : "" }),
         h("div", { className: "sf-stack list-main" }, children),
-        h(
-          ListCard,
-          { title: "Good to know" },
-          notesExtra,
-          h("ul", { className: "list-notes" }, ...notes.map((note) => h("li", { key: note }, note))),
-        ),
+        h(NotesCard, { notes }, notesExtra),
       ),
     );
   }

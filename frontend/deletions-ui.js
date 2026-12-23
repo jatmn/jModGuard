@@ -3,7 +3,7 @@
  */
 import React, { useState } from "react";
 import { apiErrorCode } from "./api-client.js";
-import { Badge, Button, Table } from "../tools/webui/mantine.js";
+import { Button, Table } from "../tools/webui/mantine.js";
 import {
   DELETION_ATTENTION,
   DELETION_METHODS,
@@ -12,12 +12,14 @@ import {
   deletionResultText,
   newDeletionRequestId,
 } from "./deletions-model.js";
-import { memberTime } from "./members-model.js";
+import { ListStateRow } from "./list-controls.js";
 import { parseSnowflake } from "./snowflake.js";
 import {
   DataTable,
-  GoodToKnow,
+  EntryBadge,
+  NotesCard,
   SentinelCard,
+  TimeCell,
   field,
   ownerAccessRequired,
   pageHeader,
@@ -111,6 +113,7 @@ const h = React.createElement;
  *   ActionButton: React.ComponentType<DeletionActionButtonProps>,
  *   FieldInput: React.ComponentType<DeletionFieldInputProps>,
  *   FieldSelect: React.ComponentType<DeletionFieldSelectProps>,
+ *   IdChip: React.ComponentType<{ id: string, label: string }>,
  *   apiRequest: <T = unknown>(path: string, method?: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>) => Promise<T>,
  *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
  *   getGuildId: () => string | null,
@@ -130,12 +133,11 @@ const h = React.createElement;
  * @param {{ request: Pick<DeletionRequest, "state" | "attention"> }} props
  */
 function DeletionStatus({ request }) {
-  const info = DELETION_STATES[request.state] || { label: request.state, badge: "" };
   const attentionText = request.attention ? DELETION_ATTENTION[request.attention] : null;
   return h(
     React.Fragment,
     null,
-    h(Badge, { component: "span", className: `badge${info.badge ? ` ${info.badge}` : ""}` }, info.label),
+    h(EntryBadge, { table: DELETION_STATES, value: request.state }),
     request.state === "attention" && h("p", { className: "err" }, attentionText || "The erasure stopped before finishing. Retry."),
   );
 }
@@ -285,9 +287,9 @@ function DeletionRequestControls({ request, call, onPreview, preview, where, dep
 /**
  * @param {{ retention?: DeletionRetentionWire | null, operator?: boolean }} props
  */
-function DeletionIntro({ retention, operator }) {
-  return h(GoodToKnow, {
-    items: [
+function DeletionNotes({ retention, operator }) {
+  return h(NotesCard, {
+    notes: [
       "Record the requester's Discord user ID, then confirm they control that account before anything is removed. An ID alone is not proof.",
       "The preview shows counts only, and only after verification.",
       "Erasure removes their member-directory entries and saved messages, and their IDs, excerpts and notes from moderation cases and history. Other members' information stays.",
@@ -426,7 +428,7 @@ function isDeletionConflict(error) {
  * @param {DeletionsDeps} deps
  */
 export function createDeletionTabs(deps) {
-  const { ActionButton, FieldInput, apiRequest, getGuildId, isBotOwner, isPreview, selectedGuild, toast, useApiRead } = deps;
+  const { ActionButton, FieldInput, IdChip, apiRequest, getGuildId, isBotOwner, isPreview, selectedGuild, toast, useApiRead } = deps;
 
   function TabDeletions() {
     const guildId = getGuildId();
@@ -479,10 +481,9 @@ export function createDeletionTabs(deps) {
       null,
       pageHeader(
         "Deletions",
-        "Handle a request from someone who wants their data removed from this server.",
-        h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
+        "Requests to remove someone's data from this server.",
+        h(ActionButton, { variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      h(DeletionIntro, { retention: result.data?.retention }),
       !isPreview() && h(
         SentinelCard,
         { component: "section" },
@@ -490,7 +491,7 @@ export function createDeletionTabs(deps) {
           "div",
           { className: "sf-card-body" },
           h("h3", { className: "sf-card-title" }, "Record a request"),
-          h("div", { className: "row form-actions", "data-no-draft": true },
+          h("div", { className: "row form-actions deletion-record", "data-no-draft": true },
             field("Requester's Discord user ID", h(FieldInput, {
               type: "text",
               inputMode: "numeric",
@@ -510,23 +511,23 @@ export function createDeletionTabs(deps) {
           { className: "sf-card-body" },
           h(
             DataTable,
-            { headings: ["Recorded", "Request", "Status", "Next step"] },
+            { className: "record-table", headings: ["Recorded", "Request", "Status", "Next step"] },
             result.loading || result.error || !requests.length
-              ? h(Table.Tr, null, h(Table.Td, { colSpan: 4, className: result.error ? "err" : "muted" },
-                result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No deletion requests."))
+              ? h(ListStateRow, { result, colSpan: 4, what: "deletion requests", empty: "No deletion requests recorded." })
               : requests.map((request) => h(
                 Table.Tr,
                 { key: request.request_id },
-                h(Table.Td, null, memberTime(request.created_at_ms)),
+                h(TimeCell, { ms: request.created_at_ms }),
                 h(Table.Td, null,
                   h("div", null, `Reference ${deletionReference(request.request_id)}`),
-                  request.subject_id ? h("small", { className: "mono" }, `Account ${request.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
+                  request.subject_id ? h(IdChip, { id: request.subject_id, label: "account" }) : h("small", { className: "muted" }, "Account ID removed")),
                 h(Table.Td, null, h(DeletionStatus, { request })),
                 h(Table.Td, null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where, deps })),
               )),
           ),
         ),
       ),
+      h(DeletionNotes, { retention: result.data?.retention }),
     );
   }
 
@@ -636,7 +637,6 @@ export function createDeletionTabs(deps) {
         "Private requests that cover every server the bot hosts. Server moderators never see them.",
         h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      h(DeletionIntro, { retention: result.data?.retention, operator: true }),
       unavailable.length > 0 &&
         h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${unavailable.join(", ")}`),
       h(
@@ -772,6 +772,7 @@ export function createDeletionTabs(deps) {
           ),
         ),
       ),
+      h(DeletionNotes, { retention: result.data?.retention, operator: true }),
     );
   }
 
