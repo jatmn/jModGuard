@@ -199,16 +199,17 @@ export function createIdPicker(deps) {
     return [names, rememberUser];
   }
 
-  // A chip without `onRemove` only shows the name.
+  // A chip without `onRemove` only shows the name. `conflict` marks it as an error and says why.
   /**
    * @param {{
    *   kind: "role" | "channel" | "user",
    *   id: string,
    *   names: ServerNamesState,
    *   onRemove?: () => void,
+   *   conflict?: string,
    * }} props
    */
-  function PickerChip({ kind, id, names, onRemove }) {
+  function PickerChip({ kind, id, names, onRemove, conflict }) {
     const role = kind === "role" ? names.roles.find((r) => r.id === id) : null;
     const channel = kind === "channel" ? names.channels.find((c) => c.id === id) : null;
     const user = kind === "user" ? names.users.get(id) : null;
@@ -219,17 +220,20 @@ export function createIdPicker(deps) {
     const bg = roleColor(role);
     return h(
       "li",
-      { className: "badge picker-chip", title: id },
+      { className: `badge picker-chip${conflict ? " badge-error" : ""}`, title: conflict ? `${id}: ${conflict}` : id },
       kind === "role"
         ? h("span", { className: "role-dot", style: bg ? { background: bg } : undefined, "aria-hidden": "true" })
         : null,
       kind === "channel"
-        ? h(Icon, { name: channel?.kind === "voice" || channel?.kind === "stage" ? "volume" : "hash", intent: "neutral" })
+        ? h(Icon, conflict
+            ? { name: "alert-triangle" }
+            : { name: channel?.kind === "voice" || channel?.kind === "stage" ? "volume" : "hash", intent: "neutral" })
         : null,
       kind === "user"
         ? h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, (Array.from(String(known || "?"))[0] || "?").toUpperCase())
         : null,
       h("span", { className: "picker-chip-text" }, text),
+      conflict ? h("span", { className: "sr-only" }, ` (${conflict})`) : null,
       onRemove && h(
         ActionButton,
         {
@@ -255,6 +259,7 @@ export function createIdPicker(deps) {
   // names arrive, and member results are kept with the query they answer.
   // `draft: false` is for filters: choosing a value changes the view, not unsaved settings.
   // `memberStatus` widens member search, e.g. to banned or departed case subjects.
+  // `conflicts` are the chosen IDs that are also in the list labelled `conflictsWith`.
   /**
    * @param {{
    *   kind: "role" | "channel" | "user",
@@ -270,6 +275,8 @@ export function createIdPicker(deps) {
    *   draft?: boolean,
    *   memberStatus?: MemberStatusFilter,
    *   channelKinds?: readonly MediaPresetChannelKind[] | null,
+   *   conflicts?: readonly string[],
+   *   conflictsWith?: string,
    * }} props
    */
   function IdPicker({
@@ -286,6 +293,8 @@ export function createIdPicker(deps) {
     draft = true,
     memberStatus = "current",
     channelKinds = null,
+    conflicts = [],
+    conflictsWith = "",
   }) {
     const [, bump] = useState(0);
     const [text, setText] = useState("");
@@ -547,7 +556,14 @@ export function createIdPicker(deps) {
             "ul",
             { className: "picker-chips", "aria-label": label },
             ids.map((id) =>
-              h(PickerChip, { key: id, kind, id, names, onRemove: () => update(ids.filter((other) => other !== id)) }),
+              h(PickerChip, {
+                key: id,
+                kind,
+                id,
+                names,
+                onRemove: () => update(ids.filter((other) => other !== id)),
+                conflict: conflicts.includes(id) ? `also in ${conflictsWith}` : "",
+              }),
             ),
           )
         : null,

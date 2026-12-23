@@ -3520,6 +3520,9 @@ async fn onboarding_role_removal_manage_server_can_enable_and_change_roles() {
         next.dry_run = false;
         next.params["role_id"] = json!("20");
         next.params["remove_role_ids"] = roles;
+        // The trap acts in no channel, so one in both lists can't block its save.
+        next.whitelist_channels = vec![70];
+        next.include_channels = vec![70];
         let saved = f
             .json_ok(
                 "PUT",
@@ -3691,6 +3694,21 @@ async fn invite_description_save_patch_uses_canonical_rule() {
         db::upsert_rule(&bot.db, target, "invite", &rule)
             .await
             .unwrap();
+        // A channel in both lists is refused in either scope and nothing is stored,
+        // even as Off when only the server's own rule already has it.
+        let mut conflicting = rule.clone();
+        conflicting.enabled = false;
+        conflicting.whitelist_channels = vec![70, 71];
+        conflicting.include_channels = vec![71];
+        if guild != target {
+            let own = db::upsert_rule(&bot.db, guild, "invite", &conflicting);
+            own.await.unwrap();
+        }
+        let body = json!({"scope": scope, "data": conflicting, "clear_guild_override": clear});
+        let error = f.json_is("PUT", &path, &body, 400).await["error"].to_string();
+        assert!(error.contains("(under Scope): 71."), "{error}");
+        let stored = db::get_rule(&bot.db, target, "invite").await.unwrap();
+        assert_eq!(stored.as_ref(), Some(&rule));
         for (submitted, expected) in [
             (OLD, current.as_str()),
             ("Custom API guidance", "Custom API guidance"),
@@ -12036,8 +12054,20 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     db::upsert_rule(&bot.db, 10, id, &rule).await.unwrap();
     let save = |rule: &crate::types::RuleDef| json!({ "scope": "guild", "data": rule });
 
-    // No snapshot has arrived yet. Disabling an existing selection still works.
+    // Off can't add a channel to both lists, but it stops a rule stored that way.
     rule.enabled = false;
+    rule.whitelist_channels.push(71);
+    f.json_is("PUT", &path, &save(&rule), 400).await;
+    let mut stored = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
+    assert!(stored.enabled, "the refused save stored nothing");
+    stored.whitelist_channels.push(71);
+    db::upsert_rule(&bot.db, 10, id, &stored).await.unwrap();
+    let error = f.json_is("PUT", &path, &save(&stored), 400).await["error"].to_string();
+    assert!(error.contains("(under Scope): 71."), "{error}");
+    f.json_ok("PUT", &path, &save(&rule)).await;
+    rule.whitelist_channels.pop();
+
+    // No snapshot has arrived yet. Saving an existing selection as off still works.
     let body = f.json_ok("PUT", &path, &save(&rule)).await;
     assert_eq!(
         body["config_patch"]["value"]["include_channels"],

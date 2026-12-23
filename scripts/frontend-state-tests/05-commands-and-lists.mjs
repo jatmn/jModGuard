@@ -978,6 +978,15 @@ test('No links or media preset requires channels and saves ordered actions and r
   await pickChannel('71');
   await fire(enabled, 'click');
   await typeEnter(labelled(modal, 'Skip roles'), '7');
+  const conflicts = () => [...modal.querySelectorAll('.picker-chip.badge-error')].map(textOf);
+  await chooseOption(labelled(modal, 'Skip channels'), '#general');
+  await pickChannel('70');
+  assert.deepEqual(conflicts(), ['#general (also in Only check these channels)', '#general (also in Skip channels)']);
+  await clickSave(modal);
+  assert.deepEqual([writes.length, modal.isConnected, h.app.isDirty(), h.toast().textContent], [0, true, true,
+    '#general is in both Skip channels (under Exceptions) and Only check these channels (under Scope). Remove it from one list, then save.']);
+  await fire([...modal.querySelectorAll('[aria-label="Remove #general"]')].at(-1), 'click');
+  assert.deepEqual(conflicts(), []);
 
   await clickButton(modal, 'Add action');
   assert.equal(labelled(modal, 'Delete reply after (seconds)').value, '10');
