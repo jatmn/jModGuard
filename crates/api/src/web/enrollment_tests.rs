@@ -1940,13 +1940,20 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
             .await;
         assert_eq!(body["error"], "badword not found");
     }
-    f.req_is(
-        "PUT",
-        "/api/guilds/10/templates/message_edit",
-        r#"{"scope":"global","template":"rejected"}"#,
-        400,
-    )
-    .await;
+    db::upsert_template(&f.app.db, 0, "message_edit", "stored")
+        .await
+        .unwrap();
+    // Body scope and path guild 0 are refused by different checks.
+    for (guild, scope) in [(10, "global"), (0, "guild")] {
+        let path = format!("/api/guilds/{guild}/templates/message_edit");
+        let body = json!({"scope":scope,"template":"rejected"});
+        for method in ["PUT", "DELETE"] {
+            let error = f.json_is(method, &path, &body, 400).await["error"].to_string();
+            assert!(error.contains("requires the configured bot owner"));
+            let kept = db::get_template_row(&f.app.db, 0, "message_edit").await;
+            assert_eq!(kept.unwrap().as_deref(), Some("stored"), "{method} {path}");
+        }
+    }
     let stored = crate::defaults::default_rules().remove(0);
     db::upsert_rule(&f.app.db, 0, "velocity", &stored)
         .await

@@ -63,6 +63,7 @@ import { createMembersTab } from "./members-ui.js";
 import { createModerationListTabs } from "./moderation-lists-ui.js";
 import { createOwnerOpsTabs } from "./owner-ops-ui.js";
 import {
+  AdministratorSection,
   EditorSection,
   RuleSummary,
   createRulesTab,
@@ -841,6 +842,7 @@ const { tabSettings } = createSettingsTab({
 
 const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   ActionButton,
+  AdministratorSection,
   FieldInput,
   api,
   apiRead,
@@ -853,6 +855,7 @@ const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   getGuildId: currentGuildId,
   getTab: () => state.tab ?? "",
   getWorkbenchView,
+  isBotOwner,
   loadConfig,
   patchWorkbenchView,
   pauseLogChannelPolls,
