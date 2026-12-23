@@ -219,6 +219,8 @@ export async function casesView(h) {
 
 export const pickerLabelled = (modal, label) => findNode(modal, n => n.localName === 'label' && textOf(n) === label).control;
 
+export const pickerChips = (root, label) => [...root.querySelectorAll(`ul.picker-chips[aria-label="${label}"] .picker-chip-text`)].map(textOf);
+
 export const pickerByName = (modal, label) => findNode(modal, n => n.getAttribute?.('aria-label') === label);
 
 export async function chooseOption(select, label) {

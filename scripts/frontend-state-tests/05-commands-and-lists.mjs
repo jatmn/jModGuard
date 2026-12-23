@@ -27,6 +27,7 @@ import {
   iconAction,
   memberView,
   pickerByName,
+  pickerChips,
   pickerLabelled,
   ruleSaveHarness,
   runMemberPoll,
@@ -47,7 +48,6 @@ const labelled = (root, label) => findNode(root, n => n.localName === 'label' &&
 const clickSave = (modal) => clickButton(modal, 'Save');
 const setChecked = (el, checked) => fire(el, 'change', { target: { checked } });
 const commandSummary = (modal) => textOf(modal.querySelector('.rule-summary[role="status"]'));
-const pickerChips = (root, label) => [...root.querySelectorAll(`ul.picker-chips[aria-label="${label}"] .picker-chip-text`)].map(textOf);
 const timerDelays = (h) => [...h.timers.values()].map(t => t.delay);
 const countDelays = (h, match) => timerDelays(h).filter(typeof match === 'function' ? match : d => d === match).length;
 

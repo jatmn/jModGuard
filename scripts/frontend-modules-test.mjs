@@ -191,7 +191,7 @@ import {
   memoryLimitBytes,
   resourceFreshness,
 } from "../frontend/resource-format.js";
-import { parseLogFilterId, parseSnowflake } from "../frontend/snowflake.js";
+import { parseSnowflake } from "../frontend/snowflake.js";
 
 test("api-client builds API and cross-origin auth URLs cleanly", () => {
   assert.equal(apiBase({ JMODGUARD_API_BASE: "" }), "");
@@ -277,11 +277,8 @@ test("snowflake parses raw IDs, mentions, and channel URLs", () => {
   assert.equal(parseSnowflake("https://discord.com/channels/111/222333"), "222333");
   assert.equal(parseSnowflake("not-an-id"), "");
   assert.equal(parseSnowflake("0000"), "");
-
-  assert.equal(parseLogFilterId("<@!123>", "user"), "123");
-  assert.equal(parseLogFilterId("<#123>", "user"), "");
-  assert.equal(parseLogFilterId("https://ptb.discord.com/channels/1/999/", "channel"), "999");
-  assert.equal(parseLogFilterId("0000", "user"), "");
+  assert.deepEqual(["<@!12>", "<@&12>", "<#12>", "12"].map(raw => parseSnowflake(raw, "user")), ["12", "", "", "12"]);
+  assert.equal(parseSnowflake("https://discord.com/channels/111/222333", "role"), "");
 });
 
 test("resource-format computes scaling, freshness and memory units", () => {

@@ -17,6 +17,7 @@ import {
   chooseOption,
   iconUrl,
   pickerByName,
+  pickerChips,
   pickerLabelled,
   settleMemberSearch,
   switcherGuilds,
@@ -1294,10 +1295,10 @@ test('activity-log events from the config payload render template and log-channe
   const logs = [...h.document.querySelectorAll('.log-channel-card')];
   assert.equal(logs.length, 2);
   assert.match(logs[0].textContent, /Voice join/);
-  assert.equal(logs[0].querySelector('input').value, '');
+  assert.deepEqual(pickerChips(logs[0], 'Destination channel'), []);
   assert.match(logs[1].textContent, /Thread create/);
-  assert.equal(logs[1].querySelector('input').value, '222');
-  assert.match(logs[1].querySelector('textarea').value, /^42$/);
+  assert.deepEqual(pickerChips(logs[1], 'Destination channel'), ['Channel 222']);
+  assert.match(textOf(logs[1].querySelector('summary')), /1 member$/);
 });
 
 test('server rail shows CDN icons and falls back to letter avatars for missing or broken icons', async () => {

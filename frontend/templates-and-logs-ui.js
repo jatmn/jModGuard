@@ -2,11 +2,11 @@
  * Event templates tab (tabTemplates, TemplateCard, TemplatePreview,
  * TemplateVariableChips) and Log channels tab (tabLogChannels, LogChannelCard).
  */
-import React, { useContext, useEffect, useRef, useState } from "react";
+import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Badge, Button, Table, UnstyledButton } from "../tools/webui/mantine.js";
+import { ruleNamesHint } from "./id-picker-ui.js";
 import { previewMarkdown } from "./markdown-preview.js";
-import { parseLogFilterId, parseSnowflake } from "./snowflake.js";
 import { useStore } from "./state.js";
 import { templateEmbedPreview } from "./template-preview.js";
 import {
@@ -18,7 +18,7 @@ import {
 import {
   BusyContext,
   DraftCard,
-  GoodToKnow,
+  ListCard,
   SentinelCard,
   eventHeading,
   eventLabel,
@@ -35,6 +35,9 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").LogFilterResponseWire} LogFilterResponseWire
  * @typedef {import("./api-types.d.ts").LogFilterWire} LogFilterWire
  * @typedef {import("./api-types.d.ts").TemplateConfigRowWire} TemplateConfigRowWire
+ * @typedef {import("./id-picker-ui.js").PendingIdFlushFn} PendingIdFlushFn
+ * @typedef {import("./id-picker-ui.js").RememberUserFn} RememberUserFn
+ * @typedef {import("./id-picker-ui.js").ServerNamesState} ServerNamesState
  */
 
 /**
@@ -89,12 +92,19 @@ const h = React.createElement;
 
 /**
  * @typedef {{
- *   ref?: React.Ref<HTMLInputElement>,
- *   draftKey?: string,
- *   type?: string,
- *   defaultValue?: string,
- *   placeholder?: string,
- * }} TemplatesFieldInputProps
+ *   kind: "channel" | "user",
+ *   label: string,
+ *   idLabel?: string,
+ *   ids: string[],
+ *   names: ServerNamesState,
+ *   rememberUser?: RememberUserFn,
+ *   onChange: () => void,
+ *   pending: Set<PendingIdFlushFn>,
+ *   single?: boolean,
+ *   draft: boolean,
+ *   postable?: boolean,
+ *   textKey: string,
+ * }} LogsIdPickerProps
  */
 
 /**
@@ -113,13 +123,14 @@ const h = React.createElement;
  * @typedef {{
  *   ActionButton: React.ComponentType<TemplatesActionButtonProps>,
  *   AdministratorSection: React.ComponentType<{ owner: boolean, hint: string, children?: React.ReactNode }>,
- *   FieldInput: React.ComponentType<TemplatesFieldInputProps>,
+ *   IdPicker: React.ComponentType<LogsIdPickerProps>,
+ *   PickerChip: React.ComponentType<{ kind: "channel" | "user", id: string, names: ServerNamesState }>,
  *   api: (path: string, method?: string, body?: unknown, signal?: AbortSignal, reconcileRecovered?: () => Promise<unknown>) => Promise<unknown>,
  *   apiRead: (path: string, signal?: AbortSignal) => Promise<unknown>,
  *   applyQueuedLogChannel: (job: BotActionRecord) => boolean,
  *   canEditSettings: () => boolean,
- *   canLeave: () => Promise<boolean>,
  *   draftBaseline: (snapshot: TemplatesUiSnapshot, key: string, fallback: string, multiline?: boolean) => string,
+ *   flushPendingIds: (pending: Set<PendingIdFlushFn>) => boolean,
  *   getConfig: () => TemplatesLogsGuildConfig,
  *   getFieldTextarea: () => React.ComponentType<TemplatesFieldTextareaProps>,
  *   getGuildId: () => string,
@@ -131,6 +142,7 @@ const h = React.createElement;
  *   pauseLogChannelPolls: (invalidate?: boolean) => void,
  *   reconcileQueuedLogChannel: (job: BotActionRecord) => Promise<void>,
  *   reloadAfter: <T>(work: () => Promise<T>, onSuccess?: (res: T) => void, capturedGuild?: string) => Promise<void>,
+ *   renderLogChannels: (saved?: readonly string[]) => void,
  *   renderTab: () => void,
  *   resumeLogChannelPolls: () => void,
  *   scheduleLogChannelReconcile: (job: BotActionRecord) => void,
@@ -145,6 +157,8 @@ const h = React.createElement;
  *   submitBotAction: (path: string, method: string, body: Record<string, unknown>) => Promise<BotActionRecord>,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   ui: import("./state.js").StateStore<TemplatesUiSnapshot>,
+ *   useDraftIds: (draftKey: string, saved: readonly string[]) => { ids: string[], onChange: () => void },
+ *   useServerNames: (userIds: readonly string[]) => [ServerNamesState, RememberUserFn],
  * }} TemplatesAndLogsDeps
  */
 
@@ -201,13 +215,14 @@ export function createTemplatesAndLogsTabs(deps) {
   const {
     ActionButton,
     AdministratorSection,
-    FieldInput,
+    IdPicker,
+    PickerChip,
     api,
     apiRead,
     applyQueuedLogChannel,
     canEditSettings,
-    canLeave,
     draftBaseline,
+    flushPendingIds,
     getConfig,
     getFieldTextarea,
     getGuildId,
@@ -219,6 +234,7 @@ export function createTemplatesAndLogsTabs(deps) {
     pauseLogChannelPolls,
     reconcileQueuedLogChannel,
     reloadAfter,
+    renderLogChannels,
     renderTab,
     resumeLogChannelPolls,
     scheduleLogChannelReconcile,
@@ -226,6 +242,8 @@ export function createTemplatesAndLogsTabs(deps) {
     submitBotAction,
     toast,
     ui,
+    useDraftIds,
+    useServerNames,
   } = deps;
 
   // Adds a variable at the editor's cursor through the same draft path as typing.
@@ -497,55 +515,200 @@ export function createTemplatesAndLogsTabs(deps) {
     );
   }
 
-  /** @param {{ lc: LogChannelRow }} props */
-  function LogChannelCard({ lc }) {
-    const FieldTextarea = getFieldTextarea();
+  // The channel an event is sent to, or "" while it has none.
+  /** @param {LogChannelRow} lc */
+  function logDestination(lc) {
+    const id = String(lc.effective ?? "0");
+    return id === "0" ? "" : id;
+  }
+
+  /** @param {string} state */
+  const actionWaiting = (state) => ["pending", "claimed", "running"].includes(state);
+
+  /** @param {LogChannelRow} lc */
+  function pendingText({ pending_action: action }) {
+    return action ? (actionWaiting(action.state) ? "queued" : action.state) : null;
+  }
+
+  // IDs still typed in a section's boxes are added by that section's own save button.
+  function usePendingIds() {
+    return useRef(/** @type {Set<PendingIdFlushFn>} */ (new Set())).current;
+  }
+
+  /** @param {{ lc: LogChannelRow, names: ServerNamesState }} props */
+  function LogDestination({ lc, names }) {
+    const draftKey = `log:${lc.event}:channel`;
+    const savedFields = [draftKey, `${draftKey}:text`];
+    const current = logDestination(lc);
+    const destination = useDraftIds(draftKey, current ? [current] : []);
+    const pending = usePendingIds();
+    /**
+     * @param {"PUT" | "DELETE"} method
+     * @param {{ channel_id?: string }} body
+     */
+    const submit = async (method, body) => {
+      const job = await submitBotAction(`/api/guilds/${getGuildId()}/logchannels/${lc.event}`, method, body);
+      if (!applyQueuedLogChannel(job)) return;
+      renderLogChannels(savedFields);
+      if (actionWaiting(job.state)) scheduleLogChannelReconcile(job);
+      else if (job.state !== "succeeded") await reconcileQueuedLogChannel(job);
+    };
+    return h(
+      "div",
+      { className: "routing-fields" },
+      h(IdPicker, {
+        kind: "channel",
+        label: "Destination channel",
+        idLabel: "Destination channel ID",
+        single: true,
+        draft: false,
+        textKey: `${draftKey}:text`,
+        names,
+        postable: true,
+        pending,
+        ...destination,
+      }),
+      h(
+        "div",
+        { className: "row routing-actions" },
+        h(
+          ActionButton,
+          {
+            variant: "filled",
+            size: "sm",
+            savedFields,
+            onClick: async () => {
+              if (!flushPendingIds(pending)) return;
+              const [channelId] = destination.ids;
+              if (!channelId) {
+                toast("Choose a channel, or use Clear to stop these reports.", "error");
+                return;
+              }
+              await submit("PUT", { channel_id: channelId });
+            },
+          },
+          "Set",
+        ),
+        h(ActionButton, { size: "sm", savedFields, onClick: () => submit("DELETE", {}) }, "Clear"),
+      ),
+    );
+  }
+
+  /** @param {{ lc: LogChannelRow, names: ServerNamesState, rememberUser: RememberUserFn, focused: boolean }} props */
+  function LogIgnores({ lc, names, rememberUser, focused }) {
     const guildId = getGuildId();
     const enrollmentId = getConfig().enrollment_id;
-    const initialChannelValue = lc.effective && String(lc.effective) !== "0" ? String(lc.effective) : "";
-    const inputRef = useRef(/** @type {HTMLInputElement | null} */ (null));
-    const input = h(FieldInput, {
-      ref: inputRef,
-      draftKey: `log:${lc.event}:channel`,
-      type: "text",
-      defaultValue: initialChannelValue,
-      placeholder: "Channel ID, #mention or link",
-    });
-    const ignoredUsersRef = useRef(/** @type {HTMLTextAreaElement | null} */ (null));
-    const ignoredUsers = h(FieldTextarea, {
-      ref: ignoredUsersRef,
-      draftKey: `log:${lc.event}:users`,
-      placeholder: "One Discord user or bot ID per line",
-      rows: 2,
-      defaultValue: (lc.ignore?.users || []).join("\n"),
-    });
-    const ignoredChannelsRef = useRef(/** @type {HTMLTextAreaElement | null} */ (null));
-    const ignoredChannels = h(FieldTextarea, {
-      ref: ignoredChannelsRef,
-      draftKey: `log:${lc.event}:channels`,
-      placeholder: "One source channel ID per line",
-      rows: 2,
-      defaultValue: (lc.ignore?.channels || []).join("\n"),
-    });
-    const scopeSelRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
-    const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", false);
-    if (!canEditSettings()) {
-      return h(
-        SentinelCard,
-        { className: "log-channel-card" },
-        h(
-          "div",
-          { className: "sf-card-body" },
-          eventHeading(lc.event),
-          h("p", null, `Destination channel: ${initialChannelValue || "Not set"}`),
-          h("p", null, `Ignored users or bots: ${(lc.ignore?.users || []).join(", ") || "None"}`),
-          h("p", null, `Ignored source channels: ${(lc.ignore?.channels || []).join(", ") || "None"}`),
-        ),
+    const usersKey = `log:${lc.event}:users`;
+    const channelsKey = `log:${lc.event}:channels`;
+    const savedFields = [usersKey, `${usersKey}:text`, channelsKey, `${channelsKey}:text`];
+    const users = useDraftIds(usersKey, lc.ignore?.users ?? []);
+    const channels = useDraftIds(channelsKey, lc.ignore?.channels ?? []);
+    const pending = usePendingIds();
+    // Closed in the full list to keep it short, unless unsaved edits would be hidden.
+    const edited = useStore(ui, ({ drafts }) => savedFields.some((key) => key in drafts));
+    const [open, setOpen] = useState(focused);
+    useEffect(() => {
+      if (edited) setOpen(true);
+    }, [edited]);
+    const counts = [
+      users.ids.length && `${users.ids.length} ${users.ids.length === 1 ? "member" : "members"}`,
+      channels.ids.length && `${channels.ids.length} ${channels.ids.length === 1 ? "channel" : "channels"}`,
+    ].filter(Boolean).join(", ");
+    const save = async () => {
+      if (!flushPendingIds(pending)) return;
+      const saved = /** @type {LogFilterResponseWire} */ (
+        await api(`/api/guilds/${guildId}/logfilters/${lc.event}`, "PUT", {
+          users: users.ids,
+          channels: channels.ids,
+        }, undefined, async () => {
+          const config = /** @type {GuildConfigResponseWire} */ (await apiRead(`/api/guilds/${guildId}/config`));
+          if (config.enrollment_id !== enrollmentId) {
+            throw new Error("Bot membership changed. Reload and review this server before saving again.");
+          }
+          const row = config.log_channels.find((entry) => entry.event === lc.event);
+          if (!row?.ignore) {
+            throw new Error("Could not confirm current ignore list. Reload and review this server before saving again.");
+          }
+          return { ignore: row.ignore };
+        })
       );
-    }
+      lc.ignore = saved.ignore;
+      toast("Ignore list saved", "success");
+      renderLogChannels(savedFields);
+    };
+    return h(
+      "details",
+      {
+        className: "editor-advanced log-ignore-section",
+        open,
+        onToggle: (/** @type {React.SyntheticEvent<HTMLDetailsElement>} */ event) => setOpen(event.currentTarget.open),
+      },
+      h("summary", {}, "Event ignores ", h("span", { className: "muted" }, counts || "None")),
+      open && h("p", { className: "field-help" }, "Skip reports about these members or from these channels. Leave empty to report all."),
+      open && h(
+        "div",
+        { className: "ignore-fields" },
+        h(IdPicker, {
+          kind: "user",
+          label: "Ignored members and bots",
+          draft: false,
+          textKey: `${usersKey}:text`,
+          names,
+          rememberUser,
+          pending,
+          ...users,
+        }),
+        h(IdPicker, {
+          kind: "channel",
+          label: "Ignored channels",
+          idLabel: "Ignored channel ID",
+          draft: false,
+          textKey: `${channelsKey}:text`,
+          names,
+          pending,
+          ...channels,
+        }),
+      ),
+      open && h(ActionButton, { size: "sm", savedFields, onClick: save }, "Save ignores"),
+    );
+  }
+
+  /** @param {{ lc: LogChannelRow, names: ServerNamesState }} props */
+  function LogRouteFacts({ lc, names }) {
+    const destination = logDestination(lc);
+    /** @type {readonly (readonly ["channel" | "user", string, readonly string[], string])[]} */
+    const facts = [
+      ["channel", "Destination channel", destination ? [destination] : [], "Not set"],
+      ["user", "Ignored members and bots", lc.ignore?.users ?? [], "None"],
+      ["channel", "Ignored channels", lc.ignore?.channels ?? [], "None"],
+    ];
+    return h(
+      "ul",
+      { className: "sf-wb-steps" },
+      ...facts.map(([kind, label, ids, empty]) =>
+        h(
+          "li",
+          { key: label, className: "sf-wb-step" },
+          h("strong", null, label),
+          ids.length
+            ? h("ul", { className: "picker-chips" }, ids.map((id) => h(PickerChip, { key: id, kind, id, names })))
+            : h("span", { className: "muted" }, empty),
+        ),
+      ),
+    );
+  }
+
+  /** @param {{ lc: LogChannelRow, names: ServerNamesState, rememberUser: RememberUserFn, focused: boolean }} props */
+  function LogChannelCard({ lc, names, rememberUser, focused }) {
+    const pending = pendingText(lc);
     return h(
       DraftCard,
-      { group: `log:${lc.event}`, className: "log-channel-card" },
+      {
+        group: `log:${lc.event}`,
+        component: "section",
+        className: "list-card log-channel-card",
+        "aria-label": eventLabel(lc.event),
+      },
       h(
         "div",
         { className: "sf-card-body" },
@@ -553,144 +716,16 @@ export function createTemplatesAndLogsTabs(deps) {
           "div",
           { className: "row title-row" },
           eventHeading(lc.event),
-          lc.pending_action
-            ? h(
-                Badge,
-                { component: "span", className: "badge badge-warning" },
-                ["pending", "claimed", "running"].includes(lc.pending_action.state)
-                  ? "queued"
-                  : lc.pending_action.state,
-              )
-            : null,
+          pending && h(Badge, { component: "span", className: "badge badge-warning" }, pending),
         ),
-        h(
-          "div",
-          { className: "routing-fields" },
-          field("Destination channel", input),
-          field("Applies to", scopeSel),
-          h(
-            "div",
-            { className: "row routing-actions" },
-            h(
-              ActionButton,
-              {
-                variant: "filled",
-                size: "sm",
-                savedFields: [`log:${lc.event}:channel`],
-                onClick: async () => {
-                  const inputEl = inputRef.current;
-                  const scopeEl = scopeSelRef.current;
-                  if (!inputEl || !scopeEl) return;
-                  const v = parseSnowflake(inputEl.value);
-                  if (!v) {
-                    toast("Enter a Discord channel ID, <#id> mention, or channel URL", "error");
-                    return;
-                  }
-                  const job = await submitBotAction(`/api/guilds/${guildId}/logchannels/${lc.event}`, "PUT", {
-                    scope: scopeEl.value,
-                    channel_id: v,
-                  });
-                  if (applyQueuedLogChannel(job)) {
-                    renderTab();
-                    if (["pending", "claimed", "running"].includes(job.state)) scheduleLogChannelReconcile(job);
-                    else if (job.state !== "succeeded") await reconcileQueuedLogChannel(job);
-                  }
-                },
-              },
-              "Set",
-            ),
-            h(
-              ActionButton,
-              {
-                size: "sm",
-                savedFields: [`log:${lc.event}:channel`],
-                onClick: async () => {
-                  const scopeEl = scopeSelRef.current;
-                  if (!scopeEl) return;
-                  const job = await submitBotAction(
-                    `/api/guilds/${guildId}/logchannels/${lc.event}`,
-                    "DELETE",
-                    {
-                      scope: scopeEl.value,
-                    },
-                  );
-                  if (applyQueuedLogChannel(job)) {
-                    renderTab();
-                    if (["pending", "claimed", "running"].includes(job.state)) scheduleLogChannelReconcile(job);
-                    else if (job.state !== "succeeded") await reconcileQueuedLogChannel(job);
-                  }
-                },
-              },
-              "Clear",
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { className: "log-ignore-section" },
-          h("h4", {}, "Event ignores"),
-          h(
-            "p",
-            { className: "field-help" },
-            "Skip reports involving these users or source channels. Leave empty to report all.",
-          ),
-          h(
-            "div",
-            { className: "ignore-fields" },
-            field("Ignore user or bot IDs", ignoredUsers),
-            field("Ignore source channel IDs", ignoredChannels),
-          ),
-          h(
-            ActionButton,
-            {
-              size: "sm",
-              savedFields: [`log:${lc.event}:users`, `log:${lc.event}:channels`],
-              onClick: async () => {
-                const usersEl = ignoredUsersRef.current;
-                const channelsEl = ignoredChannelsRef.current;
-                if (!usersEl || !channelsEl) return;
-                const users = usersEl.value
-                  .split(/\r?\n|,/)
-                  .map((id) => id.trim())
-                  .filter(Boolean)
-                  .map((id) => parseLogFilterId(id, "user"));
-                if (users.some((id) => !id)) {
-                  toast("Enter valid Discord user or bot IDs", "error");
-                  return;
-                }
-                const channels = channelsEl.value
-                  .split(/\r?\n|,/)
-                  .map((id) => id.trim())
-                  .filter(Boolean)
-                  .map((id) => parseLogFilterId(id, "channel"));
-                if (channels.some((id) => !id)) {
-                  toast("Enter a valid source channel ID, <#id> mention, or channel URL", "error");
-                  return;
-                }
-                const saved = /** @type {LogFilterResponseWire} */ (
-                  await api(`/api/guilds/${guildId}/logfilters/${lc.event}`, "PUT", {
-                    users,
-                    channels,
-                  }, undefined, async () => {
-                    const config = /** @type {GuildConfigResponseWire} */ (await apiRead(`/api/guilds/${guildId}/config`));
-                    if (config.enrollment_id !== enrollmentId) {
-                      throw new Error("Bot membership changed. Reload and review this server before saving again.");
-                    }
-                    const row = config.log_channels.find((entry) => entry.event === lc.event);
-                    if (!row?.ignore) {
-                      throw new Error("Could not confirm current ignore list. Reload and review this server before saving again.");
-                    }
-                    return { ignore: row.ignore };
-                  })
-                );
-                lc.ignore = saved.ignore;
-                toast("Ignore list saved", "success");
-                renderTab();
-              },
-            },
-            "Save ignores",
-          ),
-        ),
+        canEditSettings()
+          ? h(
+              React.Fragment,
+              null,
+              h(LogDestination, { lc, names }),
+              h(LogIgnores, { lc, names, rememberUser, focused }),
+            )
+          : h(LogRouteFacts, { lc, names }),
       ),
     );
   }
@@ -714,6 +749,12 @@ export function createTemplatesAndLogsTabs(deps) {
       setSelectedEventState(event);
     };
     const activeEvent = resolveEvent(selectedEvent);
+    // One read names every card. The list keeps its identity until the ignored members change.
+    const ignoredUsers = channels.flatMap((lc) => lc.ignore?.users ?? []).join();
+    const [names, rememberUser] = useServerNames(
+      useMemo(() => (ignoredUsers ? ignoredUsers.split(",") : []), [ignoredUsers]),
+    );
+    const namesHint = canEditSettings() ? ruleNamesHint(names) : null;
     useEffect(() => {
       const visibility = () => {
         pauseLogChannelPolls(document.visibilityState !== "visible");
@@ -728,7 +769,7 @@ export function createTemplatesAndLogsTabs(deps) {
         );
       };
     }, [guildId, enrollmentId]);
-    const routedCount = channels.filter((lc) => lc.effective && String(lc.effective) !== "0").length;
+    const routedCount = channels.filter(logDestination).length;
     const visible = activeEvent === "all" ? channels : channels.filter((lc) => lc.event === activeEvent);
     return h(
       "div",
@@ -742,23 +783,15 @@ export function createTemplatesAndLogsTabs(deps) {
             variant: "default",
             size: "sm",
             onClick: async () => {
-              if (!(await canLeave())) return;
               if (await loadConfig()) renderTab();
             },
           },
           "Refresh configuration",
         ),
       ),
-      h(GoodToKnow, {
-        items: [
-          "Paste a channel ID, #mention or channel link.",
-          "A change shows as queued until the bot handles it or it expires. It then updates by itself.",
-          "Bot actions shows the full result of each change.",
-        ],
-      }),
       h(
         "div",
-        { className: channels.length > 0 ? "sf-workbench sf-workbench-logs" : "" },
+        { className: "sf-workbench sf-workbench-logs" },
         channels.length > 0 && h(
           SentinelCard,
           { component: "nav", className: "sf-log-nav", "aria-label": "Log event streams" },
@@ -772,10 +805,11 @@ export function createTemplatesAndLogsTabs(deps) {
               onClick: () => setSelectedEvent("all"),
             },
             h("span", null, "All streams"),
-            h("span", { className: "sf-log-nav-dest mono" }, `${routedCount}/${channels.length}`),
+            h("span", { className: "sf-log-nav-dest" }, `${routedCount}/${channels.length} set`),
           ),
           ...channels.map((lc) => {
-            const routed = lc.effective && String(lc.effective) !== "0";
+            const destination = logDestination(lc);
+            const channel = names.channels.find(({ id }) => id === destination);
             const active = activeEvent === lc.event;
             return h(
               ActionButton,
@@ -790,8 +824,8 @@ export function createTemplatesAndLogsTabs(deps) {
               h("span", null, eventLabel(lc.event)),
               h(
                 "span",
-                { className: "sf-log-nav-dest mono" },
-                lc.pending_action ? "queued" : routed ? String(lc.effective) : "Unset",
+                { className: "sf-log-nav-dest", title: destination || undefined },
+                pendingText(lc) ?? (channel ? `#${channel.name}` : destination || "Not set"),
               ),
             );
           }),
@@ -799,7 +833,24 @@ export function createTemplatesAndLogsTabs(deps) {
         h(
           "div",
           { className: "sf-wb-list" },
-          ...visible.map((lc) => h(LogChannelCard, { key: lc.event, lc })),
+          namesHint && h("p", { className: "field-help" }, namesHint),
+          // Opening one event starts its card afresh, with its ignores shown.
+          ...visible.map((lc) =>
+            h(LogChannelCard, { key: `${activeEvent}:${lc.event}`, lc, names, rememberUser, focused: activeEvent !== "all" }),
+          ),
+        ),
+        h(
+          ListCard,
+          { title: "Good to know" },
+          h(
+            "ul",
+            { className: "list-notes" },
+            ...[
+              "You can also paste a channel ID, #mention or channel link.",
+              "A change shows as queued until the bot handles it or it expires. It then updates by itself.",
+              "Bot actions shows the full result of each change.",
+            ].map((note) => h("li", { key: note }, note)),
+          ),
         ),
       ),
     );

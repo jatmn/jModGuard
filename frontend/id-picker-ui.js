@@ -270,6 +270,7 @@ export function createIdPicker(deps) {
   // `draft: false` is for filters: choosing a value changes the view, not unsaved settings.
   // `memberStatus` widens member search, e.g. to banned or departed case subjects.
   // `conflicts` are the chosen IDs that are also in the list labelled `conflictsWith`.
+  // `postable` leaves out forum and media channels, where the bot can't post.
   // `textKey` keeps the box text as one of the page's drafts too, for a picker on a page.
   /**
    * @param {{
@@ -288,6 +289,7 @@ export function createIdPicker(deps) {
    *   channelKinds?: readonly MediaPresetChannelKind[] | null,
    *   conflicts?: readonly string[],
    *   conflictsWith?: string,
+   *   postable?: boolean,
    *   textKey?: string,
    * }} props
    */
@@ -307,6 +309,7 @@ export function createIdPicker(deps) {
     channelKinds = null,
     conflicts = [],
     conflictsWith = "",
+    postable = false,
     textKey = "",
   }) {
     const [, bump] = useState(0);
@@ -346,11 +349,6 @@ export function createIdPicker(deps) {
       searchTimer.current = null;
       searchAbort.current?.abort();
     };
-    // Drop shown results and ignore any pending search.
-    const clearSearch = () => {
-      cancelSearch();
-      setFound(null);
-    };
     const addTyped = () => {
       const raw = text.trim();
       if (!raw) return true;
@@ -385,7 +383,6 @@ export function createIdPicker(deps) {
         }
         update(next);
       }
-      clearSearch();
       return true;
     };
     /** @param {MemberProfileWire} member */
@@ -393,7 +390,6 @@ export function createIdPicker(deps) {
       rememberUser?.(member.user_id, member.display_name);
       add(member.user_id);
       setText("");
-      clearSearch();
     };
     const roleOptions = kind === "role" ? names.roles.filter((r) => r.id !== getGuildId()) : [];
     const channelOptions =
@@ -401,7 +397,7 @@ export function createIdPicker(deps) {
         ? names.channels.filter((c) =>
             channelKinds
               ? /** @type {readonly ServerChannelKind[]} */ (channelKinds).includes(c.kind)
-              : c.kind !== "category",
+              : c.kind !== "category" && !(postable && (c.kind === "forum" || c.kind === "media")),
           )
         : [];
     const optionCount = kind === "role" ? roleOptions.length : channelOptions.length;
@@ -410,7 +406,6 @@ export function createIdPicker(deps) {
     // Names wait for typing to settle, as list search does, so one name sends one read.
     /** @param {string} value */
     const search = (value) => {
-      cancelSearch();
       const q = value.trim();
       if (kind !== "user" || names.status === "unavailable" || !q || parseSnowflake(q)) {
         setFound(null);
@@ -447,7 +442,11 @@ export function createIdPicker(deps) {
         }
       }
     };
-    useEffect(() => cancelSearch, []);
+    // The search follows the box, so text put back after the page is rebuilt is searched too.
+    useEffect(() => {
+      search(text);
+      return cancelSearch;
+    }, [text]);
     flushRef.current = addTyped;
     useEffect(() => {
       if (!pending) return undefined;
@@ -474,7 +473,6 @@ export function createIdPicker(deps) {
         onChange: (e) => {
           setText(e.target.value);
           setError("");
-          search(e.target.value);
         },
         onKeyDown: (e) => {
           // Enter that confirms an input method candidate belongs to the input method.

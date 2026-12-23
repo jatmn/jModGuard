@@ -10,6 +10,7 @@ import {
   serveBuiltApp,
   settle,
   test,
+  textOf,
   withBuiltFirefox,
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
@@ -24,6 +25,7 @@ import {
   configuredDashboard,
   nav,
   ownerHarness,
+  pickerChips,
   readFailure,
   setControl,
 } from './shared.mjs';
@@ -872,21 +874,29 @@ test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and
 });
 
 test('Log Channels routing nav preserves focused stream across refreshes and restores All streams', async () => {
-  const h = harness(async () => response({}));
+  const channel = '111222333444555666', gone = '999222333444555666', user = '888222333444555666';
+  const h = harness(async url => {
+    if (url.endsWith('/server-names')) return response({ status: 'ready', roles: [], channels: [{ id: channel, name: 'mod-log', kind: 'text' }, { id: '5', name: 'help', kind: 'forum' }] });
+    return response(url.endsWith('/members/names') ? { [user]: 'Other Bot' } : {});
+  });
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-log-1',
     log_channels: [
-      { event: 'automod', effective: '111222333444555666', ignore: { users: [], channels: [] } },
+      { event: 'automod', effective: channel, ignore: { users: [user], channels: [gone] } },
       { event: 'member_join', effective: '0', ignore: { users: [], channels: [] } },
+      { event: 'member_leave', effective: '5', ignore: { users: [], channels: [] } },
     ],
   });
   const cards = () => h.document.querySelectorAll('.log-channel-card');
   const streams = () => h.document.querySelectorAll('.sf-log-nav-btn');
   await nav(h, 'logchannels');
-  assert.equal(cards().length, 2, 'default shows all streams');
-  assert.equal(streams().length, 3, 'All streams + 2 event streams');
+  assert.equal(cards().length, 3, 'default shows all streams');
+  assert.deepEqual(pickerChips(cards()[2], 'Destination channel'), ['#help'], 'a forum destination keeps its name');
+  assert.deepEqual([...h.document.querySelectorAll('.sf-log-nav-dest')].map(textOf), ['2/3 set', '#mod-log', 'Not set', '#help']);
   await fire(streams()[2], 'click');
   assert.equal(cards().length, 1, 'focuses selected stream');
+  assert.deepEqual([...cards()[0].querySelectorAll('select')].map(select => textOf(select)), ['Choose a channel…#mod-log', 'Add a channel…#mod-log#help'],
+    'reports can come from a forum but not go to one');
   assert.match(cards()[0].textContent, /Member join/i);
 
   // A background receipt or save remounting Content keeps the focused stream selected.
@@ -896,7 +906,7 @@ test('Log Channels routing nav preserves focused stream across refreshes and res
   assert.match(cards()[0].textContent, /Member join/i);
 
   await fire(streams()[0], 'click');
-  assert.equal(cards().length, 2, 'All streams restores full list');
+  assert.equal(cards().length, 3, 'All streams restores full list');
 
   // Switching to another guild resets focused stream cleanly.
   await fire(streams()[2], 'click');
@@ -905,7 +915,18 @@ test('Log Channels routing nav preserves focused stream across refreshes and res
   h.app.state.config = { ...h.app.state.config, enrollment_id: 'mem-log-2' };
   h.app.renderTab();
   await settle();
-  assert.equal(cards().length, 2, 'guild switch resets focused log stream');
+  assert.equal(cards().length, 3, 'guild switch resets focused log stream');
+
+  // #1456: destinations are per server for everyone, so no viewer gets a scope choice.
+  for (const me of [{ is_bot_owner: true }, { is_bot_owner: false }, { preview: { profile: 'manage' } }]) {
+    Object.assign(h.app.state.me, me);
+    h.app.renderTab();
+    await settle();
+    assert.doesNotMatch(textOf(contentOf(h)), /Applies to|Administrator/);
+    assert.equal(textOf(contentOf(h).querySelector('.sf-workbench-logs').lastElementChild.querySelector('h3')), 'Good to know');
+    assert.equal(Boolean(button(cards()[0], 'Set')), !me.preview);
+  }
+  assert.deepEqual([...cards()[0].querySelectorAll('.picker-chip-text')].map(textOf), ['#mod-log', 'Other Bot', `Channel ${gone}`], 'read-only cards name what they can');
 });
 
 test('Workbench preserves filters across same-server refreshes, resets across server switches, and renders the rule title header, ban delete_days, command behavior diff, and global/fenced rule toggles', async () => {

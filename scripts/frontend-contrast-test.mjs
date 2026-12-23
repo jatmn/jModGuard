@@ -503,7 +503,7 @@ test("Mantine Modal shell, typography, close button, and footer keep Sentinel to
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus[1].split(/,\s*/).includes(".mantine-CloseButton-root"), "shared :focus-visible ring covers .mantine-CloseButton-root");
 
-  const narrow = mediaBlock("(max-width: 720px)", css.slice(css.indexOf("@media (max-width: 1100px)")));
+  const narrow = mediaBlocks("(max-width: 720px)");
   assert.match(narrow, /\.sf-modal-footer \.mantine-Button-root\s*\{[^}]*max-width:\s*100%;[^}]*height:\s*auto;/);
   assert.match(narrow, /\.sf-modal-footer \.mantine-Button-label\s*\{[^}]*white-space:\s*normal;[^}]*overflow:\s*visible;/);
 

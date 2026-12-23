@@ -850,13 +850,14 @@ const { tabSettings } = createSettingsTab({
 const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   ActionButton,
   AdministratorSection,
-  FieldInput,
+  IdPicker,
+  PickerChip,
   api,
   apiRead,
   applyQueuedLogChannel,
   canEditSettings,
-  canLeave,
   draftBaseline,
+  flushPendingIds,
   getConfig: currentConfig,
   getFieldTextarea: () => FieldTextarea,
   getGuildId: currentGuildId,
@@ -868,6 +869,7 @@ const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   pauseLogChannelPolls,
   reconcileQueuedLogChannel,
   reloadAfter,
+  renderLogChannels,
   renderTab,
   resumeLogChannelPolls,
   scheduleLogChannelReconcile,
@@ -875,6 +877,8 @@ const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   submitBotAction,
   toast,
   ui,
+  useDraftIds,
+  useServerNames,
 });
 
 const { tabBadwords, tabKnownSpam, tabKnownBadImages } = createSpamListTabs({
@@ -2908,12 +2912,13 @@ function overlayPendingLogChannels(config, guildId) {
   return overlaid;
 }
 
-function renderLogChannelsPreservingDrafts() {
-  if (state.tab !== "logchannels") return;
-  ui.set({ pendingDrafts: {
-    guildId: state.guildId, tab: state.tab, drafts: currentDrafts(), enrollmentId: state.config?.enrollment_id,
-  } });
-  renderTab();
+// Another config object repaints the page in place, so a save or a finished request leaves
+// the names, the focus and every other card's drafts alone. `saved` drops the stored drafts.
+/** @param {readonly string[]} [saved] */
+function renderLogChannels(saved = []) {
+  if (state.tab !== "logchannels" || !state.config) return;
+  state.config = { ...state.config };
+  retainDrafts(state.guildId, state.tab, captureDrafts(saved, null), state.config.enrollment_id);
 }
 
 /** @param {BotActionRecord} job */
@@ -3132,7 +3137,7 @@ async function reconcileLogChannelEntry(original, jobs, current) {
   if (job.state === "succeeded") {
     clearPendingLogChannelEntry(key);
     row.pending_action = null;
-    renderLogChannelsPreservingDrafts();
+    renderLogChannels();
     toast("Log channel saved", "success");
     return;
   }
@@ -3147,7 +3152,7 @@ async function reconcileLogChannelEntry(original, jobs, current) {
     );
   } catch (error) {
     if (isUnauthenticated(error)) return;
-    if (current()) renderLogChannelsPreservingDrafts();
+    if (current()) renderLogChannels();
     throw error;
   }
   entry = pendingLogChannelActions.get(key);
@@ -3166,7 +3171,7 @@ async function reconcileLogChannelEntry(original, jobs, current) {
   row.guild_override = authoritative.guild_override;
   clearPendingLogChannelEntry(key);
   row.pending_action = null;
-  renderLogChannelsPreservingDrafts();
+  renderLogChannels();
   toast(`Log-channel action ${job.state}: ${job.outcome || "the saved mapping was not changed"}`, "error");
 }
 
