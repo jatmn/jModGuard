@@ -424,8 +424,8 @@ const inspectedCommand = h => inspector(h).querySelector('#sf-cmd-inspector-titl
 
 const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelector(`.sf-tri[aria-label="${rule} inspector mode"]`), label);
 
-const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr')]
-  .map(row => [row.querySelector('th').textContent, row.textContent]));
+const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr, .editor-section')]
+  .map(row => [row.querySelector('th, h4').textContent, row.textContent]));
 
 // Row labels, each followed by its chips.
 const exemptions = h => [...[...inspector(h).querySelectorAll('.sf-sub-heading')].find(el => el.textContent === 'Exemptions')
@@ -724,13 +724,13 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
     }
     if (url.endsWith('names')) nameReads.push(url.split('/').at(-2));
     if (url.endsWith('/server-names')) return response({ roles: [{ id: '222', name: 'Helpers' }], channels: [{ id: '444', name: 'general', kind: 'text' }, { id: '999888777666555444', name: 'mod-log', kind: 'text' }] });
-    if (url.endsWith('/members/names')) return response(JSON.parse(options.body).user_ids.includes('666') ? { 666: 'Caro' } : {});
+    if (url.endsWith('/members/names')) return response(Object.fromEntries(Object.entries({ 666: 'Caro', 777: 'Dax' }).filter(([id]) => JSON.parse(options.body).user_ids.includes(id))));
     return response({});
   });
   const shipped = 'Automod\n\n**Rule:** {rule}\n**User:** {mention}\n**Action:** {action}\n**Channel:** {channel}';
   const logPreview = () => [...inspector(h).querySelectorAll('.log-embed')].map(el => [...el.children].map(child => child.textContent));
-  const mention = (purge_last_hour, role, dry_run) => ruleValue({
-    dry_run, params: { max_mentions: 5 }, actions: [ruleStep('ban', { purge_last_hour })], whitelist_roles: [role],
+  const mention = (purge_last_hour, role, dry_run, fields) => ruleValue({
+    dry_run, params: { max_mentions_in_window: 5 }, actions: [ruleStep('ban', { purge_last_hour })], whitelist_roles: [role], ...fields,
   });
   const mentionOverride = mention(true, '222', false);
   const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 }, actions: [ruleStep('kick')] });
@@ -739,9 +739,9 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-wb-1',
     rules: [
-      ruleRecord('mention_spam', 'Mention spam', mentionOverride, { guild_override: mentionOverride, global: mention(false, '111', true) }),
+      ruleRecord('mention_spam', 'Mention spam', mentionOverride, { guild_override: mentionOverride, global: mention(false, '111', true, { params: { max_mentions_in_window: 3 }, whitelist_users: ['777'] }) }),
       ruleRecord('onboarding_bot_trap', 'Onboarding bot trap', trap, { guild_override: trap }),
-      ruleRecord('invite', 'Invite links', invite, { global: invite }),
+      ruleRecord('invite', 'Invite links', invite, { global: { ...invite, actions: [ruleStep('delete', { purge_last_hour: true })] } }),
     ],
     log_channels: [{ event: 'automod', effective: '999888777666555444' }],
     templates: [{ event: 'automod', shipped, effective: shipped, embed_style: { title: 'Automod', color: 0xffb347 }, preview_emoji: { title: '🛡️' } }],
@@ -753,13 +753,16 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.deepEqual(exemptions(h), ['Skip roles', '@Helpers']);
   assert.deepEqual(logPreview(), [['🛡️ Automod', 'RuleMention spam', 'User@alice', 'Actionban, deleted 3 tracked messages', 'Channel{channel}']]);
 
-  // Switch to Global Diff tab inside the inline inspector: detects purge_last_hour, swapped role IDs, and labels matching fields.
-  await fire([...inspector(h).querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff'), 'click');
+  // The Changes tab compares each setting in words, naming the roles and users of both rules.
+  await clickButton(inspector(h), 'Changes');
+  await settle();
+  assert.match(inspector(h).textContent, /How this server’s rule differs from the global defaults\./);
   const rows = diffRows(h);
   assert.match(rows.Enabled, /Matches global/, 'equal field on a stored guild override says Matches global');
-  assert.match(rows.Mode, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
-  assert.match(rows.Actions, /purge 1h[\s\S]*Override/, 'ban purge_last_hour difference is detected');
-  assert.match(rows.Exemptions, /111[\s\S]*222[\s\S]*Override/, 'swapped exemption role ID is detected');
+  assert.equal(rows.Mode, 'ModeOverrideGlobal defaultDry-runThis serverEnforce');
+  assert.equal(rows.Parameters, 'ParametersOverrideGlobal defaultMaximum mentions in window3This serverMaximum mentions in window5');
+  assert.equal(rows.Actions, 'ActionsOverrideGlobal defaultStrike 1 — banbanThis serverStrike 1 — ban (purge 1h)ban', 'ban purge_last_hour difference is detected');
+  assert.equal(rows.Exemptions, 'ExemptionsOverrideGlobal defaultSkip rolesRole 111Skip usersDDaxThis serverSkip roles@Helpers', 'swapped exemption role ID is detected');
   assert.equal(h.app.isDirty(), false, 'switching inspector view never marks drafts dirty');
 
   // Keyboard-operable selection button switches to Onboarding bot trap, and Off sends expected state.
@@ -794,6 +797,8 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
     ['Skip moderators', 'on', 'Skip users', 'Caro', 'User 7000', 'Only check these channels', '#general']);
   for (const text of ['', 'invite']) await setControl(search, text);
   assert.deepEqual(nameReads, ['members', 'members'], 'each user is looked up once, 25 per request, and switching rules never rereads server names');
+  await clickButton(inspector(h), 'Changes');
+  assert.match(diffRows(h).Actions, /Strike 1 — delete \(if banning: purge 1h\)delete.*Strike 1 — deletedelete$/, 'a ban option saved on another step is not hidden');
 });
 
 test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {

@@ -6,12 +6,14 @@
  */
 import React, { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "./api-client.js";
-import { Badge, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
+import { Badge, Paper, UnstyledButton } from "../tools/webui/mantine.js";
 import { roleShown } from "./command-model.js";
 import { ruleNamesHint } from "./id-picker-ui.js";
 import {
+  CHANNEL_CONTENT_FLAGS,
   CHANNEL_REPLY_DEFAULT,
   CUSTOM_RULE_ACTIONS,
+  CUSTOM_RULE_KINDS,
   MEDIA_RULE_PRESET,
   ONBOARDING_TRAP_GUIDE,
   ONBOARDING_TRAP_RULE,
@@ -21,19 +23,17 @@ import {
   buildCustomRuleSaveBody,
   canonicalEqual,
   canonicalRuleExemptions,
-  canonicalValue,
   isCustomRuleId,
   newCustomRuleDraft,
   newMediaRuleDraft,
   ruleOutcomeFor,
+  ruleParamRows,
   ruleStepPhrase,
   ruleSummaryText,
   setSpamRuleMode,
   spamConfigured,
   spamRule,
   spamRuleBan,
-  summarizeRuleActions,
-  summarizeRuleExemptions,
 } from "./rule-model.js";
 import { templateEmbedPreview } from "./template-preview.js";
 import { TEMPLATE_VARIABLE_GAPS } from "./template-variables.js";
@@ -234,14 +234,6 @@ const RULE_MODE_FILTERS = [
   ["off", "Off"],
 ];
 
-/** @type {readonly (readonly ["links" | "attachments" | "gifs" | "stickers", string])[]} */
-const CHANNEL_CONTENT_FLAGS = [
-  ["links", "Links"],
-  ["attachments", "Attachments and images"],
-  ["gifs", "GIF picker links"],
-  ["stickers", "Stickers"],
-];
-
 /** @type {RuleTriggerSpec} */
 const FALLBACK_TRIGGER = { phrase: () => "When this rule matches" };
 
@@ -309,16 +301,18 @@ export function RuleSummary({ text }) {
 /**
  * @param {{
  *   title: string,
+ *   status?: React.ReactNode,
  *   hint?: string | null,
  *   className?: string,
  *   children?: React.ReactNode,
  * }} props
  */
-export function EditorSection({ title, hint, className = "", children }) {
+export function EditorSection({ title, status, hint, className = "", children }) {
+  const heading = h("h4", { className: "editor-section-title" }, title);
   return h(
     Paper,
     { component: "section", withBorder: true, className: `editor-section ${className}`.trim(), "aria-label": title },
-    h("h4", { className: "editor-section-title" }, title),
+    status ? h("div", { className: "sf-bento-head" }, heading, status) : heading,
     hint ? h("p", { className: "field-help" }, hint) : null,
     children,
   );
@@ -938,11 +932,7 @@ export function createRulesTab(deps) {
                       refresh();
                     },
                   },
-                  h("option", { value: "pattern" }, "Pattern (regex)"),
-                  h("option", { value: "word" }, "Word list"),
-                  h("option", { value: "channel_content" }, "Channel content"),
-                  h("option", { value: "everyone_attempt" }, "@everyone / @here attempt"),
-                  h("option", { value: "honeypot_role" }, "Honeypot role"),
+                  ...CUSTOM_RULE_KINDS.map(([value, label]) => h("option", { key: value, value }, label)),
                 ),
               )
             : null,
@@ -1617,6 +1607,56 @@ export function createRulesTab(deps) {
     );
   }
 
+  // A rule's steps, one row each. A step other than a ban can store ban options too: a spam rule keeps
+  // its choice on the log step in dry-run. `banOptions` names those as well, for the comparison.
+  /** @param {{ actions: RuleConfig["actions"], banOptions?: boolean }} props */
+  function RuleSteps({ actions = [], banOptions = false }) {
+    if (!actions.length) return h("p", { className: "muted" }, "No escalation actions configured.");
+    return h(
+      "ul",
+      { className: "sf-wb-steps" },
+      ...actions.map((step, idx) => {
+        const ban = step.action === "ban";
+        const option = ban ? "" : "if banning: ";
+        return h(
+          "li",
+          { key: idx, className: "sf-wb-step" },
+          h(
+            "span",
+            null,
+            h("strong", null, `Strike ${step.at ?? idx + 1}`),
+            ` — ${step.action}`,
+            step.duration_minutes ? ` (${step.duration_minutes}m)` : "",
+            (ban || banOptions) && step.purge_last_hour ? ` (${option}purge 1h)` : "",
+            (ban || banOptions) && step.delete_days ? ` (${option}delete ${step.delete_days}d)` : "",
+            step.reason ? `: ${step.reason}` : "",
+          ),
+          h(Badge, { component: "span", className: `badge ${ban ? "badge-error" : step.action === "timeout" || step.action === "warn" ? "badge-warning" : ""}` }, step.action),
+        );
+      }),
+    );
+  }
+
+  /** @param {{ params: RuleParams | undefined, names: ServerNamesState }} props */
+  function RuleParameters({ params, names }) {
+    const rows = ruleParamRows(params);
+    if (!rows.length) return h("p", { className: "muted" }, "No parameters.");
+    return h(
+      "ul",
+      { className: "sf-wb-steps" },
+      ...rows.map(({ key, label, text, roleIds }) =>
+        h(
+          "li",
+          { key, className: "sf-wb-step" },
+          h("strong", null, label),
+          roleIds
+            ? h("ul", { className: "picker-chips" }, roleIds.map((id) => h(PickerChip, { key: id, kind: "role", id, names })))
+            : h("span", { className: key === "pattern" ? "mono" : "" }, text),
+        ),
+      ),
+    );
+  }
+
   // Who and where a rule skips, one row per kind in use, under the rule editor's labels.
   /** @param {{ rule: RuleConfig, names: ServerNamesState }} props */
   function RuleExemptions({ rule, names }) {
@@ -1668,14 +1708,13 @@ export function createRulesTab(deps) {
     const logDest = automodLog ? `#${names.channels.find((c) => c.id === automodLog)?.name ?? automodLog}` : "Not routed";
     const automodTemplate = (getConfig()?.templates ?? []).find((t) => t.event === "automod");
     const logSamples = automodLogSamples(record);
-    const actions = eff.actions ?? [];
-    /** @type {readonly (readonly [string, string, string, boolean])[]} */
-    const diffRows = [
-      ["Enabled", glob ? (glob.enabled ? "On" : "Off") : "—", eff.enabled ? "On" : "Off", glob != null && Boolean(glob.enabled) !== Boolean(eff.enabled)],
-      ["Mode", glob ? (glob.dry_run ? "Dry-run" : "Enforce") : "—", eff.dry_run ? "Dry-run" : "Enforce", glob != null && Boolean(glob.dry_run) !== Boolean(eff.dry_run)],
-      ["Parameters", glob ? JSON.stringify(canonicalValue(glob.params ?? {})) : "—", JSON.stringify(canonicalValue(eff.params ?? {})), glob != null && !canonicalEqual(glob.params ?? {}, eff.params ?? {})],
-      ["Actions", glob ? summarizeRuleActions(glob) : "—", summarizeRuleActions(eff), glob != null && !canonicalEqual(glob.actions ?? [], eff.actions ?? [])],
-      ["Exemptions", glob ? summarizeRuleExemptions(glob) : "—", summarizeRuleExemptions(eff), glob != null && !canonicalEqual(canonicalRuleExemptions(glob), canonicalRuleExemptions(eff))],
+    /** @type {readonly (readonly [string, boolean, (rule: RuleConfig) => React.ReactNode])[]} */
+    const settings = [
+      ["Enabled", Boolean(glob?.enabled) !== Boolean(eff.enabled), (rule) => (rule.enabled ? "On" : "Off")],
+      ["Mode", Boolean(glob?.dry_run) !== Boolean(eff.dry_run), (rule) => (rule.dry_run ? "Dry-run" : "Enforce")],
+      ["Parameters", !canonicalEqual(glob?.params ?? {}, eff.params ?? {}), ({ params }) => h(RuleParameters, { params, names })],
+      ["Actions", !canonicalEqual(glob?.actions ?? [], eff.actions ?? []), ({ actions }) => h(RuleSteps, { actions, banOptions: true })],
+      ["Exemptions", !canonicalEqual(canonicalRuleExemptions(glob), canonicalRuleExemptions(eff)), (rule) => h(RuleExemptions, { rule, names })],
     ];
     return h(
       SentinelCard,
@@ -1742,7 +1781,7 @@ export function createRulesTab(deps) {
               "aria-selected": pane === "diff" ? "true" : "false",
               onClick: () => setPane("diff"),
             },
-            "Global Diff",
+            "Changes",
           ),
         ),
         h(
@@ -1775,29 +1814,7 @@ export function createRulesTab(deps) {
             React.Fragment,
             null,
             h("div", { className: "sf-sub-heading" }, "Escalation & actions"),
-            actions.length === 0
-              ? h("p", { className: "muted" }, "No escalation actions configured.")
-              : h(
-                  "ul",
-                  { className: "sf-wb-steps" },
-                  ...actions.map((step, idx) =>
-                    h(
-                      "li",
-                      { key: idx, className: "sf-wb-step" },
-                      h(
-                        "span",
-                        null,
-                        h("strong", null, `Strike ${step.at ?? idx + 1}`),
-                        ` — ${step.action}`,
-                        step.duration_minutes ? ` (${step.duration_minutes}m)` : "",
-                        step.action === "ban" && step.purge_last_hour ? " (purge 1h)" : "",
-                        step.action === "ban" && step.delete_days ? ` (delete ${step.delete_days}d)` : "",
-                        step.reason ? `: ${step.reason}` : "",
-                      ),
-                      h(Badge, { component: "span", className: `badge ${step.action === "ban" ? "badge-error" : step.action === "timeout" || step.action === "warn" ? "badge-warning" : ""}` }, step.action),
-                    ),
-                  ),
-                ),
+            h(RuleSteps, { actions: eff.actions }),
             h("div", { className: "sf-sub-heading" }, "Exemptions"),
             h(RuleExemptions, { rule: eff, names }),
             h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
@@ -1815,32 +1832,30 @@ export function createRulesTab(deps) {
               h("p", { className: "field-help" }, `{channel}: ${TEMPLATE_VARIABLE_GAPS.automod?.channel}`),
           )
         : h(
-            "div",
-            { className: "table-scroll" },
-            h(
-              Table,
-              { className: "sf-diff-table" },
-              h(
-                Table.Thead,
-                null,
-                h(Table.Tr, null, h(Table.Th, null, "Setting"), h(Table.Th, null, "Global default"), h(Table.Th, null, "This server"), h(Table.Th, null, "Status")),
-              ),
-              h(
-                Table.Tbody,
-                null,
-                ...diffRows.map(([label, globalVal, effVal, changed]) => {
-                  const statusLabel = glob == null ? "Server only" : changed ? "Override" : record.guild_override ? "Matches global" : "Inherited";
-                  return h(
-                    Table.Tr,
-                    { key: label, className: changed ? "sf-diff-changed" : "" },
-                    h(Table.Th, { scope: "row" }, label),
-                    h(Table.Td, { className: "muted mono" }, globalVal),
-                    h(Table.Td, { className: "mono" }, effVal),
-                    h(Table.Td, null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
-                  );
-                }),
-              ),
-            ),
+            React.Fragment,
+            null,
+            h("p", { className: "muted" }, glob
+              ? "How this server’s rule differs from the global defaults."
+              : "This rule exists only on this server, so there is no global default to compare."),
+            ...settings.map(([title, differs, view]) => {
+              const changed = glob != null && differs;
+              const statusLabel = glob == null ? "Server only" : changed ? "Override" : record.guild_override ? "Matches global" : "Inherited";
+              return h(
+                EditorSection,
+                {
+                  key: title,
+                  title,
+                  status: h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel),
+                  className: changed ? "sf-diff-changed" : "",
+                },
+                h(
+                  "div",
+                  { className: "sf-diff-sides" },
+                  glob && h("div", null, h("span", { className: "muted" }, "Global default"), view(glob)),
+                  h("div", null, h("span", { className: "muted" }, "This server"), view(eff)),
+                ),
+              );
+            }),
           ),
     );
   }
@@ -1977,12 +1992,18 @@ export function createRulesTab(deps) {
       return `${r.name} ${r.description || ""} ${r.rule_id}`.toLowerCase().includes(needle);
     });
     const selected = filtered.length === 0 ? null : (filtered.find((r) => r.rule_id === selectedId) ?? filtered[0] ?? null);
+    // The Changes view shows both rules. Another array would look up users again, so keep one per rule.
+    const shownUsers = React.useMemo(
+      () => [...(selected?.effective.whitelist_users ?? []), ...(selected?.global?.whitelist_users ?? [])],
+      [selected],
+    );
     const [names] = useServerNames(
-      selected?.effective.whitelist_users ?? [],
-      automodLogChannel() !== null || rules.some(({ effective }) => {
-        const { whitelist_roles, whitelist_channels, include_channels } = canonicalRuleExemptions(effective);
-        return whitelist_roles.length + whitelist_channels.length + include_channels.length > 0;
-      }),
+      shownUsers,
+      automodLogChannel() !== null || rules.some(({ effective, global }) => [effective, global].some((rule) => {
+        const { whitelist_roles, whitelist_channels, include_channels } = canonicalRuleExemptions(rule);
+        return whitelist_roles.length + whitelist_channels.length + include_channels.length > 0 ||
+          ruleParamRows(rule?.params).some((row) => row.roleIds);
+      })),
     );
     return h(
       "div",

@@ -175,11 +175,10 @@ import {
   isCustomRuleId,
   newCustomRuleDraft,
   newMediaRuleDraft,
+  ruleParamRows,
   setSpamRuleMode,
   spamConfigured,
   spamRuleBan,
-  summarizeRuleActions,
-  summarizeRuleExemptions,
 } from "../frontend/rule-model.js";
 import {
   cpuPercent,
@@ -611,8 +610,20 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
     }),
     "Strike 1: Warn · Strike 3: Timeout 10 min",
   );
-  assert.equal(summarizeRuleActions(spamRuleObj), "Strike 1: delete (spam match); Strike 1: ban (purge 1h, spam match)");
-  assert.equal(summarizeRuleExemptions({ whitelist_roles: ["1"], skip_moderators: true }), "roles: 1; skip moderators");
+  assert.deepEqual(spamRuleObj.actions?.map((a) => [a.at, a.action, a.purge_last_hour, a.reason]), [[1, "delete", undefined, "spam match"], [1, "ban", true, "spam match"]]);
+
+  // Every trigger setting a rule can store reads as a labelled value, never as JSON.
+  /** @param {import("../frontend/rule-model.js").RuleParams} params */
+  const settings = (params) => ruleParamRows(params).map(({ label, text, roleIds }) => `${label} = ${roleIds ? `@${roleIds.join(" @")}` : text}`);
+  assert.deepEqual(settings(spamRuleObj.params ?? {}),
+    ["Matches = Identical images", "Window (seconds) = 60", "Common distinct images per message = 2", "Distinct channels = 3"]);
+  assert.deepEqual(settings(newMediaRuleDraft().effective.params ?? {}), ["Type = Channel content", "Preset = No links or media", "Links = On", "Attachments and images = On",
+    "GIF picker links = On", "Stickers = On", `Channel reply: text = ${CHANNEL_REPLY_DEFAULT.template}`, "Channel reply: delete after (seconds) = 10"]);
+  assert.deepEqual(settings({ kind: "honeypot_role", role_id: "20" }), ["Type = Honeypot role", "Honeypot role = @20"]);
+  assert.deepEqual(settings({ remove_role_ids: ["22", "21"], role_id: null, join_window_minutes: 0 }),
+    ["Trap role = Not set", "Join window (minutes) = 0", "Roles to remove before kicking = @22 @21"]);
+  assert.deepEqual(settings({ operator_key: { deep: [1, { on: true }] }, allowlist_guilds: [], window_secs: "5" }),
+    ["Window (seconds) = “5”", "Allowed servers (old setting, not used) = None", "Operator key: Deep = 1, On: On"], "legacy, unknown and mistyped settings still show");
 
   // Automod log samples repeat what the bot's emitters write for the rule's own name, mode and first step.
   /** @param {string} rule_id @param {import("../frontend/rule-model.js").RuleConfig} effective */

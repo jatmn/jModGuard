@@ -923,7 +923,12 @@ const analyticsLayoutProbe = `(async () => {
 })()`;
 
 test('Mantine metrics, Automod actions, and editor focus work in the built workspace', { timeout: 180000 }, async t => {
-  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
+  const effective = { enabled: true, dry_run: false, params: { max_mentions_in_window: 5, window_secs: 10 }, actions: [], skip_moderators: true };
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({ enrollment_id: 'e1', settings: {}, commands: [], log_channels: [], badwords: [], rules: [{ rule_id: 'mention_spam', name: 'Mention spam', effective, global: effective }] });
+    return true;
+  }));
   if (!session) return;
   const { server, browser } = session;
   await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
@@ -954,6 +959,13 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
         filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
       };
     });
+    [...document.querySelectorAll('.sf-wb-inspector [role="tab"]')].at(-1).click();
+    await element('.sf-wb-inspector [role="tab"]:last-child[aria-selected="true"]');
+    const lines = Object.fromEntries([...document.querySelectorAll('.sf-wb-inspector :is(h4, strong)')].map(label => {
+      const text = document.createRange();
+      text.selectNodeContents(label);
+      return [label.textContent, text.getClientRects().length];
+    }));
     const add = await element('.automod-rules .page-header-actions button');
     add.focus();
     add.click();
@@ -961,7 +973,7 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
     const dialogLabel = focused.closest('[role="dialog"]').getAttribute('aria-label');
     focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await element('.automod-rules .page-header-actions button:focus');
-    return JSON.stringify({ prompts, actions, dialogLabel, dialogClosed: !document.querySelector('[role="dialog"]') });
+    return JSON.stringify({ prompts, actions, lines, dialogLabel, dialogClosed: !document.querySelector('[role="dialog"]') });
   })()`, target: { context: browser.context }, awaitPromise: true });
   const state = JSON.parse(result.value);
   assert.deepEqual(state.prompts, [], 'a metric change must not trigger a discard prompt');
@@ -969,6 +981,8 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
     { text: 'Add custom rule', padding: true, filled: true, border: true },
     { text: 'No links or media', padding: true, filled: true, border: true },
   ]);
+  assert.deepEqual(state.lines, Object.fromEntries(['Enabled', 'Mode', 'Parameters', 'Maximum mentions in window', 'Window (seconds)', 'Actions', 'Exemptions', 'Skip moderators'].map(label => [label, 1])),
+    'each setting label in the Changes view stays on one line');
   assert.equal(state.dialogLabel, 'Configuration editor');
   assert.equal(state.dialogClosed, true, 'Escape closes the editor and returns focus to its opener');
 });

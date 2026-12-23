@@ -97,8 +97,6 @@ import {
   canonicalRuleExemptions,
   describeRuleActions,
   spamThresholds,
-  summarizeRuleActions,
-  summarizeRuleExemptions,
 } from "../frontend/rule-model.js";
 import {
   TEMPLATE_EVENT_VARIABLES,
@@ -700,8 +698,6 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
     include_channels: ["345678901234567890"],
     skip_moderators: true,
   });
-  assert.match(summarizeRuleActions(config.sample_rule), /Strike 3: timeout \(10m, Repeated mention spam\)/);
-  assert.match(summarizeRuleExemptions(config.sample_rule), /skip moderators/);
 
   // Every Rust PlanStep variant renders its exact phrase and preserves all fields via planStepFor.
   const names = { roles: [{ id: "9007199254740993", name: "Moderators" }] };
