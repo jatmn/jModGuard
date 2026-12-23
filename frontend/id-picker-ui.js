@@ -486,7 +486,7 @@ export function createIdPicker(deps) {
             return;
           }
           // A name still waiting for typing to settle is searched now, not rejected as an ID.
-          if (searchTimer.current && text.split(/[,\s]+/).some((part) => !parseSnowflake(part))) {
+          if (searchTimer.current && text.split(/[,\s]+/).some((part) => part && !parseSnowflake(part))) {
             cancelSearch();
             void readMembers(getGuildId(), text.trim());
             return;

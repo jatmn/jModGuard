@@ -643,6 +643,8 @@ test('Settings roles put back or typed and cleared leave nothing unsaved', async
   await setControl(s.rows()[1].querySelector('input'), '55');
   await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
   assert.deepEqual([s.values(), box().value, s.h.app.isDirty()], [[['111111111111111111', 'dashboard']], '55', true]);
+  await setControl(box(), '');
+  assert.equal(s.h.app.isDirty(), false);
 });
 
 test('access-role drafts survive unrelated Settings saves and stay locked during delayed saves', async () => {

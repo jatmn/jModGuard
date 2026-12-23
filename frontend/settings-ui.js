@@ -235,6 +235,8 @@ export function createSettingsTab(deps) {
     const currentRows = () => /** @type {AccessRoleDraftRow[]} */ (currentDrafts()[draftKey]?.value ?? baselineRows ?? []);
     /** @param {string} key */
     const textKey = (key) => `${draftKey}:${key}:text`;
+    /** @param {Record<string, DraftEntry>} drafts */
+    const hasTyped = (drafts) => Object.keys(drafts).some((key) => key.startsWith(`${draftKey}:`));
     /**
      * @param {AccessRoleDraftRow[]} next
      * @param {string} [removed] key of a removed row, whose typed text goes too
@@ -244,12 +246,15 @@ export function createSettingsTab(deps) {
       const values = (items) => items.map(({ role_id, level }) => `${role_id} ${level}`).sort().join();
       const nextDrafts = { ...currentDrafts() };
       if (removed) delete nextDrafts[textKey(removed)];
-      // A new row with text still typed in it stays, so that text is not lost.
-      const typing = next.some(({ key }) => textKey(key) in nextDrafts && !baselineRows?.some((row) => row.key === key));
-      if (baselineRows !== null && !typing && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
+      // The saved rows have their own keys, so text still typed in a new row would be lost.
+      if (baselineRows !== null && !hasTyped(nextDrafts) && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
       else nextDrafts[draftKey] = { value: next, group: "access-roles" };
       ui.set({ drafts: nextDrafts, edits: Object.keys(nextDrafts).length > 0 ? "dirty" : "clean" });
     };
+    const typing = useStore(ui, ({ drafts }) => hasTyped(drafts));
+    useEffect(() => {
+      if (!typing && draftRows) changeRows(currentRows());
+    }, [typing]);
     const namesHint = ruleNamesHint(names);
     /**
      * @param {string} key
