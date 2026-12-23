@@ -777,7 +777,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.equal(inspectedRule(h), 'Mention spam');
   assert.match(inspector(h).textContent, /Log channel: #mod-log/, 'Discord preview names the routed automod channel');
   assert.deepEqual(exemptions(h), ['Skip roles', '@Helpers']);
-  assert.deepEqual(logPreview(), [['🛡️ Automod', 'RuleMention spam', 'User@alice', 'Actionban, deleted 3 tracked messages', 'Channel{channel}']]);
+  assert.deepEqual(logPreview(), [['🛡️ Automod', 'RuleMention spam', 'User@alice', 'Actionban, deleted 3 tracked messages', 'Channel#general']]);
 
   // The Changes tab compares each setting in words, naming the roles and users of both rules.
   await clickButton(inspector(h), 'Changes');

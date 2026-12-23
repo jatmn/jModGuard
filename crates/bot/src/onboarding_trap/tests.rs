@@ -1392,6 +1392,7 @@ async fn gateway_case(
         let automod_log = effects.last().unwrap();
         assert!(automod_log.1.ends_with("/channels/71/messages"));
         assert!(automod_log.2.contains(REASON));
+        assert!(automod_log.2.contains(r#"Channel","value":"none""#));
         if remove_roles {
             let (confirmed, unconfirmed) = match event_kind {
                 "role removal no permission" => (0, 2),
