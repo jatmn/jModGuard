@@ -7,7 +7,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "./api-client.js";
 import { Badge, Paper, UnstyledButton } from "../tools/webui/mantine.js";
-import { roleShown } from "./command-model.js";
+import { joinPhrases, roleShown } from "./command-model.js";
 import { ruleNamesHint } from "./id-picker-ui.js";
 import {
   CHANNEL_CONTENT_FLAGS,
@@ -23,6 +23,7 @@ import {
   buildCustomRuleSaveBody,
   canonicalEqual,
   canonicalRuleExemptions,
+  conflictingChannelIds,
   isCustomRuleId,
   newCustomRuleDraft,
   newMediaRuleDraft,
@@ -178,6 +179,8 @@ const h = React.createElement;
  *   pending?: Set<PendingIdFlushFn>,
  *   single?: boolean,
  *   channelKinds?: readonly MediaPresetChannelKind[] | null,
+ *   conflicts?: readonly string[],
+ *   conflictsWith?: string,
  * }} RulesIdPickerProps
  */
 
@@ -531,6 +534,27 @@ export function createRulesTab(deps) {
     );
   }
 
+  // Save stops while a channel is in both lists. The notice names it as its chip does.
+  /**
+   * @param {MutableRuleDraft} rule
+   * @param {ServerNamesState} names
+   */
+  function refuseChannelConflicts(rule, names) {
+    const ids = conflictingChannelIds(rule);
+    if (!ids.length) return false;
+    const shown = ids.slice(0, 5).map((id) => {
+      const channel = names.channels.find((c) => c.id === id);
+      return channel ? `#${channel.name}` : `Channel ${id}`;
+    });
+    if (ids.length > shown.length) shown.push(`${ids.length - shown.length} more`);
+    const [are, each] = ids.length > 1 ? ["are", "each"] : ["is", "it"];
+    toast(
+      `${joinPhrases(shown)} ${are} in both Skip channels (under Exceptions) and Only check these channels (under Scope). Remove ${each} from one list, then save.`,
+      "error",
+    );
+    return true;
+  }
+
   // Shared Exceptions section: who and where the rule never checks.
   /**
    * @param {{
@@ -558,7 +582,16 @@ export function createRulesTab(deps) {
         "div",
         { className: "editor-columns" },
         h(IdPicker, { kind: "role", label: "Skip roles", ids: rule.whitelist_roles, names, onChange, pending }),
-        h(IdPicker, { kind: "channel", label: "Skip channels", ids: rule.whitelist_channels, names, onChange, pending }),
+        h(IdPicker, {
+          kind: "channel",
+          label: "Skip channels",
+          ids: rule.whitelist_channels,
+          names,
+          onChange,
+          pending,
+          conflicts: conflictingChannelIds(rule),
+          conflictsWith: "Only check these channels",
+        }),
         h(IdPicker, { kind: "user", label: "Skip users", ids: rule.whitelist_users, names, rememberUser, onChange, pending }),
       ),
     );
@@ -579,7 +612,17 @@ export function createRulesTab(deps) {
     return h(
       EditorSection,
       { title: "Scope", hint },
-      h(IdPicker, { kind: "channel", label: "Only check these channels", ids: rule.include_channels, names, channelKinds, onChange, pending }),
+      h(IdPicker, {
+        kind: "channel",
+        label: "Only check these channels",
+        ids: rule.include_channels,
+        names,
+        channelKinds,
+        onChange,
+        pending,
+        conflicts: conflictingChannelIds(rule),
+        conflictsWith: "Skip channels",
+      }),
     );
   }
 
@@ -832,7 +875,7 @@ export function createRulesTab(deps) {
             {
               variant: "filled",
               onClick: async () => {
-                if (!flushPendingIds(pending)) return;
+                if (!flushPendingIds(pending) || refuseChannelConflicts(rule, names)) return;
                 const data = buildCustomRuleSaveBody(rule, creating);
                 const saved = await api(`/api/guilds/${getGuildId()}/rules/${r.rule_id}`, "PUT", { scope: "guild", data });
                 if (!applyConfigPatch(saved) && !(await loadConfig())) return;
@@ -1494,7 +1537,7 @@ export function createRulesTab(deps) {
                   toast("Invalid detection settings: " + message, "error");
                   return;
                 }
-                if (!flushPendingIds(pending)) return;
+                if (!flushPendingIds(pending) || refuseChannelConflicts(rule, names)) return;
                 // Without the owner's picker, a save is for this server.
                 const scope = scopeSelRef.current?.value ?? "guild";
                 const guildId = getGuildId();

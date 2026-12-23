@@ -198,6 +198,16 @@ export function canonicalRuleExemptions(rule) {
   };
 }
 
+/**
+ * Channels in both Skip channels and Only check these channels. Skip wins, so the rule never
+ * checks them; the API refuses the same rules (`refuse_channel_conflicts`).
+ * @param {RuleConfig} rule
+ */
+export function conflictingChannelIds(rule) {
+  const checked = new Set(canonicalIdList(rule.include_channels));
+  return canonicalIdList(rule.whitelist_channels).filter((id) => checked.has(id));
+}
+
 /** @param {string | null | undefined} id */
 export function spamRule(id) {
   return id === "attachment_flood" || id === "repeat_text";

@@ -1153,6 +1153,12 @@ test('ID text typed before server names arrive is still saved or refused once na
     await fire(save(), 'click');
     assert.equal(saved, undefined, 'an invalid leftover ID still blocks the save');
     await typeInto(roleBox, typed[labels[0]]);
+    if (!honeypot) {
+      await typeInto(pickerByName(modal, 'Add a channel by ID'), '333');
+      await fire(save(), 'click');
+      assert.deepEqual([saved, h.toast().textContent.slice(0, 23)], [undefined, 'Channel 333 is in both '], 'a typed ID in both lists blocks the save');
+      await fire(pickerByName(modal, 'Remove Channel 333'), 'click');
+    }
     await fire(save(), 'click');
     if (honeypot) assert.equal(saved.params.role_id, '111');
     else {
