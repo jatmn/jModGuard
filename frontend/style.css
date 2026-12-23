@@ -1080,8 +1080,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-workbench-logs { grid-template-columns: minmax(14rem, .55fr) minmax(0, 1.45fr); }
 .sf-wb-list { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
 .sf-wb-inspector { display: flex; flex-direction: column; gap: .625rem; padding: .875rem 1rem; min-width: 0; }
+.sf-wb-inspector .discord-markdown { background: none; border: 0; padding: 0; }
 @media (min-width: 961px) {
-  .sf-wb-inspector { position: sticky; top: calc(var(--sf-nav-bottom, 0px) + .75rem); }
+  .sf-wb-inspector { position: sticky; top: calc(var(--sf-nav-bottom, 0px) + .75rem); max-height: max(20rem, calc(100dvh - var(--sf-nav-bottom, 0px) - 1.5rem)); overflow-y: auto; scrollbar-width: thin; }
 }
 .rule-list-card.sf-wb-selected { border-color: var(--accent) !important; background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }
 .sf-wb-clickable { cursor: pointer; }

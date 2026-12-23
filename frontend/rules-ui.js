@@ -17,6 +17,7 @@ import {
   ONBOARDING_TRAP_RULE,
   RULE_ACTION_LABELS,
   RULE_TRIGGERS,
+  automodLogSamples,
   buildCustomRuleSaveBody,
   canonicalEqual,
   canonicalRuleExemptions,
@@ -35,6 +36,9 @@ import {
   summarizeRuleActions,
   summarizeRuleExemptions,
 } from "./rule-model.js";
+import { templateEmbedPreview } from "./template-preview.js";
+import { TEMPLATE_VARIABLE_GAPS } from "./template-variables.js";
+import { LogEmbedPreview } from "./templates-and-logs-ui.js";
 import {
   Field,
   FieldCheckbox,
@@ -190,7 +194,7 @@ const h = React.createElement;
  *   canManageServer: () => boolean,
  *   closeOverlay: () => void,
  *   flushPendingIds: (pending: Set<PendingIdFlushFn>) => boolean,
- *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules"> & { readonly log_channels?: readonly { readonly event: string, readonly effective: string | null }[] },
+ *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules"> & { readonly log_channels?: readonly { readonly event: string, readonly effective: string | null }[], readonly templates?: GuildConfigResponseWire["templates"] },
  *   getGuildId: () => string,
  *   getWorkbenchView: (guildId: string, enrollmentId: string | null) => RulesWorkbenchViewState,
  *   isPreview: () => boolean,
@@ -1647,6 +1651,11 @@ export function createRulesTab(deps) {
     );
   }
 
+  function automodLogChannel() {
+    const id = String((getConfig()?.log_channels ?? []).find((l) => l.event === "automod")?.effective ?? "0");
+    return id === "0" ? null : id;
+  }
+
   /** @param {{ record: RuleConfigRowWire | null, names: ServerNamesState }} props */
   function RuleWorkbenchInspector({ record, names }) {
     const [pane, setPane] = useState("preview");
@@ -1656,8 +1665,10 @@ export function createRulesTab(deps) {
     const mode = quickRuleState(record);
     const editable = canEditSettings() && !isPreview();
     const canResetToGlobal = editable && record.guild_override && glob && (record.rule_id !== ONBOARDING_TRAP_RULE || canManageServer());
-    const automodLog = (getConfig()?.log_channels ?? []).find((l) => l.event === "automod")?.effective;
-    const logDest = automodLog && String(automodLog) !== "0" ? `#${automodLog}` : "Not routed";
+    const automodLog = automodLogChannel();
+    const logDest = automodLog ? `#${names.channels.find((c) => c.id === automodLog)?.name ?? automodLog}` : "Not routed";
+    const automodTemplate = (getConfig()?.templates ?? []).find((t) => t.event === "automod");
+    const logSamples = automodLogSamples(record);
     const summary = formatRuleSummaryFor(record);
     const actions = eff.actions ?? [];
     /** @type {readonly (readonly [string, string, string, boolean])[]} */
@@ -1793,20 +1804,18 @@ export function createRulesTab(deps) {
             h("div", { className: "sf-sub-heading" }, "Exemptions"),
             h(RuleExemptions, { rule: eff, names }),
             h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
-            h(
-              "div",
-              { className: "log-embed", style: { borderLeftColor: mode === "on" ? "var(--good)" : mode === "dry" ? "var(--warn)" : "var(--muted)" } },
-              h("strong", { className: "log-embed-title" }, `${record.name} · ${logDest}`),
+            h("p", { className: "muted" }, `Log channel: ${logDest}`),
+            logSamples.length === 0 &&
+              h("p", { className: "muted" }, `${mode === "off" ? "This rule is off, so it" : "This rule"} posts nothing to the automod log.`),
+            automodTemplate && logSamples.map((vars, key) =>
               h(
                 "div",
-                { className: "log-embed-description" },
-                mode === "dry"
-                  ? `Dry-run match for ${record.name}: logged only, no enforcement action taken.`
-                  : mode === "on"
-                    ? `${record.name} matched in channel: ${summarizeRuleActions(eff)}.`
-                    : `${record.name} is currently disabled.`,
+                { key, className: "template-preview" },
+                h(LogEmbedPreview, { embed: templateEmbedPreview(automodTemplate, automodTemplate.effective, vars) }),
               ),
             ),
+            automodTemplate?.effective.includes("{channel}") && logSamples.some((vars) => !vars.channel) &&
+              h("p", { className: "field-help" }, `{channel}: ${TEMPLATE_VARIABLE_GAPS.automod?.channel}`),
           )
         : h(
             "div",
@@ -1973,7 +1982,7 @@ export function createRulesTab(deps) {
     const selected = filtered.length === 0 ? null : (filtered.find((r) => r.rule_id === selectedId) ?? filtered[0] ?? null);
     const [names] = useServerNames(
       selected?.effective.whitelist_users ?? [],
-      rules.some(({ effective }) => {
+      automodLogChannel() !== null || rules.some(({ effective }) => {
         const { whitelist_roles, whitelist_channels, include_channels } = canonicalRuleExemptions(effective);
         return whitelist_roles.length + whitelist_channels.length + include_channels.length > 0;
       }),

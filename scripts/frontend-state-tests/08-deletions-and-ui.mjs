@@ -723,15 +723,17 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
       return response({ config_patch: { kind: 'rule', id: 'onboarding_bot_trap', scope: 'guild', value: body.data } });
     }
     if (url.endsWith('names')) nameReads.push(url.split('/').at(-2));
-    if (url.endsWith('/server-names')) return response({ roles: [{ id: '222', name: 'Helpers' }], channels: [{ id: '444', name: 'general', kind: 'text' }] });
+    if (url.endsWith('/server-names')) return response({ roles: [{ id: '222', name: 'Helpers' }], channels: [{ id: '444', name: 'general', kind: 'text' }, { id: '999888777666555444', name: 'mod-log', kind: 'text' }] });
     if (url.endsWith('/members/names')) return response(JSON.parse(options.body).user_ids.includes('666') ? { 666: 'Caro' } : {});
     return response({});
   });
+  const shipped = 'Automod\n\n**Rule:** {rule}\n**User:** {mention}\n**Action:** {action}\n**Channel:** {channel}';
+  const logPreview = () => [...inspector(h).querySelectorAll('.log-embed')].map(el => [...el.children].map(child => child.textContent));
   const mention = (purge_last_hour, role, dry_run) => ruleValue({
     dry_run, params: { max_mentions: 5 }, actions: [ruleStep('ban', { purge_last_hour })], whitelist_roles: [role],
   });
   const mentionOverride = mention(true, '222', false);
-  const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 } });
+  const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 }, actions: [ruleStep('kick')] });
   const invite = ruleValue({ enabled: false, params: { allowlist_codes: [] }, actions: [ruleStep('delete')],
     skip_moderators: true, whitelist_users: [...Array.from({ length: 25 }, (_, i) => `${7000 + i}`), '666'], include_channels: ['444'] });
   h.app.state.config = workspaceConfig({
@@ -742,12 +744,14 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
       ruleRecord('invite', 'Invite links', invite, { global: invite }),
     ],
     log_channels: [{ event: 'automod', effective: '999888777666555444' }],
+    templates: [{ event: 'automod', shipped, effective: shipped, embed_style: { title: 'Automod', color: 0xffb347 }, preview_emoji: { title: '🛡️' } }],
   });
   await nav(h, 'rules');
   assert.ok(inspector(h), 'rule inspector renders beside the rule list');
   assert.equal(inspectedRule(h), 'Mention spam');
-  assert.match(inspector(h).textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
+  assert.match(inspector(h).textContent, /Log channel: #mod-log/, 'Discord preview names the routed automod channel');
   assert.deepEqual(exemptions(h), ['Skip roles', '@Helpers']);
+  assert.deepEqual(logPreview(), [['🛡️ Automod', 'RuleMention spam', 'User@alice', 'Actionban, deleted 3 tracked messages', 'Channel{channel}']]);
 
   // Switch to Global Diff tab inside the inline inspector: detects purge_last_hour, swapped role IDs, and labels matching fields.
   await fire([...inspector(h).querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff'), 'click');
@@ -762,10 +766,13 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   const trapSelectBtn = [...h.document.querySelectorAll('.rule-list-card button.sf-wb-select-btn')].find((b) => b.textContent === 'Onboarding bot trap');
   assert.ok(trapSelectBtn, 'rule list exposes a focusable selection button');
   assert.equal(trapSelectBtn.getAttribute('aria-pressed'), 'false');
+  h.app.state.config.templates[0].effective = '{event}: {rule} -> {action}';
   await fire(trapSelectBtn, 'click');
   assert.equal(inspectedRule(h), 'Onboarding bot trap');
   assert.match(inspector(h).textContent, /No exemptions configured\./);
+  assert.deepEqual(logPreview(), [['Automod', 'automod: Onboarding bot trap -> kick, tracked messages deleted (3)']], 'a server template replaces the built-in layout');
   await setInspectedMode(h, 'Onboarding bot trap', 'Off');
+  assert.match(inspector(h).textContent, /This rule is off, so it posts nothing/);
   assert.equal(puts.length, 1);
   assert.deepEqual(puts[0].expected, trap, 'onboarding trap inline toggle includes expected rule');
   assert.equal(puts[0].data.enabled, false);
@@ -881,12 +888,12 @@ test('Workbench preserves filters across same-server refreshes, resets across se
     return [ruleRecord('invite', 'Invite links', invite, { global: invite })];
   };
   const ruleSearch = () => h.document.querySelector('input[aria-label="Filter automod rules"]');
-  h.app.state.config = workspaceConfig({ enrollment_id: 'mem-s1', rules: inviteRules() });
+  h.app.state.config = workspaceConfig({ enrollment_id: 'mem-s1', rules: inviteRules(), log_channels: [{ event: 'automod', effective: '555666777888999000' }] });
 
   // Invite allowlist summary + ban delete_days preview + filter persistence across renderTab().
   await nav(h, 'rules');
   assert.match(inspector(h).textContent, /isn't on the allowed list/, 'invite allowlist summary reflects allowlist_codes');
-  assert.match(inspector(h).textContent, /\(delete 3d\): Promo[\s\S]*\(delete 3d, Promo\)/, 'the escalation step and the log preview render delete_days');
+  assert.match(inspector(h).textContent, /\(delete 3d\): Promo[\s\S]*Log channel: #555666777888999000/, 'the escalation step renders delete_days and an unnamed log channel shows its ID');
 
   await setControl(ruleSearch(), 'invite');
   h.app.renderTab();

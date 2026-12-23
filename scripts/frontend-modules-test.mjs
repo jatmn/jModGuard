@@ -167,6 +167,7 @@ import {
   CHANNEL_REPLY_DEFAULT,
   MEDIA_RULE_PRESET,
   ONBOARDING_TRAP_RULE,
+  automodLogSamples,
   buildCustomRuleSaveBody,
   canonicalEqual,
   canonicalRuleExemptions,
@@ -620,6 +621,32 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
   );
   assert.equal(summarizeRuleActions(spamRuleObj), "Strike 1: delete (spam match); Strike 1: ban (purge 1h, spam match)");
   assert.equal(summarizeRuleExemptions({ whitelist_roles: ["1"], skip_moderators: true }), "roles: 1; skip moderators");
+
+  // Automod log samples repeat what the bot's emitters write for the rule's own name, mode and first step.
+  /** @param {string} rule_id @param {import("../frontend/rule-model.js").RuleConfig} effective */
+  const logged = (rule_id, effective) =>
+    automodLogSamples({ rule_id, effective: { name: "My rule", enabled: true, ...effective } })
+      .map((vars) => [vars.rule, vars.action, vars.reason, vars.channel].join(" | "));
+  const imageReason = "Verified identical image bytes: at least 2 common distinct images across 3 channels in 1m | #general";
+  const spamTest = structuredClone(spamRuleObj);
+  setSpamRuleMode(spamTest, "attachment_flood", false, (k) => Number(spamRuleObj.params?.[k]), spamRuleBan(spamRuleObj));
+  const ladder = [{ at: 4, action: "ban", reason: "Last" }, { at: 2, action: "warn", reason: "{user} in {source_channel_id} at strike {strikes}" }];
+  const trap = { params: { remove_role_ids: ["7"], cleanup_window_minutes: 5 }, actions: [{ action: "kick", reason: "Bot" }] };
+  const steps = [{ action: "delete", reason: "Gone" }, { action: "ban", delete_days: 1, reason: "Out" }];
+  assert.deepEqual([
+    ["attachment_flood", spamRuleObj], ["attachment_flood", spamTest],
+    ["badword", { actions: ladder }], ["badword", { actions: ladder, dry_run: true }], ["badword", { actions: ladder, enabled: false }],
+    ["onboarding_bot_trap", trap], ["onboarding_bot_trap", { ...trap, dry_run: true }],
+    [custom.rule_id, { actions: steps }], [custom.rule_id, { actions: steps, dry_run: true }], [custom.rule_id, { actions: steps, log_automod: false }],
+    [custom.rule_id, { actions: [...steps, { action: "log", reason: "Noted" }], log_automod: false }],
+  ].map(([id, rule]) => logged(id, rule)), [
+    [`Exact image spam | ban Succeeded, deleted 3 messages | ${imageReason}`], [`Exact image spam test | log only; no punishment | ${imageReason}`],
+    ["My rule | warn | Alice in 987654321098765430 at strike 2 | "], ["My rule | [DRY RUN] would warn: {user} in {source_channel_id} at strike {strikes} | Alice in 987654321098765430 at strike 2 | "], [],
+    ["My rule | roles removed (1), unconfirmed or skipped (0); kick, tracked messages deleted (3) | Bot | "],
+    ["My rule | [DRY RUN] would attempt to remove selected roles, then would kick: Bot and would clean tracked messages from the last 5 minutes | Bot | "],
+    ["My rule | delete | Gone | ", "My rule | ban, deleted 3 tracked messages | Out | "], ["My rule | [DRY RUN] would delete: Gone, ban: Out | Out | "], [],
+    ["My rule | delete (succeeded), ban (succeeded) | delete: Gone; ban: Out; log: Noted | "],
+  ]);
 });
 
 test("command-model validates forms, projects plan steps, and formats command summaries", () => {
