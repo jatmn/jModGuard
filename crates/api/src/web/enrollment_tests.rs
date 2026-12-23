@@ -1950,14 +1950,9 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
     changed.enabled = !changed.enabled;
     let body = json!({"scope":"global","data":changed});
     for method in ["PUT", "DELETE"] {
-        let refused = f
-            .json_is(method, "/api/guilds/10/rules/velocity", &body, 400)
-            .await;
-        assert!(
-            refused
-                .to_string()
-                .contains("requires the configured bot owner")
-        );
+        let path = "/api/guilds/10/rules/velocity";
+        let error = f.json_is(method, path, &body, 400).await["error"].to_string();
+        assert!(error.contains("requires the configured bot owner"));
         let kept = db::get_rule(&f.app.db, 0, "velocity").await.unwrap();
         assert_eq!(kept.as_ref(), Some(&stored), "{method}");
     }
