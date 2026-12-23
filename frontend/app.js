@@ -1743,6 +1743,7 @@ async function showProfile(profile, guilds = profileGuilds(profile)) {
   const previousAccess = guildAccess();
   const enrollmentSelection = state.tab === "server-enrollment" && selectedGuild()?.enrolled === false
     ? state.guildId : null;
+  recheckHeld = false;
   state.me = profile;
   state.guilds = guilds;
   restoreWorkspace(enrollmentSelection);
@@ -1753,10 +1754,12 @@ async function showProfile(profile, guilds = profileGuilds(profile)) {
   showView("main-view");
   await loadWorkspaceConfig();
 }
+// The last background answer changes the open page and waits for unsaved work.
+let recheckHeld = false;
 /**
  * Publish a background answer around the open page. An answer that changes that
  * page (its server, the access to it or the tab) reloads the workspace, but not
- * over unsaved work: then nothing is published and the result is false.
+ * over unsaved work: then only the state of the checks is published.
  *
  * @param {MeResponseWire} profile
  */
@@ -1778,29 +1781,32 @@ async function showRecheckedProfile(profile) {
       ...guilds.filter((guild) => !known.has(guild.id)),
     ];
   }
+  recheckHeld = false;
   state.me = profile;
   state.guilds = guilds;
   const current = selectedGuild();
   if (current?.id === selected?.id && current?.access === selected?.access && workspaceTab(state.tab) === state.tab) {
     ui.set({});
-    return true;
+    return;
   }
   state.me = previousMe;
   state.guilds = previousGuilds;
-  if (activity === "busy" || edits === "dirty") return false;
-  await showProfile(profile, guilds);
-  return true;
+  if (!previousMe || (activity !== "busy" && edits !== "dirty")) return showProfile(profile, guilds);
+  const { role_discovery_incomplete, discovery_failures } = profile;
+  recheckHeld = true;
+  state.me = { ...previousMe, role_discovery_incomplete, discovery_failures };
+  ui.set({});
 }
 /**
- * While a server access check is unfinished, read /api/me again in the
- * background until it finishes. Only a visible tab asks.
+ * While a server access check is unfinished or its answer is held back, read
+ * /api/me again in the background. Only a visible tab asks.
  *
  * @param {MeResponseWire | null} me
  */
 function useDiscoveryRecheck(me) {
   const attempt = useRef(0);
   useEffect(() => {
-    if (!me?.role_discovery_incomplete || isPreview() || readSessionEnding) {
+    if (!me || !(me.role_discovery_incomplete || recheckHeld) || isPreview() || readSessionEnding) {
       attempt.current = 0;
       return undefined;
     }
@@ -1821,19 +1827,18 @@ function useDiscoveryRecheck(me) {
       // No further read starts while this one runs.
       nextAt = Infinity;
       ++attempt.current;
-      let retryAfterMs = 0;
       try {
         const profile = /** @type {MeResponseWire} */ (await apiRead("/api/me"));
         // A manual retry owns the page, and another account must not replace it.
-        if (!live() || request !== profileRequest || profile.user.id !== me?.user.id) return;
-        // Publishing starts the next wait. An answer that would replace unsaved work is read again.
-        if (await showRecheckedProfile(profile)) return;
+        // Publishing starts the next wait.
+        if (live() && request === profileRequest && profile.user.id === me?.user.id) {
+          await showRecheckedProfile(profile);
+        }
       } catch (error) {
         if (!live()) return;
-        retryAfterMs = apiErrorRetryAfterMs(error);
+        nextAt = Date.now() + Math.max(discoveryRecheckMs([], attempt.current), apiErrorRetryAfterMs(error));
+        schedule();
       }
-      nextAt = Date.now() + Math.max(discoveryRecheckMs([], attempt.current), retryAfterMs);
-      schedule();
     }
     const stop = () => {
       if (timer !== null) clearTimeout(timer);

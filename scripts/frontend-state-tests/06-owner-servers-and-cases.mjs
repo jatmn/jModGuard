@@ -707,7 +707,7 @@ test('log action cancel controls and incomplete server discovery recovery match 
   assert.deepEqual(shown(), { ...kept, attempts: 3 });
   await runTimer(h, 10000);
   await settle();
-  assert.deepEqual(shown(), { ...kept, attempts: 4 }, 'a removed server waits for the unsaved work');
+  assert.deepEqual(shown(), { ...kept, attempts: 4, banner: false }, 'a removed server waits for the unsaved work, the finished warning does not');
   assert.deepEqual([h.app.isDirty(), h.document.querySelector('#content').firstElementChild === page], [true, true]);
   h.app.resetDirty();
   await runTimer(h, 20000);
