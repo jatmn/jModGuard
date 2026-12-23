@@ -1790,6 +1790,23 @@ export interface MePreviewWire {
   readonly profile: PreviewProfile;
 }
 
+export type DiscoveryCheck = "server_list" | "role_access";
+
+export type DiscoveryFailureReason =
+  | "rate_limited"
+  | "timed_out"
+  | "discord_unavailable"
+  | "database_unavailable"
+  | "internal";
+
+export interface MeDiscoveryFailureWire {
+  readonly check: DiscoveryCheck;
+  readonly guild_id: string | null;
+  readonly guild_name: string | null;
+  readonly reason: DiscoveryFailureReason;
+  readonly retry_after: number | null;
+}
+
 export interface MeResponseWire {
   readonly user: MeUserWire;
   readonly guilds: readonly MeGuildWire[];
@@ -1797,6 +1814,7 @@ export interface MeResponseWire {
   readonly enrollment_statuses: Readonly<Partial<Record<string, ManagedServerStatus>>>;
   readonly role_scope_missing: boolean;
   readonly role_discovery_incomplete: boolean;
+  readonly discovery_failures: readonly MeDiscoveryFailureWire[];
   readonly is_bot_owner: boolean;
   readonly is_system_admin: boolean;
   readonly install_url: string | null;
@@ -2245,6 +2263,8 @@ export interface ApiContractFixtures {
     readonly guild_access_levels: readonly MeGuildAccess[];
     readonly access_levels: readonly AccessLevel[];
     readonly preview_profiles: readonly PreviewProfile[];
+    readonly discovery_checks: readonly DiscoveryCheck[];
+    readonly discovery_failure_reasons: readonly DiscoveryFailureReason[];
     readonly sample_me: MeResponseWire;
     readonly sample_logout: LogoutResponseWire;
     readonly sample_access_roles: AccessRolesResponseWire;

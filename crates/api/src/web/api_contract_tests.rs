@@ -33,6 +33,7 @@ use super::deletions::{
     OwnerGuildOutcome, OwnerGuildsResponse, VerifyBody,
 };
 use super::directory::{DirectoryOverviewResponse, LeaveBody};
+use super::discovery::{DiscoveryCheck, DiscoveryFailureReason, MeDiscoveryFailureWire};
 use super::legal::PublicDetails;
 use super::list_controls::{ListQuery, SortDirection};
 use super::members::{
@@ -1804,6 +1805,8 @@ fn build_session_and_enrollments_fixtures(expected: &Value) -> (Value, Value) {
         "guild_access_levels": enum_chain!(MeGuildAccess: None, Dashboard, Moderator, Settings, Manage),
         "access_levels": access_levels(),
         "preview_profiles": preview_profiles(),
+        "discovery_checks": enum_chain!(DiscoveryCheck: ServerList, RoleAccess),
+        "discovery_failure_reasons": enum_chain!(DiscoveryFailureReason: RateLimited, TimedOut, DiscordUnavailable, DatabaseUnavailable, Internal),
         "sample_me": MeResponse {
             user: MeUserWire {
                 id: ID_ADMIN_S.into(),
@@ -1831,7 +1834,14 @@ fn build_session_and_enrollments_fixtures(expected: &Value) -> (Value, Value) {
             }],
             enrollment_statuses: BTreeMap::from([(ID_GUILD_S.into(), ManagedServerStatus::SetUp)]),
             role_scope_missing: false,
-            role_discovery_incomplete: false,
+            role_discovery_incomplete: true,
+            discovery_failures: vec![MeDiscoveryFailureWire {
+                check: DiscoveryCheck::RoleAccess,
+                guild_id: Some(ID_MSG_S.into()),
+                guild_name: Some("Role Server".into()),
+                reason: DiscoveryFailureReason::RateLimited,
+                retry_after: Some(30),
+            }],
             is_bot_owner: false,
             is_system_admin: true,
             install_url: Some("https://discord.com/oauth2/authorize?client_id=1234567890".into()),

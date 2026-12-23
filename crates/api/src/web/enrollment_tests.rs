@@ -1591,7 +1591,7 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
     assert_eq!(me["user"]["id"], "42");
     assert_eq!(me["user"]["username"], "");
     assert_eq!(me["guilds"][0]["id"], "10");
-    assert_eq!(me["role_discovery_incomplete"], true);
+    assert_eq!(me["role_discovery_incomplete"], false);
     assert!(
         f.app.user_cache.get(&42).is_none(),
         "fallback must not renew data"
@@ -1615,8 +1615,8 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
             display_status,
             me["role_discovery_incomplete"].as_bool()
         ),
-        (StatusCode::OK, StatusCode::OK, Some(true)),
-        "valid settings access and the display retry indicator survive eviction during cooldown"
+        (StatusCode::OK, StatusCode::OK, Some(false)),
+        "settings access and the current server list survive eviction during cooldown"
     );
 
     // Keep a last-good display list and invalidate the permission snapshot.
@@ -1663,7 +1663,7 @@ async fn display_keeps_cached_guilds_when_the_user_cache_is_cold_during_a_global
     assert!(!body["guilds"].as_array().unwrap().is_empty());
     assert_eq!(body["user"]["id"], "42");
     assert_eq!(body["user"]["username"], "tester");
-    assert_eq!(body["role_discovery_incomplete"], true);
+    assert_eq!(body["role_discovery_incomplete"], false);
     assert_eq!((f.calls(), f.me_calls()), (guild_calls, 0));
 
     f.app.user_cache.remove(&42);
@@ -1686,6 +1686,11 @@ async fn stale_display_discovery_stays_incomplete_until_cooldown_expires() {
         let me = f.me_ok().await;
         assert_eq!(me["guilds"][0]["id"], "10");
         assert_eq!(me["role_discovery_incomplete"], true, "attempt {attempt}");
+        assert_eq!(
+            me["discovery_failures"],
+            json!([{"check": "server_list", "guild_id": null, "guild_name": null,
+                "reason": "rate_limited", "retry_after": 120}])
+        );
         assert_eq!(f.calls(), 1);
     }
 
@@ -7392,7 +7397,7 @@ async fn fresh_login_config_reuses_callback_snapshot_when_bucket_is_exhausted() 
     let me = f.me_ok().await;
     assert_eq!(me["guilds"][0]["id"], "10");
     f.post_ok("/api/guilds/10/config", "").await;
-    assert_eq!(me["role_discovery_incomplete"], true);
+    assert_eq!(me["role_discovery_incomplete"], false);
     assert_eq!(f.calls(), 1);
 
     let state = refresh_state(&f).await;
@@ -7444,7 +7449,10 @@ impl tracing::Subscriber for DiscordRateLimitLog {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        if event.fields().any(|field| field.name() == "route_key") {
+        if event
+            .fields()
+            .any(|field| matches!(field.name(), "route_key" | "check"))
+        {
             self.0.lock().push(format!("{event:?}"));
         }
     }
@@ -7503,7 +7511,11 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
     let records = logs.0.lock().clone();
-    assert_eq!(records.len(), 1, "{records:?}");
+    // The second `/api/me` repeats the same unfinished check quietly.
+    assert_eq!(records.len(), 2, "{records:?}");
+    for field in ["user_id: 42", "check: ServerList", "reason: RateLimited"] {
+        assert!(records[1].contains(field), "missing {field}: {records:?}");
+    }
     let event = &records[0];
     for field in [
         r#"route_key: "/users/@me/guilds""#,
@@ -11642,16 +11654,28 @@ async fn role_cache_stays_bounded_with_live_entries() {
 #[tokio::test]
 async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
     let f = dashboard_role_fixture().await;
+    // Joined, but without a guild store yet: no role can be mapped there.
+    f.enroll(20).await;
     demote_to_member(&f).await;
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     set_flag(&f.discord.member_failed, true);
+    let failure = |reason: &str| {
+        json!([{"check": "role_access", "guild_id": "10", "guild_name": "fixture",
+            "reason": reason, "retry_after": null}])
+    };
     let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], true);
+    assert_eq!(me["discovery_failures"], failure("discord_unavailable"));
     assert_eq!(me["guilds"], json!([]));
     set_flag(&f.discord.member_failed, false);
     let me = f.me_ok().await;
     assert_eq!(me["role_discovery_incomplete"], false);
+    assert_eq!(me["discovery_failures"], json!([]));
     assert_eq!(me["guilds"][0]["id"], "10");
+    f.exec_guild_sql("ALTER TABLE guild_tenant_settings RENAME TO unreadable", ())
+        .await;
+    let me = f.me_ok().await;
+    assert_eq!(me["discovery_failures"], failure("database_unavailable"));
 }
 
 #[tokio::test]
@@ -11661,11 +11685,14 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
     f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     *f.discord.retry_after.lock() = "120".into();
     set_flag(&f.discord.member_rate_limited, true);
+    f.app.oauth.freeze_test_time();
 
     login_without_cached_discord_data(&mut f).await;
     for _ in 0..2 {
         let me = f.me_ok().await;
         assert_eq!(me["role_discovery_incomplete"], true);
+        assert_eq!(me["discovery_failures"][0]["reason"], "rate_limited");
+        assert_eq!(me["discovery_failures"][0]["retry_after"], 120);
         assert_eq!(me["guilds"].as_array().unwrap().len(), 1);
         assert_eq!(me["guilds"][0]["id"], "20");
     }
@@ -11689,14 +11716,25 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
 
 #[tokio::test]
 async fn role_discovery_has_one_total_deadline() {
-    let f = dashboard_role_fixture().await;
-    demote_to_member(&f).await;
+    use db::guild_data::AccessLevel;
+    let f = Fixture::activated(false, &[10, 11, 12, 13, 14, 15]).await;
+    for guild in 10..15 {
+        set_access_roles(&f, guild, vec![access_role(555, AccessLevel::Dashboard)]).await;
+    }
+    // Kick Members alone opens Deletions in a server whose own check never started.
+    let mut guilds: Vec<_> = (10..16).map(member_guild).collect();
+    guilds[5].permissions = Some(oauth::PermissionsField::Number(1 << 1));
+    f.set_guilds(guilds);
     f.discord.member_delay.store(15_000, Ordering::SeqCst);
     let me = tokio::time::timeout(std::time::Duration::from_secs(7), f.me_ok())
         .await
         .expect("discovery must not wait for each OAuth request timeout");
     assert_eq!(me["role_discovery_incomplete"], true);
-    assert_eq!(me["guilds"], json!([]));
+    let failures = me["discovery_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 6);
+    assert!(failures.iter().all(|f| f["reason"] == "timed_out"), "{me}");
+    let listed = &me["guilds"].as_array().unwrap()[..];
+    assert!(matches!(listed, [guild] if guild["id"] == "15"), "{me}");
 }
 
 #[tokio::test]

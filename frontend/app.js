@@ -27,6 +27,8 @@ import {
   actionCanCancelFor,
   actionIsLogChannel,
   actionReconcileDelays,
+  discoveryFailureLines,
+  discoveryRecheckMs,
   hubForTab,
   isGuildTab,
   quickRuleState,
@@ -79,6 +81,7 @@ import {
   ServerIcon,
   afterAllowed,
   emptyPanel,
+  helpTooltip,
 } from "./ui-primitives.js";
 import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useContext } from "react";
 import { flushSync } from "react-dom";
@@ -1114,6 +1117,7 @@ function writeRailExpanded(expanded) {
 /** @param {{ appearance: ReturnType<typeof useAppearance> }} props */
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
+  useDiscoveryRecheck(display.me);
   const confirmOpen = useStore(confirmUi, snapshot => Boolean(snapshot.dialog));
   const [railMode, setRailMode] = useState(readRailMode);
   const railExpanded = railMode !== "collapsed";
@@ -1195,6 +1199,7 @@ function Workspace({ appearance }) {
   const selectedServer = selectedGuild();
   const fleetLabel = activeHubId === "fleet" ? activeHub?.label : null;
   const roleBadge = workspaceRoleBadge();
+  const discoveryLines = discoveryFailureLines(display.me?.discovery_failures);
   const showSubBar = (activeHub?.items.length ?? 0) > 1;
   const preview = isPreview();
   const navigationRefs = useWorkspaceNavOffsets(display.view, preview, showSubBar);
@@ -1342,6 +1347,11 @@ function Workspace({ appearance }) {
                   roleBadge && h(Badge, { component: "span", className: "badge badge-info" }, roleBadge),
                   display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
                     "Some server access checks could not finish. ",
+                    discoveryLines.length > 0 && helpTooltip("About these server access checks", [
+                      ...discoveryLines,
+                      ...(preview ? [] : ["These checks run again on their own."]),
+                    ]),
+                    " ",
                     h(ActionButton, { size: "xs", onClick: async () => {
                       if (await canLeave()) await init();
                     } }, "Retry server discovery"),
@@ -1615,7 +1625,7 @@ function Content() {
     return emptyPanel(
       state.me?.role_discovery_incomplete ? "Server discovery incomplete" : "You don't have access to any servers using jModGuard",
       state.me?.role_discovery_incomplete
-        ? "Some server access checks could not finish. Retry to check your servers again."
+        ? "Some server access checks could not finish. They run again on their own, or you can retry now."
         : state.me?.role_scope_missing
           ? "Sign out and sign in again so jModGuard can check your server roles."
           : "",
@@ -1711,6 +1721,116 @@ function dismissOverlay() {
 function editCommand(record) {
   ui.set({ editor: h(CommandEditor, { record }) });
 }
+/**
+ * @param {MeResponseWire} profile
+ * @returns {WorkspaceGuild[]}
+ */
+function profileGuilds(profile) {
+  return [
+    ...profile.guilds.map((guild) => {
+      const status = profile.enrollment_statuses?.[guild.id];
+      return status ? { ...guild, enrollment_status: status } : guild;
+    }),
+    ...(profile.enrollment_guilds || []),
+  ];
+}
+/** @param {MeResponseWire} profile */
+async function showProfile(profile) {
+  const previousGuild = state.guildId;
+  const previousAccess = guildAccess();
+  const enrollmentSelection = state.tab === "server-enrollment" && selectedGuild()?.enrolled === false
+    ? state.guildId : null;
+  state.me = profile;
+  state.guilds = profileGuilds(profile);
+  restoreWorkspace(enrollmentSelection);
+  const guildContextChanged = state.guildId !== previousGuild || guildAccess() !== previousAccess;
+  // An owner tab skips the refresh, so defer a fresh read to the next guild tab.
+  if (guildContextChanged || !tabNeedsGuildConfig()) resetGuildConfig();
+  if (guildContextChanged) ui.set({ editor: null });
+  showView("main-view");
+  await loadWorkspaceConfig();
+}
+/**
+ * Publish a background answer around the open page: its server, drafts and
+ * dialogs stay as they are.
+ *
+ * @param {MeResponseWire} profile
+ */
+async function showRecheckedProfile(profile) {
+  const { activity, edits } = ui.getSnapshot();
+  const selected = selectedGuild();
+  let guilds = profileGuilds(profile);
+  if (profile.role_discovery_incomplete) {
+    // An unfinished check can hide a server or a role that an earlier answer showed.
+    const fresh = new Map(guilds.map((guild) => [guild.id, guild]));
+    for (const { guild_id: guildId } of profile.discovery_failures ?? []) if (guildId) fresh.delete(guildId);
+    const known = new Set(state.guilds.map((guild) => guild.id));
+    guilds = [
+      ...state.guilds.map((guild) => fresh.get(guild.id) ?? guild),
+      ...guilds.filter((guild) => !known.has(guild.id)),
+    ];
+  }
+  const selectedGone = selected && !guilds.some((guild) => guild.id === selected.id);
+  if (selectedGone && (activity === "busy" || edits === "dirty")) guilds.push(selected);
+  else if (selectedGone || !workspaceTab(state.tab)) return showProfile(profile);
+  state.me = profile;
+  state.guilds = guilds;
+  ui.set({});
+}
+/**
+ * While a server access check is unfinished, read /api/me again in the
+ * background until it finishes. Only a visible tab asks.
+ *
+ * @param {MeResponseWire | null} me
+ */
+function useDiscoveryRecheck(me) {
+  const attempt = useRef(0);
+  useEffect(() => {
+    if (!me?.role_discovery_incomplete || isPreview() || readSessionEnding) {
+      attempt.current = 0;
+      return undefined;
+    }
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timer = null;
+    let nextAt = Date.now() + discoveryRecheckMs(me.discovery_failures, attempt.current);
+    const live = () => authLossCleanups.has(stop);
+    const schedule = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (document.visibilityState !== "visible" || !Number.isFinite(nextAt)) return;
+      const delay = nextAt - Date.now();
+      if (delay <= 0) void recheck();
+      else timer = setTimeout(schedule, Math.min(delay, 2147483647));
+    };
+    async function recheck() {
+      const request = profileRequest;
+      // No further read starts while this one runs.
+      nextAt = Infinity;
+      ++attempt.current;
+      try {
+        const profile = /** @type {MeResponseWire} */ (await apiRead("/api/me"));
+        // A manual retry owns the page, and another account must not replace it.
+        // Publishing starts the next wait.
+        if (live() && request === profileRequest && profile.user.id === me?.user.id) {
+          await showRecheckedProfile(profile);
+        }
+      } catch (error) {
+        if (!live()) return;
+        nextAt = Date.now() + Math.max(discoveryRecheckMs([], attempt.current), apiErrorRetryAfterMs(error));
+        schedule();
+      }
+    }
+    const stop = () => {
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+      authLossCleanups.delete(stop);
+    };
+    authLossCleanups.add(stop);
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+    return stop;
+  }, [me]);
+}
 let profileRequest = 0;
 async function init() {
   const request = ++profileRequest;
@@ -1718,26 +1838,8 @@ async function init() {
   try {
     const profile = await waitForApiMe(isCurrent);
     if (!isCurrent() || !profile) return;
-    state.me = profile;
     readSessionEnding = false;
-    const previousGuild = state.guildId;
-    const previousAccess = guildAccess();
-    const enrollmentSelection = state.tab === "server-enrollment" && selectedGuild()?.enrolled === false
-      ? state.guildId : null;
-    state.guilds = [
-      ...profile.guilds.map((guild) => {
-        const status = profile.enrollment_statuses?.[guild.id];
-        return status ? { ...guild, enrollment_status: status } : guild;
-      }),
-      ...(profile.enrollment_guilds || []),
-    ];
-    restoreWorkspace(enrollmentSelection);
-    const guildContextChanged = state.guildId !== previousGuild || guildAccess() !== previousAccess;
-    // An owner tab skips the refresh, so defer a fresh read to the next guild tab.
-    if (guildContextChanged || !tabNeedsGuildConfig()) resetGuildConfig();
-    if (guildContextChanged) ui.set({ editor: null });
-    showView("main-view");
-    await loadWorkspaceConfig();
+    await showProfile(profile);
   } catch (error) {
     if (!isCurrent()) return;
     if (!handleAuthLoss(error)) {

@@ -8,6 +8,7 @@ pub(crate) mod cases;
 pub(crate) mod deletions;
 mod directory;
 mod discord_retry;
+mod discovery;
 mod display_cache;
 mod legal;
 pub(crate) mod list_controls;
@@ -38,6 +39,10 @@ use tower_sessions::cookie::time::Duration as CookieDuration;
 use tower_sessions::cookie::{Cookie, SameSite};
 use tower_sessions::{Expiry, MemoryStore, Session, SessionManagerLayer};
 
+use self::discovery::{
+    DiscoveryCheck, DiscoveryFailure, DiscoveryFailureReason, MeDiscoveryFailureWire,
+    RoleCheckError, log_new_failures,
+};
 use self::oauth::{DiscordGuild, DiscordUser};
 use self::state::ApiState;
 use crate::db::guild_data::AccessLevel;
@@ -357,6 +362,8 @@ pub struct AuthCtx {
     enrollment: Option<crate::db::GuildEnrollment>,
     /// Role-mapped access verified for one guild during this request.
     role_access: Option<(u64, AccessLevel)>,
+    /// Discord refuses a new server list and `guilds` is missing or older than
+    /// the display lifetime. A closed rate-limit window alone does not count.
     guild_discovery_incomplete: bool,
 }
 
@@ -1050,8 +1057,8 @@ async fn load_auth(
         guilds: snapshot.guilds,
         enrollment: None,
         role_access: None,
-        guild_discovery_incomplete: guild_list_cache_allowed(guild_mode)
-            && app.oauth.guild_route_limited(user_id),
+        // No snapshot is used past GUILD_AUTH_MAX_STALE, the display lifetime.
+        guild_discovery_incomplete: false,
     };
     preview::apply_overlay(&mut auth)?;
     Ok(auth)
@@ -1278,8 +1285,10 @@ fn display_user_during_limit(app: &ApiState, user_id: u64) -> DiscordUser {
     }
 }
 
-/// Selects the display list and its discovery status. A lookup blocked by a
-/// rate limit can fall back to an empty list if there is no cached entry.
+/// Selects the display list and whether it is out of date. A lookup blocked by
+/// a rate limit can fall back to an empty list if there is no cached entry.
+/// Discord also closes the route after a successful lookup that used up its
+/// bucket, so only the age of the list decides whether discovery is incomplete.
 /// `MustRefresh` uses only the separate session/token snapshot subject to
 /// the authorization age limit and checks for newer access marks.
 fn take_cached_guilds(
@@ -1291,16 +1300,13 @@ fn take_cached_guilds(
     if !guild_list_cache_allowed(mode) {
         return None;
     }
-    let incomplete = lookup_rate_limited || app.oauth.guild_route_limited(user_id);
-    let guilds = app
-        .guild_cache
+    let refused = lookup_rate_limited || app.oauth.guild_route_limited(user_id);
+    app.guild_cache
         .get(&user_id)
-        .filter(|entry| {
-            guild_display_usable(entry.0.elapsed(), GUILD_DISPLAY_CACHE_TTL, incomplete)
-        })
-        .map(|entry| Arc::clone(&entry.1))
-        .or_else(|| lookup_rate_limited.then(|| Arc::from([])))?;
-    Some((guilds, incomplete))
+        .map(|entry| (entry.0.elapsed(), Arc::clone(&entry.1)))
+        .filter(|(age, _)| guild_display_usable(*age, GUILD_DISPLAY_CACHE_TTL, refused))
+        .map(|(age, guilds)| (guilds, age >= GUILD_DISPLAY_CACHE_TTL))
+        .or_else(|| lookup_rate_limited.then(|| (Arc::from([]), true)))
 }
 
 /// A display list is usable while it is younger than the TTL, or while Discord
@@ -1816,7 +1822,9 @@ pub(super) struct MeResponse {
     pub(super) enrollment_statuses:
         std::collections::BTreeMap<String, crate::db::ManagedServerStatus>,
     pub(super) role_scope_missing: bool,
+    /// True while `discovery_failures` is not empty.
     pub(super) role_discovery_incomplete: bool,
+    pub(super) discovery_failures: Vec<MeDiscoveryFailureWire>,
     pub(super) is_bot_owner: bool,
     pub(super) is_system_admin: bool,
     pub(super) install_url: Option<String>,
@@ -1901,8 +1909,22 @@ async fn api_me(
     } else {
         None
     };
-    let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
+    let (role_guilds, role_scope_missing, mut discovery_failures, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
+    if auth.guild_discovery_incomplete {
+        let route = format!("g:{}", auth.discord_user_id());
+        discovery_failures.insert(
+            0,
+            DiscoveryFailure {
+                check: DiscoveryCheck::ServerList,
+                guild_id: None,
+                reason: DiscoveryFailureReason::RateLimited,
+                retry_after: state.oauth.route_remaining(&route),
+                cause: "Discord refuses a new server list and the last one is out of date".into(),
+            },
+        );
+    }
+    log_new_failures(&state, auth.discord_user_id(), &discovery_failures);
     let mut enrollment_statuses = std::collections::BTreeMap::new();
     let guilds: Vec<MeGuildWire> = auth
         .guilds
@@ -1955,7 +1977,11 @@ async fn api_me(
         enrollment_guilds,
         enrollment_statuses,
         role_scope_missing,
-        role_discovery_incomplete: auth.guild_discovery_incomplete || role_discovery_incomplete,
+        role_discovery_incomplete: !discovery_failures.is_empty(),
+        discovery_failures: discovery_failures
+            .into_iter()
+            .map(|failure| failure.wire(&auth.guilds))
+            .collect(),
         is_bot_owner: owner,
         is_system_admin,
         install_url,
@@ -3057,9 +3083,26 @@ pub const MEMBER_ROLES_TTL: std::time::Duration = GUILD_AUTH_CACHE_TTL;
 const MEMBER_ROLES_MAX_ENTRIES: usize = 10_000;
 const ROLE_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// [`read_guild_role_level`] for an authorization decision, which logs every
+/// check without an answer.
+async fn guild_role_level(
+    app: &Arc<ApiState>,
+    session: &Session,
+    auth: &AuthCtx,
+    enrollment: &crate::db::GuildEnrollment,
+) -> ApiResult<Option<AccessLevel>> {
+    let level = read_guild_role_level(app, session, auth, enrollment).await;
+    if let Err(error) = &level
+        && let Some(failure) = error.0.downcast_ref::<RoleCheckError>()
+    {
+        tracing::warn!(guild_id = enrollment.guild_id, "{}", failure.cause());
+    }
+    level
+}
+
 /// Highest mapped level the user's current roles grant in this enrollment.
 /// `None` when nothing is mapped or no held role is mapped.
-async fn guild_role_level(
+async fn read_guild_role_level(
     app: &Arc<ApiState>,
     session: &Session,
     auth: &AuthCtx,
@@ -3076,16 +3119,7 @@ async fn guild_role_level(
         Ok((store, scope)) => store.tenant_settings(scope).await.map(|s| s.access_roles),
         Err(error) => Err(error),
     };
-    let mappings = match mappings {
-        Ok(mappings) => mappings,
-        Err(error) => {
-            tracing::warn!(
-                guild_id = enrollment.guild_id,
-                "access roles unavailable: {error:#}"
-            );
-            return Err(ApiError(GuildAccessError::Unverified.into()));
-        }
-    };
+    let mappings = mappings.map_err(|error| RoleCheckError::access_roles(&error).unverified())?;
     if mappings.is_empty() {
         return Ok(None);
     }
@@ -3117,7 +3151,11 @@ async fn member_roles(
                     .iter()
                     .find_map(|(key, slot)| (Arc::strong_count(slot) == 1).then_some(*key));
                 let Some(idle) = idle else {
-                    return Err(ApiError(GuildAccessError::Unverified.into()));
+                    return Err(RoleCheckError::Unfinished(
+                        DiscoveryFailureReason::Internal,
+                        "every cached member role entry is in use".into(),
+                    )
+                    .unverified());
                 };
                 cache.remove(&idle);
             }
@@ -3147,22 +3185,31 @@ async fn member_roles(
         Err(oauth::MemberRolesError::RateLimited { retry_after }) => {
             Err(ApiError(oauth::DiscordRateLimit { retry_after }.into()))
         }
-        Err(oauth::MemberRolesError::Failed(error)) => {
-            tracing::warn!(guild_id, "discord member roles unavailable: {error:#}");
-            Err(ApiError(GuildAccessError::Unverified.into()))
-        }
+        Err(oauth::MemberRolesError::Failed(error)) => Err(RoleCheckError::Unfinished(
+            DiscoveryFailureReason::DiscordUnavailable,
+            format!("discord member roles unavailable: {error:#}"),
+        )
+        .unverified()),
     }
 }
 
 /// Guilds a signed-in user without Manage Server may open through a mapped
-/// role, with that level. Display only; every route admits again.
+/// role, with that level, and the checks that did not finish. Display only;
+/// every route admits again.
 async fn role_access_guilds(
     app: &Arc<ApiState>,
     session: &Session,
     auth: &AuthCtx,
-) -> (Vec<(String, AccessLevel)>, bool, bool, Vec<String>) {
+) -> (
+    Vec<(String, AccessLevel)>,
+    bool,
+    Vec<DiscoveryFailure>,
+    Vec<String>,
+) {
     let mut scope_missing = false;
-    let mut incomplete = false;
+    let mut failures = Vec::new();
+    // Checks without an answer yet. `None` is the enrollment listing itself.
+    let mut unanswered = vec![None];
     let mut granted = Vec::new();
     let mut enrolled = Vec::new();
     if preview::current().is_some() {
@@ -3170,7 +3217,7 @@ async fn role_access_guilds(
             auth.role_access
                 .map(|(guild, level)| (guild.to_string(), level)),
         );
-        return (granted, scope_missing, incomplete, enrolled);
+        return (granted, scope_missing, failures, enrolled);
     }
     // One budget covers catalog reads, tenant reads and all Discord lookups.
     // Dropping an unfinished lookup releases its slot; no background work stays.
@@ -3184,31 +3231,38 @@ async fn role_access_guilds(
         let enrollments = match crate::db::active_guild_enrollments(&app.db, candidates).await {
             Ok(enrollments) => enrollments,
             Err(error) => {
-                tracing::warn!("role access listing unavailable: {error:#}");
-                incomplete = true;
+                unanswered.clear();
+                failures.push(DiscoveryFailure::role_access(
+                    None,
+                    DiscoveryFailureReason::DatabaseUnavailable,
+                    format!("role access listing unavailable: {error:#}"),
+                ));
                 return;
             }
         };
+        // Known before any role is read, so the time limit cannot hide them.
+        enrolled.extend(enrollments.iter().map(|e| e.guild_id.to_string()));
+        unanswered = enrolled.iter().cloned().map(Some).collect();
         const ROLE_DISCOVERY_CONCURRENCY: usize = 4;
         let mut tasks = tokio::task::JoinSet::new();
         let mut handle_joined =
             |joined: Result<(String, ApiResult<Option<AccessLevel>>), tokio::task::JoinError>| {
-                match joined {
-                    Ok((guild_id, Ok(Some(level)))) => granted.push((guild_id, level)),
-                    Ok((_, Ok(None))) => {}
-                    Ok((_, Err(error))) if error.0.is::<MemberScopeMissing>() => {
-                        scope_missing = true;
+                // A task that died stays unanswered.
+                let Ok((guild_id, level)) = joined else {
+                    return;
+                };
+                unanswered.retain(|id| id.as_deref() != Some(guild_id.as_str()));
+                match level {
+                    Ok(Some(level)) => granted.push((guild_id, level)),
+                    Ok(None) => {}
+                    Err(error) if error.0.is::<MemberScopeMissing>() => scope_missing = true,
+                    Err(error) => {
+                        failures.extend(DiscoveryFailure::from_role_check(guild_id, &error));
                     }
-                    Ok((guild_id, Err(error))) => {
-                        tracing::debug!(guild_id, "role access not listed: {:#}", error.0);
-                        incomplete = true;
-                    }
-                    Err(_) => incomplete = true,
                 }
             };
         for enrollment in enrollments {
             let guild_id = enrollment.guild_id.to_string();
-            enrolled.push(guild_id.clone());
             while tasks.len() >= ROLE_DISCOVERY_CONCURRENCY {
                 match tasks.join_next().await {
                     Some(joined) => handle_joined(joined),
@@ -3219,7 +3273,7 @@ async fn role_access_guilds(
             let session = session.clone();
             let auth = auth.clone();
             tasks.spawn(async move {
-                let result = guild_role_level(&app, &session, &auth, &enrollment).await;
+                let result = read_guild_role_level(&app, &session, &auth, &enrollment).await;
                 (guild_id, result)
             });
         }
@@ -3227,13 +3281,21 @@ async fn role_access_guilds(
             handle_joined(joined);
         }
     };
-    if tokio::time::timeout(ROLE_DISCOVERY_TIMEOUT, discovery)
-        .await
-        .is_err()
-    {
-        incomplete = true;
-    }
-    (granted, scope_missing, incomplete, enrolled)
+    let (reason, cause) = match tokio::time::timeout(ROLE_DISCOVERY_TIMEOUT, discovery).await {
+        Ok(()) => (DiscoveryFailureReason::Internal, "the check stopped early"),
+        Err(_) => (
+            DiscoveryFailureReason::TimedOut,
+            "no answer within the role check time limit",
+        ),
+    };
+    failures.extend(
+        unanswered
+            .into_iter()
+            .map(|guild_id| DiscoveryFailure::role_access(guild_id, reason, cause.into())),
+    );
+    // Checks finish in any order; repeated answers keep one order.
+    failures.sort_by(|a, b| a.guild_id.cmp(&b.guild_id));
+    (granted, scope_missing, failures, enrolled)
 }
 
 pub(super) async fn manage_guild_from_auth(
