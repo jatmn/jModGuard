@@ -192,6 +192,7 @@ const h = React.createElement;
  *   canEditSettings: () => boolean,
  *   canManageServer: () => boolean,
  *   closeOverlay: () => void,
+ *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
  *   flushPendingIds: (pending: Set<PendingIdFlushFn>) => boolean,
  *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules"> & { readonly log_channels?: readonly { readonly event: string, readonly effective: string | null }[], readonly templates?: GuildConfigResponseWire["templates"] },
  *   getGuildId: () => string,
@@ -415,6 +416,7 @@ export function createRulesTab(deps) {
     canEditSettings,
     canManageServer,
     closeOverlay,
+    confirmAction,
     flushPendingIds,
     getConfig,
     getGuildId,
@@ -1753,15 +1755,26 @@ export function createRulesTab(deps) {
             ActionButton,
             {
               variant: "outline",
+              color: "red",
               size: "sm",
               onClick: async () => {
                 const reqGuildId = getGuildId();
                 const reqEnrollmentId = getConfig()?.enrollment_id ?? null;
                 const reqId = ++quickRuleRequest;
+                const stale = () => reqId !== quickRuleRequest || getGuildId() !== reqGuildId || (getConfig()?.enrollment_id ?? null) !== reqEnrollmentId;
+                if (
+                  !(await confirmAction(`Reset ${record.name} to the global defaults? This discards this server's own settings for the rule.`, {
+                    title: "Reset rule",
+                    confirmLabel: "Reset to global",
+                    destructive: true,
+                  }))
+                )
+                  return;
+                if (stale()) return;
                 const saved = await api(`/api/guilds/${reqGuildId}/rules/${record.rule_id}`, "DELETE", { scope: "guild" });
-                if (reqId !== quickRuleRequest || getGuildId() !== reqGuildId || (getConfig()?.enrollment_id ?? null) !== reqEnrollmentId) return;
+                if (stale()) return;
                 if (!applyConfigPatch(saved) && !(await loadConfig())) return;
-                if (reqId !== quickRuleRequest || getGuildId() !== reqGuildId || (getConfig()?.enrollment_id ?? null) !== reqEnrollmentId) return;
+                if (stale()) return;
                 toast("Rule reset to global", "success");
                 renderTab();
               },

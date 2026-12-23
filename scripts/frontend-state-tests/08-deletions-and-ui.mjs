@@ -494,8 +494,11 @@ test('system admins explicitly approve migrated channel IDs in their own workspa
   assert.equal(button(content, 'Approve channel').disabled, true);
 });
 
-test('Rule inspector controls switch to Dry and Off with captured enrollment', async () => {
+test('Rule inspector controls switch to Dry and Off with captured enrollment, and Reset to global asks first', async () => {
   const saves = [];
+  const resets = [];
+  const prompts = [];
+  let answer;
   const h = harness(async (url, options) => {
     if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
     if (url.includes('/rules/mention_spam') && options.method === 'PUT') {
@@ -503,8 +506,12 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment', a
       saves.push({ enrollment: options.headers['x-jmodguard-enrollment'], data: body.data });
       return response({ config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: body.data } });
     }
+    if (options.method === 'DELETE') {
+      resets.push([url, JSON.parse(options.body)]);
+      return response({ config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: null } });
+    }
     return response({});
-  });
+  }, new Map(), new Map(), message => { prompts.push(message); return answer(); });
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-cc-1',
     rules: [ruleRecord('mention_spam', 'Mention spam', ruleValue({ params: { max_mentions: 5 }, actions: [ruleStep('delete')] }),
@@ -522,6 +529,20 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment', a
   await setInspectedMode(h, 'Mention spam', 'Off');
   assert.equal(saves.length, 2);
   assert.equal(saves[1].data.enabled, false);
+
+  const { config } = h.app.state;
+  assert.equal(button(inspector(h), 'Reset to global').style.getPropertyValue('--button-color'), 'var(--bad)', 'the reset is a red button');
+  const reset = [`/api/guilds/${h.app.state.guildId}/rules/mention_spam`, { scope: 'guild' }];
+  for (const [label, reply, sent] of [
+    ['declining', () => false, []],
+    ['a membership change while the prompt is open', () => { config.enrollment_id = 'mem-cc-2'; return true; }, []],
+    ['confirming', () => true, [reset]],
+  ]) {
+    answer = reply;
+    await clickButton(inspector(h), 'Reset to global');
+    assert.deepEqual([resets, config.rules[0].guild_override === null], [sent, sent.length > 0], label);
+    assert.match(prompts.pop(), /^Reset Mention spam to the global defaults\?/);
+  }
 
   // Read-only users never see inline mutation controls.
   const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));
