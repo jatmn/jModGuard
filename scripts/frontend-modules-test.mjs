@@ -641,11 +641,11 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
     [custom.rule_id, { actions: [...steps, { action: "log", reason: "Noted" }], log_automod: false }],
   ].map(([id, rule]) => logged(id, rule)), [
     [`Exact image spam | ban Succeeded, deleted 3 messages | ${imageReason}`], [`Exact image spam test | log only; no punishment | ${imageReason}`],
-    ["My rule | warn | Alice in 987654321098765430 at strike 2 | "], ["My rule | [DRY RUN] would warn: {user} in {source_channel_id} at strike {strikes} | Alice in 987654321098765430 at strike 2 | "], [],
-    ["My rule | roles removed (1), unconfirmed or skipped (0); kick, tracked messages deleted (3) | Bot | "],
-    ["My rule | [DRY RUN] would attempt to remove selected roles, then would kick: Bot and would clean tracked messages from the last 5 minutes | Bot | "],
-    ["My rule | delete | Gone | ", "My rule | ban, deleted 3 tracked messages | Out | "], ["My rule | [DRY RUN] would delete: Gone, ban: Out | Out | "], [],
-    ["My rule | delete (succeeded), ban (succeeded) | delete: Gone; ban: Out; log: Noted | "],
+    ["My rule | warn | Alice in 987654321098765430 at strike 2 | #general"], ["My rule | [DRY RUN] would warn: {user} in {source_channel_id} at strike {strikes} | Alice in 987654321098765430 at strike 2 | #general"], [],
+    ["My rule | roles removed (1), unconfirmed or skipped (0); kick, tracked messages deleted (3) | Bot | none"],
+    ["My rule | [DRY RUN] would attempt to remove selected roles, then would kick: Bot and would clean tracked messages from the last 5 minutes | Bot | none"],
+    ["My rule | delete | Gone | #general", "My rule | ban, deleted 3 tracked messages | Out | #general"], ["My rule | [DRY RUN] would delete: Gone, ban: Out | Out | #general"], [],
+    ["My rule | delete (succeeded), ban (succeeded) | delete: Gone; ban: Out; log: Noted | #general"],
   ]);
 });
 

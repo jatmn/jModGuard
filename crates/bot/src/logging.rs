@@ -1997,6 +1997,13 @@ async fn emit_to_observed_with_audit(
         vars.entry("time".into())
             .or_insert_with(|| chrono::Utc::now().to_rfc3339());
         vars.insert("guild".into(), guild_id.get().to_string());
+        if event == "automod" && !vars.contains_key("channel") {
+            // Honeypot role rules act on a role change, so they have no source channel.
+            let channel = vars
+                .get("source_channel_id")
+                .map_or_else(|| "none".into(), |id| format!("<#{id}>"));
+            vars.insert("channel".into(), channel);
+        }
         // Last step before the test capture records a send. Production checks again
         // immediately before the Discord call.
         if !commit() {

@@ -696,11 +696,12 @@ export function automodLogSamples(record) {
   /** @param {string} action @param {string} text */
   const report = (action, text) => ({
     ...vars,
-    ...samples(["guild"]),
+    ...samples(["guild", "channel"]),
     event: "automod",
     action,
     reason: text,
-    content: message ? "@everyone FREE NITRO https://discord.gg/example" : "",
+    content: "@everyone FREE NITRO https://discord.gg/example",
+    ...(message ? {} : { channel: "none", content: "" }),
   });
   const removals = trap && Array.isArray(params.remove_role_ids) ? params.remove_role_ids.length : 0;
   const cleanup = trap ? Number(params.cleanup_window_minutes ?? 0) : 0;

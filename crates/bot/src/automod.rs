@@ -3183,6 +3183,15 @@ mod tests {
         execute_pending_with(app, &stub.http, &stub.cache, inv).await
     }
 
+    /// Routes the automod log to a stub that keeps its posts.
+    async fn automod_log_stub(app: &TestApp) -> (DiscordStub, Arc<ReplyRequests>) {
+        db::upsert_log_channel(&app.db, 10, "automod", 90)
+            .await
+            .unwrap();
+        let reqs = Arc::new(ReplyRequests::default());
+        (DiscordStub::bind(Some(Arc::clone(&reqs))), reqs)
+    }
+
     fn embed_field<'a>(log: &'a serde_json::Value, name: &str) -> &'a str {
         let fields = log["embeds"][0]["fields"].as_array().unwrap();
         fields
@@ -3534,9 +3543,9 @@ mod tests {
 
         for (dry_run, author) in [(false, 99), (true, 100)] {
             rule.dry_run = dry_run;
+            let (stub, reqs) = automod_log_stub(&app).await;
             let cfg = app.upsert_and_load("velocity", &rule).await;
             let member = test_member(10, author, &[]);
-            let stub = DiscordStub::start();
             let mut m = MsgCtx {
                 author_id: author,
                 content: "ordinary message",
@@ -3582,16 +3591,22 @@ mod tests {
             };
             assert_eq!(exec_inv(&app, &stub, inv).await, !dry_run);
             let seen = stub.finish();
+            let log = "POST /api/v10/channels/90/messages";
             if dry_run {
-                assert!(seen.is_empty(), "{seen:?}");
+                assert_eq!(seen, [log, log]);
             } else {
                 assert_eq!(
                     seen,
                     [
                         "DELETE /api/v10/guilds/10/members/99",
+                        log,
                         "DELETE /api/v10/channels/70/messages/14",
+                        log,
                     ]
                 );
+            }
+            for report in reqs.logs.lock().iter() {
+                assert_eq!(embed_field(report, "Channel"), "<#70>");
             }
         }
     }
@@ -4647,8 +4662,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn honeypot_role_added_helper() {
+    #[tokio::test]
+    async fn honeypot_role_added_helper() {
         let mut honeypot = live_rule(json!({ "kind": "honeypot_role", "role_id": "99" }), "kick");
         honeypot.actions.insert(0, action_def("log"));
         let mut rules = HashMap::from([(CUSTOM_ID.to_owned(), honeypot)]);
@@ -4662,6 +4677,17 @@ mod tests {
             .map(|a| a.action.as_str())
             .collect();
         assert_eq!(acts, ["log", "kick"]);
+        let app = TestApp::active("honeypot_log", None).await;
+        let (stub, reqs) = automod_log_stub(&app).await;
+        app.upsert_and_load(CUSTOM_ID, rule).await;
+        let user = test_user(42);
+        let inv = PendingInvocation {
+            msg_id: None,
+            msg_channel: None,
+            ..pending_inv(&user, &pending)
+        };
+        exec_inv(&app, &stub, inv).await;
+        assert_eq!(embed_field(&reqs.logs.lock()[0], "Channel"), "none");
         assert!(
             jmodguard::custom_rules::honeypot_role_added(&rules, &[], 42, &[], false).is_none()
         );
@@ -4778,8 +4804,8 @@ mod tests {
             );
 
             let app = TestApp::active("mention_unknown", Some(&core)).await;
+            let (stub, reqs) = automod_log_stub(&app).await;
             app.upsert_and_load(CUSTOM_ID, &rule).await;
-            let stub = DiscordStub::start();
             let (log, sub) = captured_log_dispatch();
             exec(&app, &stub, &user, &pending)
                 .with_subscriber(sub)
@@ -4805,6 +4831,7 @@ mod tests {
                     && out.contains(jmodguard::custom_rules::UNKNOWN_MENTION_PERMISSION_WARNING),
                 "{label}: {out}"
             );
+            assert_eq!(embed_field(&reqs.logs.lock()[0], "Channel"), "<#70>");
         }
     }
 
@@ -5937,9 +5964,7 @@ mod tests {
     async fn media_rule_dispatches_delete_log_reply_in_order_and_expires_only_the_reply() {
         let app = TestApp::active("media_rule", None).await;
         app.enroll().await;
-        db::upsert_log_channel(&app.db, 10, "automod", 90)
-            .await
-            .unwrap();
+        let (stub, replies) = automod_log_stub(&app).await;
         let mut rule = media_rule();
         rule.log_automod = false;
         rule.actions[0].reason = "Links or media are blocked here".into();
@@ -5958,8 +5983,6 @@ mod tests {
             .unwrap();
         rule.dry_run = false;
         let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-        let replies = Arc::new(ReplyRequests::default());
-        let stub = DiscordStub::bind(Some(Arc::clone(&replies)));
         cache_guild(
             &stub.cache,
             &[(10, Permissions::empty())],
@@ -6057,6 +6080,7 @@ mod tests {
         let logs = replies.logs.lock();
         assert_eq!(logs.len(), 4);
         assert_eq!(embed_field(&logs[0], "Action"), "delete (succeeded)");
+        assert_eq!(embed_field(&logs[0], "Channel"), "<#70>");
         assert_eq!(
             embed_field(&logs[0], "Reason"),
             "delete: Links or media are blocked here"
@@ -6298,6 +6322,7 @@ mod tests {
                 embed_field(&reports[0], "Action"),
                 format!("{action} (skipped)")
             );
+            assert_eq!(embed_field(&reports[0], "Channel"), "<#70>");
             let reason = if missing_role {
                 "moderator status could not be confirmed"
             } else {

@@ -39,7 +39,6 @@ import {
   spamRuleBan,
 } from "./rule-model.js";
 import { templateEmbedPreview } from "./template-preview.js";
-import { TEMPLATE_VARIABLE_GAPS } from "./template-variables.js";
 import { LogEmbedPreview } from "./templates-and-logs-ui.js";
 import {
   Field,
@@ -1941,8 +1940,6 @@ export function createRulesTab(deps) {
                 h(LogEmbedPreview, { embed: templateEmbedPreview(automodTemplate, automodTemplate.effective, vars) }),
               ),
             ),
-            automodTemplate?.effective.includes("{channel}") && logSamples.some((vars) => !vars.channel) &&
-              h("p", { className: "field-help" }, `{channel}: ${TEMPLATE_VARIABLE_GAPS.automod?.channel}`),
           )
         : h(
             React.Fragment,

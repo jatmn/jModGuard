@@ -14,7 +14,7 @@ preview) or via `!template`.
 | `{user_id}` | target user's numeric ID |
 | `{mention}` | `<@id>` mention of the target |
 | `{guild}` | server name |
-| `{channel}` | `<#id>` mention |
+| `{channel}` | `<#id>` mention; `none` in an `automod` log from a rule that acts on a role change |
 | `{actor}` | moderator who performed the action (`name (<@id>)`, ID mention if name unavailable); explicitly unavailable if ban/unban audit lookup fails |
 | `{actor_id}` | actor's numeric ID; unavailable for unattributed ban/unban reports |
 | `{reason}` | reason (rendered action reason for automod) |

@@ -171,7 +171,7 @@ export const TEMPLATE_VARIABLE_GAPS = {
   },
   message_delete: { mention: NOT_SEEN, content: NOT_SEEN, attachments: NOT_SEEN },
   automod: {
-    channel: "Only filled in by the exact-image and repeated-text rules. Other rules leave it as typed.",
+    channel: "Shows “none” for rules that act on a role change rather than a message, such as the honeypot role rule.",
     content: "Empty for the honeypot role rule, which acts on a role change rather than a message.",
   },
   timeout_add: { actor: "Only filled in when a bot command gave the timeout. For a timeout given in Discord, it stays as typed." },
