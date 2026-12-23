@@ -12551,6 +12551,13 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     let profile = json!({"display_name": "tester", "username": "tester"});
     assert_eq!(list["names"], json!({"42": profile}), "the last sign-in");
     account_name_saved(&f.app, 42, "tester").await;
+    // A save already queued uses a newer profile that arrives before it runs.
+    let mut newer = (*f.app.user_cache.get(&42).unwrap()).clone();
+    newer.0 += std::time::Duration::from_nanos(1);
+    newer.1.username = "renamed".into();
+    super::directory::save_account_name(&f.app, 42);
+    f.app.user_cache.insert(42, newer);
+    account_name_saved(&f.app, 42, "renamed").await;
     callback_login(&f, Session::new(None, Arc::new(f.store.clone()), None)).await;
     account_name_saved(&f.app, 42, "live-profile").await;
     f.app.user_cache.clear();

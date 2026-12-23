@@ -116,19 +116,23 @@ fn signed_in_name(app: &ApiState, id: i64) -> Option<AccountName> {
 /// and access changes neither wait for it nor fail with it. It reads first, so
 /// a sign-in by anyone else sends the bot nothing.
 pub(super) fn save_account_name(app: &Arc<ApiState>, user_id: i64) {
-    let Some(name) = signed_in_name(app, user_id) else {
-        return;
-    };
     let app = Arc::clone(app);
     tokio::spawn(async move {
         let saved = async {
-            if db::account_name_needs_save(&app.db, user_id, name.clone()).await? {
+            // Overlapping saves can land in any order. The cache keeps the newest
+            // profile, so read it for each save and check it again afterwards.
+            let mut sent = None;
+            while let Some(name) = signed_in_name(&app, user_id)
+                && sent.as_ref() != Some(&name)
+                && db::account_name_needs_save(&app.db, user_id, name.clone()).await?
+            {
                 let op = ControlOp::SaveAccountName {
                     user_id,
-                    username: name.username,
-                    display_name: name.display_name,
+                    username: name.username.clone(),
+                    display_name: name.display_name.clone(),
                 };
                 app.commit_json(op).await?;
+                sent = Some(name);
             }
             anyhow::Ok(())
         };
@@ -184,8 +188,10 @@ pub(super) async fn account_names(
     if unnamed.is_empty() {
         return names;
     }
-    let deadline = tokio::time::Instant::now() + NAME_LOOKUP_DEADLINE;
-    for (id, name) in names_before(deadline, db::saved_account_names(&app.db)).await {
+    let started = tokio::time::Instant::now();
+    // Half the time, so a slow read here still leaves some for the next source.
+    let saved = db::saved_account_names(&app.db);
+    for (id, name) in names_before(started + NAME_LOOKUP_DEADLINE / 2, saved).await {
         let id = id.to_string();
         if unnamed.remove(&id) {
             names.insert(id, name_entry(name));
@@ -195,7 +201,7 @@ pub(super) async fn account_names(
         return names;
     }
     let read = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT);
-    let mut servers = names_before(deadline, read).await;
+    let mut servers = names_before(started + NAME_LOOKUP_DEADLINE, read).await;
     // The newest name wins, even from a server the bot has since left.
     servers.sort_by_key(|server| Reverse(server.joined_at_ns));
     for server in servers {
