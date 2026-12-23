@@ -540,15 +540,20 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
   const own = "This discards this server's own";
   const ruleReset = ['Reset to global', `Reset Mention spam to the global defaults? ${own} settings for the rule.`, 'DELETE', 'rules/mention_spam', { scope: 'guild' }];
   const page = async (tab, selector) => { await nav(h, tab); return h.document.querySelector(`#content ${selector}`); };
-  for (const [open, label, prompt, method, path, body] of [
+  const usePrefix = [`Use the global prefix? ${own} prefix.`, 'PUT', 'settings', { prefix: null }];
+  for (const [open, label, prompt, method, path, body, typed = 'typed'] of [
     [() => inspector(h), ...ruleReset],
-    [() => h.app.editRule(h.app.state.config.rules[0]), ...ruleReset],
+    [() => {
+      assert.equal(h.app.state.config.rules[0].guild_override, null, 'the inspector applies its own reset');
+      return h.app.editRule(h.app.state.config.rules[0]);
+    }, ...ruleReset],
     [() => page('templates', '.template-card'), 'Reset to global', `Reset Member join to the global template? ${own} template.`, 'DELETE', 'templates/member_join', { scope: 'guild' }],
-    [() => page('settings', '.list-card'), 'Use global', `Use the global prefix? ${own} prefix.`, 'PUT', 'settings', { prefix: null }],
+    [() => page('settings', '.list-card'), 'Use global', ...usePrefix],
+    [() => page('settings', '.list-card'), 'Save', ...usePrefix, ''],
   ]) {
     const root = await open();
     const text = root.querySelector('textarea, input[type="text"]');
-    if (text) await setControl(text, 'typed');
+    if (text) await setControl(text, typed);
     for (const [when, reply, sent] of [
       ['declining', () => false, []],
       ['a membership change while the prompt is open', () => { h.app.state.config.enrollment_id += '-next'; return true; }, []],
@@ -558,10 +563,9 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
       await clickButton(root, label);
       assert.deepEqual([prompts.splice(0), resets.splice(0)], [[prompt], sent], `${when}: ${path}`);
       // Only a sent reset closes or redraws the view that held the typed text.
-      assert.deepEqual([root.isConnected, text?.value], [!sent.length, text ? 'typed' : undefined], `${when}: ${path}`);
+      assert.deepEqual([root.isConnected, text?.value], [!sent.length, text ? typed : undefined], `${when}: ${path}`);
     }
   }
-  assert.equal(h.app.state.config.rules[0].guild_override, null);
 
   // Read-only users never see inline mutation controls.
   const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));

@@ -515,6 +515,10 @@ export function createSettingsTab(deps) {
       defaultValue: cfg.global_settings.prefix,
     });
 
+    /** @param {string} name */
+    const confirmInherit = (name) =>
+      confirmReset(`Use the global ${name}? This discards this server's own ${name}.`, `Use global ${name}`, "Use global");
+
     /**
      * Clear one override field via API null (inherit parent).
      *
@@ -522,8 +526,7 @@ export function createSettingsTab(deps) {
      */
     async function inheritField(fieldName) {
       const name = fieldName.replaceAll("_", " ");
-      const question = `Use the global ${name}? This discards this server's own ${name}.`;
-      if (!(await confirmReset(question, `Use global ${name}`, "Use global"))) return;
+      if (!(await confirmInherit(name))) return;
       await reloadAfter(
         () => api(`/api/guilds/${getGuildId()}/settings`, "PUT", { [fieldName]: null }),
         () => toast(`Using global ${name}`, "success"),
@@ -643,6 +646,7 @@ export function createSettingsTab(deps) {
                     toast("No settings changes", "success");
                     return;
                   }
+                  if (body.prefix === null && !(await confirmInherit("prefix"))) return;
                   await reloadAfter(
                     () =>
                       /** @type {Promise<UpdateSettingsResponseWire>} */ (
