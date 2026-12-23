@@ -17,6 +17,23 @@ export const CHANNEL_REPLY_DEFAULT = {
 /** @type {readonly string[]} */
 export const CUSTOM_RULE_ACTIONS = ["delete", "log", "channel_reply", "warn", "timeout", "kick", "ban"];
 
+/** @type {readonly (readonly [string, string])[]} */
+export const CUSTOM_RULE_KINDS = [
+  ["pattern", "Pattern (regex)"],
+  ["word", "Word list"],
+  ["channel_content", "Channel content"],
+  ["everyone_attempt", "@everyone / @here attempt"],
+  ["honeypot_role", "Honeypot role"],
+];
+
+/** @type {readonly (readonly ["links" | "attachments" | "gifs" | "stickers", string])[]} */
+export const CHANNEL_CONTENT_FLAGS = [
+  ["links", "Links"],
+  ["attachments", "Attachments and images"],
+  ["gifs", "GIF picker links"],
+  ["stickers", "Stickers"],
+];
+
 /**
  * @typedef {import("./api-types.d.ts").BuiltinRuleId} BuiltinRuleId
  * @typedef {import("./api-types.d.ts").RuleActionDefWire} RuleActionDefWire
@@ -336,6 +353,80 @@ export const RULE_TRIGGERS = {
   },
 };
 
+// The rule editors' labels for the settings in a rule's `params`, in the order they are listed.
+/** @type {Map<string, string>} */
+const PARAM_LABELS = new Map([
+  ["kind", "Type"],
+  ["preset", "Preset"],
+  ["mode", "Matches"],
+  ...Object.values(RULE_TRIGGERS).flatMap(({ fields = [] }) => fields.map((f) => /** @type {const} */ ([f.key, f.label]))),
+  ["allowlist_codes", "Allowed invite codes"],
+  ["allowlist_guilds", "Allowed servers (old setting, not used)"],
+  ["pattern", "Pattern"],
+  ["words", "Words"],
+  ...CHANNEL_CONTENT_FLAGS,
+  ["allowed_domains", "Allowed domains"],
+  ["role_id", "Trap role"],
+  ["join_window_minutes", "Join window (minutes)"],
+  ["remove_role_ids", "Roles to remove before kicking"],
+  ["cleanup_window_minutes", "Recent-message cleanup (minutes)"],
+  ["channel_reply", "Channel reply"],
+  ["template", "text"],
+  ["delete_after_seconds", "delete after (seconds)"],
+]);
+
+// Settings that store a code word, as `key:value`.
+/** @type {Map<string, string>} */
+const PARAM_VALUES = new Map([
+  ...CUSTOM_RULE_KINDS.map(([kind, label]) => /** @type {const} */ ([`kind:${kind}`, label])),
+  [`preset:${MEDIA_RULE_PRESET}`, "No links or media"],
+  ["mode:exact_image_test", "Identical images (log only)"],
+  ["mode:exact_image", "Identical images"],
+  ["mode:exact_text", "Identical text"],
+]);
+
+/** @param {unknown} value @returns {value is RuleParams} */
+const isParamGroup = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// A setting without a value reads in parentheses, so it can't pass for a stored word such as "None".
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function paramText(value) {
+  if (Array.isArray(value)) return value.map(paramText).join(", ") || "(none)";
+  if (isParamGroup(value)) return ruleParamRows(value).map((row) => `${row.label}: ${row.text}`).join("; ") || "(none)";
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  return value === "" ? "(empty)" : String(value ?? "(not set)");
+}
+
+// A rule's stored trigger settings as labelled rows. A setting with no label above, such as a legacy
+// one, is named after its key. `roleIds` are set when the value is roles, to show by name.
+/**
+ * @param {RuleParams | null | undefined} params
+ * @returns {{ key: string, label: string, text: string, roleIds?: string[] }[]}
+ */
+export function ruleParamRows(params) {
+  const stored = params ?? {};
+  const known = [...PARAM_LABELS.keys()].filter((key) => Object.hasOwn(stored, key));
+  const unknown = Object.keys(stored).filter((key) => !PARAM_LABELS.has(key)).sort();
+  return [...known, ...unknown].flatMap((key) => {
+    const value = stored[key];
+    const name = key.replaceAll("_", " ");
+    const label = key === "role_id" && stored.kind ? "Honeypot role" : (PARAM_LABELS.get(key) ?? name.charAt(0).toUpperCase() + name.slice(1));
+    const group = isParamGroup(value) ? ruleParamRows(value) : [];
+    if (group.length) return group.map((row) => ({ ...row, key: `${key}.${row.key}`, label: `${label}: ${row.label}` }));
+    /** @type {unknown[]} */
+    const ids = key === "role_id" ? [value] : key === "remove_role_ids" && Array.isArray(value) ? value : [];
+    const named = ids.length > 0 && ids.every((id) => typeof id === "string" && id !== "");
+    // The bot ignores a number saved as text, so “5” and 5 must not read the same.
+    const quoted = typeof value === "string" && value.trim() !== "" && !Number.isNaN(Number(value));
+    const word = typeof value === "string" ? PARAM_VALUES.get(`${key}:${value}`) : undefined;
+    const text = word ?? (quoted ? `“${value}”` : paramText(value));
+    return [{ key, label, text, ...(named ? { roleIds: ids.map(String) } : {}) }];
+  });
+}
+
 /** @type {Record<string, string>} */
 export const RULE_ACTION_LABELS = {
   log: "Log only",
@@ -493,39 +584,6 @@ export function ruleOutcomeFor(ruleId, rule, spamBan) {
 export function ruleSummaryText(trigger, outcome, enabled, dryRun) {
   const state = !enabled ? " Off: the rule is ignored." : dryRun ? " Dry-run: only logs." : "";
   return `${trigger}: ${outcome}.${state}`;
-}
-
-/** @param {RuleConfig | null | undefined} rule */
-export function summarizeRuleActions(rule) {
-  const list = rule?.actions ?? [];
-  if (!list.length) return "None";
-  return list
-    .map((a) => {
-      const details = [];
-      if (a.action === "timeout" && a.duration_minutes) details.push(`${a.duration_minutes}m`);
-      if (a.action === "ban" && a.purge_last_hour) details.push("purge 1h");
-      if (a.action === "ban" && a.delete_days) details.push(`delete ${a.delete_days}d`);
-      if (a.reason) details.push(a.reason);
-      const suffix = details.length ? ` (${details.join(", ")})` : "";
-      return `Strike ${a.at ?? 1}: ${a.action}${suffix}`;
-    })
-    .join("; ");
-}
-
-/** @param {RuleConfig | null | undefined} rule */
-export function summarizeRuleExemptions(rule) {
-  if (!rule) return "None";
-  const parts = [];
-  const roles = canonicalIdList(rule.whitelist_roles);
-  const channels = canonicalIdList(rule.whitelist_channels);
-  const users = canonicalIdList(rule.whitelist_users);
-  const include = canonicalIdList(rule.include_channels);
-  if (roles.length) parts.push(`roles: ${roles.join(", ")}`);
-  if (channels.length) parts.push(`channels: ${channels.join(", ")}`);
-  if (users.length) parts.push(`users: ${users.join(", ")}`);
-  if (include.length) parts.push(`only channels: ${include.join(", ")}`);
-  if (rule.skip_moderators) parts.push("skip moderators");
-  return parts.length ? parts.join("; ") : "None";
 }
 
 // Weakest first; log and channel_reply rank below all of these (action_rank in src/custom_rules.rs).

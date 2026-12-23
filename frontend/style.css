@@ -1080,6 +1080,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-workbench-logs { grid-template-columns: minmax(14rem, .55fr) minmax(0, 1.45fr); }
 .sf-wb-list { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
 .sf-wb-inspector { display: flex; flex-direction: column; gap: .625rem; padding: .875rem 1rem; min-width: 0; }
+.sf-wb-inspector > .editor-section { margin-block: 0; }
 .sf-wb-inspector .discord-markdown { background: none; border: 0; padding: 0; }
 @media (min-width: 961px) {
   .sf-wb-inspector { position: sticky; top: calc(var(--sf-nav-bottom, 0px) + .75rem); max-height: max(20rem, calc(100dvh - var(--sf-nav-bottom, 0px) - 1.5rem)); overflow-y: auto; scrollbar-width: thin; }
@@ -1102,11 +1103,16 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-select-btn:hover:not(:disabled) { color: var(--accent); text-decoration: underline; }
 .sf-wb-steps { display: flex; flex-direction: column; gap: .375rem; margin: 0; padding: 0; list-style: none; }
 .sf-wb-step { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .375rem .625rem; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); font-size: var(--ui-font-size-sm); }
-.sf-wb-step:has(> .picker-chips) { flex-wrap: wrap; gap: .25rem .75rem; }
+.sf-wb-step > span:not(.badge) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sf-wb-step > .badge { flex-shrink: 0; }
+.sf-wb-step:has(> strong) { flex-wrap: wrap; gap: .25rem .75rem; }
 .sf-wb-step > .picker-chips { min-width: 0; margin: 0; }
 .sf-diff-table { width: 100%; font-size: var(--ui-font-size-sm); }
 .sf-diff-table td, .sf-diff-table th { vertical-align: top; overflow-wrap: anywhere; }
-.sf-diff-changed td { background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }
+.sf-diff-changed td, .editor-section.sf-diff-changed { background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }
+.sf-diff-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr)); gap: .5rem .75rem; font-size: var(--ui-font-size-sm); }
+.sf-diff-sides:has(ul) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
+.sf-diff-sides > div { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
 .sf-log-nav { display: flex; flex-direction: column; gap: .25rem; padding: .625rem; }
 .sf-log-nav-btn {
   display: flex;
