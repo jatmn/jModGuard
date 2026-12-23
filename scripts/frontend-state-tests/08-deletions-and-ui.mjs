@@ -5,6 +5,7 @@ import {
   fire,
   harness,
   launchFirefox,
+  openTooltip,
   response,
   serveBuiltApp,
   settle,
@@ -623,6 +624,7 @@ test('expandable server rail shows enlarged icons, names, status, account contro
   const themes = () => [...railOf(h).querySelectorAll('[role="group"][aria-label="Appearance"] button')]
     .map(choice => [choice.getAttribute('aria-label'), choice.getAttribute('aria-pressed')]);
   assert.deepEqual(themes(), [['System theme', 'true'], ['Light theme', 'false'], ['Dark theme', 'false']]);
+  assert.match((await openTooltip(railOf(h).querySelector('[aria-label="System theme"]'))).textContent, /System theme.*device/);
   await fire(railOf(h).querySelector('[aria-label="Dark theme"]'), 'click');
   assert.deepEqual(themes(), [['System theme', 'false'], ['Light theme', 'false'], ['Dark theme', 'true']]);
   assert.equal(h.document.documentElement.dataset.theme, 'dark');

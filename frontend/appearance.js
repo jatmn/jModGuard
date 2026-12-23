@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "./icons.js";
-import { MantineProvider, NativeSelect, Notifications, UnstyledButton } from "../tools/webui/mantine.js";
+import { MantineProvider, NativeSelect, Notifications, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
 
 /** @type {import("@mantine/core").MantineColorSchemeManager} */
 const colorSchemeManager = {
@@ -400,16 +400,20 @@ export function Appearance({ preference, setPreference }) {
     }, ...APPEARANCES.map(([value, label]) => React.createElement("option", { key: value, value }, label))));
 }
 
-// The same choice as icon buttons for the server rail.
-/** @param {AppearanceProps} props */
-export function AppearanceToggle({ preference, setPreference }) {
+// The same choice as icon buttons for the server rail. In the collapsed desktop rail they form a
+// column, so their labels open beside it instead of over the button above.
+/** @param {AppearanceProps & { expanded: boolean }} props */
+export function AppearanceToggle({ preference, setPreference, expanded }) {
+  const column = !expanded && !window.matchMedia("(max-width: 720px)").matches;
   return React.createElement("div", { className: "sf-tri", role: "group", "aria-label": "Appearance" },
-    ...APPEARANCES.map(([value, label, icon]) => React.createElement(UnstyledButton, {
+    ...APPEARANCES.map(([value, label, icon]) => React.createElement(Tooltip, {
       key: value,
+      label: value === "system" ? "System theme (follows your device)" : `${label} theme`,
+      position: column ? "right" : "top",
+    }, React.createElement(UnstyledButton, {
       type: "button",
       "aria-label": `${label} theme`,
       "aria-pressed": value === preference,
-      title: value === "system" ? "System theme (follows your device)" : `${label} theme`,
       onClick: () => setPreference(value),
-    }, React.createElement(Icon, { name: icon }))));
+    }, React.createElement(Icon, { name: icon })))));
 }

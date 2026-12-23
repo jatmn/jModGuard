@@ -1300,7 +1300,7 @@ function Workspace({ appearance }) {
                 "div",
                 { className: "sf-rail-bottom" },
                 h(OwnerTools, { expanded: railExpanded }),
-                h(AppearanceToggle, appearance),
+                h(AppearanceToggle, { ...appearance, expanded: railExpanded }),
                 h(
                   ActionButton,
                   {

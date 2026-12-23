@@ -889,6 +889,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-rail-expanded .sf-rail-bottom .sf-tri { flex-direction: row; }
 .sf-rail-bottom .sf-tri button { display: grid; place-items: center; flex: 1; min-width: var(--target-min); padding: 0; border-radius: .5rem; }
 .sf-rail-bottom .sf-tri button[aria-pressed="true"] { color: var(--selected-text); }
+@media (forced-colors: active) { .sf-rail-bottom .sf-tri button[aria-pressed="true"] { background: SelectedItem; color: SelectedItemText; } }
 .sf-srv-btn {
   position: relative;
   display: inline-flex;
