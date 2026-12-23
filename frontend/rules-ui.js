@@ -14,7 +14,6 @@ import {
   CHANNEL_REPLY_DEFAULT,
   CUSTOM_RULE_ACTIONS,
   CUSTOM_RULE_KINDS,
-  KNOWN_SPAM_ACTIONS,
   MEDIA_RULE_PRESET,
   ONBOARDING_TRAP_GUIDE,
   ONBOARDING_TRAP_RULE,
@@ -29,6 +28,7 @@ import {
   newMediaRuleDraft,
   ruleOutcomeFor,
   ruleParamRows,
+  ruleRunSteps,
   ruleStateText,
   ruleStepPhrase,
   ruleSummaryText,
@@ -1702,15 +1702,15 @@ export function createRulesTab(deps) {
     );
   }
 
-  /** @param {{ rule: RuleConfig, names: ServerNamesState, actions?: RuleConfig["actions"] }} props */
-  function RuleEnforcement({ rule, names, actions = rule.actions }) {
+  /** @param {{ record: RuleConfigRowWire, names: ServerNamesState }} props */
+  function RuleEnforcement({ record, names }) {
     return h(
       React.Fragment,
       null,
       h("div", { className: "sf-sub-heading" }, "Escalation & actions"),
-      h(RuleSteps, { actions }),
+      h(RuleSteps, { actions: ruleRunSteps(record.rule_id, record.effective) }),
       h("div", { className: "sf-sub-heading" }, "Exemptions"),
-      h(RuleExemptions, { rule, names }),
+      h(RuleExemptions, { rule: record.effective, names }),
     );
   }
 
@@ -1744,7 +1744,7 @@ export function createRulesTab(deps) {
         note && h("p", { className: "muted" }, note),
         h("div", { className: "sf-sub-heading" }, "Trigger"),
         h("p", null, `${trigger}.`),
-        h(RuleEnforcement, { rule, names, actions: record.rule_id === "known_spam" ? KNOWN_SPAM_ACTIONS : rule.actions }),
+        h(RuleEnforcement, { record, names }),
         canEditSettings() && h(
           "div",
           { className: "sf-card-actions" },
@@ -1855,7 +1855,7 @@ export function createRulesTab(deps) {
         ? h(
             React.Fragment,
             null,
-            h(RuleEnforcement, { rule: eff, names }),
+            h(RuleEnforcement, { record, names }),
             h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
             h("p", { className: "muted" }, `Log channel: ${logDest}`),
             logSamples.length === 0 &&

@@ -2153,7 +2153,7 @@ test('Badwords handles literal and regex adds, automatic disguise chips, tester 
     rule_id: 'badword', name: 'Badwords',
     effective: {
       enabled: true, dry_run: false, params: {},
-      actions: [{ at: 1, action: 'warn' }, { at: 3, action: 'timeout', duration_minutes: 10 }, { at: 5, action: 'ban', purge_last_hour: true }],
+      actions: [{ at: 3, action: 'kick' }, { at: 3, action: 'timeout', duration_minutes: 10 }, { at: 1, action: 'warn' }, { at: 5, action: 'ban', purge_last_hour: true }],
     },
   };
   const h = harness(async (url, options) => {

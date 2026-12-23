@@ -473,21 +473,23 @@ function actionStrikes(actions) {
 }
 
 /**
+ * @param {readonly RuleActionStep[]} actions
+ * @returns {RuleActionStep[]}
+ */
+function strikeSteps(actions) {
+  return actionStrikes(actions).flatMap((at) => {
+    const step = stepForStrike(actions, at);
+    return step ? [{ ...step, at }] : [];
+  });
+}
+
+/**
  * @param {RuleConfig} rule
  * @param {(step: RuleActionStep) => string} [name]
  * @returns {string}
  */
 export function describeRuleActions(rule, name = ruleActionName) {
-  const actions = rule.actions ?? [];
-  const strikes = actionStrikes(actions);
-  return strikes.length
-    ? strikes
-        .map((strike) => {
-          const step = stepForStrike(actions, strike);
-          return `Strike ${strike}: ${step ? name(step) : "No action"}`;
-        })
-        .join(" · ")
-    : "No actions set";
+  return strikeSteps(rule.actions ?? []).map((step) => `Strike ${step.at}: ${name(step)}`).join(" · ") || "No actions set";
 }
 
 /** @param {RuleActionStep} step */
@@ -565,7 +567,19 @@ export function spamRuleBan(rule) {
 
 // The bot runs this one step for Known spam, whatever steps the rule stores (known_spam::action).
 /** @type {readonly RuleActionStep[]} */
-export const KNOWN_SPAM_ACTIONS = [{ at: 1, action: "ban", purge_last_hour: true, reason: "Known spam message" }];
+const KNOWN_SPAM_ACTIONS = [{ at: 1, action: "ban", purge_last_hour: true, reason: "Known spam message" }];
+
+// The steps the bot can run. Custom and spam rules run every stored step; other rules run one per strike.
+/**
+ * @param {string} ruleId
+ * @param {RuleConfig} rule
+ * @returns {readonly RuleActionStep[]}
+ */
+export function ruleRunSteps(ruleId, rule) {
+  if (ruleId === "known_spam") return KNOWN_SPAM_ACTIONS;
+  const actions = rule.actions ?? [];
+  return isCustomRuleId(ruleId) || spamRule(ruleId) ? actions : strikeSteps(actions);
+}
 
 // The "then" half of a rule summary, in the bot's terms.
 /**
