@@ -12021,6 +12021,7 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
     assert!(stored.enabled, "the refused save stored nothing");
     stored.whitelist_channels.push(71);
     db::upsert_rule(&bot.db, 10, id, &stored).await.unwrap();
+    f.json_is("PUT", &path, &save(&stored), 400).await;
     f.json_ok("PUT", &path, &save(&rule)).await;
     rule.whitelist_channels.pop();
 
