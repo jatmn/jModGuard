@@ -1,5 +1,5 @@
 /**
- * Commands workbench tab (tabCommands, CommandEnabledCell,
+ * Commands workbench tab (tabCommands, CommandEnabledSwitch,
  * CommandWorkbenchInspector) and command editor modal (CommandEditor,
  * CommandBehaviorField, CommandStep).
  */
@@ -12,15 +12,19 @@ import {
   PLAN_STEP_LABELS,
   REACT_EMOJI,
   STEP_TIMEOUT_MAX,
+  commandAccessRows,
+  commandDetailRows,
+  commandDoesRows,
   commandFormError,
   commandSummaryText,
   deleteDaysLabel,
   logEventLabel,
   numberValue,
+  permissionLabel,
   planStepFor,
-  summarizeCommandBehavior,
 } from "./command-model.js";
-import { canonicalEqual, canonicalIdList } from "./rule-model.js";
+import { canonicalEqual } from "./rule-model.js";
+import { AdministratorSection, settingChanges } from "./rules-ui.js";
 import {
   DataTable,
   Field,
@@ -42,6 +46,7 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").GuildConfigResponseWire} GuildConfigResponseWire
  * @typedef {import("./command-model.js").CommandBehaviorFieldSpec} CommandBehaviorFieldSpec
  * @typedef {import("./command-model.js").PlanStep} PlanStep
+ * @typedef {import("./rule-model.js").DetailRow} DetailRow
  */
 
 /**
@@ -183,12 +188,15 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<CommandsActionButtonProps>,
+ *   DetailRows: React.ComponentType<{ rows: readonly DetailRow[], names: ServerNamesDirectory }>,
+ *   DetailValue: React.ComponentType<{ row: DetailRow, names: ServerNamesDirectory }>,
  *   EditorSection: React.ComponentType<EditorSectionProps>,
  *   FieldInput: React.ComponentType<CommandsFieldInputProps>,
  *   FieldSelect: React.ComponentType<CommandsFieldSelectProps>,
  *   FieldTextarea: React.ComponentType<CommandsFieldTextareaProps>,
  *   IconButton: React.ComponentType<CommandsIconButtonProps>,
  *   IdPicker: React.ComponentType<CommandsIdPickerProps>,
+ *   InspectorTabs: React.ComponentType<{ label: string, summary: string, pane: string, setPane: (pane: string) => void }>,
  *   RuleSummary: React.ComponentType<RuleSummaryProps>,
  *   api: (path: string, method?: string, body?: unknown) => Promise<unknown>,
  *   canManageServer: () => boolean,
@@ -218,7 +226,7 @@ const h = React.createElement;
  *   ) => React.ReactElement,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   trackDraft: (event: React.FormEvent<HTMLElement>) => void,
- *   useServerNames: (userIds: readonly string[]) => [ServerNamesDirectory, (id: string, name: string) => void],
+ *   useServerNames: (userIds: readonly string[], readNames?: boolean) => [ServerNamesDirectory, (id: string, name: string) => void],
  * }} CommandsDeps
  */
 
@@ -240,12 +248,15 @@ function behaviorSpec(kind) {
 export function createCommandsTab(deps) {
   const {
     ActionButton,
+    DetailRows,
+    DetailValue,
     EditorSection,
     FieldInput,
     FieldSelect,
     FieldTextarea,
     IconButton,
     IdPicker,
+    InspectorTabs,
     RuleSummary,
     api,
     canManageServer,
@@ -271,38 +282,39 @@ export function createCommandsTab(deps) {
     useServerNames,
   } = deps;
 
-  /** @param {{ record: CommandConfigRowWire, canManage: boolean }} props */
-  function CommandEnabledCell({ record, canManage }) {
+  // This server's own row for a command. In the global workspace every row is the global one.
+  /** @param {CommandConfigRowWire} record */
+  const serverRow = (record) => (getGuildId() === "0" ? null : record.guild_override);
+
+  /** @param {{ record: CommandConfigRowWire }} props */
+  function SourceBadge({ record }) {
+    const [text, tone = ""] = serverRow(record) && (record.builtin || record.global)
+      ? ["server override"]
+      : record.builtin
+        ? ["shipped default", "badge-info"]
+        : !record.global
+          ? ["server only"]
+          : [getGuildId() === "0" ? "global" : "inherited from global", "badge-info"];
+    return h(Badge, { component: "span", className: `badge ${tone}` }, text);
+  }
+
+  /** @param {{ enabled: boolean }} props */
+  function StateBadge({ enabled }) {
+    return h(Badge, { component: "span", className: `badge ${enabled ? "badge-success" : "badge-error"}` }, enabled ? "enabled" : "disabled");
+  }
+
+  /** @param {{ record: CommandConfigRowWire, scope: "guild" | "global", label?: string }} props */
+  function CommandEnabledSwitch({ record, scope, label }) {
     const [pending, setPending] = useState(/** @type {boolean | null} */ (null));
     const [error, setError] = useState("");
-    const enabled = record.effective.enabled;
-    if (!canManage) {
-      return h(
-        Table.Td,
-        {},
-        h(
-          Badge,
-          { component: "span", className: `badge ${enabled ? "badge-success" : "badge-error"}` },
-          enabled ? "enabled" : "disabled",
-        ),
-      );
-    }
-    const guildId = getGuildId();
-    const scope = record.builtin || record.guild_override ? "guild" : "global";
-    const restriction = record.builtin && guildId === "0"
-      ? "Built-ins are changed one server at a time."
-      : scope === "global" && !isBotOwner()
-        ? "Only the bot owner can change a global command."
-        : undefined;
     return h(
-      Table.Td,
+      "div",
       {},
       h(FieldSwitch, {
-        "aria-label": `Enable /${record.name}`,
+        ...(label ? { label, className: "toggle-label" } : { "aria-label": `Enable /${record.name}` }),
         "data-no-draft": true,
-        title: restriction,
-        checked: pending ?? enabled,
-        disabled: pending !== null || Boolean(restriction),
+        checked: pending ?? record.effective.enabled,
+        disabled: pending !== null,
         onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ event) => {
           const nextEnabled = event.target.checked;
           return handleEvent(async () => {
@@ -311,7 +323,7 @@ export function createCommandsTab(deps) {
             try {
               await reloadAfter(() =>
                 api(
-                  `/api/guilds/${guildId}/commands/${encodeURIComponent(record.name)}`,
+                  `/api/guilds/${getGuildId()}/commands/${encodeURIComponent(record.name)}`,
                   "PUT",
                   { scope, enabled: nextEnabled },
                 ),
@@ -329,97 +341,142 @@ export function createCommandsTab(deps) {
     );
   }
 
+  // What clearing this server's row does, or null when it has none: a built-in or global command
+  // goes back to its default, and a command made here is gone.
+  /** @param {CommandConfigRowWire} record */
+  function clearLabel(record) {
+    if (!record.builtin && (!record.global || getGuildId() === "0")) return "Delete";
+    return serverRow(record) ? (record.builtin ? "Reset to default" : "Reset to global") : null;
+  }
+
+  /**
+   * @param {CommandConfigRowWire} record
+   * @param {"guild" | "global"} [scope]
+   */
+  async function clearCommand(record, scope = "guild") {
+    const guildId = getGuildId();
+    const reset = scope === "guild" && clearLabel(record) !== "Delete";
+    const accepted = await confirmAction(
+      reset
+        ? `Reset ${record.name} to ${record.builtin ? "its default" : "the global command"}? This discards this server's own settings for it.`
+        : scope === "global"
+          ? `Delete the global command ${record.name}? Every server without its own version loses it.`
+          : `Delete command ${record.name}?`,
+      {
+        title: reset ? "Reset command" : "Delete command",
+        confirmLabel: (reset && clearLabel(record)) || "Delete command",
+        destructive: true,
+      },
+    );
+    if (!accepted || getGuildId() !== guildId) return;
+    await reloadAfter(
+      () => api(`/api/guilds/${guildId}/commands/${encodeURIComponent(record.name)}`, "DELETE", { scope }),
+      () => {
+        toast(reset ? `Command ${record.builtin ? "reset to default" : "reset to global"}` : "Deleted", "success");
+        closeOverlay();
+      },
+      guildId,
+    );
+  }
+
   /**
    * @param {{
    *   record: CommandConfigRowWire | null,
    *   prefix: string,
    *   canManage: boolean,
+   *   names: ServerNamesDirectory,
    * }} props
    */
-  function CommandWorkbenchInspector({ record, prefix, canManage }) {
+  function CommandWorkbenchInspector({ record, prefix, canManage, names }) {
+    const [pane, setPane] = useState("preview");
     if (!record) return null;
     const eff = record.effective;
-    const baseline = record.default ?? record.global ?? (record.builtin && !record.guild_override ? eff : null);
-    const hasOverride = Boolean(record.guild_override);
-    const baseAliases = canonicalIdList(baseline?.aliases);
-    const effAliases = canonicalIdList(eff.aliases);
-    const baseRoles = canonicalIdList(baseline?.roles);
-    const effRoles = canonicalIdList(eff.roles);
-    const baseGrants = canonicalIdList(baseline?.grant_roles);
-    const effGrants = canonicalIdList(eff.grant_roles);
-    /** @param {readonly string[]} list */
-    const formatList = (list) => (list.length ? list.join(", ") : "None");
-    /** @type {readonly (readonly [string, string, string, boolean])[]} */
-    const diffRows = [
-      ["State", baseline ? (baseline.enabled ? "Enabled" : "Disabled") : "—", eff.enabled ? "Enabled" : "Disabled", baseline != null && Boolean(baseline.enabled) !== Boolean(eff.enabled)],
-      ["Permission", baseline ? String(baseline.permission ?? "—") : "—", String(eff.permission ?? "—"), baseline != null && String(baseline.permission ?? "") !== String(eff.permission ?? "")],
-      ["Cooldown", baseline ? `${baseline.cooldown_secs ?? 0}s` : "—", `${eff.cooldown_secs ?? 0}s`, baseline != null && (baseline.cooldown_secs ?? 0) !== (eff.cooldown_secs ?? 0)],
-      ["Aliases", baseline ? formatList(baseAliases) : "—", formatList(effAliases), baseline != null && !canonicalEqual(baseAliases, effAliases)],
-      ["Role restrictions", baseline ? formatList(baseRoles) : "—", formatList(effRoles), baseline != null && !canonicalEqual(baseRoles, effRoles)],
-      ["Role grants", baseline ? formatList(baseGrants) : "—", formatList(effGrants), baseline != null && !canonicalEqual(baseGrants, effGrants)],
-      ["Behavior", baseline ? summarizeCommandBehavior(baseline) : "—", summarizeCommandBehavior(eff), baseline != null && !canonicalEqual(baseline.behavior ?? null, eff.behavior ?? null)],
-    ];
-    const sourceBadge = hasOverride
-      ? h(Badge, { component: "span", className: "badge" }, "server override")
-      : record.builtin || record.scope === "default"
-        ? h(Badge, { component: "span", className: "badge badge-info" }, "shipped default")
-        : record.global
-          ? h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global")
-          : h(Badge, { component: "span", className: "badge" }, "server only");
+    const base = record.default;
+    const reset = canManage ? clearLabel(record) : null;
+    /** @param {CommandDefWire} def */
+    const rows = (def) => [{ label: "Enabled", text: def.enabled ? "On" : "Off" }, ...commandAccessRows(def), ...commandDetailRows(def)];
+    const baseRows = base && rows(base);
+    /** @param {readonly (readonly [string, boolean, (def: CommandDefWire) => React.ReactNode])[]} settings */
+    const compare = (settings) => settingChanges({
+      settings,
+      base,
+      current: eff,
+      overridden: Boolean(serverRow(record)),
+      ...(record.builtin ? { baseLabel: "Shipped default", matches: "Matches default" } : {}),
+    });
+    // The summary leaves out what is not set.
+    const [access = [], details = []] = [commandAccessRows(eff), commandDetailRows(eff)]
+      .map((list) => list.filter((row) => row.text || row.ids?.length));
     return h(
       SentinelCard,
       { component: "section", className: "sf-wb-inspector", "aria-labelledby": "sf-cmd-inspector-title" },
       h(
         "div",
-        { className: "sf-bento-head" },
-        h(
-          "div",
-          { className: "command-identity" },
-          h("h3", { id: "sf-cmd-inspector-title", className: "mono" }, `${prefix}${eff.name}`),
-          h(
-            "div",
-            { className: "tag-group" },
-            h(Badge, { component: "span", className: `badge ${eff.enabled ? "badge-success" : ""}` }, eff.enabled ? "Slash + Prefix" : "Disabled"),
-            sourceBadge,
-          ),
-        ),
-        canManage && h(ActionButton, { variant: "filled", size: "sm", onClick: () => editCommand(record) }, "Full editor"),
+        { className: "rule-heading" },
+        h("h3", { id: "sf-cmd-inspector-title", className: "mono" }, `${prefix}${eff.name}`),
+        h("div", { className: "tag-group" }, h(StateBadge, { enabled: eff.enabled }), h(SourceBadge, { record })),
       ),
-      eff.description && h("p", { className: "muted" }, eff.description),
-      h("div", { className: "sf-sub-heading" }, "Global vs. server override diff"),
       h(
         "div",
-        { className: "table-scroll" },
+        { className: "sf-bento-head" },
+        h(InspectorTabs, { label: "Command inspector view", summary: "Summary", pane, setPane }),
         h(
-          Table,
-          { className: "sf-diff-table" },
-          h(
-            Table.Thead,
-            null,
-            h(Table.Tr, null, h(Table.Th, null, "Setting"), h(Table.Th, null, "Global default"), h(Table.Th, null, "This server"), h(Table.Th, null, "Status")),
-          ),
-          h(
-            Table.Tbody,
-            null,
-            ...diffRows.map(([label, globalVal, effVal, changed]) => {
-              const statusLabel = baseline == null
-                ? (record.builtin ? "Built-in override" : "Server only")
-                : changed
-                  ? "Override"
-                  : hasOverride
-                    ? "Matches global"
-                    : "Inherited";
-              return h(
-                Table.Tr,
-                { key: label, className: changed ? "sf-diff-changed" : "" },
-                h(Table.Th, { scope: "row" }, label),
-                h(Table.Td, { className: "muted mono" }, globalVal),
-                h(Table.Td, { className: "mono" }, effVal),
-                h(Table.Td, null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
-              );
-            }),
-          ),
+          "div",
+          { className: "row" },
+          canManage && h(ActionButton, { variant: "filled", size: "sm", onClick: () => editCommand(record) }, "Full editor"),
+          reset && reset !== "Delete" && h(ActionButton, { variant: "outline", color: "red", size: "sm", onClick: () => clearCommand(record) }, reset),
         ),
+      ),
+      pane === "preview"
+        ? h(
+            "div",
+            { className: "editor-columns" },
+            h(
+              "div",
+              { className: "sf-wb-list" },
+              h("div", { className: "sf-sub-heading" }, "What it does"),
+              h(DetailRows, { rows: commandDoesRows(eff), names }),
+            ),
+            h(
+              "div",
+              { className: "sf-wb-list" },
+              h("div", { className: "sf-sub-heading" }, "Who can use it and where"),
+              h(DetailRows, { rows: access, names }),
+              details.length > 0 && h("div", { className: "sf-sub-heading" }, "Details"),
+              details.length > 0 && h(DetailRows, { rows: details, names }),
+            ),
+          )
+        : h(
+            React.Fragment,
+            null,
+            h("p", { className: "muted" }, record.builtin
+              ? "How this server’s command differs from the one that ships with the bot."
+              : base
+                ? "How this server’s command differs from the global one."
+                : "This command exists only on this server, so there is no global default to compare."),
+            compare([[
+              "What it does",
+              !canonicalEqual([base?.behavior, base?.response], [eff.behavior, eff.response]),
+              (def) => h(DetailRows, { rows: commandDoesRows(def), names }),
+            ]]),
+            h(
+              "div",
+              { className: "editor-columns" },
+              compare(rows(eff).map((row, index) => [
+                row.label,
+                !canonicalEqual(baseRows?.[index], row),
+                (def) => h(DetailValue, { row: rows(def)[index] ?? row, names }),
+              ])),
+            ),
+          ),
+      h(
+        AdministratorSection,
+        {
+          owner: isBotOwner() && canManage && !record.builtin && Boolean(record.global) && !record.guild_override,
+          hint: "This command is global. These controls change it on every server without its own version.",
+        },
+        h(CommandEnabledSwitch, { record, scope: "global", label: "Enabled on every server" }),
+        h(ActionButton, { variant: "outline", color: "red", size: "sm", onClick: () => clearCommand(record, "global") }, "Delete global command"),
       ),
     );
   }
@@ -470,6 +527,8 @@ export function createCommandsTab(deps) {
       return `${d.name} ${d.description || ""} ${d.category || ""} ${(d.aliases || []).join(" ")}`.toLowerCase().includes(needle);
     });
     const selected = filtered.length === 0 ? null : (filtered.find((c) => c.name === selectedName) ?? filtered[0] ?? null);
+    const [names] = useServerNames([], visibleCommands.some((c) => [c.effective, c.default].some((def) =>
+      def && [...commandAccessRows(def), ...commandDoesRows(def)].some((row) => row.ids?.length))));
     return h(
       "div",
       {},
@@ -542,26 +601,21 @@ export function createCommandsTab(deps) {
                 "div",
                 { className: "command-identity" },
                 h("strong", { className: "mono" }, d.name),
-                h(
-                  "div",
-                  { className: "tag-group" },
-                  c.guild_override
-                    ? h(
-                        Badge,
-                        { component: "span", className: "badge override-tag" },
-                        "server override",
-                      )
-                    : null,
-                  c.scope === "global"
-                    ? h(Badge, { component: "span", className: "badge badge-primary scope-tag" }, "global")
-                    : null,
-                ),
+                // Most commands are shipped ones, so the list marks only the others.
+                (!c.builtin || serverRow(c)) && h("div", { className: "tag-group" }, h(SourceBadge, { record: c })),
               ),
             ),
             h(Table.Td, {}, d.category),
             h(Table.Td, { className: "muted command-description" }, d.description),
-            h(Table.Td, {}, d.permission),
-            h(CommandEnabledCell, { record: c, canManage }),
+            h(Table.Td, {}, permissionLabel(d.permission)),
+            // A switch here changes only this server, so a command without a version to change shows its state.
+            h(
+              Table.Td,
+              {},
+              canManage && (c.builtin ? guildId !== "0" : c.guild_override)
+                ? h(CommandEnabledSwitch, { record: c, scope: "guild" })
+                : h(StateBadge, { enabled: d.enabled }),
+            ),
             h(
               Table.Td,
               {},
@@ -580,7 +634,7 @@ export function createCommandsTab(deps) {
           );
         }),
       ),
-      selected && h(CommandWorkbenchInspector, { key: selected.name, record: selected, prefix, canManage }),
+      selected && h(CommandWorkbenchInspector, { key: selected.name, record: selected, prefix, canManage, names }),
       systemCommands.length > 0 && h(
         SentinelCard,
         { component: "section", "aria-labelledby": "system-admin-commands" },
@@ -956,7 +1010,6 @@ export function createCommandsTab(deps) {
     const refresh = () => bump((n) => n + 1);
     const [names, rememberUser] = useServerNames([]);
     const pending = useRef(/** @type {Set<import("./id-picker-ui.js").PendingIdFlushFn>} */ (new Set())).current;
-    const scopeSelRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
     // Built-ins take per-server overrides only (#623): their name and behavior kind stay
     // shipped, and their permission never drops below the shipped level.
     const builtin = Boolean(c?.builtin);
@@ -965,7 +1018,7 @@ export function createCommandsTab(deps) {
     // switching back to this server keeps the draft's roles.
     const [scope, setScope] = useState("guild");
     const globalTarget = getGuildId() === "0" || scope === "global";
-    const scopeSel = scopeSelect(scopeSelRef, undefined, undefined, !builtin, undefined, (e) => setScope(e.target.value));
+    const clear = c && clearLabel(c);
     const kind = data.behavior.kind;
     const isPlan = kind === "plan";
     const spec = behaviorSpec(kind);
@@ -1063,15 +1116,12 @@ export function createCommandsTab(deps) {
         footer: h(
           React.Fragment,
           null,
-          field("Applies to", scopeSel),
           h(
             ActionButton,
             {
               variant: "filled",
               hidden: fixed,
               onClick: async () => {
-                const scopeEl = scopeSelRef.current;
-                if (!scopeEl) return;
                 data.name = String(data.name || "").trim().toLowerCase();
                 if (!data.name) {
                   toast("Name required", "error");
@@ -1090,17 +1140,16 @@ export function createCommandsTab(deps) {
                   .filter(Boolean);
                 // The server omits empty allowed roles; an untouched save sends the same shape.
                 const { grant_roles: grants, ...ungranted } = data;
-                const targetScope = scopeEl.value;
-                const saved = grants.length && targetScope !== "global" && getGuildId() !== "0" ? data : ungranted;
+                const saved = grants.length && !globalTarget ? data : ungranted;
                 await reloadAfter(
                   () =>
                     isNew
                       ? api(`/api/guilds/${getGuildId()}/commands`, "POST", {
-                          scope: targetScope,
+                          scope,
                           data: saved,
                         })
                       : api(`/api/guilds/${getGuildId()}/commands/${encodeURIComponent(c.name)}`, "PUT", {
-                          scope: targetScope,
+                          scope,
                           data: saved,
                         }),
                   () => {
@@ -1112,44 +1161,7 @@ export function createCommandsTab(deps) {
             },
             "Save",
           ),
-          h(
-            ActionButton,
-            {
-              variant: "filled",
-              color: "red",
-              // A built-in has nothing to delete until this server overrides it.
-              hidden: isNew || (builtin && (fixed || !c?.guild_override)),
-              onClick: async () => {
-                if (isNew) return;
-                if (
-                  !(await confirmAction(builtin ? `Reset ${c.name} to its default?` : `Delete command ${c.name}?`, {
-                    title: builtin ? "Reset command" : "Delete command",
-                    confirmLabel: builtin ? "Reset to default" : "Delete command",
-                    destructive: true,
-                  }))
-                )
-                  return;
-                // Prefer clearing a guild override (reset to global). Only delete the
-                // global row when there is no override and the caller is the bot owner.
-                const delScope = c.guild_override
-                  ? "guild"
-                  : c.scope === "global" && isBotOwner()
-                    ? "global"
-                    : "guild";
-                await reloadAfter(
-                  () =>
-                    api(`/api/guilds/${getGuildId()}/commands/${encodeURIComponent(c.name)}`, "DELETE", {
-                      scope: delScope,
-                    }),
-                  () => {
-                    toast(builtin ? "Reset to default" : c.guild_override ? "Override cleared" : "Deleted", "success");
-                    closeOverlay();
-                  },
-                );
-              },
-            },
-            builtin ? "Reset to default" : "Delete",
-          ),
+          clear && h(ActionButton, { variant: "filled", color: "red", onClick: () => clearCommand(c) }, clear),
           h(
             ActionButton,
             {
@@ -1172,7 +1184,10 @@ export function createCommandsTab(deps) {
       fixed ? h("p", { className: "field-help" }, "Built-ins are changed one server at a time. Pick a server to edit this one.") : null,
       h(
         EditorSection,
-        { title: "Basics", hint: builtin && !fixed ? "Changes apply to this server only. Reset to default undoes them." : null },
+        {
+          title: "Basics",
+          hint: globalTarget || !(builtin || c?.global) ? null : `Changes apply to this server only. Reset to ${builtin ? "default" : "global"} undoes them.`,
+        },
         h(
           "div",
           { className: "editor-columns" },
@@ -1305,6 +1320,17 @@ export function createCommandsTab(deps) {
               h("pre", { className: "mono raw-behavior", "aria-label": "Behavior as edited in this form (read-only)" }, JSON.stringify(data.behavior, null, 2)),
             )
           : null,
+      ),
+      h(
+        AdministratorSection,
+        {
+          // Built-ins are never global, and in the global workspace every save already is.
+          owner: isBotOwner() && !builtin && getGuildId() !== "0",
+          hint: `A global save applies to every server without its own version of this command.${
+            c?.guild_override ? " This server keeps its own version." : ""
+          }`,
+        },
+        field("Applies to", scopeSelect(null, undefined, undefined, undefined, undefined, (e) => setScope(e.target.value))),
       ),
     );
   }

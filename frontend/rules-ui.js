@@ -63,6 +63,7 @@ const h = React.createElement;
  * @typedef {import("./id-picker-ui.js").PendingIdFlushFn} PendingIdFlushFn
  * @typedef {import("./id-picker-ui.js").RememberUserFn} RememberUserFn
  * @typedef {import("./id-picker-ui.js").ServerNamesState} ServerNamesState
+ * @typedef {import("./rule-model.js").DetailRow} DetailRow
  * @typedef {import("./rule-model.js").RuleConfig} RuleConfig
  * @typedef {import("./rule-model.js").RuleParams} RuleParams
  * @typedef {import("./rule-model.js").RuleRecord} RuleRecord
@@ -327,6 +328,41 @@ export function EditorSection({ title, status, hint, className = "", children })
 /** @param {{ owner: boolean, hint: string, children?: React.ReactNode }} props */
 export function AdministratorSection({ owner, hint, children }) {
   return owner ? h(EditorSection, { title: "Administrator", hint, className: "admin-section" }, children) : null;
+}
+
+// A Changes view: each setting's baseline beside this server's value. With no baseline there is
+// nothing to compare, so only the server's value shows.
+/**
+ * @template T
+ * @param {{
+ *   settings: readonly (readonly [string, boolean, (value: T) => React.ReactNode])[],
+ *   base: T | null,
+ *   current: T,
+ *   overridden: boolean,
+ *   baseLabel?: string,
+ *   matches?: string,
+ * }} props
+ */
+export function settingChanges({ settings, base, current, overridden, baseLabel = "Global default", matches = "Matches global" }) {
+  return settings.map(([title, differs, view]) => {
+    const changed = base != null && differs;
+    const statusLabel = base == null ? "Server only" : changed ? "Override" : overridden ? matches : "Inherited";
+    return h(
+      EditorSection,
+      {
+        key: title,
+        title,
+        status: h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel),
+        className: changed ? "sf-diff-changed" : "",
+      },
+      h(
+        "div",
+        { className: "sf-diff-sides" },
+        base != null && h("div", null, h("span", { className: "muted" }, baseLabel), view(base)),
+        h("div", null, h("span", { className: "muted" }, "This server"), view(current)),
+      ),
+    );
+  });
 }
 
 // Enabled and Dry-run sit in the header as toggles; their labels stay the
@@ -1608,21 +1644,49 @@ export function createRulesTab(deps) {
     );
   }
 
+  // A setting's value: the names behind its role or channel IDs, or its text.
+  /** @param {{ row: DetailRow, names: ServerNamesState }} props */
+  function DetailValue({ row: { kind = "role", ids, text, empty, mono }, names }) {
+    return ids?.length
+      ? h("ul", { className: "picker-chips" }, ids.map((id) => h(PickerChip, { key: id, kind, id, names })))
+      : h("span", { className: mono ? "mono" : "" }, text || empty);
+  }
+
+  /** @param {{ rows: readonly DetailRow[], names: ServerNamesState }} props */
+  function DetailRows({ rows, names }) {
+    return h(
+      "ul",
+      { className: "sf-wb-steps" },
+      ...rows.map((row, idx) => h("li", { key: idx, className: "sf-wb-step" }, h("strong", null, row.label), h(DetailValue, { row, names }))),
+    );
+  }
+
   /** @param {{ params: RuleParams | undefined, names: ServerNamesState }} props */
   function RuleParameters({ params, names }) {
     const rows = ruleParamRows(params);
     if (!rows.length) return h("p", { className: "muted" }, "No parameters.");
+    return h(DetailRows, { rows: rows.map(({ key, label, text, roleIds }) => ({ label, text, ids: roleIds, mono: key === "pattern" })), names });
+  }
+
+  // Switches an inspector between its summary and what this server changed.
+  /** @param {{ label: string, summary: string, pane: string, setPane: (pane: string) => void }} props */
+  function InspectorTabs({ label, summary, pane, setPane }) {
     return h(
-      "ul",
-      { className: "sf-wb-steps" },
-      ...rows.map(({ key, label, text, roleIds }) =>
+      "div",
+      { className: "sf-tri", role: "tablist", "aria-label": label },
+      ...[["preview", summary, "sf-tri-on"], ["diff", "Changes", "sf-tri-dry"]].map(([value = "", text, active]) =>
         h(
-          "li",
-          { key, className: "sf-wb-step" },
-          h("strong", null, label),
-          roleIds
-            ? h("ul", { className: "picker-chips" }, roleIds.map((id) => h(PickerChip, { key: id, kind: "role", id, names })))
-            : h("span", { className: key === "pattern" ? "mono" : "" }, text),
+          ActionButton,
+          {
+            component: UnstyledButton,
+            key: value,
+            type: "button",
+            role: "tab",
+            className: pane === value ? active : "",
+            "aria-selected": pane === value ? "true" : "false",
+            onClick: () => setPane(value),
+          },
+          text,
         ),
       ),
     );
@@ -1787,34 +1851,7 @@ export function createRulesTab(deps) {
       h(
         "div",
         { className: "sf-bento-head" },
-        h(
-          "div",
-          { className: "sf-tri", role: "tablist", "aria-label": "Rule inspector view" },
-          h(
-            ActionButton,
-            {
-              component: UnstyledButton,
-              type: "button",
-              role: "tab",
-              className: pane === "preview" ? "sf-tri-on" : "",
-              "aria-selected": pane === "preview" ? "true" : "false",
-              onClick: () => setPane("preview"),
-            },
-            "Summary & Preview",
-          ),
-          h(
-            ActionButton,
-            {
-              component: UnstyledButton,
-              type: "button",
-              role: "tab",
-              className: pane === "diff" ? "sf-tri-dry" : "",
-              "aria-selected": pane === "diff" ? "true" : "false",
-              onClick: () => setPane("diff"),
-            },
-            "Changes",
-          ),
-        ),
+        h(InspectorTabs, { label: "Rule inspector view", summary: "Summary & Preview", pane, setPane }),
         h(
           "div",
           { className: "row" },
@@ -1876,25 +1913,7 @@ export function createRulesTab(deps) {
             h("p", { className: "muted" }, glob
               ? "How this server’s rule differs from the global defaults."
               : "This rule exists only on this server, so there is no global default to compare."),
-            ...settings.map(([title, differs, view]) => {
-              const changed = glob != null && differs;
-              const statusLabel = glob == null ? "Server only" : changed ? "Override" : record.guild_override ? "Matches global" : "Inherited";
-              return h(
-                EditorSection,
-                {
-                  key: title,
-                  title,
-                  status: h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel),
-                  className: changed ? "sf-diff-changed" : "",
-                },
-                h(
-                  "div",
-                  { className: "sf-diff-sides" },
-                  glob && h("div", null, h("span", { className: "muted" }, "Global default"), view(glob)),
-                  h("div", null, h("span", { className: "muted" }, "This server"), view(eff)),
-                ),
-              );
-            }),
+            ...settingChanges({ settings, base: glob, current: eff, overridden: Boolean(record.guild_override) }),
           ),
     );
   }
@@ -2134,5 +2153,5 @@ export function createRulesTab(deps) {
     );
   }
 
-  return { tabRules, ruleCard, editRule, RuleStatusCard };
+  return { tabRules, ruleCard, editRule, RuleStatusCard, DetailRows, DetailValue, InspectorTabs };
 }

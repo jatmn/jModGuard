@@ -69,6 +69,14 @@ export const CHANNEL_CONTENT_FLAGS = [
  *   include_channels?: readonly unknown[],
  * }} RuleConfig
  * @typedef {{
+ *   label: string,
+ *   text?: string,
+ *   empty?: string,
+ *   kind?: "role" | "channel",
+ *   ids?: readonly string[],
+ *   mono?: boolean,
+ * }} DetailRow
+ * @typedef {{
  *   rule_id: string,
  *   name?: string,
  *   description?: string,
@@ -169,7 +177,7 @@ export function canonicalIdList(list) {
  * @param {unknown} value
  * @returns {unknown}
  */
-export function canonicalValue(value) {
+function canonicalValue(value) {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (value && typeof value === "object") {
     const record = /** @type {Record<string, unknown>} */ (value);

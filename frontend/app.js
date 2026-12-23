@@ -693,7 +693,7 @@ const rulesUi = createRulesTab({
   trackDraft,
   useServerNames,
 });
-const { tabRules, RuleStatusCard } = rulesUi;
+const { tabRules, DetailRows, DetailValue, InspectorTabs, RuleStatusCard } = rulesUi;
 
 const { TabDatabaseUsage, TabPlatformAnalytics, TabBotResources } = createOwnerOpsTabs({
   ActionButton,
@@ -890,12 +890,15 @@ const { tabBadwords, tabKnownSpam, tabKnownBadImages } = createSpamListTabs({
 
 const { CommandEditor, tabCommands } = createCommandsTab({
   ActionButton,
+  DetailRows,
+  DetailValue,
   EditorSection,
   FieldInput,
   FieldSelect,
   FieldTextarea,
   IconButton,
   IdPicker,
+  InspectorTabs,
   RuleSummary,
   api,
   canManageServer,

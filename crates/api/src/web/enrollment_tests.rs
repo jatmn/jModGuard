@@ -1951,16 +1951,30 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
     db::upsert_rule(&f.app.db, 0, "velocity", &stored)
         .await
         .unwrap();
+    let version = db::get_config_version(&f.app.db).await.unwrap();
     let mut changed = stored.clone();
     changed.enabled = !changed.enabled;
-    let body = json!({"scope":"global","data":changed});
-    for method in ["PUT", "DELETE"] {
-        let path = "/api/guilds/10/rules/velocity";
-        let error = f.json_is(method, path, &body, 400).await["error"].to_string();
-        assert!(error.contains("requires the configured bot owner"));
-        let kept = db::get_rule(&f.app.db, 0, "velocity").await.unwrap();
-        assert_eq!(kept.as_ref(), Some(&stored), "{method}");
+    let command = crate::defaults::custom_command_fixture("created");
+    for (guild, scope) in [(10, "global"), (0, "guild")] {
+        let toggle = json!({"scope":scope,"enabled":false});
+        let rule = json!({"scope":scope,"data":changed});
+        let command = json!({"scope":scope,"data":command});
+        for (method, suffix, body) in [
+            ("PUT", "rules/velocity", &rule),
+            ("DELETE", "rules/velocity", &rule),
+            ("POST", "commands", &command),
+            ("PUT", "commands/created", &command),
+            ("PUT", "commands/created", &toggle),
+            ("DELETE", "commands/created", &toggle),
+        ] {
+            let path = format!("/api/guilds/{guild}/{suffix}");
+            let error = f.json_is(method, &path, body, 400).await["error"].to_string();
+            assert!(error.contains("requires the configured bot owner"));
+        }
     }
+    let kept = db::get_rule(&f.app.db, 0, "velocity").await.unwrap();
+    assert_eq!(kept.as_ref(), Some(&stored));
+    assert_eq!(db::get_config_version(&f.app.db).await.unwrap(), version);
     assert!(
         db::get_badword_primary(&f.app.db, global)
             .await

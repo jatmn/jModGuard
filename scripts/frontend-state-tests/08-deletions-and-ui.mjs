@@ -20,6 +20,7 @@ import {
   casesView,
   clickButton,
   commandFixture,
+  commandNames,
   configuredDashboard,
   nav,
   ownerHarness,
@@ -424,8 +425,8 @@ const inspectedCommand = h => inspector(h).querySelector('#sf-cmd-inspector-titl
 
 const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelector(`.sf-tri[aria-label="${rule} mode"]`), label);
 
-const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr, .editor-section')]
-  .map(row => [row.querySelector('th, h4').textContent, row.textContent]));
+const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.editor-section')]
+  .map(row => [row.querySelector('h4').textContent, row.textContent]));
 
 // Row labels, each followed by its chips.
 const exemptions = h => [...[...inspector(h).querySelectorAll('.sf-sub-heading')].find(el => el.textContent === 'Exemptions')
@@ -824,9 +825,10 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
 });
 
 test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {
-  const h = harness(async () => response({}));
+  const h = harness(async url => response(url.endsWith('/server-names') ? commandNames : {}));
+  const [{ id: channel }] = commandNames.channels;
   const warn = commandValue('warn', { roles: ['111'] });
-  const warnOverride = commandValue('warn', { cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] });
+  const warnOverride = commandValue('warn', { cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['9007199254740993'], channels: [channel] });
   const ban = commandValue('ban');
   const softban = commandValue('softban');
   const ping = commandValue('ping', { category: 'Utility', cooldown_secs: 5 });
@@ -841,17 +843,21 @@ test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and
   });
   await nav(h, 'commands');
   assert.equal(inspectedCommand(h), '!warn');
+  await clickButton(inspector(h), 'Changes');
   const warnRows = diffRows(h);
-  assert.match(warnRows.Cooldown, /0s[\s\S]*10s[\s\S]*Override/);
-  assert.match(warnRows['Role restrictions'], /111[\s\S]*222[\s\S]*Override/, 'swapped role restriction ID flags Override');
-  assert.match(warnRows['Role grants'], /None[\s\S]*333[\s\S]*Override/, 'role grants are compared separately from restrictions');
+  assert.equal(warnRows.Cooldown, 'CooldownOverrideShipped defaultNoneThis server10s');
+  assert.match(warnRows['Only these roles'], /Override[\s\S]*111[\s\S]*222/, 'swapped role restriction ID flags Override');
+  assert.match(warnRows['Also allow these roles'], /Override[\s\S]*None[\s\S]*@Moderators/, 'role grants are compared separately from restrictions');
+  assert.match(warnRows['Only in these channels'], /Override[\s\S]*Any channel[\s\S]*#mod-chat/);
+  assert.match(warnRows.Permission, /Matches default/);
 
   const inspect = name => fire(h.document.querySelector(`.commands-table button[aria-label="Inspect ${name}"]`), 'click');
   // Stale disabled global seed on a built-in without guild_override uses resolved default (shipped default, no false Override).
   await inspect('ban');
   assert.equal(inspectedCommand(h), '!ban');
   assert.match(inspector(h).textContent, /shipped default/);
-  assert.match(diffRows(h).State, /Enabled[\s\S]*Enabled[\s\S]*Inherited/, 'ignores stale disabled global seed for built-in');
+  await clickButton(inspector(h), 'Changes');
+  assert.match(diffRows(h).Enabled, /Inherited[\s\S]*On[\s\S]*On/, 'ignores stale disabled global seed for built-in');
 
   // Keyboard selection button selects shipped built-in softban and shows shipped default baseline (not Server only).
   await inspect('softban');
@@ -971,7 +977,8 @@ test('Workbench preserves filters across same-server refreshes, resets across se
     }],
   });
   await nav(h, 'commands');
-  assert.match(diffRows(h).Behavior, /template=Hi[\s\S]*template=Welcome aboard![\s\S]*Override/, 'command plan step parameter changes are displayed and flagged as Override');
+  await clickButton(inspector(h), 'Changes');
+  assert.equal(diffRows(h)['What it does'], 'What it doesOverrideGlobal default1. ReplyHiThis server1. ReplyWelcome aboard!', 'command plan step parameter changes are displayed and flagged as Override');
 });
 
 function assertClasses(node, label, present, retired) {
@@ -980,7 +987,7 @@ function assertClasses(node, label, present, retired) {
   for (const name of retired) assert.equal(node.classList.contains(name), false, `${label} has no daisy .${name}`);
 }
 
-test('DataTable and direct Mantine Table use Mantine striping and row borders without daisy classes', async () => {
+test('DataTables use Mantine striping and row borders without daisy classes', async () => {
   const { fetchImpl } = caseFixture();
   const h = harness(fetchImpl);
   const region = (await casesView(h)).querySelector('.table-scroll[role="region"]');
@@ -1000,11 +1007,9 @@ test('DataTable and direct Mantine Table use Mantine striping and row borders wi
   const warn = commandFixture('warn', { kind: 'warn', params: {} });
   h.app.state.config = workspaceConfig({ commands: [builtinRecord(warn, { global: null, default: warn })] });
   await nav(h, 'commands');
-  for (const [label, selector] of [['commands DataTable', '.commands-table'], ['direct diff Table', '.sf-diff-table']]) {
-    const table = h.document.querySelector(selector);
-    assertClasses(table, label, ['mantine-Table-table'], retired);
-    assert.equal(table.querySelector('tbody tr').getAttribute('data-striped'), null, `${label} opts out of zebra striping`);
-  }
+  const table = h.document.querySelector('.commands-table');
+  assertClasses(table, 'commands DataTable', ['mantine-Table-table'], retired);
+  assert.equal(table.querySelector('tbody tr').getAttribute('data-striped'), null, 'commands DataTable opts out of zebra striping');
 });
 
 test('workspace form controls render Mantine TextInput, NativeSelect, Textarea, Switch, and Checkbox without daisy classes', async () => {

@@ -146,10 +146,10 @@ import {
 } from "../frontend/case-format.js";
 import {
   commandFormError,
+  commandDoesRows,
   commandSummaryText,
   deleteDaysLabel,
   planStepFor,
-  summarizeCommandBehavior,
 } from "../frontend/command-model.js";
 import { previewInline, previewMarkdown } from "../frontend/markdown-preview.js";
 import {
@@ -657,11 +657,11 @@ test("command-model validates forms, projects plan steps, and formats command su
   assert.equal(deleteDaysLabel(1), "Delete 1 day");
   assert.equal(deleteDaysLabel(3), "Delete 3 days");
 
-  assert.equal(
-    summarizeCommandBehavior({
-      behavior: { kind: "plan", params: { steps: [{ type: "reply", template: "hi" }, { type: "wait", secs: 5 }] } },
+  assert.deepEqual(
+    commandDoesRows({
+      behavior: { kind: "plan", params: { steps: [{ type: "add_role", role_id: "7" }, { type: "wait", secs: 5 }] } },
     }),
-    "plan (2): reply(template=hi); wait(secs=5)",
+    [{ label: "1. Add role", ids: ["7"], empty: "Not set" }, { label: "2. Wait", text: "5s" }],
   );
 
   assert.deepEqual(planStepFor("timeout", { minutes: 0 }), { type: "timeout", minutes: 60 });
