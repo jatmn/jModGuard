@@ -142,6 +142,7 @@ const h = React.createElement;
  *   apiRead: (path: string, signal?: AbortSignal) => Promise<unknown>,
  *   canManageServer: () => boolean,
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
+ *   confirmReset: (message: string, title: string, confirmLabel?: string) => Promise<boolean>,
  *   currentDrafts: () => Record<string, DraftEntry>,
  *   flushPendingIds: PickerUi["flushPendingIds"],
  *   getConfig: () => Omit<GuildConfigResponseWire, "log_channels">,
@@ -191,6 +192,7 @@ export function createSettingsTab(deps) {
     apiRead,
     canManageServer,
     confirmAction,
+    confirmReset,
     currentDrafts,
     flushPendingIds,
     getConfig,
@@ -519,9 +521,12 @@ export function createSettingsTab(deps) {
      * @param {"prefix" | "bot_name"} fieldName
      */
     async function inheritField(fieldName) {
+      const name = fieldName.replaceAll("_", " ");
+      const question = `Use the global ${name}? This discards this server's own ${name}.`;
+      if (!(await confirmReset(question, `Use global ${name}`, "Use global"))) return;
       await reloadAfter(
         () => api(`/api/guilds/${getGuildId()}/settings`, "PUT", { [fieldName]: null }),
-        () => toast(`Using global ${fieldName.replaceAll("_", " ")}`, "success"),
+        () => toast(`Using global ${name}`, "success"),
       );
     }
 

@@ -498,7 +498,7 @@ test('system admins explicitly approve migrated channel IDs in their own workspa
   assert.equal(button(content, 'Approve channel').disabled, true);
 });
 
-test('Rule inspector controls switch to Dry and Off with captured enrollment, and Reset to global asks first', async () => {
+test('Rule inspector controls switch to Dry and Off with captured enrollment, and every reset to global asks first', async () => {
   const saves = [];
   const resets = [];
   const prompts = [];
@@ -510,11 +510,11 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
       saves.push({ enrollment: options.headers['x-jmodguard-enrollment'], data: body.data });
       return response({ config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: body.data } });
     }
-    if (options.method === 'DELETE') {
-      resets.push([url, JSON.parse(options.body)]);
-      return response({ config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: null } });
+    if (['DELETE', 'PUT'].includes(options.method)) {
+      resets.push([options.method, url, JSON.parse(options.body)]);
+      return response(url.includes('/rules/') ? { config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: null } } : {});
     }
-    return response({});
+    return response(url.endsWith('/config') ? h.app.state.config : {});
   }, new Map(), new Map(), message => { prompts.push(message); return answer(); });
   h.app.state.config = workspaceConfig({
     enrollment_id: 'mem-cc-1',
@@ -522,6 +522,8 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
       { global: { enabled: true, dry_run: false } })],
     commands: [{ name: 'warn', effective: { enabled: true } }],
     log_channels: [{ event: 'automod', effective: '123456789012345678' }],
+    templates: [{ event: 'member_join', effective: 'Hi', guild_override: 'Hi' }],
+    settings_override: { prefix: '!' },
   });
   await nav(h, 'rules');
   await setInspectedMode(h, 'Mention spam', 'Dry');
@@ -534,19 +536,32 @@ test('Rule inspector controls switch to Dry and Off with captured enrollment, an
   assert.equal(saves.length, 2);
   assert.equal(saves[1].data.enabled, false);
 
-  const { config } = h.app.state;
   assert.equal(button(inspector(h), 'Reset to global').style.getPropertyValue('--button-color'), 'var(--bad)', 'the reset is a red button');
-  const reset = [`/api/guilds/${h.app.state.guildId}/rules/mention_spam`, { scope: 'guild' }];
-  for (const [label, reply, sent] of [
-    ['declining', () => false, []],
-    ['a membership change while the prompt is open', () => { config.enrollment_id = 'mem-cc-2'; return true; }, []],
-    ['confirming', () => true, [reset]],
+  const own = "This discards this server's own";
+  const ruleReset = ['Reset to global', `Reset Mention spam to the global defaults? ${own} settings for the rule.`, 'DELETE', 'rules/mention_spam', { scope: 'guild' }];
+  const page = async (tab, selector) => { await nav(h, tab); return h.document.querySelector(`#content ${selector}`); };
+  for (const [open, label, prompt, method, path, body] of [
+    [() => inspector(h), ...ruleReset],
+    [() => h.app.editRule(h.app.state.config.rules[0]), ...ruleReset],
+    [() => page('templates', '.template-card'), 'Reset to global', `Reset Member join to the global template? ${own} template.`, 'DELETE', 'templates/member_join', { scope: 'guild' }],
+    [() => page('settings', '.list-card'), 'Use global', `Use the global prefix? ${own} prefix.`, 'PUT', 'settings', { prefix: null }],
   ]) {
-    answer = reply;
-    await clickButton(inspector(h), 'Reset to global');
-    assert.deepEqual([resets, config.rules[0].guild_override === null], [sent, sent.length > 0], label);
-    assert.match(prompts.pop(), /^Reset Mention spam to the global defaults\?/);
+    const root = await open();
+    const text = root.querySelector('textarea, input[type="text"]');
+    if (text) await setControl(text, 'typed');
+    for (const [when, reply, sent] of [
+      ['declining', () => false, []],
+      ['a membership change while the prompt is open', () => { h.app.state.config.enrollment_id += '-next'; return true; }, []],
+      ['confirming', () => true, [[method, `/api/guilds/${h.app.state.guildId}/${path}`, body]]],
+    ]) {
+      answer = reply;
+      await clickButton(root, label);
+      assert.deepEqual([prompts.splice(0), resets.splice(0)], [[prompt], sent], `${when}: ${path}`);
+      // Only a sent reset closes or redraws the view that held the typed text.
+      assert.deepEqual([root.isConnected, text?.value], [!sent.length, text ? 'typed' : undefined], `${when}: ${path}`);
+    }
   }
+  assert.equal(h.app.state.config.rules[0].guild_override, null);
 
   // Read-only users never see inline mutation controls.
   const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));
@@ -1305,7 +1320,7 @@ async function runInWorkspace(browser, label, script) {
 test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast in Light and Dark themes in Firefox', { timeout: 60000 }, async t => {
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
-    json(workspaceConfig());
+    json(workspaceConfig({ rules: [ruleRecord('mention_spam', 'Mention spam', ruleValue())] }));
     return true;
   }));
   if (!session) return;
@@ -1348,6 +1363,21 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
     assert.notEqual(outcome.checks[theme].bg, outcome.checks[theme].fg, `${theme} dialog text contrasts with surface`);
   }
   assert.notEqual(outcome.checks.light.bg, outcome.checks.dark.bg, 'Light and Dark dialogs use distinct theme surfaces');
+
+  // Only a real key press, not a dispatched event, lets the answer run before the editor below hears the same Escape.
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `${origin}/?tab=rules`, wait: 'complete' });
+  await runInWorkspace(browser, 'reset over the editor', `
+      const click = async (root, label) => (await wait(() => [...document.querySelectorAll(root + ' button')].find(b => b.textContent === label), label)).click();
+      await click('.sf-wb-inspector', 'Full editor');
+      await click('.rule-editor', 'Reset to global');
+      await wait(() => document.querySelector('[data-confirm-dialog] :focus'), 'confirm focus');
+      return 'null';`);
+  await browser.send('input.performActions', { context: browser.context, actions: [{
+    type: 'key', id: 'kbd', actions: ['keyDown', 'keyUp'].map(type => ({ type, value: '\uE00C' })),
+  }] });
+  assert.equal(await runInWorkspace(browser, 'Escape over the editor', `
+      await wait(() => !document.querySelector('[data-confirm-dialog]'), 'Escape answers the question');
+      return JSON.stringify(Boolean(document.querySelector('.rule-editor')));`), true, 'Escape cancels the reset and leaves the editor open');
 
   // Enlarged text (64px default font) on a 320x640 viewport: action labels wrap cleanly inside buttons and focused action is visible on open.
   const enlarged = await launchFirefox(64);
