@@ -61,7 +61,7 @@ export function memberSyncStatusLabel(status) {
     : String(key);
 }
 
-// Readable bot-action results for ban and unban receipts, in Bans and Bot actions.
+// Readable bot-action results, in Bot actions and the ban and unban receipts.
 /** @type {Record<string, string>} */
 export const BAN_ACTION_OUTCOMES = {
   banned: "Banned in Discord.",
@@ -82,6 +82,18 @@ export const BAN_ACTION_OUTCOMES = {
   discord_outcome_unknown: "Discord's answer was lost. Check Discord before trying again.",
   request_timed_out: "Discord didn't answer in time. Check Discord before trying again.",
   expired_before_execution: "The bot didn't pick this up in time. It may be offline.",
+  worker_outcome_unknown: "The bot stopped before it saved a result. Check Discord.",
+  cancelled_before_execution: "Cancelled on request.",
+  superseded_by_newer_request: "Replaced by a newer request.",
+  superseded_by_config_write: "Replaced by a newer save.",
+  enrollment_ended: "The bot left this server before the request ran.",
+  log_channel_set: "Log channel saved.",
+  log_channel_cleared: "Log channel cleared.",
+  invalid_log_channel: "Refused: this isn't a text channel in this server.",
+  member_sync_updated: "Member import updated.",
+  member_sync_already_completed: "The member import was already finished.",
+  left_guild: "The bot left this server.",
+  already_left: "The bot had already left this server.",
 };
 
 /**

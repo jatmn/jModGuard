@@ -507,7 +507,7 @@ test('workspace access and preview profiles match navigation and available contr
 
     await visit('actions', true);
     const cancels = [...h.document.querySelectorAll('#content [aria-label="Cancel"]')];
-    for (const [kind, text] of [['ban', 'Ban 42'], ['unban', 'Unban 99']]) pushIf(cancels.some(c => c.closest('tr').textContent.includes(text)), `cancel ${kind}`);
+    for (const [kind, text] of [['ban', 'Ban?Unknown user42'], ['unban', 'Unban?Unknown user99']]) pushIf(cancels.some(c => c.closest('tr').textContent.includes(text)), `cancel ${kind}`);
     if (access === 'dashboard') assert.equal(has('#content [aria-label="Force cancel"]'), null, label);
 
     await visit('settings', true);
@@ -859,6 +859,7 @@ test('Members, Bans, and Bot actions row actions use colored icons and confirm d
   const actCalls = [];
   let confirms = 0;
   const actions = harness(async (url, opts) => {
+    if (url.endsWith('names')) return response({});
     actCalls.push([opts.method, url, opts.headers['x-jmodguard-enrollment']]);
     return response(opts.method === 'DELETE' ? { ok: true } : jobs);
   }, new Map(), new Map(), () => { confirms++; return true; });
@@ -867,16 +868,15 @@ test('Members, Bans, and Bot actions row actions use colored icons and confirm d
   await settle();
   const path = '/api/guilds/987654321098765432/actions';
   const read = ['POST', path, 'membership'];
-  const notes = aPanel.querySelector('details.good-to-know');
-  const controls = () => [...aPanel.querySelectorAll('tbody tr')].map(r => r.querySelector('button'));
+  const controls = () => [...aPanel.querySelectorAll('tbody tr')].map(r => r.lastElementChild.querySelector('button'));
   assert.deepEqual({
-    calls: actCalls, notesOpen: notes.open, iconRows: assertIconRows(aPanel),
+    calls: actCalls, iconRows: assertIconRows(aPanel),
     labels: controls().map(b => b?.getAttribute('aria-label')),
   }, {
-    calls: [read], notesOpen: false, iconRows: 4,
+    calls: [read], iconRows: 15,
     labels: ['Cancel', 'Cancel', undefined, 'Force cancel', 'Force cancel', undefined],
   });
-  assertMatches(textOf(notes), [/Cancel stops requests that haven't started/, /Force-cancel clears a stuck log-channel request/]);
+  assertMatches(textOf(aPanel.querySelector('.list-notes')), [/Cancel stops requests that haven't started/, /Force-cancel clears a stuck log-channel request/]);
   for (const [index, id, label] of [[0, 'job', 'Cancel'], [1, 'claimed', 'Cancel'], [3, 'log-run', 'Force cancel']]) {
     assertIconAction(controls()[index], 'cancel', label);
     actCalls.length = 0;
@@ -1404,7 +1404,7 @@ test('Shared list controls restore, debounce, sort, clear and write the list URL
       el(app.ListControls, { controls }),
       el(mantine.Table, null,
         el(mantine.Table.Thead, null, el(mantine.Table.Tr, null, ...config.columns.map(column => el(app.ListSortHeading, { key: column.key, controls, column })))),
-        el(mantine.Table.Tbody, null, el(app.ListEmptyRow, { controls, empty: 'No entries.', filtered: 'No matching entries.', colSpan: 2 }))),
+        el(mantine.Table.Tbody, null, el(app.ListStateRow, { controls, what: 'entries', empty: 'No entries.', filtered: 'No matching entries.', colSpan: 2 }))),
     );
   });
   await settle();

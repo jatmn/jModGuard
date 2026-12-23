@@ -1,11 +1,11 @@
 import React, { createContext, useContext, useId, useState } from "react";
-import { Box, Button, Checkbox, Modal, Paper, Switch, Table, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
+import { Badge, Box, Button, Checkbox, Modal, Paper, Switch, Table, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
 import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
 import { UNAVAILABLE } from "./resource-format.js";
 import { usageAgeMs } from "./usage-model.js";
 import { memberInstant, memberTime } from "./members-model.js";
-import { casePerson } from "./case-format.js";
+import { caseEntry } from "./case-format.js";
 
 const h = React.createElement;
 
@@ -382,6 +382,20 @@ export function CaseTime({ ms }) {
 }
 
 /**
+ * A table cell with the exact time written below, because a hover text needs a mouse.
+ *
+ * @param {{ ms?: number | string | null }} props
+ */
+export function TimeCell({ ms }) {
+  return h(
+    Table.Td,
+    { className: "muted" },
+    h(CaseTime, { ms }),
+    memberInstant(ms) ? h("small", { className: "time-exact" }, memberTime(ms)) : null,
+  );
+}
+
+/**
  * @param {{ name?: string | null, large?: boolean }} props
  */
 export function LetterAvatar({ name, large = false }) {
@@ -393,18 +407,34 @@ export function LetterAvatar({ name, large = false }) {
 }
 
 /**
- * @param {{ id?: string | null, names?: Record<string, { display_name?: string | null, username?: string | null }>, empty?: React.ReactNode }} props
+ * A person cell with nobody to name: the bot itself, or why no one is known.
+ *
+ * @param {{ text: string, bot?: boolean }} props
  */
-export function CasePersonCell({ id, names, empty }) {
-  if (!id) return h("span", { className: "muted" }, empty);
-  const person = casePerson(id, names);
-  if (!person.name) return h("span", { className: "mono", title: id }, id);
+export function NoPersonCell({ text, bot = false }) {
   return h(
-    "span",
-    { className: "case-person", title: id },
-    h(LetterAvatar, { name: person.name }),
-    h("span", { className: "case-person-name" }, person.name),
-    person.handle ? h("small", { className: "muted" }, `@${person.handle}`) : null,
+    "div",
+    { className: "ban-person" },
+    h("span", { className: "case-avatar", "aria-hidden": "true" }, h(Icon, { name: bot ? "bot" : "users" })),
+    bot ? h("strong", { className: "ban-person-name" }, text) : h("span", { className: "muted" }, text),
+  );
+}
+
+/**
+ * One label, color and icon per stored value. An unknown value keeps its own words.
+ *
+ * @param {{
+ *   table: Partial<Record<string, { label: string, badge: string, icon: keyof typeof import("./icons.js").ICON_PATHS }>>,
+ *   value: string | null | undefined,
+ * }} props
+ */
+export function EntryBadge({ table, value }) {
+  const known = caseEntry(table, value);
+  return h(
+    Badge,
+    { component: "span", className: `badge case-badge${known?.badge ? ` ${known.badge}` : ""}` },
+    known ? h(Icon, { name: known.icon }) : null,
+    known ? known.label : String(value || "Unknown").replaceAll("_", " "),
   );
 }
 
@@ -610,5 +640,19 @@ export function ListCard({ title, children, className = "" }) {
     SentinelCard,
     { component: "section", className: `list-card ${className}`.trim(), "aria-label": title },
     h("div", { className: "sf-card-body" }, h("h3", { className: "sf-card-title" }, title), children),
+  );
+}
+
+/**
+ * A page's short notes in their own card: below its table, or beside its lists.
+ *
+ * @param {{ notes: readonly React.ReactNode[], children?: React.ReactNode }} props
+ */
+export function NotesCard({ notes, children }) {
+  return h(
+    ListCard,
+    { title: "Good to know" },
+    children,
+    h("ul", { className: "list-notes" }, ...notes.map((note, index) => h("li", { key: index }, note))),
   );
 }

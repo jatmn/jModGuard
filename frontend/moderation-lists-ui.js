@@ -2,17 +2,17 @@
  * Moderation list tabs: Audit Log (tabEvents), Bans (tabBans + BanDialog),
  * and Bot Actions (tabActions).
  */
-import React, { useContext, useEffect, useRef, useState } from "react";
-import { Badge, Button, Table, Textarea } from "../tools/webui/mantine.js";
+import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Table, Textarea } from "../tools/webui/mantine.js";
 import { botActionPhase } from "./api-client.js";
 import { AUDIT_EXTRA_EVENT_TYPES, auditEventSummary } from "./audit-model.js";
-import { banPerson, banPersonText, banReasonParts } from "./case-format.js";
+import { CASE_ACTIONS, CASE_OUTCOMES, banPerson, banPersonText, banReasonParts } from "./case-format.js";
 import { Icon } from "./icons.js";
 import {
   ListControls,
-  ListEmptyRow,
   ListLoadProgress,
   ListSortHeading,
+  ListStateRow,
   filteredListQuery,
   useListControls,
 } from "./list-controls.js";
@@ -24,12 +24,16 @@ import {
   BusyContext,
   CaseTime,
   DataTable,
-  GoodToKnow,
+  EntryBadge,
   LastUpdated,
   LetterAvatar,
   ModalDialogShell,
+  NoPersonCell,
+  NotesCard,
   SentinelCard,
+  TimeCell,
   afterAllowed,
+  eventLabel,
   field,
   pageHeader,
   renderPagedTable,
@@ -52,6 +56,7 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").EventRowWire} EventRowWire
  * @typedef {import("./api-types.d.ts").EventsResponseWire} EventsResponseWire
  * @typedef {ReturnType<typeof banPerson>} BanPerson
+ * @typedef {import("./case-format.js").CaseActionStyle} CaseActionStyle
  * @typedef {import("./list-controls.js").ListPageSizeValue} ListPageSizeValue
  */
 
@@ -162,6 +167,7 @@ const h = React.createElement;
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   useApiRead: <T = unknown>(path: string | null) => ModerationReadResult<T>,
  *   useCachedApiRead: <T = unknown>(path: string | null, shape: string, options?: { listSize?: ListPageSizeValue, holdBackgroundResult?: boolean }) => ModerationReadResult<T>,
+ *   useServerNames: (userIds: readonly string[], readNames?: boolean) => [PickerNamesState, (id: string, name: string) => void],
  * }} ModerationListsDeps
  */
 
@@ -169,16 +175,40 @@ const h = React.createElement;
 const BAN_RECEIPT_POLLS = 30;
 const BAN_RECEIPT_POLL_MS = 2000;
 
-/** @type {Record<string, string>} */
-const ACTION_STATE_TONES = {
-  succeeded: "badge-success",
-  failed: "badge-error",
-  expired: "badge-error",
-  uncertain: "badge-warning",
-  pending: "badge-warning",
-  claimed: "badge-warning",
-  running: "badge-warning",
+/** @type {Record<"active" | "lifted", CaseActionStyle>} */
+const BAN_STATES = {
+  active: { ...CASE_ACTIONS.ban, label: "Banned" },
+  lifted: { ...CASE_ACTIONS.unban, label: "Unbanned" },
 };
+
+/** @type {Record<BotActionRecord["action"]["kind"], CaseActionStyle>} */
+const BOT_ACTIONS = {
+  ban: CASE_ACTIONS.ban,
+  unban: CASE_ACTIONS.unban,
+  member_sync: { label: "Member import", badge: "badge-info", icon: "users" },
+  set_log_channel: { label: "Log channel", badge: "badge-info", icon: "hash" },
+  leave_guild: { label: "Leave server", badge: "badge-error", icon: "log-out" },
+};
+
+/** @type {Record<import("./api-types.d.ts").BotActionState, CaseActionStyle>} */
+const BOT_ACTION_STATES = {
+  pending: { label: "Queued", badge: "badge-warning", icon: "clock" },
+  claimed: { label: "Queued", badge: "badge-warning", icon: "clock" },
+  running: { label: "Running", badge: "badge-warning", icon: "refresh" },
+  succeeded: CASE_OUTCOMES.succeeded,
+  failed: CASE_OUTCOMES.failed,
+  uncertain: { ...CASE_OUTCOMES.uncertain, label: "Outcome unknown" },
+  cancelled: { label: "Cancelled", badge: "", icon: "x-circle" },
+  expired: { label: "Expired", badge: "badge-error", icon: "clock" },
+};
+
+/**
+ * @param {string} id
+ * @param {PickerNamesState} names
+ */
+function botActionPerson(id, names) {
+  return { id, name: names.users.get(id) ?? null, handle: null };
+}
 
 /**
  * Bind Audit Log, Bans (with BanDialog), and Bot Actions tabs to workspace
@@ -211,6 +241,7 @@ export function createModerationListTabs(deps) {
     toast,
     useApiRead,
     useCachedApiRead,
+    useServerNames,
   } = deps;
 
   /**
@@ -369,7 +400,7 @@ export function createModerationListTabs(deps) {
               ...EVENTS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
               "Details",
             ],
-            className: "audit-table",
+            className: "record-table",
             rows: fallback ? null : rows,
             renderRow,
             fallback: fallback
@@ -401,14 +432,7 @@ export function createModerationListTabs(deps) {
         ? h("div", { className: "ban-moderator" }, moderator, h("span", { className: "muted ban-moderator-rule" }, `jModGuard (automod: ${rule})`))
         : moderator;
     }
-    return h(
-      "div",
-      { className: "ban-person" },
-      h("span", { className: "case-avatar", "aria-hidden": "true" }, h(Icon, { name: rule ? "bot" : "users" })),
-      rule
-        ? h("strong", { className: "ban-person-name" }, `jModGuard (automod: ${rule})`)
-        : h("span", { className: "muted" }, "Unknown"),
-    );
+    return h(NoPersonCell, rule ? { bot: true, text: `jModGuard (automod: ${rule})` } : { text: "Unknown" });
   }
 
   /**
@@ -733,11 +757,7 @@ export function createModerationListTabs(deps) {
         h(
           Table.Td,
           null,
-          h(
-            Badge,
-            { component: "span", className: `badge ${record.active ? "badge-error" : "badge-success"}` },
-            record.active ? "Banned" : "Unbanned",
-          ),
+          h(EntryBadge, { table: BAN_STATES, value: record.active ? "active" : "lifted" }),
         ),
         h(Table.Td, null, h(BanModeratorCell, { record, names, rule, filterLink: (id) => controls.filterLink({ actor: id }) })),
         h(
@@ -754,7 +774,7 @@ export function createModerationListTabs(deps) {
             onSaved: result.refresh,
           }),
         ),
-        h(Table.Td, { className: "muted" }, h(CaseTime, { ms: memberInstant(record.created_at)?.getTime() })),
+        h(TimeCell, { ms: memberInstant(record.created_at)?.getTime() }),
         h(
           Table.Td,
           null,
@@ -778,14 +798,9 @@ export function createModerationListTabs(deps) {
         ),
       );
     };
-    const fallback = result.canceled
-      ? h(Table.Tr, null, h(Table.Td, { colSpan: 7, role: "status" }, "Loading canceled. Refresh to try again."))
-      : result.loading || result.error
-        ? h(Table.Tr, null, h(Table.Td, { colSpan: 7, className: result.error ? "err" : "", role: result.error ? "alert" : undefined },
-            result.error ? "Could not load records: " + result.error.message : "Loading…"))
-        : !rows.length
-          ? h(ListEmptyRow, { controls, colSpan: 7, empty: "No bans recorded.", filtered: "No bans match these filters." })
-          : null;
+    const fallback = result.canceled || result.loading || result.error || !rows.length
+      ? h(ListStateRow, { controls, result, colSpan: 7, what: "bans", empty: "No bans recorded.", filtered: "No bans match these filters." })
+      : null;
     const totalBans = result.data?.total;
     return h(
       "div",
@@ -801,12 +816,6 @@ export function createModerationListTabs(deps) {
         ),
         h(ActionButton, { type: "button", variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      h(GoodToKnow, {
-        items: [
-          "Bans and unbans you request here run in Discord through the bot. Bot actions shows the result.",
-          "Editing a reason changes jModGuard's record only. Discord keeps the original, and the Audit log lists each edit.",
-        ],
-      }),
       h(
         SentinelCard,
         { component: "section", className: "sf-data-card" },
@@ -828,7 +837,7 @@ export function createModerationListTabs(deps) {
               ...BANS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
               "Actions",
             ],
-            className: "ban-table",
+            className: "record-table",
             rows: fallback ? null : rows,
             renderRow,
             fallback,
@@ -836,30 +845,60 @@ export function createModerationListTabs(deps) {
           }),
         ),
       ),
+      h(NotesCard, {
+        notes: [
+          "Bans and unbans you request here run in Discord through the bot. Bot actions shows the result.",
+          "Editing a reason changes jModGuard's record only. Discord keeps the original, and the Audit log lists each edit.",
+        ],
+      }),
     );
+  }
+
+  /** @param {{ action: BotActionRecord["action"], names: PickerNamesState }} props */
+  function BotActionTarget({ action, names }) {
+    switch (action.kind) {
+      case "ban":
+      case "unban":
+        return h(BanPersonCell, { person: botActionPerson(action.user_id, names), label: "user" });
+      case "set_log_channel": {
+        const { channel_id: id } = action;
+        const channel = names.channels.find((entry) => entry.id === id);
+        return h(
+          "div",
+          { className: "ban-person-text" },
+          h("strong", null, eventLabel(action.event)),
+          channel ? h("span", { className: "muted" }, `#${channel.name}`) : null,
+          id ? h(IdChip, { id, label: "channel" }) : h("span", { className: "muted" }, "Clear the channel"),
+        );
+      }
+      case "member_sync":
+        return h("strong", null, eventLabel(action.operation));
+      default:
+        return h("span", { className: "muted" }, "This server");
+    }
   }
 
   function tabActions() {
     const guildId = getGuildId();
     /** @type {ModerationReadResult<readonly BotActionRecord[]>} */
     const result = useApiRead(`/api/guilds/${guildId}/actions`);
-    const actions = (result.data || []).filter((job) => job.action.kind !== "set_log_channel" || actionIsLogChannel(job));
+    const actions = useMemo(
+      () => (result.data || []).filter((job) => job.action.kind !== "set_log_channel" || actionIsLogChannel(job)),
+      [result.data],
+    );
+    const people = useMemo(
+      () => actions.flatMap((job) => ("user_id" in job.action ? [job.action.user_id, job.actor_id] : [job.actor_id])),
+      [actions],
+    );
+    const [names] = useServerNames(people, actions.some((job) => "channel_id" in job.action && job.action.channel_id));
     return h(
       "div",
       null,
       pageHeader(
         "Bot actions",
         "The latest 50 requests sent to the bot.",
-        h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
+        h(ActionButton, { type: "button", variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
       ),
-      h(GoodToKnow, {
-        items: [
-          "Queued requests need the bot to be online.",
-          "A request with an unknown result is not retried. Check Discord to see what happened.",
-          "Cancel stops requests that haven't started.",
-          "Force-cancel clears a stuck log-channel request so you can save again. It doesn't undo anything in Discord.",
-        ],
-      }),
       h(
         SentinelCard,
         { component: "section", className: "sf-data-card" },
@@ -868,51 +907,22 @@ export function createModerationListTabs(deps) {
           { className: "sf-card-body" },
           h(
             DataTable,
-            { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
+            { className: "record-table", headings: ["Requested", "Action", "Target", "Requested by", "Status", "Actions"] },
             result.loading || result.error || !actions.length
-              ? h(
-                  Table.Tr,
-                  null,
-                  h(
-                    Table.Td,
-                    { colSpan: 6, className: result.error ? "err" : "muted" },
-                    result.loading
-                      ? "Loading…"
-                      : result.error
-                        ? "Could not load actions: " + result.error.message
-                        : "No bot actions yet.",
-                  ),
-                )
+              ? h(ListStateRow, { result, colSpan: 6, what: "bot actions", empty: "No bot actions recorded." })
               : actions.map((job) => {
-                  const tone = ACTION_STATE_TONES[job.state] || "";
+                  // A code without its own sentence still reads as words.
+                  const outcome = job.outcome && eventLabel(botActionOutcomeText(job));
                   return h(
                     Table.Tr,
                     { key: job.id },
-                    h(Table.Td, null, new Date(job.created_at * 1000).toLocaleString()),
-                    h(
-                      Table.Td,
-                      null,
-                      job.action.kind === "unban"
-                        ? `Unban ${job.action.user_id}`
-                        : job.action.kind === "ban"
-                          ? `Ban ${job.action.user_id}`
-                          : job.action.kind === "member_sync"
-                            ? `Member sync: ${job.action.operation}`
-                            : job.action.kind === "set_log_channel"
-                              ? `${job.action.event}: ${job.action.channel_id || "clear log channel"}`
-                              : job.action.kind,
-                    ),
-                    h(Table.Td, null, job.actor_id),
-                    h(
-                      Table.Td,
-                      null,
-                      h(
-                        Badge,
-                        { component: "span", className: `badge${tone ? ` ${tone}` : ""}` },
-                        job.state === "uncertain" ? "Outcome unknown" : job.state,
-                      ),
-                    ),
-                    h(Table.Td, null, botActionOutcomeText(job) || "—"),
+                    h(TimeCell, { ms: job.created_at * 1000 }),
+                    h(Table.Td, null, h(EntryBadge, { table: BOT_ACTIONS, value: job.action.kind })),
+                    h(Table.Td, null, h(BotActionTarget, { action: job.action, names })),
+                    h(Table.Td, null, h(BanPersonCell, { person: botActionPerson(job.actor_id, names), label: "moderator" })),
+                    h(Table.Td, null, h("div", { className: "ban-person-text" },
+                      h(EntryBadge, { table: BOT_ACTION_STATES, value: job.state }),
+                      h("span", { className: "muted" }, outcome || (botActionPhase(job) === "active" ? "No result yet." : "No result recorded.")))),
                     h(
                       Table.Td,
                       null,
@@ -942,8 +952,16 @@ export function createModerationListTabs(deps) {
           ),
         ),
       ),
+      h(NotesCard, {
+        notes: [
+          "Queued requests need the bot to be online.",
+          "A request with an unknown result is not retried. Check Discord to see what happened.",
+          "Cancel stops requests that haven't started.",
+          "Force-cancel clears a stuck log-channel request so you can save again. It doesn't undo anything in Discord.",
+        ],
+      }),
     );
   }
 
-  return { BanDialog, tabEvents, tabBans, tabActions };
+  return { BanDialog, BanPersonCell, IdChip, tabEvents, tabBans, tabActions };
 }

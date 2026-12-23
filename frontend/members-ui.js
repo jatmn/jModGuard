@@ -5,10 +5,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiErrorCode, apiErrorRetryAfterMs, apiErrorStatus } from "./api-client.js";
 import { Badge, Box, Table } from "../tools/webui/mantine.js";
+import { CASE_ACTIONS, banPerson } from "./case-format.js";
 import {
   ListControls,
   ListLoadProgress,
   ListSortHeading,
+  ListStateRow,
   caseListQuery,
   listLoadProgress,
   readListPage,
@@ -25,8 +27,12 @@ import {
 } from "./members-model.js";
 import { createState, useStore } from "./state.js";
 import {
+  BanReasonText,
   DataTable,
+  EntryBadge,
+  ListCard,
   SentinelCard,
+  TimeCell,
   helpTooltip,
   pageHeader,
   renderPagedTable,
@@ -37,6 +43,7 @@ const h = React.createElement;
 
 /**
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
+ * @typedef {import("./case-format.js").CaseActionStyle} CaseActionStyle
  * @typedef {import("./api-types.d.ts").MemberHistoryPageWire} MemberHistoryPageWire
  * @typedef {import("./api-types.d.ts").MemberListResponseWire} MemberListResponseWire
  * @typedef {import("./api-types.d.ts").MemberProfileWire} MemberProfileWire
@@ -110,7 +117,9 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<MemberActionButtonProps>,
+ *   BanPersonCell: React.ComponentType<{ person: ReturnType<typeof banPerson>, label: string, showId?: boolean }>,
  *   IconButton: React.ComponentType<MemberIconButtonProps>,
+ *   IdChip: React.ComponentType<{ id: string, label: string }>,
  *   apiRead: <T = unknown>(path: string, signal?: AbortSignal) => Promise<T>,
  *   canManageServer: () => boolean,
  *   confirmAction: (message: string, options?: { title?: string, confirmLabel?: string, destructive?: boolean }) => Promise<boolean>,
@@ -145,6 +154,14 @@ const SYNC_STATUS_TONES = {
   waiting: "badge-warning",
 };
 
+/** @type {Record<"banned" | "current" | "ever_banned" | "departed", CaseActionStyle>} */
+const MEMBER_STATES = {
+  banned: { ...CASE_ACTIONS.ban, label: "Currently banned" },
+  current: { label: "Current", badge: "badge-success", icon: "check-circle" },
+  ever_banned: { ...CASE_ACTIONS.unban, label: "Previously banned", badge: "badge-warning" },
+  departed: { label: "Departed", badge: "", icon: "log-out" },
+};
+
 /** @type {readonly (readonly [MemberSyncOperation, string])[]} */
 const SYNC_OPERATIONS = [
   ["pause", "Pause"],
@@ -169,15 +186,15 @@ const HISTORY_SOURCE_LABELS = {
 function MemberImportStatus({ store }) {
   const { coverage, summary, notes, details, error } = useStore(store);
   return h(
-    React.Fragment,
-    null,
+    ListCard,
+    { title: "Member import", className: "member-import" },
     coverage,
     h(
       "section",
-      { "aria-label": "Member import status" },
+      { className: "sf-stack", "aria-label": "Member import status" },
       h("div", { className: "row" }, ...summary),
       // Fixed slots keep an opened Details disclosure open across status refreshes.
-      h("div", null, ...notes),
+      notes.length ? h("div", null, ...notes) : null,
       details,
       error,
     ),
@@ -192,7 +209,9 @@ function MemberImportStatus({ store }) {
 export function createMembersTab(deps) {
   const {
     ActionButton,
+    BanPersonCell,
     IconButton,
+    IdChip,
     apiRead,
     canManageServer,
     confirmAction,
@@ -281,8 +300,12 @@ export function createMembersTab(deps) {
           job: { id: job.id, operation, state: job.state },
         };
       };
-      /** @type {React.ReactNode} */
-      let emptyMembersCell = null;
+      /**
+       * @param {React.ComponentProps<typeof ListStateRow>["result"]} [result]
+       * @returns {MemberRowsState}
+       */
+      const stateRow = (result) => ({ fallback: h(ListStateRow, { result, colSpan: 5, what: "members", empty: emptyMembersText() }) });
+      let showsEmpty = false;
       const emptyMembersText = () =>
         latestStatus?.status === "complete"
           ? "No members match these filters."
@@ -867,8 +890,7 @@ export function createMembersTab(deps) {
           latestStatus = sync;
           latestStatusRevision = revision;
           latestStatusReceivedAt = Date.now();
-          if (emptyMembersCell)
-            setMemberRows({ fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 5, className: "muted" }, emptyMembersText())) });
+          if (showsEmpty) setMemberRows(stateRow());
           renderStatus(sync);
           schedulePoll();
           if (syncControl.kind !== "idle") {
@@ -921,12 +943,12 @@ export function createMembersTab(deps) {
         listAbort?.abort();
         const controller = new AbortController();
         listAbort = controller;
-        emptyMembersCell = null;
+        showsEmpty = false;
         const target = requestedPage;
         const size = controls.pageSize();
         setProgress(listLoadProgress(size));
         setPagination({ first: true, next: true, label: "" });
-        setMemberRows({ fallback: h(Table.Tr, {}, h(Table.Td, { colSpan: 5 }, "Loading members…")) });
+        setMemberRows(stateRow({ loading: true }));
         try {
           const q = controls.query();
           if (after) q.set("after", after);
@@ -954,37 +976,24 @@ export function createMembersTab(deps) {
             h(
               Table.Tr,
               { key: member.user_id },
+              h(Table.Td, {}, h(BanPersonCell, {
+                person: banPerson(member.user_id, member.username, member.display_name, null),
+                label: "user",
+                showId: false,
+              })),
+              h(Table.Td, {}, h(IdChip, { id: member.user_id, label: "user" })),
+              h(TimeCell, { ms: member.joined_at_ms }),
               h(
                 Table.Td,
                 {},
-                h("strong", {}, member.display_name || member.username || member.user_id),
-                member.username ? h("small", { className: "muted" }, ` @${member.username}`) : null,
-              ),
-              h(
-                Table.Td,
-                {},
-                h("code", {}, member.user_id),
-                " ",
-                h(IconButton, {
-                  action: "copy",
-                  label: `Copy user ID ${member.user_id}`,
-                  onClick: () => navigator.clipboard.writeText(member.user_id),
-                }),
-              ),
-              h(Table.Td, {}, asDate(member.joined_at_ms)),
-              h(
-                Table.Td,
-                {},
-                member.is_banned
-                  ? "Currently banned"
-                  : member.is_current
-                    ? "Current"
-                    : member.ever_banned
-                      ? "Previously banned"
-                      : "Departed",
-                member.is_banned && member.current_ban_reason
-                  ? h("small", { className: "muted" }, ` · Current reason: ${member.current_ban_reason}`)
-                  : null,
+                h("div", { className: "ban-reason-cell" },
+                  h(EntryBadge, {
+                    table: MEMBER_STATES,
+                    value: member.is_banned ? "banned" : member.is_current ? "current" : member.ever_banned ? "ever_banned" : "departed",
+                  }),
+                  member.is_banned && member.current_ban_reason
+                    ? h(BanReasonText, { text: `Current reason: ${member.current_ban_reason}` })
+                    : null),
               ),
               h(
                 Table.Td,
@@ -996,18 +1005,12 @@ export function createMembersTab(deps) {
                 }),
               ),
             );
-          emptyMembersCell = members.length
-            ? null
-            : h(Table.Td, { colSpan: 5, className: "muted" }, emptyMembersText());
-          setMemberRows(members.length
-            ? { rows: members, renderRow }
-            : { fallback: h(Table.Tr, {}, emptyMembersCell) });
-        } catch (_error) {
+          showsEmpty = !members.length;
+          setMemberRows(members.length ? { rows: members, renderRow } : stateRow());
+        } catch (cause) {
           if (!aliveHere() || request !== listRequest) return;
           setPagination({ first: !after, next: true, label: "" });
-          setMemberRows({
-            fallback: h(Table.Tr, {}, h(Table.Td, { colSpan: 5, className: "err", role: "alert" }, "Could not load members. Refresh to retry.")),
-          });
+          setMemberRows(stateRow({ error: cause instanceof Error ? cause : new Error(String(cause)) }));
         } finally {
           if (aliveHere() && request === listRequest) setProgress(null);
         }
@@ -1093,7 +1096,7 @@ export function createMembersTab(deps) {
           if (cursor) {
             setDetailParts([
               ...parts,
-              h(
+              h("div", { className: "row" }, h(
                 ActionButton,
                 {
                   size: "sm",
@@ -1103,7 +1106,7 @@ export function createMembersTab(deps) {
                   },
                 },
                 "More history",
-              ),
+              )),
             ]);
           } else {
             if (!(page.entries || []).length)
@@ -1122,7 +1125,7 @@ export function createMembersTab(deps) {
       const invalidateResults = () => {
         ++listRequest;
         listAbort?.abort();
-        emptyMembersCell = null;
+        showsEmpty = false;
         ++detailRequest;
         detailAbort?.abort();
         after = "";
@@ -1131,7 +1134,7 @@ export function createMembersTab(deps) {
         shownPage = { number: 1, offset: 0, rows: 0 };
         setPagination({ first: true, next: true, label: "" });
         setProgress(null);
-        setMemberRows({ fallback: h(Table.Tr, {}, h(Table.Td, { colSpan: 5 }, "Loading members…")) });
+        setMemberRows(stateRow({ loading: true }));
         setDetailParts([]);
       };
       handlers.current = {
@@ -1164,9 +1167,7 @@ export function createMembersTab(deps) {
           listAbort?.abort();
           setProgress(null);
           setPagination({ first: !after, next: true, label: "" });
-          setMemberRows({
-            fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 5, role: "status" }, "Loading canceled. Refresh to try again.")),
-          });
+          setMemberRows(stateRow({ canceled: true }));
         },
       };
       const visibility = () => {
@@ -1201,38 +1202,39 @@ export function createMembersTab(deps) {
       null,
       pageHeader(
         "Members",
-        "Search saved member identities and known join dates. Default order is newest join first.",
+        "Saved members and their join dates.",
+        h(ActionButton, { variant: "default", size: "sm", onClick: () => handlers.current.refresh?.() }, "Refresh"),
       ),
       h(MemberImportStatus, { store: syncView }),
       h(
         SentinelCard,
-        { component: "section" },
+        { component: "section", className: "sf-data-card" },
         h(
           "div",
           { className: "sf-card-body" },
           h(ListControls, { controls }),
           h(
             "div",
-            { className: "row" },
-            h(ActionButton, { variant: "default", onClick: () => handlers.current.refresh?.() }, "Refresh"),
+            { className: "row list-pagination" },
             h(
               ActionButton,
-              { variant: "default", disabled: pagination.first, onClick: () => handlers.current.first?.() },
+              { variant: "default", size: "sm", disabled: pagination.first, onClick: () => handlers.current.first?.() },
               "First page",
             ),
             h(
               ActionButton,
-              { variant: "default", disabled: pagination.next, onClick: () => handlers.current.next?.() },
+              { variant: "default", size: "sm", disabled: pagination.next, onClick: () => handlers.current.next?.() },
               "Next page",
             ),
-            h("span", { className: "muted", "aria-live": "polite" }, pagination.label),
+            h("span", { className: "muted", role: "status" }, pagination.label),
           ),
           progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
           renderPagedTable({
             headings: [
               ...MEMBERS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
-              "History",
+              "Actions",
             ],
+            className: "record-table",
             rows: memberRows.rows,
             renderRow: memberRows.renderRow ?? (() => h(Table.Tr, null)),
             fallback: memberRows.fallback,

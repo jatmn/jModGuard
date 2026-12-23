@@ -635,29 +635,36 @@ test('the ban dialog locks all submitted options until acknowledgment or failure
   });
 });
 
-test('Bot actions names ban requests and explains their results', async () => {
+test('Bot actions names requests and people and explains results', async () => {
   const revoked = 'Refused: you no longer have permission for this action.';
   const ban = user_id => ({ kind: 'ban', user_id, reason: 'x', delete_message_days: 0 });
   const requests = [
-    ['Ban 4242', 'failed', 'bot_missing_permissions', ban('4242'), 'Discord refused: jModGuard lacks Ban Members or its role is too low.'],
-    ['Ban 4343', 'succeeded', 'banned', ban('4343'), 'Banned in Discord.'],
-    ['member_ban: 5555', 'failed', 'permission_revoked', { kind: 'set_log_channel', event: 'member_ban', channel_id: '5555' }, revoked],
-    ['Member sync: resume', 'failed', 'permission_revoked', { kind: 'member_sync', operation: 'resume' }, revoked],
-    ['Ban 4444', 'failed', 'permission_revoked', ban('4444'), revoked],
-    ['Unban 4444', 'failed', 'permission_revoked', { kind: 'unban', user_id: '4444', reason: 'x' }, revoked],
+    ['Ban', 'SSpam Bot4242', 'failed', 'bot_missing_permissions', ban('4242'), 'FailedDiscord refused: jModGuard lacks Ban Members or its role is too low.'],
+    ['Ban', '?Unknown user4343', 'succeeded', 'banned', ban('4343'), 'SucceededBanned in Discord.'],
+    ['Log channel', 'Member ban#mod-log5555', 'failed', 'permission_revoked', { kind: 'set_log_channel', event: 'member_ban', channel_id: '5555' }, `Failed${revoked}`],
+    ['Log channel', 'Member joinClear the channel', 'pending', null, { kind: 'set_log_channel', event: 'member_join', channel_id: null }, 'QueuedNo result yet.'],
+    ['Log channel', 'Member joinClear the channel', 'cancelled', 'cancelled_before_execution', { kind: 'set_log_channel', event: 'member_join', channel_id: null }, 'CancelledCancelled on request.'],
+    ['Member import', 'Resume', 'uncertain', 'worker_outcome_unknown', { kind: 'member_sync', operation: 'resume' }, 'Outcome unknownThe bot stopped before it saved a result. Check Discord.'],
+    ['Unban', '?Unknown user4343', 'failed', 'new_outcome_code', { kind: 'unban', user_id: '4343', reason: 'x' }, 'FailedNew outcome code'],
   ];
-  const h = harness(async () => response(requests.map(([, state, outcome, action], index) => (
-    { ...queuedAction(state), id: `job-${index}`, created_at: 1790000000, outcome, action }
-  ))));
+  const lookups = [];
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/members/names')) lookups.push(JSON.parse(options.body).user_ids);
+    return response(url.endsWith('/members/names') ? { 4242: 'Spam Bot', '123456789012345678': 'Kit Mod' }
+      : url.endsWith('/server-names') ? { channels: [{ id: '5555', name: 'mod-log', kind: 'text' }] }
+        : requests.map(([, , state, outcome, action], index) => ({ ...queuedAction(state), id: `job-${index}`, created_at: 1790000000, outcome, action })));
+  });
   h.app.state.config = { enrollment_id: 'membership' };
   const panel = h.app.tabActions();
   await settle();
   const rows = [...panel.querySelectorAll('tbody tr')];
   assert.equal(rows.length, requests.length);
-  for (const [index, [name, , , , result]] of requests.entries()) {
-    assert.equal(textOf(rows[index].cells[1]), name);
-    assert.equal(textOf(rows[index].cells[4]), result, name);
+  for (const [index, [name, target, , , , result]] of requests.entries()) {
+    const [time, ...cells] = rows[index].cells;
+    assert.deepEqual(cells.slice(0, 4).map(textOf), [name, target, 'KKit Mod123456789012345678', result]);
+    assert.match(textOf(time.querySelector('.time-exact')), /2026/, 'the exact time needs no hover');
   }
+  assert.deepEqual(lookups, [['4242', '123456789012345678', '4343']], 'one read names everyone');
 });
 
 const setupGuide = h => h.document.querySelector('#content .setup-guidance');

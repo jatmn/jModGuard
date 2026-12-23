@@ -987,6 +987,25 @@ function assertClasses(node, label, present, retired) {
   for (const name of retired) assert.equal(node.classList.contains(name), false, `${label} has no daisy .${name}`);
 }
 
+test('Records pages share one header, card layout and list state rows', async () => {
+  const lists = { tabBans: 'bans', tabMembers: 'members', tabActions: 'bot actions', tabCases: 'cases', TabDeletions: 'deletion requests' };
+  const nothing = { bans: [], cases: [], members: [], names: {}, requests: [] };
+  for (const [tab, what] of Object.entries(lists)) for (const down of [false, true]) {
+    const h = harness(async url => (url.endsWith('/member-sync') ? response({ status: 'complete' })
+      : down ? readFailure(503, 'store is down') : response(url.endsWith('/actions') ? [] : nothing)));
+    Object.assign(h.app.state, { tab: 'members', config: { enrollment_id: 'membership' } });
+    const panel = h.app[tab]();
+    const row = () => panel.querySelector('.sf-data-card tbody tr').textContent;
+    assert.equal(row(), `Loading ${what}…`);
+    await settle();
+    if (down) assert.equal(row(), `Could not load ${what}: store is down`);
+    else assert.match(row(), /^No /, what);
+    const header = panel.querySelector('.page-header');
+    assert.deepEqual([...header.parentElement.children].filter(n => n !== header && !n.matches('.sf-card')), [], `${what}: everything sits in a card`);
+    assert.equal([...header.querySelectorAll('button')].at(-1).textContent, 'Refresh', what);
+  }
+});
+
 test('DataTables use Mantine striping and row borders without daisy classes', async () => {
   const { fetchImpl } = caseFixture();
   const h = harness(fetchImpl);
@@ -995,7 +1014,7 @@ test('DataTables use Mantine striping and row borders without daisy classes', as
   assert.equal(region.getAttribute('aria-label'), 'Scrollable data table');
   const caseTable = region.querySelector('table');
   const retired = ['table', 'table-zebra'];
-  assertClasses(caseTable, 'case DataTable', ['mantine-Table-table', 'case-table'], retired);
+  assertClasses(caseTable, 'case DataTable', ['mantine-Table-table', 'record-table'], retired);
   assert.equal(caseTable.style.getPropertyValue('--table-striped-color'), 'var(--panel2)');
   assert.equal(caseTable.style.getPropertyValue('--table-border-color'), 'var(--shell-border)');
   assertClasses(caseTable.querySelector('tbody'), 'case DataTable body', ['mantine-Table-tbody'], []);

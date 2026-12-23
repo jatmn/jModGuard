@@ -1565,7 +1565,7 @@ for (const [label, payload, expectRows, pattern] of [
   ['50 summaries', () => {
     const ids = Array.from({ length: 50 }, (_, i) => String(i + 1).padStart(32, '0'));
     return { cases: ids, summaries: Object.fromEntries(ids.map(id => [id, { action: 'ban', outcome: 'succeeded', subject_id: '9007199254740993', occurred_at_ms: 1 }])) };
-  }, 50, /BanSucceeded9007199254740993Not recorded/],
+  }, 50, /BanSucceeded\?Unknown user9007199254740993Not recorded/],
   ['missing summary', () => ({ cases: ['a'.repeat(32)] }), 1, /aaaaaaaa.*Summary unavailable/],
 ]) test(`Cases renders ${label} with one list request`, async () => {
   const calls = [];
@@ -1588,13 +1588,12 @@ for (const mode of ['empty', 'timeout', 'refresh error']) test(`Cases loading tr
       : new Promise(done => { resolve = done; });
   });
   const panel = h.app.tabCases();
-  assert.match(panel.querySelector('[role="status"]').textContent, /Loading cases/);
-  assert.equal(panel.querySelector('table'), null, 'hide the empty table while loading');
+  assert.match(panel.querySelector('tbody [role="status"]').textContent, /Loading cases/);
   if (mode === 'empty') {
     resolve(response({ cases: [], summaries: {} }));
     await settle();
     assert.deepEqual([calls.length, panel.querySelector('[role="status"]')], [1, null]);
-    assert.match(textOf(panel), /No selected cases on this page/);
+    assert.match(textOf(panel), /No cases recorded/);
     return;
   }
   await settle();

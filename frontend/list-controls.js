@@ -528,19 +528,41 @@ export function ListSortHeading({ column, controls }) {
   return h(Table.Th, { scope: "col", "aria-sort": active ? (dir === "asc" ? "ascending" : "descending") : undefined },
     h(UnstyledButton, { type: "button", className: "list-sort", title: column.title, onClick: () => controls.sortBy(column) },
       column.label,
-      active && column.orderLabels?.[dir] ? h("span", { className: "muted list-sort-order" }, column.orderLabels[dir]) : null,
       active ? h(Icon, {
         name: dir === "asc" ? "chevron-up" : "chevron-down",
         intent: "neutral",
         className: "list-sort-mark",
       }) : null,
+      active && column.orderLabels?.[dir] ? h("span", { className: "muted list-sort-order" }, column.orderLabels[dir]) : null,
     ),
   );
 }
 
-/** @param {{ controls: ListControlsHandle, empty: import("react").ReactNode, filtered: import("react").ReactNode, colSpan: number }} props */
-export function ListEmptyRow({ controls, empty, filtered, colSpan }) {
-  return h(Table.Tr, null, h(Table.Td, { colSpan, className: "muted" }, controls.filtered() ? filtered : empty));
+/**
+ * The one row a list shows instead of records: canceled, failed, loading or empty.
+ *
+ * @param {{
+ *   colSpan: number,
+ *   what: string,
+ *   empty: import("react").ReactNode,
+ *   filtered?: import("react").ReactNode,
+ *   controls?: ListControlsHandle,
+ *   result?: { canceled?: boolean, error?: { message: string } | null, loading?: boolean },
+ * }} props
+ */
+export function ListStateRow({ colSpan, what, empty, filtered, controls, result = {} }) {
+  const failed = !result.canceled && result.error;
+  return h(Table.Tr, null, h(Table.Td, {
+    colSpan,
+    className: failed ? "err" : "muted",
+    role: failed ? "alert" : result.canceled || result.loading ? "status" : undefined,
+  }, result.canceled
+    ? "Loading canceled. Refresh to try again."
+    : failed
+      ? `Could not load ${what}: ${failed.message}`
+      : result.loading
+        ? `Loading ${what}…`
+        : controls?.filtered() ? filtered : empty));
 }
 
 /**

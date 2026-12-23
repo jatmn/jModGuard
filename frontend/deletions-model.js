@@ -16,13 +16,13 @@ export const DELETION_METHODS = [
   ["other_channel", "Another reply from that account"],
 ];
 
-/** @type {Record<DeletionState, { label: string, badge: string }>} */
+/** @type {Record<DeletionState, import("./case-format.js").CaseActionStyle>} */
 export const DELETION_STATES = {
-  verifying: { label: "Waiting for verification", badge: "badge-warning" },
-  verified: { label: "Verified, waiting for confirmation", badge: "badge-info" },
-  queued: { label: "In progress", badge: "badge-info" },
-  attention: { label: "Needs attention", badge: "badge-error" },
-  complete: { label: "Complete", badge: "badge-success" },
+  verifying: { label: "Waiting for verification", badge: "badge-warning", icon: "clock" },
+  verified: { label: "Verified, waiting for confirmation", badge: "badge-info", icon: "user-check" },
+  queued: { label: "In progress", badge: "badge-info", icon: "refresh" },
+  attention: { label: "Needs attention", badge: "badge-error", icon: "alert-circle" },
+  complete: { label: "Complete", badge: "badge-success", icon: "check-circle" },
 };
 
 /** @type {Record<string, string>} */
