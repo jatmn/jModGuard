@@ -1589,7 +1589,12 @@ export function createRulesTab(deps) {
       h(RuleScope, { rule, names, onChange: refresh, pending }),
       h(
         AdministratorSection,
-        { owner: isBotOwner(), hint: "A global change affects every server without its own setting for this rule." },
+        {
+          owner: isBotOwner(),
+          hint: `A global save changes this rule on every server that has no setting of its own for it.${
+            getGuildId() === "0" ? "" : " It also removes this server's own setting, so this server follows the global rule."
+          }`,
+        },
         field("Applies to", scopeSelect(scopeSelRef)),
       ),
     );

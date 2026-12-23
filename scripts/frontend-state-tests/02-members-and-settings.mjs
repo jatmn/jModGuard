@@ -1997,7 +1997,9 @@ test('velocity promotion marks a replacement of the original browser number', as
   const { calls, field, type, save } = await ruleEditor('velocity', params, {
     owner: true, record: { guild_override: editorRule('velocity', 'velocity', { params }).effective },
   });
-  assert.equal(field('Applies to').closest('section').getAttribute('aria-label'), 'Administrator');
+  const admin = field('Applies to').closest('section');
+  assert.equal(admin.getAttribute('aria-label'), 'Administrator');
+  assert.match(admin.textContent, /removes this server's own setting/);
   field('Applies to').value = 'global';
   await type(MAX_MESSAGES, '1');
   await save();
@@ -2005,13 +2007,12 @@ test('velocity promotion marks a replacement of the original browser number', as
   assert.deepEqual([scope, cleared, replaced, data.params.max_messages], ['global', true, true, 1]);
 });
 
-test('managers and View as get no Applies to picker and save for this server', async () => {
-  for (const options of [{}, { owner: true, preview: { profile: 'manage' } }]) {
-    const { modal, calls, save } = await ruleEditor('mention_spam', {}, options);
-    assert.doesNotMatch(textOf(modal), /Administrator|Applies to/);
-    await save();
-    assert.deepEqual(calls.map(({ scope }) => scope), ['guild']);
-  }
+test('only the bot owner gets the Applies to picker; a manager saves for this server', async () => {
+  const preview = await ruleEditor('mention_spam', {}, { owner: true, preview: { profile: 'manage' } });
+  const { modal, calls, save } = await ruleEditor('mention_spam', {});
+  for (const editor of [preview.modal, modal]) assert.doesNotMatch(textOf(editor), /Administrator|Applies to/);
+  await save();
+  assert.deepEqual(calls.map(({ scope }) => scope), ['guild']);
 });
 
 for (const [params, expected] of [
