@@ -422,7 +422,7 @@ const inspectedRule = h => inspector(h).querySelector('#sf-rule-inspector-title'
 
 const inspectedCommand = h => inspector(h).querySelector('#sf-cmd-inspector-title').textContent;
 
-const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelector(`.sf-tri[aria-label="${rule} inspector mode"]`), label);
+const setInspectedMode = (h, rule, label) => clickButton(h.document.querySelector(`.sf-tri[aria-label="${rule} mode"]`), label);
 
 const diffRows = h => Object.fromEntries([...inspector(h).querySelectorAll('.sf-diff-table tbody tr, .editor-section')]
   .map(row => [row.querySelector('th, h4').textContent, row.textContent]));
@@ -1060,7 +1060,7 @@ test('workspace cards and emptyPanel render Sentinel Paper cards without daisy c
   });
   await nav(h, 'badwords');
   const badwordsCards = [...h.document.querySelectorAll('#content .sf-card')];
-  assert.equal(badwordsCards.length, 4, 'badwords renders status, add, table, and collapsible tester Sentinel cards');
+  assert.equal(badwordsCards.length, 5, 'badwords renders status, add, table, collapsible tester and notes Sentinel cards');
   for (const card of badwordsCards) {
     assertClasses(card, 'badwords card', ['mantine-Paper-root'], []);
     assert.equal(card.getAttribute('data-with-border'), 'true', 'card has Paper border');

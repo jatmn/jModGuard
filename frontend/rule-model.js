@@ -563,6 +563,10 @@ export function spamRuleBan(rule) {
   return (rule.actions || []).find((action) => action.action === "ban") || (rule.actions || [])[0] || { action: "ban", purge_last_hour: true };
 }
 
+// The bot runs this one step for Known spam, whatever steps the rule stores (known_spam::action).
+/** @type {readonly RuleActionStep[]} */
+export const KNOWN_SPAM_ACTIONS = [{ at: 1, action: "ban", purge_last_hour: true, reason: "Known spam message" }];
+
 // The "then" half of a rule summary, in the bot's terms.
 /**
  * @param {string} ruleId
@@ -575,6 +579,15 @@ export function ruleOutcomeFor(ruleId, rule, spamBan) {
   return ruleOutcome(rule);
 }
 
+// What a rule that is off or in dry-run does instead; empty for a live rule.
+/**
+ * @param {boolean | undefined} enabled
+ * @param {boolean | undefined} dryRun
+ */
+export function ruleStateText(enabled, dryRun) {
+  return !enabled ? "Off: the rule is ignored." : dryRun ? "Dry-run: only logs." : "";
+}
+
 /**
  * @param {string} trigger
  * @param {string} outcome
@@ -582,8 +595,7 @@ export function ruleOutcomeFor(ruleId, rule, spamBan) {
  * @param {boolean | undefined} dryRun
  */
 export function ruleSummaryText(trigger, outcome, enabled, dryRun) {
-  const state = !enabled ? " Off: the rule is ignored." : dryRun ? " Dry-run: only logs." : "";
-  return `${trigger}: ${outcome}.${state}`;
+  return `${trigger}: ${outcome}. ${ruleStateText(enabled, dryRun)}`.trimEnd();
 }
 
 // Weakest first; log and channel_reply rank below all of these (action_rank in src/custom_rules.rs).

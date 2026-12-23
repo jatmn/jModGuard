@@ -1,8 +1,8 @@
 /**
  * Automod rules workbench tab (tabRules, ruleCard, RuleWorkbenchInspector),
- * shared rule editor chrome (RuleSummary, EditorSection, RuleEditorHeader),
- * and rule editor modals (RuleEditor, CustomRuleEditor, OnboardingTrapEditor,
- * BanOptions, RuleAction), plus quick-switch and toggle save helpers.
+ * shared rule editor chrome (RuleSummary, EditorSection), the list pages' rule
+ * card (RuleStatusCard), and rule editor modals (RuleEditor, CustomRuleEditor,
+ * OnboardingTrapEditor, BanOptions, RuleAction), plus the quick-switch save.
  */
 import React, { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "./api-client.js";
@@ -14,6 +14,7 @@ import {
   CHANNEL_REPLY_DEFAULT,
   CUSTOM_RULE_ACTIONS,
   CUSTOM_RULE_KINDS,
+  KNOWN_SPAM_ACTIONS,
   MEDIA_RULE_PRESET,
   ONBOARDING_TRAP_GUIDE,
   ONBOARDING_TRAP_RULE,
@@ -28,6 +29,7 @@ import {
   newMediaRuleDraft,
   ruleOutcomeFor,
   ruleParamRows,
+  ruleStateText,
   ruleStepPhrase,
   ruleSummaryText,
   setSpamRuleMode,
@@ -372,30 +374,6 @@ function RuleToggles({
       disabled: disabled || dryRunDisabled,
       onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ e) => onDryRun(e.target.checked),
     }),
-  );
-}
-
-/**
- * @param {{
- *   title: string,
- *   enabled: boolean,
- *   dryRun: boolean,
- *   dryRunDisabled?: boolean,
- *   enabledDisabled?: boolean,
- *   disabled?: boolean,
- *   requireChannels?: boolean,
- *   hasChannels?: boolean,
- *   onEnabled: (on: boolean) => void,
- *   onDryRun: (on: boolean) => void,
- *   dryRunRef?: React.Ref<HTMLInputElement>,
- * }} props
- */
-export function RuleEditorHeader({ title, ...toggleProps }) {
-  return h(
-    "div",
-    { className: "rule-editor-header" },
-    h("div", { className: "rule-editor-title" }, h("span", { className: "eyebrow" }, "AUTOMOD RULE"), h("h3", { className: "sf-card-title" }, title)),
-    h(RuleToggles, toggleProps),
   );
 }
 
@@ -1683,6 +1661,99 @@ export function createRulesTab(deps) {
     );
   }
 
+  // The parts the workbench inspector and the list pages' rule card share: the rule's name, source
+  // and Off/Dry/Live control, then its steps and who it skips.
+  /** @param {{ record: RuleConfigRowWire, titleId: string }} props */
+  function RuleHead({ record, titleId }) {
+    const mode = quickRuleState(record);
+    return h(
+      "div",
+      { className: "sf-bento-head" },
+      h(
+        "div",
+        { className: "rule-heading" },
+        h("h3", { id: titleId }, record.name),
+        h(
+          "div",
+          { className: "tag-group" },
+          record.guild_override && h(Badge, { component: "span", className: "badge" }, "server override"),
+          !record.guild_override && record.global && h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global"),
+          !record.global && h(Badge, { component: "span", className: "badge" }, "server only"),
+        ),
+      ),
+      canEditSettings() && !isPreview() && h(
+        "div",
+        { className: "sf-tri", role: "group", "aria-label": `${record.name} mode` },
+        ...RULE_MODES.map(([target, label]) =>
+          h(
+            ActionButton,
+            {
+              component: UnstyledButton,
+              key: target,
+              type: "button",
+              className: mode === target ? `sf-tri-${target}` : "",
+              "aria-pressed": mode === target ? "true" : "false",
+              onClick: () => quickSetRuleMode(record, target),
+            },
+            label,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** @param {{ rule: RuleConfig, names: ServerNamesState, actions?: RuleConfig["actions"] }} props */
+  function RuleEnforcement({ rule, names, actions = rule.actions }) {
+    return h(
+      React.Fragment,
+      null,
+      h("div", { className: "sf-sub-heading" }, "Escalation & actions"),
+      h(RuleSteps, { actions }),
+      h("div", { className: "sf-sub-heading" }, "Exemptions"),
+      h(RuleExemptions, { rule, names }),
+    );
+  }
+
+  // The rule behind Badwords, Known spam or Known-bad images. It adds in words what the shared
+  // parts leave out: the trigger, and what the rule does while it is inactive, off or in dry-run.
+  /** @param {{ record: RuleConfigRowWire | undefined, trigger: string }} props */
+  function RuleStatusCard({ record, trigger }) {
+    const rule = record?.effective;
+    const exempt = React.useMemo(() => canonicalRuleExemptions(rule), [rule]);
+    const [names] = useServerNames(
+      exempt.whitelist_users,
+      exempt.whitelist_roles.length + exempt.whitelist_channels.length + exempt.include_channels.length > 0,
+    );
+    if (!record || !rule) return null;
+    const spam = spamRule(record.rule_id);
+    const note = spam && !spamConfigured(record.rule_id, rule)
+      ? `${record.name} is inactive. Open it to convert it.`
+      : [
+          ruleStateText(rule.enabled, rule.dry_run),
+          // In dry-run these rules store a log step in place of the steps they run live.
+          spam && rule.dry_run && `Live: ${ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule))}.`,
+        ].filter(Boolean).join(" ");
+    return h(
+      SentinelCard,
+      { component: "section", className: "list-card list-status", "aria-labelledby": "list-rule-title" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h("span", { className: "eyebrow" }, "AUTOMOD RULE"),
+        h(RuleHead, { record, titleId: "list-rule-title" }),
+        note && h("p", { className: "muted" }, note),
+        h("div", { className: "sf-sub-heading" }, "Trigger"),
+        h("p", null, `${trigger}.`),
+        h(RuleEnforcement, { rule, names, actions: record.rule_id === "known_spam" ? KNOWN_SPAM_ACTIONS : rule.actions }),
+        canEditSettings() && h(
+          "div",
+          { className: "sf-card-actions" },
+          h(ActionButton, { variant: "default", onClick: () => editRule(record) }, "Edit actions & exemptions"),
+        ),
+      ),
+    );
+  }
+
   function automodLogChannel() {
     const id = String((getConfig()?.log_channels ?? []).find((l) => l.event === "automod")?.effective ?? "0");
     return id === "0" ? null : id;
@@ -1712,40 +1783,7 @@ export function createRulesTab(deps) {
     return h(
       SentinelCard,
       { component: "section", className: "sf-wb-inspector", "aria-labelledby": "sf-rule-inspector-title" },
-      h(
-        "div",
-        { className: "sf-bento-head" },
-        h(
-          "div",
-          { className: "rule-heading" },
-          h("h3", { id: "sf-rule-inspector-title" }, record.name),
-          h(
-            "div",
-            { className: "tag-group" },
-            record.guild_override && h(Badge, { component: "span", className: "badge" }, "server override"),
-            !record.guild_override && glob && h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global"),
-            !glob && h(Badge, { component: "span", className: "badge" }, "server only"),
-          ),
-        ),
-        editable && h(
-          "div",
-          { className: "sf-tri", role: "group", "aria-label": `${record.name} inspector mode` },
-          ...RULE_MODES.map(([target, label]) =>
-            h(
-              ActionButton,
-              {
-                component: UnstyledButton,
-                key: target,
-                type: "button",
-                className: mode === target ? `sf-tri-${target}` : "",
-                "aria-pressed": mode === target ? "true" : "false",
-                onClick: () => quickSetRuleMode(record, target),
-              },
-              label,
-            ),
-          ),
-        ),
-      ),
+      h(RuleHead, { record, titleId: "sf-rule-inspector-title" }),
       h(
         "div",
         { className: "sf-bento-head" },
@@ -1817,10 +1855,7 @@ export function createRulesTab(deps) {
         ? h(
             React.Fragment,
             null,
-            h("div", { className: "sf-sub-heading" }, "Escalation & actions"),
-            h(RuleSteps, { actions: eff.actions }),
-            h("div", { className: "sf-sub-heading" }, "Exemptions"),
-            h(RuleExemptions, { rule: eff, names }),
+            h(RuleEnforcement, { rule: eff, names }),
             h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
             h("p", { className: "muted" }, `Log channel: ${logDest}`),
             logSamples.length === 0 &&
@@ -2099,23 +2134,5 @@ export function createRulesTab(deps) {
     );
   }
 
-  // A header toggle saves the effective rule with that one change, the same write
-  // the rule editor's Save makes with its default "This server" scope.
-  /**
-   * @param {RuleConfigRowWire} record
-   * @param {{ enabled?: boolean, dry_run?: boolean }} change
-   */
-  async function saveRuleToggle(record, change) {
-    const rule = /** @type {MutableRuleDraft} */ (JSON.parse(JSON.stringify(record.effective)));
-    if ("dry_run" in change && spamRule(record.rule_id)) {
-      setSpamRuleMode(rule, record.rule_id, !change.dry_run, (key) => Number(rule.params?.[key]), spamRuleBan(rule));
-    }
-    Object.assign(rule, change);
-    await reloadAfter(
-      () => api(`/api/guilds/${getGuildId()}/rules/${record.rule_id}`, "PUT", { scope: "guild", data: rule, clear_guild_override: false }),
-      () => toast("Rule saved", "success"),
-    );
-  }
-
-  return { tabRules, ruleCard, editRule, saveRuleToggle };
+  return { tabRules, ruleCard, editRule, RuleStatusCard };
 }
