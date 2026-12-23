@@ -473,31 +473,32 @@ export function createEnrollmentTabs(deps) {
             h("span", { className: "muted", role: "status" }, `${servers.length.toLocaleString()} ${servers.length === 1 ? "server" : "servers"}`),
             h(LastUpdated, { result }),
           ),
-          renderPagedTable({
+          // Every row stays in the page, so the browser's Find covers the whole directory.
+          h(DataTable, {
             className: "record-table server-table",
             headings: ["Server", "Added by", "Members", "Added", "Status", ...(owner ? ["Actions"] : [])],
-            rows: servers.length ? servers : null,
-            fallback: h(ListStateRow, {
-              result, colSpan: owner ? 6 : 5, what: "the directory", empty: "No servers yet. The bot appears here when someone adds it to a server.",
-            }),
-            renderRow: (server) => h(
-              Table.Tr,
-              { key: server.guild_id },
-              h(Table.Td, null, h(ServerCell, { id: server.guild_id, name: server.name, icon: server.icon_hash })),
-              h(Table.Td, null, server.added_by
-                ? h(BanPersonCell, { person: banPerson(server.added_by, null, server.added_by_name, null), label: "user" })
-                : h(NoPersonCell, { text: "Unknown" })),
-              h(Table.Td, null, server.member_count == null ? h("span", { className: "muted" }, "Unknown") : Number(server.member_count).toLocaleString()),
-              h(TimeCell, { ms: server.joined_at_ns ? Number(server.joined_at_ns) / 1e6 : null }),
-              h(Table.Td, null, h(EntryBadge, { table: DIRECTORY_STATES, value: directoryState(server, Boolean(receipts[server.guild_id])) })),
-              owner && h(Table.Td, null, server.active && h(IconButton, {
-                action: "leave",
-                label: "Remove",
-                disabled: Boolean(receipts[server.guild_id]),
-                onClick: () => requestRemoval(server),
-              })),
-            ),
-          }),
+          }, servers.length
+            ? servers.map((server) => h(
+                Table.Tr,
+                { key: server.guild_id },
+                h(Table.Td, null, h(ServerCell, { id: server.guild_id, name: server.name, icon: server.icon_hash })),
+                h(Table.Td, null, server.added_by
+                  ? h(BanPersonCell, { person: banPerson(server.added_by, null, server.added_by_name, null), label: "user" })
+                  : h(NoPersonCell, { text: "Unknown" })),
+                h(Table.Td, null, server.member_count == null ? h("span", { className: "muted" }, "Unknown") : Number(server.member_count).toLocaleString()),
+                h(TimeCell, { ms: server.joined_at_ns ? Number(server.joined_at_ns) / 1e6 : null }),
+                h(Table.Td, null, h(EntryBadge, { table: DIRECTORY_STATES, value: directoryState(server, Boolean(receipts[server.guild_id])) })),
+                owner && h(Table.Td, null, server.active && h(IconButton, {
+                  action: "leave",
+                  label: "Remove",
+                  disabled: Boolean(receipts[server.guild_id]),
+                  onClick: () => requestRemoval(server),
+                })),
+              ))
+            : h(ListStateRow, {
+                result, colSpan: owner ? 6 : 5, what: "the directory", empty: "No servers yet. The bot appears here when someone adds it to a server.",
+              }),
+          ),
         ),
       ),
       installUrl && h(NotesCard, { notes: ["After adding a server in Discord, refresh this list to see it."] }),
@@ -861,7 +862,7 @@ export function createEnrollmentTabs(deps) {
               value: status,
             }),
           ),
-          metaItems.length > 0 && h("div", { className: "sf-enrollment-meta" }, ...metaItems.map((item, index) =>
+          h("div", { className: "sf-enrollment-meta" }, h(IdChip, { id: guild.id, label: "server" }), ...metaItems.map((item, index) =>
             h(React.Fragment, { key: item.key },
               index > 0 && h("span", { className: "sf-enrollment-sep", "aria-hidden": "true" }, " · "),
               item.node,
@@ -962,36 +963,36 @@ export function createEnrollmentTabs(deps) {
         "Manage Discord servers where you have permission to enroll or remove jModGuard.",
         h(ActionButton, { variant: "default", size: "sm", onClick: refresh }, "Refresh"),
       ),
-      selected && h(
-        "section",
-        { className: "alert alert-warning setup-guidance", "aria-label": "Server enrollment" },
-        h("strong", null, selected.guild.name),
-        h("span", null, selected.detail || MANAGED_SERVER_STATUS[selected.status]?.label),
-        h(ActionButton, {
-          size: "sm",
-          variant: "default",
-          onClick: () => {
-            if (!visible.includes(selected)) flushSync(() => setQuery(""));
-            const id = nextAction ? `enrollment-${nextAction}-${selected.guild.id}` : `enrollment-${selected.guild.id}`;
-            document.getElementById(id)?.focus();
-          },
-        }, nextAction ? `Go to “${ENROLLMENT_ACTIONS[nextAction]}”` : "Show server"),
-      ),
-      notices.length > 0 && h(
-        "div",
-        { className: "sf-enrollment-notices" },
-        ...notices.map((notice) =>
-          h(
-            "p",
-            { key: notice.key, className: `alert ${notice.tone} sf-enrollment-notice`, role: "status" },
-            h(Icon, { name: notice.icon, intent: notice.intent }),
-            h("span", { className: "sf-enrollment-notice-copy" }, notice.text),
-          ),
-        ),
-      ),
       h(
         ListCard,
         { title: "Discord servers" },
+        selected && h(
+          "section",
+          { className: "alert alert-warning setup-guidance", "aria-label": "Server enrollment" },
+          h("strong", null, selected.guild.name),
+          h("span", null, selected.detail || MANAGED_SERVER_STATUS[selected.status]?.label),
+          h(ActionButton, {
+            size: "sm",
+            variant: "default",
+            onClick: () => {
+              if (!visible.includes(selected)) flushSync(() => setQuery(""));
+              const id = nextAction ? `enrollment-${nextAction}-${selected.guild.id}` : `enrollment-${selected.guild.id}`;
+              document.getElementById(id)?.focus();
+            },
+          }, nextAction ? `Go to “${ENROLLMENT_ACTIONS[nextAction]}”` : "Show server"),
+        ),
+        notices.length > 0 && h(
+          "div",
+          { className: "sf-enrollment-notices" },
+          ...notices.map((notice) =>
+            h(
+              "p",
+              { key: notice.key, className: `alert ${notice.tone} sf-enrollment-notice`, role: "status" },
+              h(Icon, { name: notice.icon, intent: notice.intent }),
+              h("span", { className: "sf-enrollment-notice-copy" }, notice.text),
+            ),
+          ),
+        ),
         entries.length === 0
           ? h(ListStateText, {
               result,

@@ -1040,6 +1040,8 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.match(guide().textContent, /Pending community.*Awaiting approval/);
   assert.equal(guide().querySelector('button').textContent, 'Show server');
+  assert.deepEqual([...content.querySelectorAll('.alert')].filter(n => !n.closest('.list-card')), [], 'notices sit in the card');
+  assert.ok(row(pending).querySelector(`[aria-label="Copy server ID ${pending.id}"]`));
   assert.match(row(pending).textContent, /Awaiting approval/);
   assert.match(row(notInvited).textContent, /Bot not invited.*Request enrollment/);
   assert.match(row(notEnrolled).textContent, /Not enrolled.*Request enrollment/);
@@ -1243,7 +1245,7 @@ test('Your servers default sort agrees with the available actions across grants 
         ? [['Request enrollment'], ['Request enrollment'], ['Remove from system'], [], []]
         : [['Remove from system'], [], [], [], []];
       assert.deepEqual(rows.map(row => row.querySelector('.sf-enrollment-name').textContent), names);
-      assert.deepEqual(rows.map(row => [...row.querySelectorAll('button')].map(btn => btn.textContent)), buttons);
+      assert.deepEqual(rows.map(row => [...row.querySelectorAll('.sf-enrollment-actions button')].map(btn => btn.textContent)), buttons);
     }
   }
 });
@@ -1251,7 +1253,7 @@ test('Your servers default sort agrees with the available actions across grants 
 test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {
   const { reads, hold } = heldReads();
   const { content } = await enrollmentView({ enrollments: hold });
-  const state = () => content.querySelector('.list-card p');
+  const state = () => content.querySelector('.list-card p:not(.alert)');
   assert.deepEqual([state().getAttribute('role'), state().textContent], ['status', 'Loading your servers…']);
 
   // Resolve to empty list + denied admin notice.

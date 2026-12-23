@@ -320,8 +320,10 @@ test('Bot servers directory renders facts, leave icon, and repeat enrollment acr
   assertIconAction(iconAction(dir.panel, 'Remove'), 'leave', 'Remove');
   assert.equal(dir.panel.querySelectorAll('button[aria-label="Remove"]').length, 1, 'a departed server has nothing to remove');
 
-  let servers = [directoryServer];
+  let servers = Array.from({ length: 500 }, (_, index) => ({ ...directoryServer, guild_id: String(index + 1) }));
   const enroll = await ownerDirectoryHarness({ servers: () => servers, installUrl: INSTALL_URL });
+  assert.equal(enroll.panel.querySelectorAll('tbody tr').length, 500, 'the browser can find any server on the page');
+  servers = [directoryServer];
   const addServer = (root) => findNode(root, n => n.localName === 'a' && n.textContent === 'Add server');
   const link = addServer(enroll.panel);
   assert.deepEqual([enroll.calls[0].method, link?.getAttribute('href'), link.target, link.relList.contains('noopener')], ['POST', INSTALL_URL, '_blank', true]);
