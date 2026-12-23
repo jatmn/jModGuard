@@ -357,8 +357,8 @@ export function createIdPicker(deps) {
       /** @type {string[]} */
       const typed = [];
       // A pasted list may be one ID per line, which the box turns into spaces.
-      for (const part of raw.split(/[,\s]+/)) {
-        const parsed = parseSnowflake(part);
+      for (const part of raw.split(/[,\s]+/).filter(Boolean)) {
+        const parsed = parseSnowflake(part, kind);
         if (!parsed) {
           setError(
             kind === "user" && names.status !== "unavailable"
@@ -370,6 +370,7 @@ export function createIdPicker(deps) {
         typed.push(parsed);
       }
       setError("");
+      setText("");
       if (single) {
         const last = typed.at(-1);
         if (last) update([last]);
@@ -384,7 +385,6 @@ export function createIdPicker(deps) {
         }
         update(next);
       }
-      setText("");
       clearSearch();
       return true;
     };

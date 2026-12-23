@@ -620,7 +620,7 @@ test('access-role saves normalize role mentions, enforce icons, and share revisi
 test('Settings roles put back or typed and cleared leave nothing unsaved', async () => {
   const s = await settingsRolesHarness({ caseDeleteRoles: ['7', '8'], useRenderTab: true });
   const box = () => s.rows()[0].querySelector('input');
-  await setCaseRoles(s.h, '8, 7');
+  await setCaseRoles(s.h, '8, <@&7>,');
   assert.equal(s.h.app.isDirty(), false);
   await setControl(box(), '55');
   assert.equal(s.h.app.isDirty(), true);
@@ -633,6 +633,16 @@ test('Settings roles put back or typed and cleared leave nothing unsaved', async
   await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
   await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
   assert.deepEqual([s.values(), Object.keys(s.h.app.currentDrafts())], [[['', 'dashboard']], ['settings:access-roles']]);
+  // The saved role again, in the new row, with an ID still typed.
+  await setControl(box(), '111111111111111111');
+  await fire(box(), 'keydown', { key: 'Enter' });
+  assert.equal(s.h.app.isDirty(), false);
+  await fire(button(s.panel(), 'Add role'), 'click');
+  await setControl(s.rows()[1].querySelector('input'), '111111111111111111');
+  await fire(s.rows()[1].querySelector('input'), 'keydown', { key: 'Enter' });
+  await setControl(s.rows()[1].querySelector('input'), '55');
+  await fire(iconAction(s.rows()[0], 'Remove role'), 'click');
+  assert.deepEqual([s.values(), box().value, s.h.app.isDirty()], [[['111111111111111111', 'dashboard']], '55', true]);
 });
 
 test('access-role drafts survive unrelated Settings saves and stay locked during delayed saves', async () => {

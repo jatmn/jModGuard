@@ -244,7 +244,9 @@ export function createSettingsTab(deps) {
       const values = (items) => items.map(({ role_id, level }) => `${role_id} ${level}`).sort().join();
       const nextDrafts = { ...currentDrafts() };
       if (removed) delete nextDrafts[textKey(removed)];
-      if (baselineRows !== null && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
+      // A new row with text still typed in it stays, so that text is not lost.
+      const typing = next.some(({ key }) => textKey(key) in nextDrafts && !baselineRows?.some((row) => row.key === key));
+      if (baselineRows !== null && !typing && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
       else nextDrafts[draftKey] = { value: next, group: "access-roles" };
       ui.set({ drafts: nextDrafts, edits: Object.keys(nextDrafts).length > 0 ? "dirty" : "clean" });
     };

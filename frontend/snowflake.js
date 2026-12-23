@@ -2,16 +2,21 @@
  * Pure Discord snowflake and ID-list parsers shared across workspace editors.
  */
 
+const MENTIONS = { user: /^<@!?(\d+)>$/, role: /^<@&(\d+)>$/, channel: /^<#(\d+)>$/ };
+
 /**
+ * With a `kind`, a mention or link of another kind is refused.
+ *
  * @param {unknown} raw
+ * @param {keyof typeof MENTIONS} [kind]
  * @returns {string}
  */
-export function parseSnowflake(raw) {
+export function parseSnowflake(raw, kind) {
   const text = String(raw ?? "").trim();
   if (!text) return "";
-  const mention = text.match(/^<(?:#|@!?|@&)(\d+)>$/);
+  const mention = text.match(kind ? MENTIONS[kind] : /^<(?:#|@!?|@&)(\d+)>$/);
   if (mention?.[1]) return mention[1];
-  const url = text.match(/discord(?:app)?\.com\/channels\/\d+\/(\d+)/i);
+  const url = kind && kind !== "channel" ? null : text.match(/discord(?:app)?\.com\/channels\/\d+\/(\d+)/i);
   if (url?.[1]) return url[1];
   return /^\d+$/.test(text) ? text : "";
 }
