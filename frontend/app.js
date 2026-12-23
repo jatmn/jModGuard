@@ -676,6 +676,7 @@ const rulesUi = createRulesTab({
   getConfig: currentConfig,
   getGuildId: currentGuildId,
   getWorkbenchView,
+  isBotOwner,
   isPreview,
   itemKey,
   loadConfig,

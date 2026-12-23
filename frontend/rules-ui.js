@@ -197,6 +197,7 @@ const h = React.createElement;
  *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules"> & { readonly log_channels?: readonly { readonly event: string, readonly effective: string | null }[], readonly templates?: GuildConfigResponseWire["templates"] },
  *   getGuildId: () => string,
  *   getWorkbenchView: (guildId: string, enrollmentId: string | null) => RulesWorkbenchViewState,
+ *   isBotOwner: () => boolean,
  *   isPreview: () => boolean,
  *   itemKey: (item: object) => number,
  *   loadConfig: () => Promise<boolean | undefined>,
@@ -291,8 +292,8 @@ function customRulePhrase(rule, names) {
 }
 
 // #621: every automod rule editor has the same layout: a live plain-language
-// summary, then Trigger, Actions, Exceptions and Scope sections, with rarely
-// used options under Advanced. Only the Trigger section differs between rules.
+// summary, then Trigger, Actions, Exceptions and Scope sections. Built-in rules
+// end with the owner's Administrator section. Only Trigger differs between rules.
 
 /** @param {{ text: string }} props */
 export function RuleSummary({ text }) {
@@ -317,6 +318,13 @@ export function EditorSection({ title, status, hint, className = "", children })
     hint ? h("p", { className: "field-help" }, hint) : null,
     children,
   );
+}
+
+// Settings that reach beyond this server, last on their page in a red box. Only
+// the bot owner sees them; the API refuses the same changes from anyone else.
+/** @param {{ owner: boolean, hint: string, children?: React.ReactNode }} props */
+export function AdministratorSection({ owner, hint, children }) {
+  return owner ? h(EditorSection, { title: "Administrator", hint, className: "admin-section" }, children) : null;
 }
 
 // Enabled and Dry-run sit in the header as toggles; their labels stay the
@@ -415,6 +423,7 @@ export function createRulesTab(deps) {
     getConfig,
     getGuildId,
     getWorkbenchView,
+    isBotOwner,
     isPreview,
     itemKey,
     loadConfig,
@@ -577,33 +586,22 @@ export function createRulesTab(deps) {
     );
   }
 
+  // Shared Scope section: where the rule checks.
   /**
    * @param {{
    *   rule: MutableRuleDraft,
    *   names: ServerNamesState,
    *   onChange: () => void,
    *   pending: Set<PendingIdFlushFn>,
-   *   includePicker?: boolean,
-   *   children?: React.ReactNode,
+   *   hint?: string,
+   *   channelKinds?: ServerNamesState["mediaPresetChannelKinds"],
    * }} props
    */
-  function RuleAdvanced({ rule, names, onChange, pending, includePicker = true, children }) {
+  function RuleScope({ rule, names, onChange, pending, hint = "Leave empty to check every channel.", channelKinds }) {
     return h(
-      "details",
-      { className: "editor-advanced" },
-      h("summary", null, "Advanced"),
-      includePicker
-        ? h(IdPicker, {
-            kind: "channel",
-            label: "Only check these channels",
-            hint: "Leave empty to check every channel.",
-            ids: rule.include_channels,
-            names,
-            onChange,
-            pending,
-          })
-        : null,
-      children,
+      EditorSection,
+      { title: "Scope", hint },
+      h(IdPicker, { kind: "channel", label: "Only check these channels", ids: rule.include_channels, names, channelKinds, onChange, pending }),
     );
   }
 
@@ -1123,56 +1121,46 @@ export function createRulesTab(deps) {
               "Add action",
             )
           : null,
+        h(
+          "div",
+          { className: "row" },
+          !actions.some((action) => action.action === "log")
+            ? h(FieldCheckbox, {
+                className: "checkbox-label",
+                label: "Post to automod log",
+                defaultChecked: rule.log_automod,
+                onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ e) => {
+                  rule.log_automod = e.target.checked;
+                },
+              })
+            : null,
+          h(FieldCheckbox, {
+            className: "checkbox-label",
+            label: "Open a case",
+            defaultChecked: rule.open_case,
+            onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ e) => {
+              rule.open_case = e.target.checked;
+            },
+          }),
+        ),
+        kind === "honeypot_role"
+          ? h("p", { className: "field-help" }, "For a hidden case, turn on Open a case and turn off Post to automod log.")
+          : null,
       ),
       h(RuleExceptions, { rule, names, rememberUser, onChange: refresh, pending }),
-      h(
-        EditorSection,
-        { title: "Scope" },
-        preset
-          ? h(IdPicker, {
-              kind: "channel",
-              label: "Only check these channels",
-              hint: "Pick a channel with direct text chat. Choices appear after the bot shares the channel list.",
-              ids: rule.include_channels,
-              names,
-              channelKinds: names.mediaPresetChannelKinds,
-              pending,
-              onChange: () => {
-                if (!rule.include_channels.length) rule.enabled = false;
-                refresh();
-              },
-            })
-          : h("p", { className: "field-help" }, "Custom rules apply to this server only."),
-        h(
-          RuleAdvanced,
-          { rule, names, onChange: refresh, pending, includePicker: !preset },
-          h(
-            "div",
-            { className: "row checkbox-group" },
-            !actions.some((action) => action.action === "log")
-              ? h(FieldCheckbox, {
-                  className: "checkbox-label",
-                  label: "Post to automod log",
-                  defaultChecked: rule.log_automod,
-                  onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ e) => {
-                    rule.log_automod = e.target.checked;
-                  },
-                })
-              : null,
-            h(FieldCheckbox, {
-              className: "checkbox-label",
-              label: "Open a case",
-              defaultChecked: rule.open_case,
-              onChange: (/** @type {React.ChangeEvent<HTMLInputElement>} */ e) => {
-                rule.open_case = e.target.checked;
-              },
-            }),
-          ),
-          kind === "honeypot_role"
-            ? h("p", { className: "field-help" }, "For a hidden case, turn on Open a case and turn off Post to automod log.")
-            : null,
-        ),
-      ),
+      h(RuleScope, {
+        rule,
+        names,
+        pending,
+        hint: preset
+          ? "Pick a channel with direct text chat. Choices appear after the bot shares the channel list."
+          : "Custom rules apply to this server only. Leave empty to check every channel.",
+        channelKinds: preset ? names.mediaPresetChannelKinds : undefined,
+        onChange: () => {
+          if (preset && !rule.include_channels.length) rule.enabled = false;
+          refresh();
+        },
+      }),
     );
   }
 
@@ -1382,7 +1370,6 @@ export function createRulesTab(deps) {
     const [names, rememberUser] = useServerNames(rule.whitelist_users);
     const pending = useRef(/** @type {Set<PendingIdFlushFn>} */ (new Set())).current;
     const scopeSelRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
-    const scopeSel = scopeSelect(scopeSelRef);
     /**
      * @param {string} key
      * @param {string} value
@@ -1530,9 +1517,8 @@ export function createRulesTab(deps) {
                   return;
                 }
                 if (!flushPendingIds(pending)) return;
-                const scopeEl = scopeSelRef.current;
-                if (!scopeEl) return;
-                const scope = scopeEl.value;
+                // Without the owner's picker, a save is for this server.
+                const scope = scopeSelRef.current?.value ?? "guild";
                 const guildId = getGuildId();
                 const saved = await api(`/api/guilds/${guildId}/rules/${r.rule_id}`, "PUT", {
                   scope,
@@ -1600,11 +1586,16 @@ export function createRulesTab(deps) {
       ),
       actions,
       h(RuleExceptions, { rule, names, rememberUser, onChange: refresh, pending }),
+      h(RuleScope, { rule, names, onChange: refresh, pending }),
       h(
-        EditorSection,
-        { title: "Scope", className: "rule-scope" },
-        field("Applies to", scopeSel),
-        h(RuleAdvanced, { rule, names, onChange: refresh, pending }),
+        AdministratorSection,
+        {
+          owner: isBotOwner(),
+          hint: `A global save changes this rule on every server that has no setting of its own for it.${
+            getGuildId() === "0" ? "" : " It also removes this server's own setting, so this server follows the global rule."
+          }`,
+        },
+        field("Applies to", scopeSelect(scopeSelRef)),
       ),
     );
   }
