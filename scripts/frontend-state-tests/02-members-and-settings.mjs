@@ -24,11 +24,13 @@ import {
   iconAction,
   memberLabelled,
   memberView,
+  pickerChips,
   pickerLabelled,
   queuedAction,
   ruleSaveHarness,
   runMemberPoll,
   setCaseRoles,
+  settleMemberSearch,
   settingsHarness,
   visibility,
 } from './shared.mjs';
@@ -1144,6 +1146,8 @@ const logConfig = (...rows) => ({
   log_channels: rows.length ? rows : [logRow()],
 });
 const ignoreConfig = (users = []) => logConfig(logRow('message_edit', '111', { ignore: { users, channels: [] } }));
+const logCard = (h, index = 0) => h.document.querySelectorAll('.log-channel-card')[index];
+const logBox = (h, label, index) => pickerLabelled(logCard(h, index), label);
 const lookups = puts => puts.map(({ headers }) => headers['x-jmodguard-save-lookup']);
 const saveIds = puts => puts.map(({ headers }) => headers['x-jmodguard-save']);
 
@@ -1152,8 +1156,8 @@ const lostSaves = {
   ignore: {
     tab: 'logchannels', path: '/logfilters/message_edit', button: 'Save ignores', typed: '9007199254740993', current: '9007199254740995', initialReads: 0,
     config: () => ignoreConfig(),
-    enter: (h, ids) => typeValue(h.elements.find(n => n.localName === 'textarea'), ids),
-    shown: h => h.elements.find(n => n.localName === 'textarea').value,
+    enter: (h, ids) => typeValue(logBox(h, 'Ignored members and bots'), ids),
+    shown: h => pickerChips(logCard(h), 'Ignored members and bots').join().replace(/\D/g, ''),
     acknowledged: { ignore: { users: ['9007199254740993'], channels: [] } },
     read(url) {
       assert.ok(url.endsWith('/config'), url);
@@ -1183,7 +1187,7 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
         if (++writes === 1) throw new Error('acknowledgement lost');
         return response({ revision: 'revision-4' });
       }
-      if (url.endsWith('/server-names')) return response({});
+      if (/\/server-names$/.test(url) || (kind === 'ignore' && /names$/.test(url))) return response({});
       const initial = ++reads <= editor.initialReads;
       const current = editor.read(url, initial);
       if (unavailable && !initial) throw new Error('current value unavailable');
@@ -1194,6 +1198,7 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
     h.app.state.tab = editor.tab;
     h.app.renderTab();
     await settle();
+    if (kind === 'ignore') await fire(h.document.querySelectorAll('.sf-log-nav-btn')[1], 'click');
     await editor.enter(h, editor.typed);
     await clickContent(h, editor.button);
     await clickContent(h, editor.button);
@@ -1231,7 +1236,6 @@ for (const [kind, editor] of Object.entries(lostSaves)) for (const failRead of [
 const queuedLogChannel = (id = 'log-job', channelId = '222') => ({
   ...queuedAction(), id, action: { kind: 'set_log_channel', event: 'member_join', channel_id: channelId },
 });
-const channelInputs = h => h.elements.filter(n => n.localName === 'input' && n.getAttribute('placeholder') === 'Channel ID, #mention or link');
 const isReceiptRead = url => url.endsWith('/actions');
 
 function logPage(respond, { config = logConfig(), queued = [], confirm, asyncRoot } = {}) {
@@ -1242,15 +1246,18 @@ function logPage(respond, { config = logConfig(), queued = [], confirm, asyncRoo
 }
 
 test('queued log-channel saves clear dirty state and survive in-app navigation', async () => {
-  let confirmations = 0;
+  let confirmations = 0, sent;
   const { h, row } = logPage((url, options) => {
     if (isReceiptRead(url)) return response([{ id: 'log-job', state: 'succeeded' }]);
+    if (options.method === 'PUT') sent = JSON.parse(options.body);
     return response(options.method === 'PUT' && url.endsWith('/logchannels/member_join') ? queuedLogChannel() : []);
   }, { config: { ...configuredDashboard(), enrollment_id: 'membership', log_channels: [logRow()] }, confirm: () => { confirmations += 1; return false; } });
   h.app.navigate('logchannels');
-  channelInputs(h)[0].value = '222';
-  h.app.markDirty();
+  await settle();
+  await typeValue(logBox(h, 'Destination channel'), '<#222>');
+  assert.equal(h.app.isDirty(), true);
   await clickContent(h, 'Set');
+  assert.deepEqual([sent.channel_id, 'scope' in sent], ['222', false]);
   assert.deepEqual([row().effective, row().pending_action.id, h.app.isDirty()], ['222', 'log-job', false]);
   h.app.navigate('analytics');
   assert.equal(confirmations, 0);
@@ -1272,20 +1279,36 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
 test('log channel ignore editor saves user and channel IDs as strings', async () => {
   const calls = [];
   const ignore = { users: ['9007199254740993', '9007199254740995'], channels: ['9007199254740997'] };
-  const { h, row } = logPage((url, opts) => { calls.push({ url, opts }); return response({ ignore }); }, { config: ignoreConfig() });
+  const { h, row } = logPage((url, opts) => {
+    if (/names$/.test(url)) return response({});
+    calls.push({ url, opts });
+    return response({ ignore });
+  }, { config: ignoreConfig() });
   h.app.state.tab = 'logchannels';
   h.app.renderTab();
-  const fields = () => h.elements.filter(n => n.localName === 'textarea');
-  fields()[0].value = '9007199254740993\n<@9007199254740995>';
-  fields()[1].value = '<#9007199254740997>';
+  await settle();
+  const ignores = () => logCard(h).querySelector('details');
+  assert.equal(ignores().open, false, 'the full list keeps ignores closed');
+  assert.match(textOf(ignores()), /None/);
+  await fire(h.document.querySelectorAll('.sf-log-nav-btn')[1], 'click');
+  await typeValue(logBox(h, 'Ignored members and bots'), '9007199254740993 <@9007199254740995>, ');
+  await typeValue(logBox(h, 'Ignored channels'), '<#9007199254740997>');
   await clickContent(h, 'Save ignores');
   assert.match(calls[0].url, /\/logfilters\/message_edit$/);
   assert.deepEqual(JSON.parse(calls[0].opts.body), ignore);
   assert.equal(calls[0].opts.headers['x-jmodguard-enrollment'], 'membership');
   assert.deepEqual(JSON.parse(JSON.stringify(row().ignore)), ignore);
-  fields()[0].value = 'OtherBot';
-  await clickContent(h, 'Save ignores');
-  assert.equal(calls.length, 1, 'names must be rejected before calling the API');
+  assert.match(textOf(ignores().querySelector('summary')), /2 members, 1 channel$/);
+  await fire(h.document.querySelector('ul[aria-label="Ignored members and bots"] button'), 'click');
+  assert.equal(h.app.isDirty(), true);
+  await typeValue(logBox(h, 'Ignored members and bots'), `${ignore.users[0]}, `);
+  await fire(logBox(h, 'Ignored members and bots'), 'keydown', { key: 'Enter' });
+  assert.equal(h.app.isDirty(), false, 'a member taken out and put back is no change');
+  for (const wrong of ['OtherBot', '<#9007199254740997>']) {
+    await typeValue(logBox(h, 'Ignored members and bots'), wrong);
+    await clickContent(h, 'Save ignores');
+    assert.equal(calls.length, 1, `${wrong} must be rejected before calling the API`);
+  }
 });
 
 test('queued log-channel receipts reconcile without a configuration refresh', async () => {
@@ -1315,18 +1338,47 @@ test('configuration reload preserves an admitted log-channel intent', async () =
 
 test('terminal log receipt repaints while retaining an unrelated row draft', async () => {
   const pending = queuedLogChannel();
-  const { h } = logPage(() => response([{ ...pending, state: 'succeeded', outcome: 'log_channel_set' }]),
-    { config: logConfig(logRow(), logRow('member_leave', '444')), queued: [pending] });
+  let nameReads = 0;
+  const { h } = logPage(url => {
+    if (url.endsWith('/server-names')) nameReads += 1;
+    if (url.endsWith('/config')) return response(logConfig(logRow('member_join', '777'), logRow('member_leave', '888')));
+    return response([{ ...pending, state: 'succeeded', outcome: 'log_channel_set' }]);
+  }, { config: logConfig(logRow(), logRow('member_leave', '444')), queued: [pending] });
   const queuedBadge = () => h.elements.find(n => n.localName === 'span' && n.textContent === 'queued');
   h.app.state.tab = 'logchannels';
   h.app.renderTab();
+  await settle();
   assert.ok(queuedBadge(), 'the admitted row starts queued');
-  await typeValue(channelInputs(h)[1], '555');
+  await typeValue(logBox(h, 'Destination channel', 1), '555');
   await h.app.reconcileQueuedLogChannel(pending);
   await settle();
-  assert.equal(channelInputs(h)[1].value, '555');
+  assert.equal(logBox(h, 'Destination channel', 1).value, '555');
   assert.equal(h.app.isDirty(), true);
   assert.equal(queuedBadge(), undefined);
+  assert.equal(nameReads, 1, 'one name read serves every card and later repaints');
+  await clickContent(h, 'Refresh configuration');
+  assert.equal(nameReads, 2, 'a refresh also reads new channel names');
+  assert.deepEqual([logBox(h, 'Destination channel', 1).value, h.app.isDirty()], ['555', true]);
+  assert.deepEqual([...h.document.querySelectorAll('.sf-log-nav-dest')].map(textOf), ['2/2 set', '777', '888']);
+});
+
+test('a member search kept across Refresh configuration runs again', async () => {
+  const { h } = logPage(url => {
+    if (/names$/.test(url)) return response({});
+    return response(url.includes('/members?') ? { members: [{ user_id: '7', display_name: 'Helper' }] } : ignoreConfig());
+  }, { config: ignoreConfig() });
+  h.app.state.tab = 'logchannels';
+  h.app.renderTab();
+  await settle();
+  const ignores = logCard(h).querySelector('details');
+  ignores.open = true;
+  await fire(ignores, 'toggle');
+  await typeValue(logBox(h, 'Ignored members and bots'), 'help');
+  await clickContent(h, 'Refresh configuration');
+  assert.equal(logCard(h).querySelector('details').open, true, 'unsaved ignores stay in view');
+  await settleMemberSearch(h);
+  await settle();
+  assert.equal(textOf(logCard(h).querySelector('ul.picker-results')), 'Helper7');
 });
 
 test('failed authoritative log read stays unresolved for retry', async () => {
@@ -1341,6 +1393,7 @@ test('failed authoritative log read stays unresolved for retry', async () => {
 
 for (const asyncRoot of [false, true]) test(`terminal request-key replay restores authoritative mapping (async React: ${asyncRoot})`, async () => {
   const { h, row } = logPage((url, options) => {
+    if (/names$/.test(url)) return response({});
     if (options.method === 'PUT') return response({ ...queuedLogChannel(), state: 'failed', outcome: 'invalid_channel' });
     assert.ok(!isReceiptRead(url), 'terminal acknowledgment must not be rediscovered');
     return response(logRow());
@@ -1348,8 +1401,7 @@ for (const asyncRoot of [false, true]) test(`terminal request-key replay restore
   h.app.state.tab = 'logchannels';
   h.app.renderTab();
   await settle();
-  channelInputs(h)[0].value = '222';
-  h.app.markDirty();
+  await typeValue(logBox(h, 'Destination channel'), '222');
   await clickContent(h, 'Set');
   assert.deepEqual([h.app.isDirty(), row().effective, row().pending_action], [false, '111', null]);
 });

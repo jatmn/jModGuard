@@ -363,7 +363,6 @@ body { background: var(--bg); }
 .event-heading { display: flex; flex-direction: column; gap: .25rem; }
 .event-heading code { font-size: .75rem; }
 .template-card { min-width: 0; }
-.log-channel-card { min-width: 0; }
 .template-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 .template-workspace .field { margin: 0; }
 .template-input .mantine-Textarea-input { min-height: 14rem; line-height: 1.6; resize: vertical; }
@@ -391,18 +390,22 @@ body { background: var(--bg); }
   .template-card .admin-section > .field { grid-area: 1 / 2 / span 2; }
 }
 .editor-footer { display: flex; justify-content: flex-end; padding-top: .75rem; border-top: 1px solid var(--shell-border); }
-.routing-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; align-items: end; gap: .75rem; }
-.routing-fields .field { margin: 0; }
-.routing-fields .field label { margin: 0 0 .25rem; }
-.routing-actions { padding-bottom: .25rem; }
-.log-ignore-section { border-top: 1px solid var(--shell-border); padding-top: .75rem; }
-.log-ignore-section h4 { font-size: .875rem; font-weight: 700; margin-bottom: .375rem; }
-.ignore-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
-.ignore-fields textarea { min-height: 6rem; resize: vertical; }
-
-@media (max-width: 1100px) {
-  .routing-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-  .routing-actions { grid-column: 1 / -1; }
+/* Log channels: each card's name choice, ID box and buttons share a row, with the chosen channel under
+   them. In rem, so enlarged text stacks them. */
+.log-channel-card .event-heading { flex-flow: row wrap; align-items: baseline; gap: 0 .5rem; }
+.log-channel-card .id-picker { display: flex; flex-direction: column; gap: .25rem; }
+.routing-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+.routing-fields .picker-chips { margin: 0; }
+.log-ignore-section { border-top: 1px solid var(--shell-border); padding-top: .625rem; }
+.log-ignore-section > summary > .muted { font-weight: 400; }
+.ignore-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+@media (min-width: 48rem) {
+  .routing-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; }
+  .routing-fields > .id-picker { display: contents; }
+  .routing-fields > .id-picker > :not(.fieldset, .mantine-InputWrapper-root) { grid-column: 1 / -1; }
+  .routing-fields .fieldset:not(:has(+ .mantine-InputWrapper-root)) { grid-column: 1 / span 2; }
+  .routing-actions { grid-area: 1 / 3; }
+  .ignore-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 720px) {
   .dashboard-note { flex-direction: column; gap: .375rem; }
@@ -419,7 +422,7 @@ body { background: var(--bg); }
   .sf-confirm-footer .mantine-Button-inner { min-width: 0; overflow: visible; }
   .sf-confirm-footer .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center; line-height: 1.25; }
   .editor-columns { grid-template-columns: minmax(0, 1fr); }
-  .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
+  .template-workspace { grid-template-columns: minmax(0, 1fr); }
   .editor-footer { justify-content: flex-start; }
   .editor-footer .row { flex-wrap: wrap; }
 }
@@ -1108,7 +1111,12 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .sf-wb-search { flex: 1 1 14rem; min-width: 0; }
 .sf-workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: var(--ui-gap); align-items: start; }
-.sf-workbench-logs { grid-template-columns: minmax(14rem, .55fr) minmax(0, 1.45fr); }
+.sf-workbench-logs { grid-template-columns: minmax(0, 1fr); }
+/* In rem, so enlarged text stacks the event list, the cards and the notes. */
+@media (min-width: 60.0625rem) {
+  .sf-workbench-logs { grid-template-columns: minmax(14rem, .55fr) minmax(0, 1.45fr); grid-template-rows: auto 1fr; }
+  .sf-workbench-logs > .sf-wb-list { grid-area: 1 / 2 / span 2; }
+}
 /* The entry tables need more room than the inspectors above, so this split starts later. */
 .sf-workbench-list { grid-template-columns: minmax(0, 1fr); }
 @media (min-width: 1101px) {
@@ -1172,7 +1180,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-cmd-row-selected td { background: color-mix(in oklab, var(--accent) 7%, var(--panel)); }
 [data-theme="dark"] .sf-cmd-row-selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
 @media (max-width: 960px) {
-  .sf-workbench, .sf-workbench-logs { grid-template-columns: minmax(0, 1fr); }
+  .sf-workbench { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Your servers enrollment directory (#1128) */

@@ -1880,9 +1880,29 @@ async fn out_of_range_guild_ids_cannot_wrap_into_database_scopes() {
     assert_ne!(f.prefix(-1).await, "overflow");
 }
 
+async fn assert_global_log_channels_refused(f: &Fixture, refusal: &str) {
+    for (guild, scope) in [(10, "global"), (0, "guild")] {
+        let path = format!("/api/guilds/{guild}/logchannels/message_edit");
+        let clear = json!({"scope":scope,"request_id":action_key("log")});
+        let mut set = clear.clone();
+        set["channel_id"] = json!("123");
+        for (method, body) in [("PUT", &set), ("DELETE", &clear)] {
+            let error = f.json_is(method, &path, body, 400).await["error"].to_string();
+            assert!(error.contains(refusal), "{method} {path}: {error}");
+        }
+    }
+    for guild in [0, 10] {
+        let queued = db::recent_bot_actions(&f.app.db, guild).await.unwrap();
+        let stored = db::list_log_channels(&f.app.db, guild).await.unwrap();
+        assert!(queued.is_empty() && stored.is_empty(), "{refusal}: {guild}");
+    }
+}
+
 #[tokio::test]
 async fn configuration_crud_routes_use_scoped_writes_for_current_guild_and_global() {
     let f = Fixture::enrolled(true, &[10]).await;
+    // Log channels have no global mapping, so the bot owner is refused as well.
+    assert_global_log_channels_refused(&f, "log channels must be configured per guild").await;
     let rule = crate::defaults::default_rules().remove(0);
     let command = crate::defaults::custom_command_fixture("fixture");
     for (guild, scope) in [(10, "guild"), (10, "global"), (0, "global")] {
@@ -1962,6 +1982,7 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
     assert!(error.contains("requires the configured bot owner"));
     let kept = db::get_settings(&f.app.db, 0).await.unwrap();
     assert_eq!(kept.prefix, "?");
+    assert_global_log_channels_refused(&f, "requires the configured bot owner").await;
     let stored = crate::defaults::default_rules().remove(0);
     db::upsert_rule(&f.app.db, 0, "velocity", &stored)
         .await
