@@ -1,18 +1,11 @@
 /**
  * Spam-list tabs: Badwords (tabBadwords), Known spam (tabKnownSpam), and
- * Known-bad images (tabKnownBadImages), plus their shared RuleStatusCard and
- * ListTable components.
+ * Known-bad images (tabKnownBadImages), plus their shared ListPage layout and
+ * ListTable component.
  */
 import React, { useRef, useState } from "react";
 import { Badge, Table } from "../tools/webui/mantine.js";
-import {
-  RULE_TRIGGERS,
-  ruleOutcomeFor,
-  ruleSummaryText,
-  spamConfigured,
-  spamRule,
-  spamRuleBan,
-} from "./rule-model.js";
+import { RULE_TRIGGERS } from "./rule-model.js";
 import { useStore } from "./state.js";
 import {
   DataTable,
@@ -121,23 +114,6 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {{
- *   title: string,
- *   enabled: boolean,
- *   dryRun: boolean,
- *   disabled?: boolean,
- *   onEnabled: (on: boolean) => void,
- *   onDryRun: (on: boolean) => void,
- * }} RuleEditorHeaderProps
- */
-
-/**
- * @typedef {{
- *   text: string,
- * }} RuleSummaryProps
- */
-
-/**
  * @template T
  * @typedef {{
  *   readonly key: string,
@@ -155,20 +131,16 @@ const h = React.createElement;
  *   FieldSelect: React.ComponentType<SpamListsFieldSelectProps>,
  *   FieldTextarea: React.ComponentType<SpamListsFieldTextareaProps>,
  *   IconButton: React.ComponentType<SpamListsIconButtonProps>,
- *   RuleEditorHeader: React.ComponentType<RuleEditorHeaderProps>,
- *   RuleSummary: React.ComponentType<RuleSummaryProps>,
+ *   RuleStatusCard: React.ComponentType<{ record: RuleConfigRowWire | undefined, trigger: string }>,
  *   api: (path: string, method?: string, body?: unknown) => Promise<unknown>,
  *   canEditSettings: () => boolean,
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
  *   currentDrafts: () => Record<string, DraftEntry>,
- *   editRule: (record: RuleConfigRowWire) => void,
  *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules" | "badwords" | "known_spam" | "known_bad_images">,
  *   getGuildId: () => string,
  *   getTab: () => string,
- *   handleEvent: (work: () => unknown, event?: unknown) => Promise<void>,
  *   isBotOwner: () => boolean,
  *   reloadAfter: <T>(work: () => Promise<T>, onSuccess?: (res: T) => void, capturedGuild?: string) => Promise<void>,
- *   saveRuleToggle: (record: RuleConfigRowWire, patch: { enabled?: boolean, dry_run?: boolean }) => Promise<void>,
  *   scopeSelect: (
  *     ref: React.Ref<HTMLSelectElement>,
  *     guildLabel?: string,
@@ -253,7 +225,7 @@ function BadwordTestResult({ result }) {
   );
 }
 
-// The toggles here run the whole Exact image spam rule, so the summary names both of its
+// The mode control here runs the whole Exact image spam rule, so the card names both of its
 // triggers: a listed image, and the same images posted across channels.
 /** @param {RuleDefWire} rule */
 function knownBadTrigger(rule) {
@@ -279,74 +251,50 @@ export function createSpamListTabs(deps) {
     FieldSelect,
     FieldTextarea,
     IconButton,
-    RuleEditorHeader,
-    RuleSummary,
+    RuleStatusCard,
     api,
     canEditSettings,
     confirmAction,
     currentDrafts,
-    editRule,
     getConfig,
     getGuildId,
     getTab,
-    handleEvent,
     isBotOwner,
     reloadAfter,
-    saveRuleToggle,
     scopeSelect,
     toast,
     ui,
   } = deps;
 
-  // Status header: Enabled and Dry-run toggles, the rule summary in the editor's
-  // words, and the editor for actions and exemptions.
-  /** @param {{ record: RuleConfigRowWire | undefined, trigger: string }} props */
-  function RuleStatusCard({ record, trigger }) {
-    // Remount the toggles after every save attempt so they show the saved state.
-    const [attempt, setAttempt] = useState(0);
-    if (!record) return null;
-    const rule = record.effective;
-    const inactive = spamRule(record.rule_id) && !spamConfigured(record.rule_id, rule);
-    /** @param {"enabled" | "dry_run"} key */
-    const toggle = (key) => (/** @type {boolean} */ on) =>
-      handleEvent(async () => {
-        try {
-          await saveRuleToggle(record, { [key]: on });
-        } finally {
-          setAttempt((value) => value + 1);
-        }
-      }, null);
+  // The three pages' shared layout: the rule and the notes beside the add form and the list.
+  // On narrow screens they stack, with the notes last.
+  /**
+   * @param {{
+   *   title: string,
+   *   detail: string,
+   *   ruleId: string,
+   *   trigger: (rule: RuleDefWire) => string,
+   *   notes: readonly string[],
+   *   notesExtra?: React.ReactNode,
+   *   children?: React.ReactNode,
+   * }} props
+   */
+  function ListPage({ title, detail, ruleId, trigger, notes, notesExtra, children }) {
+    const rule = (getConfig().rules || []).find((record) => record.rule_id === ruleId);
     return h(
-      SentinelCard,
-      { component: "section", className: "list-card list-status", "aria-label": "Rule status", "data-no-draft": true },
+      "div",
+      { className: "list-page" },
+      pageHeader(title, detail),
       h(
         "div",
-        { className: "sf-card-body" },
-        canEditSettings()
-          ? h(RuleEditorHeader, {
-              key: attempt,
-              title: record.name,
-              enabled: rule.enabled,
-              dryRun: rule.dry_run,
-              disabled: inactive,
-              onEnabled: toggle("enabled"),
-              onDryRun: toggle("dry_run"),
-            })
-          : h("h3", { className: "sf-card-title" }, record.name),
-        h(RuleSummary, {
-          text: inactive
-            ? `${record.name} is inactive. Open it to convert it.`
-            : ruleSummaryText(trigger, ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule)), rule.enabled, rule.dry_run),
-        }),
+        { className: "sf-workbench sf-workbench-list" },
+        h(RuleStatusCard, { record: rule, trigger: rule ? trigger(rule.effective) : "" }),
+        h("div", { className: "sf-stack list-main" }, children),
         h(
-          "div",
-          { className: "list-status-actions" },
-          record.guild_override
-            ? h(Badge, { component: "span", className: "badge override-tag" }, "server override")
-            : record.global
-              ? h(Badge, { component: "span", className: "badge badge-primary scope-tag" }, "global")
-              : null,
-          canEditSettings() && h(ActionButton, { variant: "default", onClick: () => editRule(record) }, "Edit actions & exemptions"),
+          ListCard,
+          { title: "Good to know" },
+          notesExtra,
+          h("ul", { className: "list-notes" }, ...notes.map((note) => h("li", { key: note }, note))),
         ),
       ),
     );
@@ -417,8 +365,10 @@ export function createSpamListTabs(deps) {
     );
   }
 
-  function badwordsRule() {
-    return (getConfig().rules || []).find((rule) => rule.rule_id === "badword");
+  function globalEntriesNote() {
+    return isBotOwner()
+      ? "Global entries apply to every server."
+      : "Global entries apply to every server. Only the bot owner can change them.";
   }
 
   /** @param {{ mode: string }} props */
@@ -445,25 +395,24 @@ export function createSpamListTabs(deps) {
     );
 
     return h(
-      "div",
-      { className: "list-page" },
-      pageHeader("Badwords (bypass-resistant)", "Block words and phrases in your server's messages."),
-      h(
-        "ul",
-        { className: "tag-group", "aria-label": "Words and phrases handle automatically" },
-        h("li", { className: "muted" }, "Words and phrases handle automatically:"),
-        ...BADWORD_AUTO_HANDLED.map(([label, title]) =>
-          h("li", { key: label, className: "badge", title }, label),
+      ListPage,
+      {
+        title: "Badwords (bypass-resistant)",
+        detail: "Block words and phrases in your server's messages.",
+        ruleId: "badword",
+        trigger: () => RULE_TRIGGERS.badword.phrase({}),
+        notes: [globalEntriesNote()],
+        notesExtra: h(
+          React.Fragment,
+          null,
+          h("p", { id: "badword-auto-handled", className: "field-help" }, "Words and phrases handle automatically:"),
+          h(
+            "ul",
+            { className: "picker-chips", "aria-labelledby": "badword-auto-handled" },
+            ...BADWORD_AUTO_HANDLED.map(([label, title]) => h("li", { key: label, className: "badge", title }, label)),
+          ),
         ),
-      ),
-      h(GoodToKnow, {
-        items: [
-          isBotOwner()
-            ? "Global entries apply to every server."
-            : "Global entries apply to every server. Only the bot owner can change them.",
-        ],
-      }),
-      h(RuleStatusCard, { record: badwordsRule(), trigger: RULE_TRIGGERS.badword.phrase({}) }),
+      },
       canEditSettings() && h(
         DraftCard,
         { group: "badwords", className: "list-card list-add" },
@@ -682,7 +631,6 @@ export function createSpamListTabs(deps) {
     const guildId = getGuildId();
     const cfg = getConfig();
     const rows = cfg.known_spam || [];
-    const rule = (cfg.rules || []).find((r) => r.rule_id === "known_spam");
     // The chosen form is view state, not an edit: it lives with the baselines, so it
     // survives the remount after each save and resets on leaving the page.
     const kind = useStore(ui, ({ draftBaselines }) => String(draftBaselines["known-spam:kind"] || "sample"));
@@ -735,21 +683,20 @@ export function createSpamListTabs(deps) {
     };
     const sample = kind === "sample";
     return h(
-      "div",
-      { className: "list-page" },
-      pageHeader("Known spam", "Ban members who post spam you've already confirmed."),
-      h(GoodToKnow, {
-        items: [
+      ListPage,
+      {
+        title: "Known spam",
+        detail: "Ban members who post spam you've already confirmed.",
+        ruleId: "known_spam",
+        trigger: () => RULE_TRIGGERS.known_spam.phrase({}),
+        notes: [
           "The first match bans the member and deletes their messages from the last hour.",
           "In dry-run, matches are only logged.",
-          "The rule below turns the list on or off and sets who is skipped.",
+          "The automod rule turns the list on or off and sets who is skipped.",
           "This server and global each hold up to 1024 entries, samples and URL patterns combined.",
-          isBotOwner()
-            ? "Global entries apply to every server."
-            : "Global entries apply to every server. Only the bot owner can change them.",
+          globalEntriesNote(),
         ],
-      }),
-      h(RuleStatusCard, { record: rule, trigger: RULE_TRIGGERS.known_spam.phrase({}) }),
+      },
       canEditSettings() && h(
         DraftCard,
         { group: "known-spam", className: "list-card list-add" },
@@ -916,21 +863,21 @@ export function createSpamListTabs(deps) {
     const guildId = getGuildId();
     const cfg = getConfig();
     const rows = cfg.known_bad_images || [];
-    const rule = (cfg.rules || []).find((r) => r.rule_id === "attachment_flood");
     if (guildId === "0") return h("p", { className: "muted" }, "Known-bad images are managed per server. Select a server.");
     return h(
-      "div",
-      { className: "list-page" },
-      pageHeader("Known-bad images", "Ban images you've already confirmed as spam."),
-      h(GoodToKnow, {
-        items: [
+      ListPage,
+      {
+        title: "Known-bad images",
+        detail: "Ban images you've already confirmed as spam.",
+        ruleId: "attachment_flood",
+        trigger: knownBadTrigger,
+        notes: [
           "A listed image matches the first time it's posted.",
           "Uses the Exact image spam rule: in dry-run it only logs, otherwise it deletes the message and bans the member.",
           "Up to 1024 images per server.",
           "Only the image's fingerprint (hash) and your note are kept, never the image.",
         ],
-      }),
-      h(RuleStatusCard, { record: rule, trigger: rule ? knownBadTrigger(rule.effective) : "" }),
+      },
       canEditSettings() && h(
         DraftCard,
         { group: "known-bad-images", className: "list-card list-add" },

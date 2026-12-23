@@ -62,7 +62,6 @@ import { createModerationListTabs } from "./moderation-lists-ui.js";
 import { createOwnerOpsTabs } from "./owner-ops-ui.js";
 import {
   EditorSection,
-  RuleEditorHeader,
   RuleSummary,
   createRulesTab,
 } from "./rules-ui.js";
@@ -691,7 +690,7 @@ const rulesUi = createRulesTab({
   trackDraft,
   useServerNames,
 });
-const { tabRules, editRule, saveRuleToggle } = rulesUi;
+const { tabRules, RuleStatusCard } = rulesUi;
 
 const { TabDatabaseUsage, TabPlatformAnalytics, TabBotResources } = createOwnerOpsTabs({
   ActionButton,
@@ -871,20 +870,16 @@ const { tabBadwords, tabKnownSpam, tabKnownBadImages } = createSpamListTabs({
   FieldSelect,
   FieldTextarea,
   IconButton,
-  RuleEditorHeader,
-  RuleSummary,
+  RuleStatusCard,
   api,
   canEditSettings,
   confirmAction,
   currentDrafts,
-  editRule,
   getConfig: currentConfig,
   getGuildId: currentGuildId,
   getTab: () => state.tab ?? "",
-  handleEvent,
   isBotOwner,
   reloadAfter,
-  saveRuleToggle,
   scopeSelect,
   toast,
   ui,

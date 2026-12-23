@@ -2125,10 +2125,10 @@ test('a late authoritative mapping rate limit preserves its deadline after navig
 // --- Section 9: Badwords, List pages, Known spam and Template preview ---
 
 const LIST_RULES = () => [
-  { rule_id: 'badword', name: 'Badwords', guild_override: true, effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } },
-  { rule_id: 'known_spam', name: 'Known spam', global: true, effective: { enabled: true, dry_run: true, params: {}, actions: [{ at: 1, action: 'ban', purge_last_hour: true }] } },
+  { rule_id: 'badword', name: 'Badwords', guild_override: true, global: true, effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } },
+  { rule_id: 'known_spam', name: 'Known spam', global: true, effective: { enabled: true, dry_run: true, skip_moderators: true, params: {}, actions: [{ at: 1, action: 'ban', purge_last_hour: true }] } },
   {
-    rule_id: 'attachment_flood', name: 'Exact image spam',
+    rule_id: 'attachment_flood', name: 'Exact image spam', global: true,
     effective: {
       enabled: true, dry_run: false, params: { mode: 'exact_image', min_channels: 3, min_attachments: 2, window_secs: 90 },
       actions: [{ at: 1, action: 'delete', reason: 'spam match' }, { at: 1, action: 'ban', reason: 'spam match', delete_days: 0, purge_last_hour: true }],
@@ -2136,14 +2136,24 @@ const LIST_RULES = () => [
   },
 ];
 
-test('Badwords handles literal and regex adds, automatic disguise chips, tester results, and strike summaries', async () => {
+// A list page's rule card: pressed mode, source badges, lines (state, then trigger), step and exemption rows.
+const ruleCard = h => {
+  const card = h.nodes.get('#content .list-status');
+  const texts = sel => [...card.querySelectorAll(sel)].map(textOf);
+  return {
+    mode: texts('.sf-tri [aria-pressed="true"]').join(), badges: texts('.tag-group .badge'),
+    lines: texts('p').filter(line => line !== 'No exemptions configured.'), steps: texts('.sf-wb-step > :first-child'),
+  };
+};
+
+test('Badwords handles literal and regex adds, automatic disguise chips, tester results, and strike steps', async () => {
   const calls = [];
   const word = { id: 7, guild_id: '987654321098765432', pattern: 'compiled', word: 'pump and dump', note: 'retained note', valid: true };
   const rule = {
     rule_id: 'badword', name: 'Badwords',
     effective: {
       enabled: true, dry_run: false, params: {},
-      actions: [{ at: 3, action: 'timeout', duration_minutes: 10 }, { at: 1, action: 'warn' }, { at: 5, action: 'ban', purge_last_hour: true }],
+      actions: [{ at: 3, action: 'kick' }, { at: 3, action: 'timeout', duration_minutes: 10 }, { at: 1, action: 'warn' }, { at: 5, action: 'ban', purge_last_hour: true }],
     },
   };
   const h = harness(async (url, options) => {
@@ -2158,16 +2168,15 @@ test('Badwords handles literal and regex adds, automatic disguise chips, tester 
   });
   const content = () => h.nodes.get('#content');
   const q = sel => content().querySelector(sel);
-  const summary = () => textOf(q('.list-status .rule-summary'));
-  const when = 'When a message matches your Badwords list: ';
+  const when = 'When a message matches your Badwords list.';
   await openTab(h, 'badwords', { enrollment_id: 'membership', badwords: [], rules: [rule] });
 
-  const auto = q('[aria-label="Words and phrases handle automatically"]');
-  assert.match(auto.textContent, /^Words and phrases handle automatically:/);
-  const autoItems = [...auto.querySelectorAll('li')].slice(1);
+  assert.equal(q('#badword-auto-handled').textContent, 'Words and phrases handle automatically:');
+  const autoItems = [...content().querySelectorAll('.sf-card [aria-labelledby="badword-auto-handled"] li')];
   assert.deepEqual(autoItems.map(c => c.textContent), ['Upper and lower case', 'Accents', 'Hidden characters', 'Spacing', 'Leetspeak', 'Whole words']);
   for (const chip of autoItems) assert.ok(chip.title, `${chip.textContent} explains itself on hover`);
-  assert.equal(summary(), `${when}Strike 1: Warn · Strike 3: Timeout 10 min · Strike 5: Ban (delete last hour).`);
+  const steps = ['Strike 1 — warn', 'Strike 3 — timeout (10m)', 'Strike 5 — ban (purge 1h)'];
+  assert.deepEqual([ruleCard(h).lines, ruleCard(h).steps], [[when], steps]);
   assert.match(content().textContent, /No words yet\. Add some above, for example: scam, free nitro/);
   assert.match(content().textContent, /0\/32 entries/);
   assert.equal(q('.tester-result'), null, 'no empty results box before a test');
@@ -2210,12 +2219,12 @@ test('Badwords handles literal and regex adds, automatic disguise chips, tester 
   activeRule.effective.dry_run = true;
   h.app.renderTab();
   await settle();
-  assert.equal(summary(), `${when}Strike 1: Warn · Strike 3: Timeout 10 min · Strike 5: Ban (delete last hour). Dry-run: only logs.`);
+  assert.deepEqual([ruleCard(h).lines, ruleCard(h).steps], [['Dry-run: only logs.', when], steps]);
   activeRule.effective.enabled = false;
   activeRule.effective.actions = [];
   h.app.renderTab();
   await settle();
-  assert.equal(summary(), `${when}no action. Off: the rule is ignored.`);
+  assert.deepEqual(ruleCard(h).lines, ['Off: the rule is ignored.', when, 'No escalation actions configured.']);
 
   // Strike resolution rules (RuleDef::action_for_strike, timeout >= 1 min, strike 0 -> 1, last step wins ties).
   for (const [actions, expected] of [
@@ -2273,21 +2282,29 @@ test('list pages show status, add form, list, then tester or preview, with searc
     known_spam: [{ id: '1', guild_id: guild, kind: 'url', value: 'tinyurl.com/*', note: null }],
     known_bad_images: [knownBadRow('ab'.repeat(32), { added_at: '2026-01-01', note: 'qr' })],
   };
-  for (const [tab, order, summary] of [
-    ['badwords', ['list-status', 'list-add', 'list-table', 'list-extra'], 'When a message matches your Badwords list: Warn.'],
-    ['known-spam', ['list-status', 'list-add', 'list-table', 'list-extra'], 'When a message matches Known spam: Ban and delete the last hour of messages. Dry-run: only logs.'],
-    [
-      'known-bad-images', ['list-status', 'list-add', 'list-table'],
-      'When someone posts a listed image, or posts the same 2 or more images in 3 or more channels within 90 seconds: Delete the messages and ban (delete last hour).',
-    ],
+  for (const [tab, order, rule] of [
+    ['badwords', ['list-status', 'list-add', 'list-table', 'list-extra'], {
+      mode: 'Live', badges: ['server override'], lines: ['When a message matches your Badwords list.'], steps: ['Strike 1 — warn'],
+    }],
+    // The bot always runs its own fixed Known spam step, so the card names that one, not the stored row's.
+    ['known-spam', ['list-status', 'list-add', 'list-table', 'list-extra'], {
+      mode: 'Dry', badges: ['inherited from global'], lines: ['Dry-run: only logs.', 'When a message matches Known spam.'],
+      steps: ['Strike 1 — ban (purge 1h): Known spam message', 'Skip moderators'],
+    }],
+    ['known-bad-images', ['list-status', 'list-add', 'list-table'], {
+      mode: 'Live', badges: ['inherited from global'],
+      lines: ['When someone posts a listed image, or posts the same 2 or more images in 3 or more channels within 90 seconds.'],
+      steps: ['Strike 1 — delete: spam match', 'Strike 1 — ban (purge 1h): spam match'],
+    }],
   ]) {
     const requests = [];
     const h = harness(async url => { requests.push(url); return response({}); });
     await openTab(h, tab, structuredClone(config));
     const page = h.nodes.get('#content .list-page');
-    assert.deepEqual([...page.querySelectorAll('.list-card')].map(c => order.find(n => c.classList.contains(n))), order, tab);
-    assert.equal(textOf(page.querySelector('.list-status .rule-summary')), summary, tab);
-    const editBtn = page.querySelector('.list-status button');
+    assert.deepEqual([...page.querySelectorAll('.list-card')].map(c => order.find(n => c.classList.contains(n)) ?? c.getAttribute('aria-label')), [...order, 'Good to know'], tab);
+    assert.deepEqual(ruleCard(h), rule, tab);
+    assert.deepEqual([...page.querySelectorAll('.badge, li, details')].filter(n => !n.closest('.sf-card')), [], `${tab}: nothing loose on the page`);
+    const editBtn = [...page.querySelectorAll('.list-status button')].at(-1);
     assert.deepEqual([editBtn.textContent, editBtn.getAttribute('data-size')], ['Edit actions & exemptions', 'md'], tab);
     assert.ok(page.querySelector('.list-add .list-form-submit button[data-variant="filled"]'), tab);
     assert.ok(page.querySelector('.list-table input[data-search]'), tab);
@@ -2320,10 +2337,13 @@ test('list pages show status, add form, list, then tester or preview, with searc
     await openTab(h, 'badwords', { ...structuredClone(config), badwords: [] });
     assert.equal(table().querySelector('input[data-search], select'), null);
     assert.match(table().textContent, /No words yet/);
+    h.app.state.me.preview = { profile: 'administrator', guild_id: h.app.state.guildId };
+    await openTab(h, 'badwords');
+    assert.deepEqual([ruleCard(h).steps, h.nodes.get('#content .list-status button')], [rule.steps, null], 'read-only access shows the rule without controls');
   }
 });
 
-test('list page status toggles save the rule with only that change and show the saved state after a failure', async () => {
+test('list page mode control saves the rule with only that change and shows the saved state after a failure', async () => {
   const puts = [];
   let fail = false;
   const h = harness(async (url, options) => {
@@ -2334,17 +2354,21 @@ test('list page status toggles save the rule with only that change and show the 
     return response({ config_patch: { kind: 'rule', id: url.split('/').pop(), scope: 'guild', value: body.data } });
   });
   h.app.state.config = { enrollment_id: 'membership', rules: LIST_RULES(), badwords: [], known_spam: [], known_bad_images: [] };
-  const toggle = (label) => findNode(h.nodes.get('#content .list-status'), n => n.localName === 'label' && textOf(n).startsWith(label)).querySelector('input');
+  const setMode = label => clickButton(h.nodes.get('#content .list-status'), label);
 
   await openTab(h, 'badwords');
-  await setChecked(toggle('Enabled'), false);
+  await typeValue(h.nodes.get('#content .list-add textarea'), 'unsaved word');
+  await setMode('Off');
   assert.ok(puts[0].url.endsWith('/rules/badword'));
-  assert.deepEqual(puts[0].body, { scope: 'guild', clear_guild_override: false, data: { enabled: false, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } });
-  assert.equal(textOf(h.nodes.get('#content .rule-summary')), 'When a message matches your Badwords list: Warn. Off: the rule is ignored.');
-  assert.deepEqual([toggle('Enabled').checked, h.app.isDirty()], [false, false]);
+  assert.deepEqual(puts[0].body, { scope: 'guild', clear_guild_override: false, data: {
+    enabled: false, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }],
+    whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [],
+  } });
+  assert.deepEqual([ruleCard(h).mode, ruleCard(h).lines[0]], ['Off', 'Off: the rule is ignored.']);
+  assert.equal(h.nodes.get('#content .list-add textarea').value, 'unsaved word', 'a mode change keeps the add form draft');
 
   await openTab(h, 'known-bad-images');
-  await setChecked(toggle('Dry-run'), true);
+  await setMode('Dry');
   assert.ok(puts[1].url.endsWith('/rules/attachment_flood'));
   assert.deepEqual(
     [
@@ -2354,26 +2378,26 @@ test('list page status toggles save the rule with only that change and show the 
     ],
     [true, { mode: 'exact_image_test', min_channels: 3, min_attachments: 2, window_secs: 90 }, [['log', true]], true],
   );
-  await setChecked(toggle('Dry-run'), false);
+  assert.equal(ruleCard(h).lines[0], 'Dry-run: only logs. Live: Delete the messages and ban (delete last hour).');
+  await setMode('Live');
   assert.deepEqual(
     [puts[2].body.data.params.mode, puts[2].body.data.actions.map(a => a.action), puts[2].body.data.actions[1].purge_last_hour],
     ['exact_image', ['delete', 'ban'], true],
   );
 
   fail = true;
-  await setChecked(toggle('Enabled'), false);
+  await setMode('Off');
   assert.deepEqual(
-    [puts.length, toggle('Enabled').checked, h.app.state.config.rules.find(r => r.rule_id === 'attachment_flood').effective.enabled, h.app.isDirty()],
-    [4, true, true, false],
+    [puts.length, ruleCard(h).mode, h.app.state.config.rules.find(r => r.rule_id === 'attachment_flood').effective.enabled, h.app.isDirty()],
+    [4, 'Live', true, false],
   );
 
   h.app.state.config.rules.find(r => r.rule_id === 'attachment_flood').effective = { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] };
   h.app.renderTab();
   await settle();
-  assert.deepEqual(
-    [toggle('Enabled').disabled, toggle('Dry-run').disabled, textOf(h.nodes.get('#content .rule-summary'))],
-    [true, true, 'Exact image spam is inactive. Open it to convert it.'],
-  );
+  assert.deepEqual([ruleCard(h).mode, ruleCard(h).lines[0]], ['Off', 'Exact image spam is inactive. Open it to convert it.']);
+  await setMode('Live');
+  assert.deepEqual([puts.length, textOf(h.document.querySelector('.mantine-Modal-title'))], [4, 'Edit rule: Exact image spam'], 'an inactive rule opens to convert');
 });
 
 const knownSpamType = root => [...root.querySelectorAll('select')].find(s => [...s.options].some(o => o.textContent === 'URL pattern'));

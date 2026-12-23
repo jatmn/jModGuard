@@ -248,9 +248,6 @@ body { background: var(--bg); }
 .sf-confirm-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .5rem; padding: .75rem 1.125rem 1rem; border-top: 1px solid var(--shell-border); background: var(--panel); }
 .rule-editor .mantine-Textarea-input { min-height: 10rem; line-height: 1.65; }
 /* Automod rule editor (#621): header toggles, live summary, then compact sections. */
-.rule-editor-header { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: .625rem; }
-.rule-editor-header h3 { margin: .125rem 0 0; }
-.rule-editor-title { display: flex; flex-direction: column; gap: .125rem; min-width: 0; }
 .rule-toggles { display: flex; gap: .5rem 1rem; flex-wrap: wrap; align-items: center; padding-top: .125rem; }
 .toggle-label { display: inline-flex; align-items: center; gap: .5rem; font-size: .75rem; font-weight: 650; color: var(--text); }
 .rule-summary { margin: 0 0 .75rem; padding: .5rem .75rem; border: 1px solid var(--hero-border); border-left: 3px solid var(--card-accent); border-radius: .5rem; background: var(--hero); font-weight: 600; line-height: 1.45; }
@@ -278,10 +275,11 @@ body { background: var(--bg); }
 .last-updated { font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; }
 .id-picker .fieldset { padding: 0; gap: .25rem; }
 .id-picker .mantine-InputWrapper-root { width: 100%; }
-/* List pages (#622): Badwords, Known spam and Known-bad images share one column at the rule
-   editor's width: status, add form, list, then a collapsible tester or preview. Every
-   control uses the shared height so inputs, selects and buttons line up. */
-.list-page { max-width: 56rem; }
+/* List pages (#622, #1453): Badwords, Known spam and Known-bad images share one layout: the rule
+   and notes beside the add form, list and collapsible tester or examples. Every control uses the
+   shared height so inputs, selects and buttons line up. */
+.list-notes { margin: 0; padding-inline-start: 1.125rem; list-style: disc; font-size: var(--ui-font-size-sm); }
+.list-notes li + li { margin-top: .25rem; }
 .list-add { min-width: 0; }
 .entry-count { font-variant-numeric: tabular-nums; }
 .entry-help { color: var(--muted); }
@@ -289,9 +287,6 @@ body { background: var(--bg); }
 .list-card .sf-card-title { margin: 0; }
 .list-card .field { margin-bottom: 0; padding-block: 0; }
 .list-card .mantine-InputWrapper-root { width: 100%; }
-.list-status .rule-editor-header, .list-status .rule-summary { margin: 0; }
-.list-status-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
-.list-status-actions > .badge { margin-inline-end: auto; }
 .list-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: .5rem 1rem; }
 .list-entry { display: flex; flex-direction: column; gap: .25rem; }
 .list-entry .field-help, .list-card .field-help { margin: 0; }
@@ -305,6 +300,7 @@ body { background: var(--bg); }
 .list-table .table-scroll { border: 1px solid var(--shell-border); }
 .list-entry-cell { overflow-wrap: anywhere; min-width: 12rem; }
 .list-entry-cell > .badge { margin-inline-start: .375rem; }
+.list-table td.muted { overflow-wrap: anywhere; min-width: 6rem; }
 .list-extra > summary { padding: .75rem 1.125rem; font-size: .9375rem; font-weight: 700; cursor: pointer; }
 .list-extra[open] > summary { padding-bottom: 0; }
 .tester-result { padding: .5rem .75rem; border: 1px solid var(--shell-border); border-radius: .5rem; background: var(--panel2); }
@@ -1090,6 +1086,12 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-search { flex: 1 1 14rem; min-width: 0; }
 .sf-workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: var(--ui-gap); align-items: start; }
 .sf-workbench-logs { grid-template-columns: minmax(14rem, .55fr) minmax(0, 1.45fr); }
+/* The entry tables need more room than the inspectors above, so this split starts later. */
+.sf-workbench-list { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1101px) {
+  .sf-workbench-list { grid-template-columns: minmax(0, .6fr) minmax(0, 1.4fr); grid-template-rows: auto 1fr; }
+  .list-main { grid-area: 1 / 2 / span 2; }
+}
 .sf-wb-list { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
 .sf-wb-inspector { display: flex; flex-direction: column; gap: .625rem; padding: .875rem 1rem; min-width: 0; }
 .sf-wb-inspector > .editor-section { margin-block: 0; }

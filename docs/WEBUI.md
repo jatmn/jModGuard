@@ -415,6 +415,11 @@ are read-only, don't show the box. Custom rules keep their log and case options 
 Actions. Only Trigger differs between rules; its inputs read as one short sentence.
 Escalation steps are compact rows that show only the chosen action's own setting: minutes for a timeout, the message choice
 for a ban. Save, Reset and Cancel stay visible while the editor scrolls.
+**Badwords**, **Known spam** and **Known-bad images** share one layout: the automod rule behind the
+list and a **Good to know** card, with the add form and the list beside them. The rule card matches
+**Automod Rules**: source badge, **Off** / **Dry** / **Live** control, steps and exemptions. It also names
+the trigger and says when the rule is off, in dry-run or inactive. **Edit actions & exemptions** opens
+the rule's editor. On narrow screens the cards stack.
 Exception and channel pickers show names: roles and channels come from the bot's
 latest snapshot of the server (`guild_server_names`, refreshed on Gateway connect and
 on every role or channel change), users from the Members directory search. Each choice
