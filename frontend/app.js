@@ -671,6 +671,7 @@ const rulesUi = createRulesTab({
   canEditSettings,
   canManageServer,
   closeOverlay,
+  confirmAction,
   flushPendingIds,
   getConfig: currentConfig,
   getGuildId: currentGuildId,
