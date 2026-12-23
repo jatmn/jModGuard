@@ -1734,14 +1734,17 @@ function profileGuilds(profile) {
     ...(profile.enrollment_guilds || []),
   ];
 }
-/** @param {MeResponseWire} profile */
-async function showProfile(profile) {
+/**
+ * @param {MeResponseWire} profile
+ * @param {WorkspaceGuild[]} [guilds]
+ */
+async function showProfile(profile, guilds = profileGuilds(profile)) {
   const previousGuild = state.guildId;
   const previousAccess = guildAccess();
   const enrollmentSelection = state.tab === "server-enrollment" && selectedGuild()?.enrolled === false
     ? state.guildId : null;
   state.me = profile;
-  state.guilds = profileGuilds(profile);
+  state.guilds = guilds;
   restoreWorkspace(enrollmentSelection);
   const guildContextChanged = state.guildId !== previousGuild || guildAccess() !== previousAccess;
   // An owner tab skips the refresh, so defer a fresh read to the next guild tab.
@@ -1751,31 +1754,42 @@ async function showProfile(profile) {
   await loadWorkspaceConfig();
 }
 /**
- * Publish a background answer around the open page: its server, drafts and
- * dialogs stay as they are.
+ * Publish a background answer around the open page. An answer that changes that
+ * page (its server, the access to it or the tab) reloads the workspace, but not
+ * over unsaved work: then nothing is published and the result is false.
  *
  * @param {MeResponseWire} profile
  */
 async function showRecheckedProfile(profile) {
   const { activity, edits } = ui.getSnapshot();
+  const { me: previousMe, guilds: previousGuilds } = state;
   const selected = selectedGuild();
   let guilds = profileGuilds(profile);
   if (profile.role_discovery_incomplete) {
     // An unfinished check can hide a server or a role that an earlier answer showed.
+    // A failure without a server is about all of them.
+    const unfinished = new Set((profile.discovery_failures ?? []).map((failure) => failure.guild_id));
     const fresh = new Map(guilds.map((guild) => [guild.id, guild]));
-    for (const { guild_id: guildId } of profile.discovery_failures ?? []) if (guildId) fresh.delete(guildId);
-    const known = new Set(state.guilds.map((guild) => guild.id));
+    for (const guildId of unfinished) if (guildId) fresh.delete(guildId);
+    const known = new Set(previousGuilds.map((guild) => guild.id));
     guilds = [
-      ...state.guilds.map((guild) => fresh.get(guild.id) ?? guild),
+      ...previousGuilds.filter((guild) => fresh.has(guild.id) || unfinished.has(guild.id) || unfinished.has(null))
+        .map((guild) => fresh.get(guild.id) ?? guild),
       ...guilds.filter((guild) => !known.has(guild.id)),
     ];
   }
-  const selectedGone = selected && !guilds.some((guild) => guild.id === selected.id);
-  if (selectedGone && (activity === "busy" || edits === "dirty")) guilds.push(selected);
-  else if (selectedGone || !workspaceTab(state.tab)) return showProfile(profile);
   state.me = profile;
   state.guilds = guilds;
-  ui.set({});
+  const current = selectedGuild();
+  if (current?.id === selected?.id && current?.access === selected?.access && workspaceTab(state.tab) === state.tab) {
+    ui.set({});
+    return true;
+  }
+  state.me = previousMe;
+  state.guilds = previousGuilds;
+  if (activity === "busy" || edits === "dirty") return false;
+  await showProfile(profile, guilds);
+  return true;
 }
 /**
  * While a server access check is unfinished, read /api/me again in the
@@ -1807,18 +1821,19 @@ function useDiscoveryRecheck(me) {
       // No further read starts while this one runs.
       nextAt = Infinity;
       ++attempt.current;
+      let retryAfterMs = 0;
       try {
         const profile = /** @type {MeResponseWire} */ (await apiRead("/api/me"));
         // A manual retry owns the page, and another account must not replace it.
-        // Publishing starts the next wait.
-        if (live() && request === profileRequest && profile.user.id === me?.user.id) {
-          await showRecheckedProfile(profile);
-        }
+        if (!live() || request !== profileRequest || profile.user.id !== me?.user.id) return;
+        // Publishing starts the next wait. An answer that would replace unsaved work is read again.
+        if (await showRecheckedProfile(profile)) return;
       } catch (error) {
         if (!live()) return;
-        nextAt = Date.now() + Math.max(discoveryRecheckMs([], attempt.current), apiErrorRetryAfterMs(error));
-        schedule();
+        retryAfterMs = apiErrorRetryAfterMs(error);
       }
+      nextAt = Date.now() + Math.max(discoveryRecheckMs([], attempt.current), retryAfterMs);
+      schedule();
     }
     const stop = () => {
       if (timer !== null) clearTimeout(timer);
