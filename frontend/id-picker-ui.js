@@ -2,13 +2,14 @@
  * Server role/channel/member name directory hook (useServerNames) and
  * reusable ID/name picker (IdPicker, ruleNamesHint, flushPendingIds).
  */
-import React, { useEffect, useRef, useState } from "react";
+import React, { useContext, useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "./api-client.js";
 import { UnstyledButton } from "../tools/webui/mantine.js";
 import { Icon } from "./icons.js";
 import { SEARCH_DELAY_MS } from "./list-controls.js";
 import { parseSnowflake } from "./snowflake.js";
-import { Field, Label } from "./ui-primitives.js";
+import { useStore } from "./state.js";
+import { DraftGroup, Field, Label } from "./ui-primitives.js";
 
 const h = React.createElement;
 
@@ -80,6 +81,13 @@ const h = React.createElement;
 
 /**
  * @typedef {{
+ *   drafts: Record<string, { value: unknown, group?: string | null }>,
+ *   edits: "clean" | "dirty",
+ * }} PickerUiSnapshot
+ */
+
+/**
+ * @typedef {{
  *   ActionButton: React.ComponentType<PickerActionButtonProps>,
  *   FieldInput: React.ComponentType<PickerFieldInputProps>,
  *   FieldSelect: React.ComponentType<PickerFieldSelectProps>,
@@ -88,6 +96,7 @@ const h = React.createElement;
  *   getGuildId: () => string,
  *   markDirty: () => void,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
+ *   ui: import("./state.js").StateStore<PickerUiSnapshot>,
  * }} IdPickerDeps
  */
 
@@ -124,6 +133,7 @@ export function createIdPicker(deps) {
     getGuildId,
     markDirty,
     toast,
+    ui,
   } = deps;
 
   // Role and channel names come from the bot's latest snapshot of this server
@@ -260,6 +270,7 @@ export function createIdPicker(deps) {
   // `draft: false` is for filters: choosing a value changes the view, not unsaved settings.
   // `memberStatus` widens member search, e.g. to banned or departed case subjects.
   // `conflicts` are the chosen IDs that are also in the list labelled `conflictsWith`.
+  // `textKey` keeps the box text as one of the page's drafts too, for a picker on a page.
   /**
    * @param {{
    *   kind: "role" | "channel" | "user",
@@ -277,6 +288,7 @@ export function createIdPicker(deps) {
    *   channelKinds?: readonly MediaPresetChannelKind[] | null,
    *   conflicts?: readonly string[],
    *   conflictsWith?: string,
+   *   textKey?: string,
    * }} props
    */
   function IdPicker({
@@ -295,9 +307,18 @@ export function createIdPicker(deps) {
     channelKinds = null,
     conflicts = [],
     conflictsWith = "",
+    textKey = "",
   }) {
     const [, bump] = useState(0);
-    const [text, setText] = useState("");
+    const [ownText, setOwnText] = useState("");
+    const textDraft = useDraftIds(textKey, []);
+    const text = textKey ? (textDraft.ids[0] ?? "") : ownText;
+    /** @param {string} value */
+    const setText = (value) => {
+      if (!textKey) return setOwnText(value);
+      textDraft.ids[0] = value;
+      textDraft.onChange();
+    };
     /** @typedef {{ query: string, members: readonly MemberProfileWire[], error?: string }} MemberSearchResult */
     const [found, setFound] = useState(/** @type {MemberSearchResult | null} */ (null));
     const [error, setError] = useState("");
@@ -335,8 +356,9 @@ export function createIdPicker(deps) {
       if (!raw) return true;
       /** @type {string[]} */
       const typed = [];
-      for (const part of raw.split(",")) {
-        const parsed = parseSnowflake(part);
+      // A pasted list may be one ID per line, which the box turns into spaces.
+      for (const part of raw.split(/[,\s]+/).filter(Boolean)) {
+        const parsed = parseSnowflake(part, kind);
         if (!parsed) {
           setError(
             kind === "user" && names.status !== "unavailable"
@@ -348,6 +370,7 @@ export function createIdPicker(deps) {
         typed.push(parsed);
       }
       setError("");
+      setText("");
       if (single) {
         const last = typed.at(-1);
         if (last) update([last]);
@@ -362,7 +385,6 @@ export function createIdPicker(deps) {
         }
         update(next);
       }
-      setText("");
       clearSearch();
       return true;
     };
@@ -464,7 +486,7 @@ export function createIdPicker(deps) {
             return;
           }
           // A name still waiting for typing to settle is searched now, not rejected as an ID.
-          if (searchTimer.current && text.split(",").some((part) => !parseSnowflake(part))) {
+          if (searchTimer.current && text.split(/[,\s]+/).some((part) => part && !parseSnowflake(part))) {
             cancelSearch();
             void readMembers(getGuildId(), text.trim());
             return;
@@ -499,7 +521,7 @@ export function createIdPicker(deps) {
       );
     return h(
       "div",
-      { className: "field id-picker" },
+      { className: "field id-picker", "data-no-draft": textKey ? true : undefined },
       h(
         Field,
         { className: "fieldset" },
@@ -571,6 +593,29 @@ export function createIdPicker(deps) {
     );
   }
 
+  // Chosen IDs kept as one of the page's drafts, so they survive a refresh and the
+  // save of another card. Pass the result to an IdPicker with `draft: false`.
+  /**
+   * @param {string} draftKey
+   * @param {readonly string[]} saved
+   * @returns {{ ids: string[], onChange: () => void }}
+   */
+  function useDraftIds(draftKey, saved) {
+    const group = useContext(DraftGroup);
+    const draft = useStore(ui, ({ drafts }) => /** @type {readonly string[] | undefined} */ (drafts[draftKey]?.value));
+    const ids = [...(draft ?? saved)];
+    return {
+      ids,
+      onChange: () => {
+        const drafts = { ...ui.getSnapshot().drafts };
+        // The lists are sets: taking one out and putting it back is no change.
+        if ([...ids].sort().join() === [...saved].sort().join()) delete drafts[draftKey];
+        else drafts[draftKey] = { value: [...ids], group };
+        ui.set({ drafts, edits: Object.keys(drafts).length > 0 ? "dirty" : "clean" });
+      },
+    };
+  }
+
   // Text still in an ID box when Save is pressed is added, or the save stops with
   // an error, so nothing typed is lost silently.
   /** @param {Set<PendingIdFlushFn>} pending */
@@ -580,5 +625,5 @@ export function createIdPicker(deps) {
     return ok;
   }
 
-  return { useServerNames, IdPicker, PickerChip, flushPendingIds };
+  return { useServerNames, IdPicker, PickerChip, flushPendingIds, useDraftIds };
 }

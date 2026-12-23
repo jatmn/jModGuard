@@ -1954,6 +1954,14 @@ async fn guild_manager_cannot_mutate_global_configuration_or_probe_foreign_badwo
             assert_eq!(kept.unwrap().as_deref(), Some("stored"), "{method} {path}");
         }
     }
+    db::patch_settings(&f.app.db, 0, Some(Some("?".into())), None, None)
+        .await
+        .unwrap();
+    let (path, body) = ("/api/guilds/0/settings", json!({"prefix":"$"}));
+    let error = f.json_is("PUT", path, &body, 400).await["error"].to_string();
+    assert!(error.contains("requires the configured bot owner"));
+    let kept = db::get_settings(&f.app.db, 0).await.unwrap();
+    assert_eq!(kept.prefix, "?");
     let stored = crate::defaults::default_rules().remove(0);
     db::upsert_rule(&f.app.db, 0, "velocity", &stored)
         .await

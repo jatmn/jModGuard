@@ -4,10 +4,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiErrorStatus, isUnauthenticated } from "./api-client.js";
 import { ACCESS_LEVELS, advanceRoleRevision } from "./enrollment-model.js";
+import { ruleNamesHint } from "./id-picker-ui.js";
 import { readAccessFailed } from "./read-cache.js";
-import { parseSnowflake, splitIds } from "./snowflake.js";
 import { useStore } from "./state.js";
-import { DraftCard, GoodToKnow, field, pageHeader } from "./ui-primitives.js";
+import { DraftCard, DraftGroup, GoodToKnow, field, pageHeader } from "./ui-primitives.js";
 
 const h = React.createElement;
 
@@ -23,6 +23,9 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").MeGuildWire} MeGuildWire
  * @typedef {import("./api-types.d.ts").UpdateSettingsResponseWire} UpdateSettingsResponseWire
  * @typedef {import("./enrollment-model.js").RoleRevisions} RoleRevisions
+ * @typedef {import("./id-picker-ui.js").PendingIdFlushFn} PendingIdFlushFn
+ * @typedef {import("./id-picker-ui.js").ServerNamesState} ServerNamesState
+ * @typedef {ReturnType<typeof import("./id-picker-ui.js").createIdPicker>} PickerUi
  */
 
 /**
@@ -78,7 +81,6 @@ const h = React.createElement;
  *   size?: string,
  *   disabled?: boolean,
  *   savedFields?: readonly string[],
- *   style?: React.CSSProperties,
  *   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => unknown,
  *   children?: React.ReactNode,
  * }} SettingsActionButtonProps
@@ -96,6 +98,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ref?: React.Ref<HTMLInputElement>,
+ *   className?: string,
  *   draftKey?: string,
  *   type?: string,
  *   defaultValue?: string,
@@ -108,6 +111,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ref?: React.Ref<HTMLSelectElement>,
+ *   size?: string,
  *   draftKey?: string,
  *   defaultValue?: string,
  *   value?: string,
@@ -127,15 +131,19 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   ActionButton: React.ComponentType<SettingsActionButtonProps>,
+ *   AdministratorSection: typeof import("./rules-ui.js").AdministratorSection,
  *   FieldInput: React.ComponentType<SettingsFieldInputProps>,
  *   FieldSelect: React.ComponentType<SettingsFieldSelectProps>,
  *   IconButton: React.ComponentType<SettingsIconButtonProps>,
+ *   IdPicker: PickerUi["IdPicker"],
  *   ListCard: React.ComponentType<SettingsListCardProps>,
+ *   PickerChip: PickerUi["PickerChip"],
  *   api: (path: string, method?: string, body?: unknown, signal?: AbortSignal, reconcileRecovered?: () => Promise<unknown>) => Promise<unknown>,
  *   apiRead: (path: string, signal?: AbortSignal) => Promise<unknown>,
  *   canManageServer: () => boolean,
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
  *   currentDrafts: () => Record<string, DraftEntry>,
+ *   flushPendingIds: PickerUi["flushPendingIds"],
  *   getConfig: () => Omit<GuildConfigResponseWire, "log_channels">,
  *   getGuildId: () => string,
  *   getGuilds: () => readonly MeGuildWire[],
@@ -148,6 +156,8 @@ const h = React.createElement;
  *   selectedGuild: () => MeGuildWire | null | undefined,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   ui: import("./state.js").StateStore<SettingsUiSnapshot>,
+ *   useDraftIds: PickerUi["useDraftIds"],
+ *   useServerNames: PickerUi["useServerNames"],
  * }} SettingsDeps
  */
 
@@ -159,7 +169,7 @@ const COPY_SECTIONS = ["all", "rules", "badwords", "commands", "templates", "set
  * @returns {AccessRoleDraftRow[]}
  */
 function accessRoleRows(roles) {
-  return roles.map((role) => ({ ...role, key: crypto.randomUUID() }));
+  return roles.map((role) => ({ ...role, key: role.role_id }));
 }
 
 /**
@@ -170,15 +180,19 @@ function accessRoleRows(roles) {
 export function createSettingsTab(deps) {
   const {
     ActionButton,
+    AdministratorSection,
     FieldInput,
     FieldSelect,
     IconButton,
+    IdPicker,
     ListCard,
+    PickerChip,
     api,
     apiRead,
     canManageServer,
     confirmAction,
     currentDrafts,
+    flushPendingIds,
     getConfig,
     getGuildId,
     getGuilds,
@@ -191,6 +205,8 @@ export function createSettingsTab(deps) {
     selectedGuild,
     toast,
     ui,
+    useDraftIds,
+    useServerNames,
   } = deps;
 
   // Role -> access mappings for this server. Only Manage Server sees this card;
@@ -199,10 +215,13 @@ export function createSettingsTab(deps) {
    * @param {{
    *   settings: AccessRoleSettingsState | null,
    *   revisions: React.MutableRefObject<RoleRevisions>,
+   *   names: ServerNamesState,
+   *   waiting: string,
    * }} props
    */
-  function AccessRolesCard({ settings, revisions }) {
+  function AccessRolesCard({ settings, revisions, names, waiting }) {
     const guildId = getGuildId();
+    const pending = useRef(/** @type {Set<PendingIdFlushFn>} */ (new Set())).current;
     const [savedRows, setSavedRows] = useState(/** @type {AccessRoleDraftRow[] | null} */ (null));
     const baselineRows = savedRows ?? settings?.roles ?? null;
     const ttl = settings?.ttl_secs || 30;
@@ -212,26 +231,39 @@ export function createSettingsTab(deps) {
       ({ drafts }) => /** @type {AccessRoleDraftRow[] | undefined} */ (drafts[draftKey]?.value),
     );
     const rows = baselineRows === null ? null : draftRows ?? baselineRows;
-    /** @param {AccessRoleDraftRow[]} next */
-    const changeRows = (next) => {
+    // Save adds the IDs typed in several rows before the next render, so read the drafts each time.
+    const currentRows = () => /** @type {AccessRoleDraftRow[]} */ (currentDrafts()[draftKey]?.value ?? baselineRows ?? []);
+    /** @param {string} key */
+    const textKey = (key) => `${draftKey}:${key}:text`;
+    /** @param {Record<string, DraftEntry>} drafts */
+    const hasTyped = (drafts) => Object.keys(drafts).some((key) => key.startsWith(`${draftKey}:`));
+    /**
+     * @param {AccessRoleDraftRow[]} next
+     * @param {string} [removed] key of a removed row, whose typed text goes too
+     */
+    const changeRows = (next, removed) => {
       /** @param {readonly AccessRoleDraftRow[]} items */
-      const values = (items) => JSON.stringify(items.map(({ role_id, level }) => ({ role_id, level })));
+      const values = (items) => items.map(({ role_id, level }) => `${role_id} ${level}`).sort().join();
       const nextDrafts = { ...currentDrafts() };
-      if (baselineRows !== null && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
+      if (removed) delete nextDrafts[textKey(removed)];
+      // The saved rows have their own keys, so text still typed in a new row would be lost.
+      if (baselineRows !== null && !hasTyped(nextDrafts) && values(next) === values(baselineRows)) delete nextDrafts[draftKey];
       else nextDrafts[draftKey] = { value: next, group: "access-roles" };
       ui.set({ drafts: nextDrafts, edits: Object.keys(nextDrafts).length > 0 ? "dirty" : "clean" });
     };
+    const typing = useStore(ui, ({ drafts }) => hasTyped(drafts));
+    useEffect(() => {
+      if (!typing && draftRows) changeRows(currentRows());
+    }, [typing]);
+    const namesHint = ruleNamesHint(names);
     /**
      * @param {string} key
      * @param {Partial<AccessRoleDraftRow>} patch
      */
-    const update = (key, patch) => {
-      if (!rows) return;
-      changeRows(rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
-    };
+    const update = (key, patch) => changeRows(currentRows().map((row) => (row.key === key ? { ...row, ...patch } : row)));
     return h(
       DraftCard,
-      { group: "access-roles" },
+      { group: "access-roles", className: `list-card${isPreview() ? "" : " settings-wide"}` },
       h(
         "div",
         { className: "sf-card-body" },
@@ -248,13 +280,14 @@ export function createSettingsTab(deps) {
           ],
         }),
         rows === null
-          ? h("p", { className: "muted", role: "status" }, "Loading roles…")
+          ? h("p", { className: "muted", role: "status" }, waiting)
           : isPreview()
             ? rows.length
               ? h("ul", { className: "sf-list" }, ...rows.map((row) =>
                   h("li", { key: row.key, className: "sf-list-row" },
                     h("div", { className: "sf-list-main" },
-                      h("span", null, `${row.role_id} — ${ACCESS_LEVELS.find(([level]) => level === row.level)?.[1] || row.level}`),
+                      h("ul", { className: "picker-chips" }, h(PickerChip, { kind: "role", id: row.role_id, names })),
+                      h("span", null, ACCESS_LEVELS.find(([level]) => level === row.level)?.[1] || row.level),
                     ),
                   ),
                 ))
@@ -263,41 +296,50 @@ export function createSettingsTab(deps) {
               React.Fragment,
               null,
               rows.length === 0 && h("p", { className: "muted" }, "No roles have Web UI access."),
-              ...rows.map((row) =>
-                h(
+              rows.length > 0 && namesHint && h("p", { className: "field-help" }, namesHint),
+              ...rows.map((row) => {
+                const ids = row.role_id ? [row.role_id] : [];
+                return h(
                   "div",
                   { key: row.key, className: "row form-row access-role-row" },
-                  field(
-                    "Role ID",
-                    h(FieldInput, {
-                      type: "text",
-                      value: row.role_id,
-                      placeholder: "Discord role (ID or <@&id> mention)",
-                      onChange: (event) => update(row.key, { role_id: event.target.value }),
-                    }),
-                  ),
+                  h(IdPicker, {
+                    kind: "role",
+                    label: "Role",
+                    ids,
+                    names,
+                    pending,
+                    single: true,
+                    draft: false,
+                    textKey: textKey(row.key),
+                    onChange: () => update(row.key, { role_id: ids[0] ?? "" }),
+                  }),
                   field(
                     "Access",
                     h(
-                      FieldSelect,
-                      {
-                        value: row.level,
-                        onChange: (event) =>
-                          update(row.key, { level: /** @type {AccessLevel} */ (event.target.value) }),
-                      },
-                      ACCESS_LEVELS.map(([value, label]) => h("option", { key: value, value }, label)),
+                      "div",
+                      { className: "access-role-level" },
+                      h(
+                        FieldSelect,
+                        {
+                          size: "sm",
+                          value: row.level,
+                          onChange: (event) =>
+                            update(row.key, { level: /** @type {AccessLevel} */ (event.target.value) }),
+                        },
+                        ACCESS_LEVELS.map(([value, label]) => h("option", { key: value, value }, label)),
+                      ),
+                      h(IconButton, {
+                        action: "remove",
+                        label: "Remove role",
+                        type: "button",
+                        onClick: () => {
+                          changeRows(rows.filter((item) => item.key !== row.key), row.key);
+                        },
+                      }),
                     ),
                   ),
-                  h(IconButton, {
-                    action: "remove",
-                    label: "Remove role",
-                    type: "button",
-                    onClick: () => {
-                      changeRows(rows.filter((item) => item.key !== row.key));
-                    },
-                  }),
-                ),
-              ),
+                );
+              }),
               h(
                 "div",
                 { className: "sf-card-actions" },
@@ -307,7 +349,7 @@ export function createSettingsTab(deps) {
                     variant: "default",
                     type: "button",
                     disabled: rows.length >= 32,
-                    onClick: () => changeRows([...rows, ...accessRoleRows([{ role_id: "", level: "dashboard" }])]),
+                    onClick: () => changeRows([...rows, { role_id: "", level: "dashboard", key: crypto.randomUUID() }]),
                   },
                   "Add role",
                 ),
@@ -316,11 +358,9 @@ export function createSettingsTab(deps) {
                   {
                     variant: "filled",
                     onClick: async () => {
-                      const roles = rows.map((row) => {
-                        const id = parseSnowflake(String(row.role_id).trim());
-                        if (!id) throw new Error("Enter each role as a Discord role ID or <@&id> mention");
-                        return { role_id: id, level: row.level };
-                      });
+                      if (!flushPendingIds(pending)) return;
+                      const roles = currentRows().map(({ role_id, level }) => ({ role_id, level }));
+                      if (roles.some((role) => !role.role_id)) throw new Error("Choose a role in every row, or remove the empty row.");
                       const revision = revisions.current.access;
                       let recovered = false;
                       const saved = /** @type {AccessRolesSaveResponseWire} */ (
@@ -348,12 +388,76 @@ export function createSettingsTab(deps) {
     );
   }
 
+  // Shown once the stored roles are loaded: roles picked before then would replace them.
+  /**
+   * @param {{
+   *   saved: readonly string[],
+   *   revisions: React.MutableRefObject<RoleRevisions>,
+   *   names: ServerNamesState,
+   *   onSaved: (roles: readonly string[]) => void,
+   * }} props
+   */
+  function CaseRemovalRoles({ saved: savedRoles, revisions, names, onSaved }) {
+    const pending = useRef(/** @type {Set<PendingIdFlushFn>} */ (new Set())).current;
+    const { ids, onChange } = useDraftIds("settings:roles", savedRoles);
+    const namesHint = ruleNamesHint(names);
+    return h(
+      React.Fragment,
+      null,
+      namesHint && h("p", { className: "field-help" }, namesHint),
+      h(IdPicker, {
+        kind: "role",
+        label: "Delegated case-removal roles",
+        hint: "Saved for later. These roles can't remove cases yet.",
+        ids,
+        names,
+        pending,
+        draft: false,
+        textKey: "settings:roles:text",
+        onChange,
+      }),
+      h(
+        "div",
+        { className: "sf-card-actions" },
+        h(
+          ActionButton,
+          {
+            variant: "filled",
+            onClick: async () => {
+              if (!flushPendingIds(pending)) return;
+              const revision = revisions.current.caseRemoval;
+              let recovered = false;
+              const saved = /** @type {CaseDeleteRolesRevisionResponseWire & { readonly roles?: readonly string[] }} */ (
+                await api(`/api/guilds/${getGuildId()}/case-delete-roles`, "PUT", {
+                  roles: ids,
+                  revision,
+                }, undefined, () => {
+                  recovered = true;
+                  return apiRead(`/api/guilds/${getGuildId()}/case-delete-roles`);
+                })
+              );
+              advanceRoleRevision(revisions.current, "caseRemoval", recovered ? "" : revision, saved.revision);
+              onSaved(saved.roles ?? ids);
+              const drafts = { ...currentDrafts() };
+              delete drafts["settings:roles"];
+              ui.set({ drafts, edits: Object.keys(drafts).length > 0 ? "dirty" : "clean" });
+
+              toast("Case-removal roles saved", "success");
+            },
+          },
+          "Save case-removal roles",
+        ),
+      ),
+    );
+  }
+
   function tabSettings() {
     const cfg = getConfig();
     const ov = cfg.settings_override || {};
     const prefixRef = useRef(/** @type {HTMLInputElement | null} */ (null));
     const prefix = h(FieldInput, {
       ref: prefixRef,
+      className: "prefix-input",
       draftKey: "settings:prefix",
       type: "text",
       defaultValue: cfg.settings.prefix,
@@ -403,6 +507,7 @@ export function createSettingsTab(deps) {
     const globalPrefixRef = useRef(/** @type {HTMLInputElement | null} */ (null));
     const globalPrefix = h(FieldInput, {
       ref: globalPrefixRef,
+      className: "prefix-input",
       draftKey: "global:prefix",
       type: "text",
       defaultValue: cfg.global_settings.prefix,
@@ -432,21 +537,24 @@ export function createSettingsTab(deps) {
       const hasOv = ov[overrideKey] != null;
       return field(
         labelText,
-        input,
-        hint ? h("p", { className: "muted", style: { margin: ".25rem 0 0", fontSize: ".75rem" } }, hint) : null,
         hasOv && allowInheritance
           ? h(
-              ActionButton,
-              {
-                size: "sm",
-                type: "button",
-                savedFields: [draftKey],
-                style: { marginTop: ".375rem" },
-                onClick: () => inheritField(overrideKey),
-              },
-              "Use global",
+              "div",
+              { className: "row" },
+              input,
+              h(
+                ActionButton,
+                {
+                  size: "sm",
+                  type: "button",
+                  savedFields: [draftKey],
+                  onClick: () => inheritField(overrideKey),
+                },
+                "Use global",
+              ),
             )
-          : null,
+          : input,
+        hint ? h("p", { className: "field-help" }, hint) : null,
       );
     }
 
@@ -461,7 +569,7 @@ export function createSettingsTab(deps) {
     else cards.push(
       h(
         DraftCard,
-        { key: "this-server", group: "settings" },
+        { key: "this-server", group: "settings", className: "list-card" },
         h(
           "div",
           { className: "sf-card-body" },
@@ -500,7 +608,7 @@ export function createSettingsTab(deps) {
           ),
           h(
             "div",
-            { className: "row" },
+            { className: "sf-card-actions" },
             h(
               ActionButton,
               {
@@ -573,22 +681,16 @@ export function createSettingsTab(deps) {
       ),
     );
 
-    const [roleBaseline, setRoleBaseline] = useState(/** @type {string | null} */ (null));
+    const [caseRoles, setCaseRoles] = useState(/** @type {readonly string[] | null} */ (null));
     const [accessRoleSettings, setAccessRoleSettings] = useState(
       /** @type {AccessRoleSettingsState | null} */ (null),
     );
-    const roleInputRef = useRef(/** @type {HTMLInputElement | null} */ (null));
-    const roleInput = h(FieldInput, {
-      ref: roleInputRef,
-      draftKey: "settings:roles",
-      defaultValue: roleBaseline ?? "",
-      type: "text",
-      placeholder: "role id, <@&id> mention, comma-separated",
-    });
+    const [rolesRead, setRolesRead] = useState(false);
+    const waiting = rolesRead ? "Couldn't load the roles. Reload the page to try again." : "Loading roles…";
     const roleRevisions = useRef(/** @type {RoleRevisions} */ ({ access: "", caseRemoval: "" }));
-    const caseRoleWriteGeneration = useRef(0);
     const canManageRoles = canManageServer();
     const canEditCaseRemoval = canManageRoles && !isPreview() && selectedGuild()?.can_delete_cases === true;
+    const [names] = useServerNames([], canManageRoles);
     useEffect(() => {
       if (!canManageRoles) return undefined;
       let active = true;
@@ -596,7 +698,6 @@ export function createSettingsTab(deps) {
       const casePath = `/api/guilds/${guildId}/case-delete-roles`;
       const enrollment = pageEnrollment(casePath, "POST");
       const isCurrent = () => active && getGuildId() === guildId && pageEnrollment(casePath, "POST") === enrollment;
-      const initialCaseGeneration = caseRoleWriteGeneration.current;
       const load = async () => {
         const accessPath = `/api/guilds/${guildId}/access-roles`;
         const readPath = canEditCaseRemoval ? `${accessPath}?include_case_delete_roles=true` : accessPath;
@@ -616,9 +717,9 @@ export function createSettingsTab(deps) {
             const caseSettings = loaded?.case_delete_roles == null
               ? /** @type {CaseDeleteRolesResponseWire} */ (await apiRead(casePath))
               : { roles: loaded.case_delete_roles, revision: loaded.revision };
-            if (isCurrent() && initialCaseGeneration === caseRoleWriteGeneration.current) {
+            if (isCurrent()) {
               roleRevisions.current.caseRemoval = caseSettings.revision || "";
-              setRoleBaseline((caseSettings.roles || []).join(", "));
+              setCaseRoles(caseSettings.roles || []);
             }
           }
         } finally {
@@ -630,18 +731,17 @@ export function createSettingsTab(deps) {
       };
       load().catch((e) => {
         if (isCurrent() && !isUnauthenticated(e)) reportApiError(e);
+      }).finally(() => {
+        if (active) setRolesRead(true);
       });
       return () => {
         active = false;
       };
     }, []);
-    if (canManageRoles) cards.push(
-      h(AccessRolesCard, { key: "access-roles", settings: accessRoleSettings, revisions: roleRevisions }),
-    );
     if (canEditCaseRemoval) cards.push(
       h(
         DraftCard,
-        { key: "case-removal", group: "roles" },
+        { key: "case-removal", group: "roles", className: "list-card" },
         h(
           "div",
           { className: "sf-card-body" },
@@ -651,114 +751,36 @@ export function createSettingsTab(deps) {
             { className: "muted" },
             "Server owners and Administrators can remove case records. Removal never undoes a Discord action.",
           ),
-          field(
-            "Delegated case-removal role IDs",
-            roleInput,
-            h("p", { className: "field-help" }, "Saved for later. These roles can't remove cases yet."),
-          ),
-          h(
-            "div",
-            { className: "sf-card-actions" },
-            h(
-              ActionButton,
-              {
-                variant: "default",
-                onClick: async () => {
-                  const revision = roleRevisions.current.caseRemoval;
-                  let recovered = false;
-                  const roleValue = roleInputRef.current?.value ?? "";
-                  const saved = /** @type {CaseDeleteRolesRevisionResponseWire & { readonly roles?: readonly string[] }} */ (
-                    await api(`/api/guilds/${getGuildId()}/case-delete-roles`, "PUT", {
-                      roles: splitIds(roleValue),
-                      revision,
-                    }, undefined, () => {
-                      recovered = true;
-                      return apiRead(`/api/guilds/${getGuildId()}/case-delete-roles`);
-                    })
-                  );
-                  caseRoleWriteGeneration.current++;
-                  advanceRoleRevision(roleRevisions.current, "caseRemoval", recovered ? "" : revision, saved.revision);
-                  setRoleBaseline(saved.roles ? saved.roles.join(", ") : roleValue);
-                  const drafts = { ...currentDrafts() };
-                  delete drafts["settings:roles"];
-                  ui.set({ drafts, edits: Object.keys(drafts).length > 0 ? "dirty" : "clean" });
-
-                  toast("Case-removal roles saved", "success");
-                },
-              },
-              "Save case-removal roles",
-            ),
-          ),
+          caseRoles === null
+            ? h("p", { className: "muted", role: "status" }, waiting)
+            : h(CaseRemovalRoles, { saved: caseRoles, revisions: roleRevisions, names, onSaved: setCaseRoles }),
         ),
       ),
     );
 
-    if (isBotOwner()) {
-      cards.push(
-        h(
-          DraftCard,
-          { key: "global-defaults", group: "global" },
-          h(
-            "div",
-            { className: "sf-card-body" },
-            h("h3", { className: "sf-card-title" }, "Global defaults (applies to all servers)"),
-            h(
-              "p",
-              { className: "muted", style: { marginBottom: ".5rem" } },
-              "Every server uses these until it sets its own value.",
-            ),
-            h(
-              "p",
-              { className: "field-help" },
-              "Rules, templates and commands have their own Global option in each editor.",
-            ),
-            h(
-              "div",
-              { className: "row form-actions" },
-              field("Global prefix", globalPrefix),
-              h(
-                ActionButton,
-                {
-                  variant: "default",
-                  onClick: async () => {
-                    const raw = String(globalPrefixRef.current?.value ?? "").trim();
-                    if (raw === "") {
-                      toast("Global prefix cannot be empty", "error");
-                      return;
-                    }
-                    await reloadAfter(
-                      () => api(`/api/guilds/0/settings`, "PUT", { prefix: raw }),
-                      () => toast("Global prefix saved", "success"),
-                    );
-                  },
-                },
-                "Save global prefix",
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
     if (canManageServer() && !isPreview()) cards.push(
       h(
         DraftCard,
-        { key: "copy-config", group: "copy" },
+        { key: "copy-config", group: "copy", className: "list-card" },
         h(
           "div",
           { className: "sf-card-body" },
           h("h3", { className: "sf-card-title" }, "Copy configuration from another server"),
           h(
             "p",
-            { className: "muted", style: { marginBottom: ".5rem" } },
+            { className: "muted" },
             "Replace part of this server's setup, or all of it, with another server you manage.",
           ),
           h("p", { className: "field-help" }, "Log channels are never copied."),
           h(
             "div",
-            { className: "row" },
-            srcSel,
-            sectionSel,
+            { className: "list-form-row" },
+            field("Copy from", srcSel),
+            field("What to copy", sectionSel),
+          ),
+          h(
+            "div",
+            { className: "sf-card-actions" },
             h(
               ActionButton,
               {
@@ -809,7 +831,53 @@ export function createSettingsTab(deps) {
       ),
     );
 
-    return h("div", {}, pageHeader("Settings", "Server prefix, bot nickname, access roles, and configuration copy."), ...cards);
+    if (canManageRoles) cards.push(
+      h(AccessRolesCard, { key: "access-roles", settings: accessRoleSettings, revisions: roleRevisions, names, waiting }),
+    );
+
+    return h(
+      "div",
+      {},
+      pageHeader("Settings", "Server prefix, bot nickname, access roles, and configuration copy."),
+      h(
+        "div",
+        { className: "settings-cards" },
+        ...cards,
+        h(
+          DraftGroup.Provider,
+          { value: "global" },
+          h(
+            AdministratorSection,
+            { owner: isBotOwner(), hint: "Changes here reach every server that hasn't set its own value." },
+            h("h3", { className: "sf-card-title" }, "Global defaults (applies to all servers)"),
+            h("p", { className: "field-help" }, "Rules, templates and commands have their own Global option in each editor."),
+            h(
+              "div",
+              { className: "row form-actions" },
+              field("Global prefix", globalPrefix),
+              h(
+                ActionButton,
+                {
+                  variant: "filled",
+                  onClick: async () => {
+                    const raw = String(globalPrefixRef.current?.value ?? "").trim();
+                    if (raw === "") {
+                      toast("Global prefix cannot be empty", "error");
+                      return;
+                    }
+                    await reloadAfter(
+                      () => api(`/api/guilds/0/settings`, "PUT", { prefix: raw }),
+                      () => toast("Global prefix saved", "success"),
+                    );
+                  },
+                },
+                "Save global prefix",
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   return { tabSettings };

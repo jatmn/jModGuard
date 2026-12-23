@@ -325,6 +325,16 @@ export async function setControl(control, value, type = 'input') {
   await fire(control, type);
 }
 
+// The case-removal roles on Settings: chips with an ID box (#1457).
+const caseRoleChips = h => [...h.document.querySelectorAll('ul.picker-chips[aria-label="Delegated case-removal roles"] > li')];
+export const caseRoles = h => caseRoleChips(h).map(chip => chip.getAttribute('title')).join();
+export async function setCaseRoles(h, ids) {
+  for (const chip of caseRoleChips(h)) await fire(chip.querySelector('button'), 'click');
+  const box = pickerLabelled(h.document.body, 'Delegated case-removal roles');
+  await setControl(box, ids);
+  await fire(box, 'keydown', { key: 'Enter' });
+}
+
 // #620: visible help is one short idea per line; longer notes wait in a collapsed Good to know.
 export function visibleHelp(root) {
   return [...root.querySelectorAll('p')]

@@ -19,6 +19,7 @@ import {
   assertShortHelp,
   builtinRecord,
   button,
+  caseRoles,
   chooseOption,
   clickButton,
   commandEditorHarness,
@@ -29,6 +30,7 @@ import {
   pickerLabelled,
   ruleSaveHarness,
   runMemberPoll,
+  setCaseRoles,
   visibility,
 } from './shared.mjs';
 import fs from 'node:fs';
@@ -1351,7 +1353,6 @@ test('known-bad drafts do not restore after enrollment replacement', async () =>
 
 // --- Section 6: Save idempotency and revision recovery ---
 
-const roleInput = (h) => h.elements.find(n => n.localName === 'input' && /role id/i.test(n.getAttribute('placeholder') || ''));
 const roleSave = (h) => h.elements.find(n => n.localName === 'button' && n.textContent === 'Save case-removal roles');
 const settingsRoleConfig = (enrollment_id = 'membership') => ({
   enrollment_id, settings: { prefix: '!', bot_name: '' }, settings_override: {}, global_settings: { prefix: '/' },
@@ -1402,7 +1403,7 @@ function createRoleRevisionMock({ pendingInitial = false, failFirstWrite = true,
   const expectRecovered = (h, session) => {
     const list = puts();
     assert.deepEqual(
-      [list[1].opts.headers['x-jmodguard-save-lookup'], list[1].opts.headers['x-jmodguard-save'], state.writes, state.roles, roleInput(h).value, session.size],
+      [list[1].opts.headers['x-jmodguard-save-lookup'], list[1].opts.headers['x-jmodguard-save'], state.writes, state.roles, caseRoles(h), session.size],
       ['1', list[0].opts.headers['x-jmodguard-save'], 1, ['3'], '3', 0],
     );
   };
@@ -1413,22 +1414,22 @@ for (const reload of [false, true]) test(`role retry preserves its captured revi
   const session = new Map(), config = settingsRoleConfig('abcdef0123456789abcdef0123456789');
   const mock = createRoleRevisionMock();
   let h = await openSettingsPage(mock.fetchRoles, session, config);
-  await typeValue(roleInput(h), '2');
+  await setCaseRoles(h, '2');
   await fire(roleSave(h), 'click');
   mock.state.roles = ['3'];
   mock.state.revision = '3'.repeat(32);
   if (reload) {
     h = await openSettingsPage(mock.fetchRoles, session, config);
-    await typeValue(roleInput(h), '2');
+    await setCaseRoles(h, '2');
   } else {
     await typeValue(h.elements.find(n => n.localName === 'input' && n.value === '!'), '?');
     await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save'), 'click');
     await settle();
   }
-  assert.equal(roleInput(h).value, '2', 'unrelated prefix save preserves the unresolved role draft');
+  assert.equal(caseRoles(h), '2', 'unrelated prefix save preserves the unresolved role draft');
   await fire(roleSave(h), 'click');
   mock.expectRecovered(h, session);
-  await typeValue(roleInput(h), '4');
+  await setCaseRoles(h, '4');
   await fire(roleSave(h), 'click');
   const next = mock.puts()[2];
   assert.deepEqual([next.body.revision, next.opts.headers['x-jmodguard-save-lookup'], mock.state.writes], ['3'.repeat(32), '0', 2]);
@@ -1454,21 +1455,21 @@ for (const recovering of [false, true]) {
     mock.state.revision = currentRevision;
   }
   const h = await openSettingsPage(mock.fetchRoles, session, config);
-  await typeValue(roleInput(h), '2');
-  await fire(roleSave(h), 'click');
-  if (recovering) {
-    mock.expectRecovered(h, session);
-  } else {
-    assert.deepEqual([mock.puts().length, session.size, roleInput(h).value, h.app.isDirty()], [0, 0, '2', true]);
-    assert.match(h.toast().textContent, /roles.*load/i);
+  assert.equal(roleSave(h), undefined, 'roles picked before the stored ones load would replace them');
+  if (!recovering) {
+    const unread = h.app.api(`/api/guilds/${h.app.state.guildId}/case-delete-roles`, 'PUT', { roles: ['2'], revision: '' });
+    await assert.rejects(unread, /Roles have not loaded yet/);
+    assert.deepEqual([mock.puts().length, session.size], [0, 0]);
   }
   mock.state.resolveInitial(response({ roles: [], case_delete_roles: ['1'], revision: originalRevision }));
   await settle();
-  if (recovering) {
-    assert.equal(roleInput(h).value, '3', 'the late initial read must not replace reconciled roles');
-    await typeValue(roleInput(h), '4');
-  }
+  await setCaseRoles(h, '2');
   await fire(roleSave(h), 'click');
+  if (recovering) {
+    mock.expectRecovered(h, session);
+    await setCaseRoles(h, '4');
+    await fire(roleSave(h), 'click');
+  }
   const latest = mock.puts().at(-1);
     assert.deepEqual(
       [latest.opts.headers['x-jmodguard-save-lookup'], latest.body.revision, latest.body.roles, mock.state.writes, session.size, h.app.isDirty()],

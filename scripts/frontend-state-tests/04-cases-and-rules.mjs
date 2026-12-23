@@ -793,16 +793,6 @@ test('parseSnowflake keeps IDs as digit strings', () => {
   assert.equal(h.app.parseSnowflake('general'), '');
   assert.equal(h.app.parseSnowflake('<@&9007199254740993>'), '9007199254740993');
   assert.equal(h.app.parseSnowflake('<@!9007199254740993>'), '9007199254740993');
-  const roles = h.app.splitIds('<@&9007199254740993>, 11');
-  assert.equal(roles.length, 2);
-  assert.equal(roles[0], '9007199254740993');
-  assert.equal(roles[1], '11');
-  const empty = h.app.splitIds('');
-  assert.equal(empty.length, 0);
-  assert.throws(
-    () => h.app.splitIds('not-an-id, 22'),
-    /digits, mentions, or channel URLs/,
-  );
 });
 
 test('cross-origin dashboard config loads and saves use credentialed fetches', async () => {
