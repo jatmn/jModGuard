@@ -5964,9 +5964,7 @@ mod tests {
     async fn media_rule_dispatches_delete_log_reply_in_order_and_expires_only_the_reply() {
         let app = TestApp::active("media_rule", None).await;
         app.enroll().await;
-        db::upsert_log_channel(&app.db, 10, "automod", 90)
-            .await
-            .unwrap();
+        let (stub, replies) = automod_log_stub(&app).await;
         let mut rule = media_rule();
         rule.log_automod = false;
         rule.actions[0].reason = "Links or media are blocked here".into();
@@ -5985,8 +5983,6 @@ mod tests {
             .unwrap();
         rule.dry_run = false;
         let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-        let replies = Arc::new(ReplyRequests::default());
-        let stub = DiscordStub::bind(Some(Arc::clone(&replies)));
         cache_guild(
             &stub.cache,
             &[(10, Permissions::empty())],
