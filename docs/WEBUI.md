@@ -306,6 +306,13 @@ The configured owner alone can manage system admin grants, revoke server
 admin grants, change their limits or assignments, remove the bot from servers,
 or access Updates, recovery, and global configuration.
 
+**System admins**, **Server admins** and **Server approvals** show each person's
+ID, with a name when jModGuard has one: the profile from their last sign-in since
+the API started, or the name **Bot servers** shows for who added the bot. Anyone
+else shows as "Discord user". Names never come from a server's member directory,
+because the owner and system admins may not have access to that server. Grants,
+approvals and revokes always use the ID.
+
 ### Access by Discord role
 
 In an installation that retains Discord-based access, a Manage Server admin can

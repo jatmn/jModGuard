@@ -47,9 +47,9 @@ use super::preview::{LaunchBody, PreviewExitResponse, PreviewLaunchResponse, Pre
 use super::recovery::{RecoveryOperationResponse, RecoveryStatusResponse};
 use super::server_admins::{
     AdminRequestSummaryWire, AdminReview, ChangedResponse, EnrollmentCandidateWire,
-    EnrollmentSubmission, EnrollmentsResponse, GrantBody, GrantRevision, InstallUrlResponse,
-    ManagedGuildRole, ManagedServerWire, RemoveEnrollmentBody, RequestRevision, RevokeGuildBody,
-    ServerAdminsListResponse, SetLimitBody,
+    EnrollmentReviewResponse, EnrollmentSubmission, EnrollmentsResponse, GrantBody, GrantRevision,
+    InstallUrlResponse, ManagedGuildRole, ManagedServerWire, RemoveEnrollmentBody, RequestRevision,
+    RevokeGuildBody, ServerAdminsListResponse, SetLimitBody,
 };
 use super::server_names::ServerNamesResponse;
 use super::system_admins::{
@@ -1956,20 +1956,24 @@ fn build_session_and_enrollments_fixtures(expected: &Value) -> (Value, Value) {
                 },
             ],
         },
-        "sample_review_queue": ServerEnrollmentReviewQueue {
-            admin_requests: vec![ServerAdminRequest {
-                user_id: ID_USER,
-                request_id: HEX_FE.into(),
-                origin_guild_id: ID_GUILD,
-                denied: false,
-            }],
-            requests: vec![pending_req()],
+        "sample_review_queue": EnrollmentReviewResponse {
+            queue: ServerEnrollmentReviewQueue {
+                admin_requests: vec![ServerAdminRequest {
+                    user_id: ID_USER,
+                    request_id: HEX_FE.into(),
+                    origin_guild_id: ID_GUILD,
+                    denied: false,
+                }],
+                requests: vec![pending_req()],
+            },
+            names: sample_names_map(),
         },
         "sample_admins_list": ServerAdminsListResponse {
             admins: vec![ManagedServerAdmin {
                 grant,
                 guilds: vec![approved_req()],
             }],
+            names: BTreeMap::new(),
         },
         "sample_request_bodies": {
             "grant": fixture_checked!(expected, "/enrollments/sample_request_bodies/grant", GrantBody: user_id),
@@ -2000,6 +2004,7 @@ fn build_system_ops_and_server_names_fixtures(expected: &Value) -> (Value, Value
         },
         "sample_system_admins": SystemAdminsListResponse {
             admins: vec![SystemAdminGrant { user_id: ID_ADMIN, grant_id: HEX_01.into() }],
+            names: sample_names_map(),
         },
         "sample_system_admin_bodies": {
             "grant": fixture_checked!(expected, "/system_ops/sample_system_admin_bodies/grant", SystemAdminGrantBody: user_id),

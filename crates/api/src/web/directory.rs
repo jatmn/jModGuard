@@ -2,6 +2,7 @@
 //! or was connected to and who added it. Departure is owner-only. Instance
 //! authorization does not fetch Discord guilds, and directory rows never
 //! authorize guild access.
+use super::cases::DirectoryNameEntry;
 use super::state::ApiState;
 use super::{ApiError, GuildAccessError, server_admins, session_owner, trusted_web_origin};
 use axum::Json;
@@ -11,6 +12,7 @@ use jmodguard::bot_actions::Action;
 use jmodguard::db::{self, GuildEnrollment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -18,6 +20,8 @@ use tower_sessions::Session;
 /// to retained departed history, whose oldest rows drop first.
 const DIRECTORY_LIMIT: i64 = 1000;
 const ENROLLMENT_HEADER: &str = "x-jmodguard-enrollment";
+/// How long an access list waits for saved names before it is sent without them.
+const NAME_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": message})))
@@ -93,6 +97,64 @@ pub async fn overview(
             error(StatusCode::SERVICE_UNAVAILABLE, "directory unavailable")
         })?;
     Ok(Json(DirectoryOverviewResponse { servers }))
+}
+
+/// Display names for the people in the owner and system admin access lists,
+/// keyed by string ID: the profile from their last dashboard sign-in, else the
+/// name this directory already shows the same callers for who added the bot.
+/// Neither caller may open every server's Members page, so names saved in a
+/// server's member directory are not used. A person without a saved name, or a
+/// failed or slow read, is left out.
+pub(super) async fn account_names(
+    app: &ApiState,
+    ids: impl IntoIterator<Item = i64>,
+) -> BTreeMap<String, DirectoryNameEntry> {
+    let mut names = BTreeMap::new();
+    let mut unnamed = HashSet::new();
+    for id in ids {
+        let profile = u64::try_from(id)
+            .ok()
+            .and_then(|id| app.user_cache.get(&id));
+        match profile.as_deref() {
+            Some((_, user)) if !user.username.is_empty() => {
+                let display_name = user.global_name.clone().filter(|name| !name.is_empty());
+                names.insert(
+                    id.to_string(),
+                    DirectoryNameEntry {
+                        display_name: display_name.unwrap_or_else(|| user.username.clone()),
+                        username: Some(user.username.clone()),
+                    },
+                );
+            }
+            _ => {
+                unnamed.insert(id.to_string());
+            }
+        }
+    }
+    if unnamed.is_empty() {
+        return names;
+    }
+    let read = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT);
+    let servers = tokio::time::timeout(NAME_LOOKUP_DEADLINE, read)
+        .await
+        .unwrap_or_else(|elapsed| Err(elapsed.into()))
+        .unwrap_or_else(|error| {
+            tracing::warn!("saved account names are unavailable: {error:#}");
+            Vec::new()
+        });
+    for server in servers {
+        // The bot saves the ID as the name when Discord sent none.
+        if let (Some(id), Some(display_name)) = (server.added_by, server.added_by_name)
+            && display_name != id
+            && unnamed.contains(&id)
+        {
+            names.entry(id).or_insert(DirectoryNameEntry {
+                display_name,
+                username: None,
+            });
+        }
+    }
+    names
 }
 
 #[derive(Deserialize)]

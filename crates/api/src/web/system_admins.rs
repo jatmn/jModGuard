@@ -1,4 +1,6 @@
 //! Owner controls for the two delegated enrollment approval powers.
+use super::cases::DirectoryNameEntry;
+use super::directory::account_names;
 use super::server_admins::{ChangedResponse, commit, id, owner_manage_grants, revision};
 use super::{ApiResult, GuildAccessError};
 use crate::db::{self, ControlOp};
@@ -7,6 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -34,6 +37,7 @@ pub struct RevokeBody {
 #[derive(Debug, Serialize)]
 pub(super) struct SystemAdminsListResponse {
     pub(super) admins: Vec<db::SystemAdminGrant>,
+    pub(super) names: BTreeMap<String, DirectoryNameEntry>,
 }
 
 pub(super) async fn grants(
@@ -42,9 +46,9 @@ pub(super) async fn grants(
     headers: HeaderMap,
 ) -> ApiResult<Json<SystemAdminsListResponse>> {
     owner_manage_grants(&app, &session, &headers).await?;
-    Ok(Json(SystemAdminsListResponse {
-        admins: db::list_system_admins(&app.db).await?,
-    }))
+    let admins = db::list_system_admins(&app.db).await?;
+    let names = account_names(&app, admins.iter().map(|admin| admin.user_id)).await;
+    Ok(Json(SystemAdminsListResponse { admins, names }))
 }
 
 pub(super) async fn grant(
