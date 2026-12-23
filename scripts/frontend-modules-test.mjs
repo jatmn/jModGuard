@@ -621,9 +621,9 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
     "GIF picker links = On", "Stickers = On", `Channel reply: text = ${CHANNEL_REPLY_DEFAULT.template}`, "Channel reply: delete after (seconds) = 10"]);
   assert.deepEqual(settings({ kind: "honeypot_role", role_id: "20" }), ["Type = Honeypot role", "Honeypot role = @20"]);
   assert.deepEqual(settings({ remove_role_ids: ["22", "21"], role_id: null, join_window_minutes: 0 }),
-    ["Trap role = Not set", "Join window (minutes) = 0", "Roles to remove before kicking = @22 @21"]);
-  assert.deepEqual(settings({ operator_key: { deep: [1, { on: true }] }, allowlist_guilds: [], window_secs: "5" }),
-    ["Window (seconds) = “5”", "Allowed servers (old setting, not used) = None", "Operator key: Deep = 1, On: On"], "legacy, unknown and mistyped settings still show");
+    ["Trap role = (not set)", "Join window (minutes) = 0", "Roles to remove before kicking = @22 @21"]);
+  assert.deepEqual(settings({ operator_key: { deep: [1, { on: true }] }, allowlist_guilds: [], window_secs: "5", allowlist_codes: ["None"], words: [{ toString: 1 }], role_id: [{ toString: 1 }] }),
+    ["Window (seconds) = “5”", "Allowed invite codes = None", "Allowed servers (old setting, not used) = (none)", "Words = ToString: 1", "Trap role = ToString: 1", "Operator key: Deep = 1, On: On"], "legacy, unknown and mistyped settings still show");
 
   // Automod log samples repeat what the bot's emitters write for the rule's own name, mode and first step.
   /** @param {string} rule_id @param {import("../frontend/rule-model.js").RuleConfig} effective */

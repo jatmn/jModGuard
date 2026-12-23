@@ -388,15 +388,16 @@ const PARAM_VALUES = new Map([
 /** @param {unknown} value @returns {value is RuleParams} */
 const isParamGroup = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+// A setting without a value reads in parentheses, so it can't pass for a stored word such as "None".
 /**
  * @param {unknown} value
  * @returns {string}
  */
 function paramText(value) {
-  if (Array.isArray(value)) return value.map(paramText).join(", ") || "None";
-  if (isParamGroup(value)) return ruleParamRows(value).map((row) => `${row.label}: ${row.text}`).join("; ") || "None";
+  if (Array.isArray(value)) return value.map(paramText).join(", ") || "(none)";
+  if (isParamGroup(value)) return ruleParamRows(value).map((row) => `${row.label}: ${row.text}`).join("; ") || "(none)";
   if (typeof value === "boolean") return value ? "On" : "Off";
-  return value === "" ? "Empty" : String(value ?? "Not set");
+  return value === "" ? "(empty)" : String(value ?? "(not set)");
 }
 
 // A rule's stored trigger settings as labelled rows. A setting with no label above, such as a legacy
@@ -415,11 +416,14 @@ export function ruleParamRows(params) {
     const label = key === "role_id" && stored.kind ? "Honeypot role" : (PARAM_LABELS.get(key) ?? name.charAt(0).toUpperCase() + name.slice(1));
     const group = isParamGroup(value) ? ruleParamRows(value) : [];
     if (group.length) return group.map((row) => ({ ...row, key: `${key}.${row.key}`, label: `${label}: ${row.label}` }));
-    const roles = key === "role_id" ? [value].filter(Boolean) : key === "remove_role_ids" && Array.isArray(value) ? value : [];
+    /** @type {unknown[]} */
+    const ids = key === "role_id" ? [value] : key === "remove_role_ids" && Array.isArray(value) ? value : [];
+    const named = ids.length > 0 && ids.every((id) => typeof id === "string" && id !== "");
     // The bot ignores a number saved as text, so “5” and 5 must not read the same.
     const quoted = typeof value === "string" && value.trim() !== "" && !Number.isNaN(Number(value));
-    const text = PARAM_VALUES.get(`${key}:${value}`) ?? (quoted ? `“${value}”` : paramText(value));
-    return [{ key, label, text, ...(roles.length ? { roleIds: roles.map(String) } : {}) }];
+    const word = typeof value === "string" ? PARAM_VALUES.get(`${key}:${value}`) : undefined;
+    const text = word ?? (quoted ? `“${value}”` : paramText(value));
+    return [{ key, label, text, ...(named ? { roleIds: ids.map(String) } : {}) }];
   });
 }
 

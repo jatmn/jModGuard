@@ -730,7 +730,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   const shipped = 'Automod\n\n**Rule:** {rule}\n**User:** {mention}\n**Action:** {action}\n**Channel:** {channel}';
   const logPreview = () => [...inspector(h).querySelectorAll('.log-embed')].map(el => [...el.children].map(child => child.textContent));
   const mention = (purge_last_hour, role, dry_run, fields) => ruleValue({
-    dry_run, params: { max_mentions_in_window: 5 }, actions: [ruleStep('ban', { purge_last_hour })], whitelist_roles: [role], ...fields,
+    dry_run, params: { max_mentions_in_window: 5 }, actions: [ruleStep('ban', { purge_last_hour, reason: 'Raid' })], whitelist_roles: [role], ...fields,
   });
   const mentionOverride = mention(true, '222', false);
   const trap = ruleValue({ params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 }, actions: [ruleStep('kick')] });
@@ -761,7 +761,7 @@ test('Automod Rules workbench selects rules via keyboard, compares underlying va
   assert.match(rows.Enabled, /Matches global/, 'equal field on a stored guild override says Matches global');
   assert.equal(rows.Mode, 'ModeOverrideGlobal defaultDry-runThis serverEnforce');
   assert.equal(rows.Parameters, 'ParametersOverrideGlobal defaultMaximum mentions in window3This serverMaximum mentions in window5');
-  assert.equal(rows.Actions, 'ActionsOverrideGlobal defaultStrike 1 — banbanThis serverStrike 1 — ban (purge 1h)ban', 'ban purge_last_hour difference is detected');
+  assert.equal(rows.Actions, 'ActionsOverrideGlobal defaultStrike 1 — ban: RaidbanThis serverStrike 1 — ban (purge 1h): Raidban', 'ban purge_last_hour difference is detected');
   assert.equal(rows.Exemptions, 'ExemptionsOverrideGlobal defaultSkip rolesRole 111Skip usersDDaxThis serverSkip roles@Helpers', 'swapped exemption role ID is detected');
   assert.equal(h.app.isDirty(), false, 'switching inspector view never marks drafts dirty');
 

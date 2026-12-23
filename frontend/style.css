@@ -1103,7 +1103,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-select-btn:hover:not(:disabled) { color: var(--accent); text-decoration: underline; }
 .sf-wb-steps { display: flex; flex-direction: column; gap: .375rem; margin: 0; padding: 0; list-style: none; }
 .sf-wb-step { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .375rem .625rem; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); font-size: var(--ui-font-size-sm); }
-.sf-wb-step > span { overflow-wrap: anywhere; }
+.sf-wb-step > span:not(.badge) { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sf-wb-step > .badge { flex-shrink: 0; }
 .sf-wb-step:has(> strong) { flex-wrap: wrap; gap: .25rem .75rem; }
 .sf-wb-step > .picker-chips { min-width: 0; margin: 0; }
