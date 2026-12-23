@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { Icon } from "./icons.js";
 import { MantineProvider, NativeSelect, Notifications, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
 
@@ -400,11 +400,20 @@ export function Appearance({ preference, setPreference }) {
     }, ...APPEARANCES.map(([value, label]) => React.createElement("option", { key: value, value }, label))));
 }
 
+const NARROW_RAIL = "(max-width: 720px)";
+/** @param {() => void} notify */
+function watchNarrowRail(notify) {
+  const media = window.matchMedia(NARROW_RAIL);
+  media.addEventListener("change", notify);
+  return () => media.removeEventListener("change", notify);
+}
+
 // The same choice as icon buttons for the server rail. In the collapsed desktop rail they form a
 // column, so their labels open beside it instead of over the button above.
 /** @param {AppearanceProps & { expanded: boolean }} props */
 export function AppearanceToggle({ preference, setPreference, expanded }) {
-  const column = !expanded && !window.matchMedia("(max-width: 720px)").matches;
+  const narrow = useSyncExternalStore(watchNarrowRail, () => window.matchMedia(NARROW_RAIL).matches);
+  const column = !expanded && !narrow;
   return React.createElement("div", { className: "sf-tri", role: "group", "aria-label": "Appearance" },
     ...APPEARANCES.map(([value, label, icon]) => React.createElement(Tooltip, {
       key: value,
