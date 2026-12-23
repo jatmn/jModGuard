@@ -10625,9 +10625,7 @@ async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assig
             .await
             .unwrap();
     }
-    db::retire_guild_enrollment(&f.app.db, 57, 200)
-        .await
-        .unwrap();
+    f.retire(57, 200).await;
 
     // This server joined directly after migration, without enrollment approval.
     db::enroll_guild(&f.app.db, 56, 100).await.unwrap();
