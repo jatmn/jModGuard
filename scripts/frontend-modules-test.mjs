@@ -275,6 +275,8 @@ test("snowflake parses raw IDs, mentions, and channel URLs", () => {
   assert.equal(parseSnowflake("<#555666777>"), "555666777");
   assert.equal(parseSnowflake("<@&444333222>"), "444333222");
   assert.equal(parseSnowflake("https://discord.com/channels/111/222333"), "222333");
+  assert.equal(parseSnowflake("https://ptb.discord.com/channels/111/222333/444"), "222333");
+  assert.equal(parseSnowflake("https://discord.com/channels/111/222typo"), "");
   assert.equal(parseSnowflake("not-an-id"), "");
   assert.equal(parseSnowflake("0000"), "");
   assert.deepEqual(["<@!12>", "<@&12>", "<#12>", "12"].map(raw => parseSnowflake(raw, "user")), ["12", "", "", "12"]);

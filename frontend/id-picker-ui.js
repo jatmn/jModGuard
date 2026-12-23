@@ -341,6 +341,11 @@ export function createIdPicker(deps) {
     /** @param {string} id */
     const add = (id) => {
       if (!id || ids.includes(id)) return;
+      // A single choice replaces the text too, or saving would put that text's ID back.
+      if (single) {
+        setError("");
+        setText("");
+      }
       update(single ? [id] : [...ids, id]);
     };
     // Stop a search still waiting for typing to settle or still in flight.

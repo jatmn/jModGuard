@@ -19,6 +19,7 @@ import {
   button,
   caseFixture,
   casesView,
+  chooseOption,
   clickButton,
   commandFixture,
   commandNames,
@@ -897,6 +898,10 @@ test('Log Channels routing nav preserves focused stream across refreshes and res
   assert.equal(cards().length, 1, 'focuses selected stream');
   assert.deepEqual([...cards()[0].querySelectorAll('select')].map(select => textOf(select)), ['Choose a channel…#mod-log', 'Add a channel…#mod-log#help'],
     'reports can come from a forum but not go to one');
+  const idBox = () => cards()[0].querySelector('input');
+  await setControl(idBox(), '333,');
+  await chooseOption(cards()[0].querySelector('select'), '#mod-log');
+  assert.deepEqual([idBox().value, ...pickerChips(cards()[0], 'Destination channel')], ['', '#mod-log'], 'a named choice replaces typed text');
   assert.match(cards()[0].textContent, /Member join/i);
 
   // A background receipt or save remounting Content keeps the focused stream selected.
