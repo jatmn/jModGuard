@@ -1623,6 +1623,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_memory_usage_diagnostic_matches_layout() {
+        for (has_v1_usage, expected) in [(false, "memory.current"), (true, "memory.usage_in_bytes")]
+        {
+            assert_eq!(
+                missing_memory_usage_name(has_v1_usage, true, false),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn memory_reading_agrees_across_limit_and_stat_boundaries() {
         for (v1, usage, limit_file) in [
             (true, "memory.usage_in_bytes", "memory.limit_in_bytes"),
