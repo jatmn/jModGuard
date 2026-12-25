@@ -15,18 +15,6 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 type CoverageGapHook = (std::path::PathBuf, Box<dyn Fn() + Send + Sync>);
 
 #[cfg(test)]
-static COVERAGE_GAP_AFTER_SCOPE_VERIFY: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
-
-#[cfg(test)]
-static COVERAGE_GAP_AFTER_REVISION_SNAPSHOT: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
-
-#[cfg(test)]
-static COVERAGE_GAP_AFTER_RECEIPT_ADMISSION: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
-
-#[cfg(test)]
-static COVERAGE_GAP_AFTER_WRITER_FENCE: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
-
-#[cfg(test)]
 static COVERAGE_GAP_AFTER_BATCH: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
 
 #[cfg(test)]
@@ -49,84 +37,12 @@ fn run_coverage_gap_hook(slot: &Mutex<Option<CoverageGapHook>>, database: &std::
 }
 
 #[cfg(test)]
-static COVERAGE_GAP_HOOK_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-pub(crate) async fn test_coverage_gap_hook_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    COVERAGE_GAP_HOOK_MUTEX.lock().await
-}
-
-#[cfg(test)]
-pub(crate) fn test_set_coverage_gap_after_scope_verify(
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    set_coverage_gap_hook(&COVERAGE_GAP_AFTER_SCOPE_VERIFY, database, hook);
-}
-
-#[cfg(test)]
-pub(crate) fn test_set_coverage_gap_after_revision_snapshot(
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    set_coverage_gap_hook(&COVERAGE_GAP_AFTER_REVISION_SNAPSHOT, database, hook);
-}
-
-#[cfg(test)]
-pub(crate) fn test_set_coverage_gap_after_receipt_admission(
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    set_coverage_gap_hook(&COVERAGE_GAP_AFTER_RECEIPT_ADMISSION, database, hook);
-}
-
-#[cfg(test)]
-pub(crate) fn test_set_coverage_gap_after_writer_fence(
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    set_coverage_gap_hook(&COVERAGE_GAP_AFTER_WRITER_FENCE, database, hook);
-}
-
-#[cfg(test)]
 pub(crate) fn test_set_coverage_gap_after_batch(
     database: &std::path::Path,
     hook: Option<Box<dyn Fn() + Send + Sync>>,
 ) {
     set_coverage_gap_hook(&COVERAGE_GAP_AFTER_BATCH, database, hook);
 }
-
-#[cfg(test)]
-fn run_coverage_gap_after_scope_verify_hook(database: &std::path::Path) {
-    run_coverage_gap_hook(&COVERAGE_GAP_AFTER_SCOPE_VERIFY, database);
-}
-
-#[cfg(test)]
-fn run_coverage_gap_after_revision_snapshot_hook(database: &std::path::Path) {
-    run_coverage_gap_hook(&COVERAGE_GAP_AFTER_REVISION_SNAPSHOT, database);
-}
-
-#[cfg(not(test))]
-fn run_coverage_gap_after_scope_verify_hook(_database: &std::path::Path) {}
-
-#[cfg(test)]
-fn run_coverage_gap_after_receipt_admission_hook(database: &std::path::Path) {
-    run_coverage_gap_hook(&COVERAGE_GAP_AFTER_RECEIPT_ADMISSION, database);
-}
-
-#[cfg(not(test))]
-fn run_coverage_gap_after_revision_snapshot_hook(_database: &std::path::Path) {}
-
-#[cfg(not(test))]
-fn run_coverage_gap_after_receipt_admission_hook(_database: &std::path::Path) {}
-
-#[cfg(test)]
-fn run_coverage_gap_after_writer_fence_hook(database: &std::path::Path) {
-    run_coverage_gap_hook(&COVERAGE_GAP_AFTER_WRITER_FENCE, database);
-}
-
-#[cfg(not(test))]
-fn run_coverage_gap_after_writer_fence_hook(_database: &std::path::Path) {}
 
 #[cfg(test)]
 fn run_coverage_gap_after_batch_hook(database: &std::path::Path) {
@@ -2153,7 +2069,6 @@ impl GuildDataStore {
             // Membership and placement checks are autocommit reads so they do not
             // extend the remote interactive write transaction.
             verify_scope(conn, &expected, &scope, true)?;
-            run_coverage_gap_after_scope_verify_hook(&hook_database);
             let revision_before: i64 = {
                 let tx = conn.transaction_primary_snapshot()?;
                 let revision = tx.query_row(
@@ -2164,11 +2079,9 @@ impl GuildDataStore {
                 tx.finish_read()?;
                 revision
             };
-            run_coverage_gap_after_revision_snapshot_hook(&hook_database);
             // Receipt admission is an autocommit read. A restore fence or a
             // transport error fails here, before BEGIN IMMEDIATE.
             let meta_present = coverage_gap_receipt_admission(conn)?;
-            run_coverage_gap_after_receipt_admission_hook(&hook_database);
             // Pre-BEGIN lease and epoch reads fail fast. They do not authorize
             // the commit. The batch compares the captured epoch under the guild
             // writer lock, which prevents an epoch raise until this transaction ends.
@@ -2176,7 +2089,6 @@ impl GuildDataStore {
             // the epoch query or promise instantaneous cross-database revocation.
             let (writer_generation, admitted_owner) =
                 coverage_gap_writer_prelude(core.as_ref(), conn)?;
-            run_coverage_gap_after_writer_fence_hook(&hook_database);
             let mut tx = conn.transaction_primary_write()?;
             // The shared guild probe reads the lease twice so a test can change
             // it between those reads. The second snapshot does not fit in this
