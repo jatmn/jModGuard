@@ -31,9 +31,6 @@ export function test(name, ...rest) {
   if (shardTotal > 1 && idx % shardTotal !== shardIndex - 1) return;
   return nodeTest(name, ...rest);
 }
-test.skip = nodeTest.skip;
-test.only = nodeTest.only;
-test.todo = nodeTest.todo;
 
 // Keep the host implementations before the harness installs jsdom globals and its fixture clock.
 export const { WebSocket: NodeWebSocket, Event: NodeEvent, AbortSignal: NodeAbortSignal } = globalThis;
@@ -76,7 +73,7 @@ import {
 } from "./list-controls.js";
 import { parseSnowflake as __jmgParseSnowflake } from "./snowflake.js";
 __jmgOut.value = {
-  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListStateRow: __jmgListStateRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabSettings, renderTab, ruleCard: rulesUi.ruleCard, spamConfigured: __jmgSpamConfigured, editRule: rulesUi.editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake: __jmgParseSnowflake, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody: __jmgBuildCustomRuleSaveBody, newCustomRuleDraft: __jmgNewCustomRuleDraft, isCustomRuleId: __jmgIsCustomRuleId, COMMAND_BEHAVIORS: __jmgCommandBehaviors, PLAN_STEP_LABELS: __jmgPlanStepLabels, planStepFor: __jmgPlanStepFor},
+  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListStateRow: __jmgListStateRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabSettings, renderTab, ruleCard: rulesUi.ruleCard, spamConfigured: __jmgSpamConfigured, editRule: rulesUi.editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake: __jmgParseSnowflake, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, buildCustomRuleSaveBody: __jmgBuildCustomRuleSaveBody, newCustomRuleDraft: __jmgNewCustomRuleDraft, isCustomRuleId: __jmgIsCustomRuleId, COMMAND_BEHAVIORS: __jmgCommandBehaviors, PLAN_STEP_LABELS: __jmgPlanStepLabels, planStepFor: __jmgPlanStepFor},
   WebuiTheme,
   setMainView: () => ui.set({ view: "main-view" }),
   renderRoot: () => root.render(h(App)),
@@ -111,7 +108,7 @@ const createFrontendApp = new Function(
 
 const chartHelpersBundle = await bundleFrontendExports(
   fileURLToPath(new URL('../frontend/charts.js', import.meta.url)),
-  ['formatCount', 'formatExact', 'formatDelta', 'niceTicks', 'dayTickIndices', 'heatLevel', 'layoutTicks', 'horizontalTicks', 'KpiTile', 'RangeSelector'],
+  ['formatCount', 'formatExact', 'formatDelta', 'niceTicks', 'dayTickIndices', 'heatLevel', 'layoutTicks', 'horizontalTicks', 'KpiTile'],
   baseRuntime,
 );
 export const createChartHelpers = new Function(
@@ -313,7 +310,7 @@ export function harness(fetchImpl = async () => {}, storage = new Map(), session
       React.createElement(Component, props)));
     return container;
   }
-  for (const name of ['tabActions', 'tabBans', 'tabKnownBadImages', 'tabKnownSpam', 'tabMembers', 'tabCases', 'tabTemplates', 'tabLogChannels', 'tabAnalytics', 'tabSettings', 'TabOwnerServers', 'TabDeletions', 'TabOwnerDeletions']) {
+  for (const name of ['tabActions', 'tabBans', 'tabKnownBadImages', 'tabKnownSpam', 'tabMembers', 'tabCases', 'tabTemplates', 'tabLogChannels', 'tabAnalytics', 'tabSettings', 'TabOwnerServers', 'TabDeletions']) {
     const Component = app[name];
     app[name] = () => mount(Component);
   }
