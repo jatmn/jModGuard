@@ -1167,19 +1167,6 @@ pub(super) fn migrate_open_fence(conn: &Connection) -> Result<ApiBootstrapFence>
     }
 }
 
-/// Prove a token can mutate. Startup no longer calls this; the first WebUI
-/// write fails closed. The query-only regression still uses it.
-#[cfg(test)]
-pub(super) fn ensure_api_writes_allowed(conn: &Connection) -> Result<()> {
-    let tx = conn
-        .transaction_primary_write()
-        .map_err(annotate_readonly_token)?;
-    tx.probe_write_permission()
-        .map_err(annotate_readonly_token)?;
-    tx.finish_read().map_err(annotate_readonly_token)?;
-    Ok(())
-}
-
 fn annotate_readonly_token(error: anyhow::Error) -> anyhow::Error {
     if super::is_rejected_remote_auth(&error) {
         return anyhow::Error::new(RemoteTokenCannotWrite(format!("{error:#}")));
