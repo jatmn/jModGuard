@@ -3598,25 +3598,6 @@ pub(crate) fn message_delete_report(
     }
 }
 
-/// Builds a plain-delete report without consuming the cached snippet (tests and
-/// gateway-first reconciliation that still need author context later).
-#[cfg(test)]
-pub(crate) fn message_delete_report_peek(
-    app: &BotState,
-    guild_id: GuildId,
-    channel: ChannelId,
-    id: MessageId,
-) -> MessageReport {
-    let mut vars = message_vars(guild_id, channel, id);
-    apply_delete_snippet(app, guild_id, channel, id, &mut vars, false);
-    MessageReport {
-        guild_id,
-        event: "message_delete",
-        vars,
-        retained_expiries: BTreeMap::new(),
-    }
-}
-
 #[derive(Clone, Copy)]
 struct MessageLocation {
     guild_id: GuildId,
@@ -3923,19 +3904,6 @@ pub(crate) fn observed_delete_report(
     retained: Option<&MessageSnapshot>,
 ) -> Option<MessageReport> {
     classify_observed_delete(app, guild_id, channel, id, retained)
-}
-
-/// Bulk-delete observation. A pending id is not covered here. Coverage is set
-/// only after the transcript that kept the id is actually delivered.
-#[cfg(test)]
-pub(crate) fn observed_bulk_delete_report(
-    app: &BotState,
-    guild_id: GuildId,
-    channel: ChannelId,
-    id: MessageId,
-    retained: Option<&MessageSnapshot>,
-) -> Option<MessageReport> {
-    observed_delete_report(app, guild_id, channel, id, retained)
 }
 
 pub(crate) struct BulkDeletePlacement {
