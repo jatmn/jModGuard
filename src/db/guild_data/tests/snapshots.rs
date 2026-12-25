@@ -477,3 +477,28 @@ async fn remote_capture_keeps_the_pooled_write_deadline_through_commit_and_retry
         fixture.assert_committed_within_lifetime(0);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn remote_capture_permit_wait_uses_the_captured_write_deadline() {
+    let (f, _, local, scope) = ready().await;
+    let (fixture, _) = HranaFixture::modeled_latency_database(
+        &f.store_path,
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Default::default(),
+    )
+    .await;
+    for millis in [2, 100, 251] {
+        let write_limit = Duration::from_millis(millis);
+        let remote = GuildDataStore::from_parts_for_test(
+            fixture.db_with_operation_timeout(write_limit),
+            local.expected.clone(),
+            None,
+        );
+        let capture =
+            remote.observe_snapshot(scope.clone(), observation(41, Some("queued"), None, 1));
+        fixture
+            .assert_checkout_deadline(remote.test_db(), write_limit, capture)
+            .await;
+    }
+}

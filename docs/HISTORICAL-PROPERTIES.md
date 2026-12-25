@@ -1,6 +1,6 @@
 # Historical regression properties
 
-The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate commits from the 773 commits reachable at `87e1dfed74a0`. Candidates came from fix markers in commit titles, squash bodies and published fix notes. Each property row names the contract, its executable test and the historical commit. A multi-fix commit can have additional unexamined contracts. Historical names on open rows are starting points for reading the original patch.
+The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate commits from the 773 commits reachable at `87e1dfed74a0`. Candidates came from fix markers in commit titles, squash bodies and published fix notes. Each property row names the contract, its executable test and the historical commit. A multi-fix commit can have additional unexamined contracts. Historical names on open rows are starting points for reading the original patch. The test reduction in #1378 later removed some of the named tests. Check out `1ad3cc77` to run them.
 
 | Evidence | Commits |
 | --- | ---: |
