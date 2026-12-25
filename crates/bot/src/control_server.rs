@@ -942,6 +942,14 @@ mod tests {
                 serde_json::to_value(&saved).unwrap()
             );
         }
+        let foreign = submit(
+            bound,
+            seal_request(&db::ControlOp::LookupResult, 8, &request_id),
+        );
+        assert!(
+            matches!(&foreign, ControlReply::Failed { code: Some(code), .. } if code == "save_unknown"),
+            "another actor must not read the result: {foreign:?}"
+        );
         assert_eq!(db::get_config_version(&bot.db).await.unwrap(), version);
         assert_eq!(db::list_badwords(&bot.db, 10).await.unwrap().len(), 32);
         drop(bot);
