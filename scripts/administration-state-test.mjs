@@ -273,6 +273,30 @@ async function ready(fetchImpl, options) {
   return view;
 }
 
+test("check applies its returned snapshot and reports failures without leaving enabled stale controls", async () => {
+  const api = record();
+  let unavailable = false;
+  const view = await ready(async (url) => {
+    if (url === "/api/me") return response({ is_bot_owner: true });
+    if (url === "/api/updates/check") {
+      api.candidate = { ...api.candidate, source_sha: "d".repeat(40), release_id: "v2" };
+      return response(state([api]));
+    }
+    if (unavailable) throw new Error("offline");
+    return response(state([api]));
+  });
+  const check = find(view.elements.get("update-cards"), (item) => item.localName === "button" && item.textContent === "Check now");
+  await fire(check, "click");
+  assert.match(textOf(view.elements.get("update-cards")), /Available release: v2/);
+  unavailable = true;
+  await run("refresh()", view.context);
+  assert.equal(updateButton(view, "api").disabled, true);
+  assert.match(view.elements.get("update-status").textContent, /offline/);
+  unavailable = false;
+  await run("refresh()", view.context);
+  assert.equal(updateButton(view, "api").disabled, false);
+});
+
 test("application, launcher and WebUI installs show pending and automatically reconcile completion", async () => {
   for (const [component, launcher] of [["api", false], ["bot", true], ["webui", false]]) {
     const item = record(component);

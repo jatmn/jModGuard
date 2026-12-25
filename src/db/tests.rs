@@ -1559,6 +1559,7 @@ async fn invite_description_copy_rollback_and_reopen_persistence() {
         ),
         (true, None, CURRENT, CURRENT),
         (false, None, OLD, CURRENT),
+        (false, Some(CURRENT), CURRENT, CURRENT),
     ] {
         let (tmp, mut db) = template.open_copy("invite_copy_reopen");
         let source = ConfigurationScope::Guild(enroll_guild(&db, 10, 100).await.unwrap().unwrap());
