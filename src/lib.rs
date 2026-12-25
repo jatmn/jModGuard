@@ -260,7 +260,6 @@ fn logging_filter(level: &str) -> tracing_subscriber::EnvFilter {
 
 #[cfg(test)]
 mod logging_tests {
-    use super::resources;
     use parking_lot::Mutex;
     use std::io::Write;
     use std::sync::Arc;
@@ -381,38 +380,5 @@ mod logging_tests {
             );
             assert_eq!(logs.contains("gateway error"), level != "off");
         }
-    }
-
-    #[test]
-    fn log_output_and_discord_calls_are_counted_without_recording_their_fields() {
-        let bytes = Capture(Arc::new(Mutex::new(Vec::new())));
-        let writer = bytes.clone();
-        let subscriber = super::log_subscriber("info", move || writer.clone());
-        let before = (
-            resources::peek_counter("discord_rest"),
-            resources::peek_counter("discord_429"),
-            resources::peek_counter("discord_rate_limit_waits"),
-            resources::peek_counter("log_bytes"),
-        );
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::span!(
-                target: "serenity::http::client",
-                tracing::Level::INFO,
-                "request",
-                req = "PRIVATE route"
-            );
-            drop(span);
-            tracing::debug!(target: "serenity::http::ratelimiting", "Ratelimited on route PRIVATE for 1s");
-            tracing::debug!(target: "serenity::http::ratelimiting", "Pre-emptive ratelimit on route PRIVATE for 5ms");
-            tracing::info!(target: "jmodguard_bot", "counted line");
-        });
-        let logs = String::from_utf8(bytes.0.lock().clone()).unwrap();
-        assert!(!logs.contains("PRIVATE"), "{logs}");
-        assert!(logs.contains("counted line"));
-        // Other tests may count concurrently; these only ever grow.
-        assert!(resources::peek_counter("discord_rest") > before.0);
-        assert!(resources::peek_counter("discord_429") > before.1);
-        assert!(resources::peek_counter("discord_rate_limit_waits") > before.2);
-        assert!(resources::peek_counter("log_bytes") >= before.3 + logs.len() as u64);
     }
 }

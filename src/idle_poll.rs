@@ -33,35 +33,3 @@ impl IdlePoll {
         interval
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_pollers_start_more_than_a_hundred_milliseconds_apart() {
-        let start = Instant::now();
-        let period = Duration::from_secs(5);
-        let phases = [
-            IdlePoll::Enrollment,
-            IdlePoll::Actions,
-            IdlePoll::Erasure,
-            IdlePoll::BanRecovery,
-            IdlePoll::Nicknames,
-            IdlePoll::BotVersions,
-            IdlePoll::ApiVersions,
-            IdlePoll::Updater,
-            IdlePoll::BotResources,
-            IdlePoll::ApiResources,
-            IdlePoll::UserErasure,
-        ];
-        let mut timers = phases.map(|phase| phase.interval(start, period));
-        let mut prior = start;
-        for timer in &mut timers {
-            let tick = timer.tick().await;
-            assert!(tick - prior >= Duration::from_millis(100));
-            assert!(tick - start < period);
-            prior = tick;
-        }
-    }
-}

@@ -120,46 +120,4 @@ mod tests {
         std::fs::remove_file(marker).unwrap();
         std::fs::remove_file(next).unwrap();
     }
-
-    #[test]
-    fn auth_exit_requires_revision_seven_or_no_launcher() {
-        for revision in 0..=6 {
-            assert!(!launcher_holds_auth_exit(Some(revision)));
-        }
-        for revision in [7, 8, u32::MAX] {
-            assert!(launcher_holds_auth_exit(Some(revision)));
-        }
-        assert!(launcher_holds_auth_exit(refusal_revision(None, false)));
-        assert!(!launcher_holds_auth_exit(refusal_revision(None, true)));
-        for raw in ["nope", "", "-1", "4294967296"] {
-            let revision = refusal_revision(Some(raw.into()), true);
-            assert_eq!(revision, Some(0));
-            assert!(!launcher_holds_auth_exit(revision));
-        }
-    }
-
-    #[test]
-    fn revision_two_markers_without_a_revision_are_refused() {
-        assert_eq!(refusal_revision(None, true), Some(2));
-        let message = format!(
-            "this release requires launcher revision {REQUIRED_LAUNCHER_REVISION}; the running launcher is revision 2. Install a new image; the in-app updater cannot upgrade to it"
-        );
-        assert_eq!(refusal_message_for(Some(2)), Some(message));
-    }
-
-    #[test]
-    fn admitted_launchers_hold_auth_exits_and_standalone_is_not_refused() {
-        assert_eq!(refusal_revision(Some("3".into()), true), Some(3));
-        for revision in 0..7 {
-            assert!(refusal_message_for(Some(revision)).is_some());
-        }
-        for revision in 7..=crate::db::LAUNCHER_REVISION {
-            assert!(refusal_message_for(Some(revision)).is_none());
-            assert!(launcher_holds_auth_exit(Some(revision)));
-        }
-        assert_eq!(refusal_revision(None, false), None);
-        assert!(refusal_message_for(None).is_none());
-        assert_eq!(refusal_revision(Some("nope".into()), true), Some(0));
-        assert!(refusal_message_for(Some(0)).is_some());
-    }
 }

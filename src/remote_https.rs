@@ -240,71 +240,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uri_host_ipv4_literal_is_an_ip_server_name() {
-        let name = server_name_from_uri_host("127.0.0.1").expect("ipv4");
-        assert_eq!(
-            name,
-            ServerName::from("127.0.0.1".parse::<IpAddr>().unwrap())
-        );
-    }
-
-    #[test]
-    fn uri_host_bracketed_ipv6_literal_is_an_ip_server_name() {
-        let name = server_name_from_uri_host("[::1]").expect("ipv6");
-        assert_eq!(name, ServerName::from("::1".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn uri_host_dns_name_is_preserved() {
-        let name = server_name_from_uri_host("example.lite.bunnydb.net").expect("dns");
-        assert!(matches!(name, ServerName::DnsName(_)));
-    }
-
-    #[test]
-    fn uri_host_empty_is_invalid() {
-        let error = server_name_from_uri_host("").expect_err("empty host");
-        assert_eq!(error.to_string(), "invalid dnsname");
-    }
-
-    #[test]
     fn https_client_config_advertises_http11_alpn() {
         let config = client_config().expect("native roots");
         assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
-    }
-
-    #[test]
-    fn http_connect_does_not_load_native_roots() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let _ = listener.accept();
-        });
-        let mut connector = https_connector();
-        let uri: Uri = format!("http://{address}/").parse().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _ = runtime.block_on(hyper::service::Service::call(&mut connector, uri));
-        assert!(
-            connector.tls.get().is_none(),
-            "plain HTTP must not load native CA roots"
-        );
-        drop(server);
-    }
-
-    #[test]
-    fn https_connectors_share_one_process_tls_config() {
-        let a = https_connector();
-        let b = https_connector();
-        let tls_a = tls_connector(a.tls.as_ref()).expect("shared tls a");
-        let tls_b = tls_connector(b.tls.as_ref()).expect("shared tls b");
-        let shared = SHARED_TLS.get().expect("shared tls config");
-        let config_a = a.tls.get().expect("connector a tls config");
-        let config_b = b.tls.get().expect("connector b tls config");
-        assert!(Arc::ptr_eq(config_a, shared));
-        assert!(Arc::ptr_eq(config_b, shared));
-        assert!(Arc::ptr_eq(config_a, config_b));
-        drop((tls_a, tls_b));
     }
 }

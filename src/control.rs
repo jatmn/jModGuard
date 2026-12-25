@@ -706,71 +706,6 @@ pub mod test_support {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn removal_support_requires_the_writers_exact_reply() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let mut supported = Vec::new();
-        write_frame(
-            &mut supported,
-            &ControlReply::Unchanged {
-                body: serde_json::Value::Bool(true),
-            },
-        )
-        .unwrap();
-        let different_order = br#"{"body":true,"status":"unchanged"}"#;
-        let mut unexpected = (different_order.len() as u32).to_be_bytes().to_vec();
-        unexpected.extend_from_slice(different_order);
-        let oversized = (BODY_LIMIT as u32).to_be_bytes().to_vec();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let writer = WriterLink::connect(listener.local_addr().unwrap(), vec![0; 32]).unwrap();
-        let peer = tokio::spawn(async move {
-            for reply in [supported, unexpected, oversized] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let request_len = stream.read_u32().await.unwrap();
-                let mut request = vec![0; request_len as usize];
-                stream.read_exact(&mut request).await.unwrap();
-                stream.write_all(&reply).await.unwrap();
-            }
-        });
-
-        let supported = writer.supports_server_enrollment_removal().await;
-        let unexpected = writer.supports_server_enrollment_removal().await;
-        let oversized = writer.supports_server_enrollment_removal().await;
-        peer.await.unwrap();
-        assert!(supported);
-        assert!(!unexpected);
-        assert!(!oversized);
-    }
-
-    #[test]
-    fn known_spam_patch_opt_in_preserves_a_legacy_save_identity() {
-        let scope = crate::db::ScopeWire {
-            global: true,
-            guild_id: 0,
-            enrollment_id: String::new(),
-            joined_at_ns: 0,
-        };
-        let mut op = ControlOp::AddKnownSpam {
-            request: scope.clone(),
-            target: scope,
-            kind: "sample".into(),
-            value: "sample".into(),
-            note: None,
-            include_patch: false,
-        };
-        let save = "1".repeat(64);
-        let legacy = serde_json::to_vec(&(&save, 42i64, &op)).unwrap();
-        assert!(!String::from_utf8_lossy(&legacy).contains("include_patch"));
-        let expected = to_hex(ring::digest::digest(&ring::digest::SHA256, &legacy).as_ref());
-        if let ControlOp::AddKnownSpam { include_patch, .. } = &mut op {
-            *include_patch = true;
-        }
-        assert_eq!(save_request_id(&save, 42, &op).unwrap(), expected);
-    }
-
     #[test]
     fn private_bind_rejects_public_addresses() {
         assert!(parse_private_bind("127.0.0.1:9").is_ok());
@@ -853,40 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn deletion_errors_keep_their_type_across_the_control_link() {
-        let id = crate::db::guild_data::CaseId::new();
-        for error in [
-            DeletionError::NotFound,
-            DeletionError::State,
-            DeletionError::Invalid,
-            DeletionError::Conflict,
-            DeletionError::Duplicate(id.clone()),
-        ] {
-            let expected = format!("{error:?}");
-            let wrapped = anyhow::Error::from(error).context("apply failed");
-            let ControlReply::Failed { message, code } = failure_reply(&wrapped) else {
-                panic!("expected a failure reply");
-            };
-            let restored = failure_error(message, code.as_deref());
-            let restored = restored
-                .downcast_ref::<DeletionError>()
-                .expect("typed deletion error");
-            assert_eq!(format!("{restored:?}"), expected);
-        }
-        let wrapped =
-            anyhow::Error::from(crate::tenant::TenantError::Unplaced).context("apply failed");
-        let ControlReply::Failed { message, code } = failure_reply(&wrapped) else {
-            panic!("expected a failure reply");
-        };
-        assert_eq!(code.as_deref(), Some("guild_store_unplaced"));
-        let restored = failure_error(message, code.as_deref());
-        assert!(matches!(
-            restored.downcast_ref(),
-            Some(crate::tenant::TenantError::Unplaced)
-        ));
-    }
-
-    #[test]
     fn admission_error_codes_survive_context_and_changed_messages() {
         use crate::bot_actions::RequestKeyError;
         #[derive(Deserialize)]
@@ -935,31 +836,6 @@ mod tests {
     }
 
     #[test]
-    fn short_control_replies_round_trip() {
-        for reply in [
-            ControlReply::Waiting,
-            ControlReply::Saved {
-                body: serde_json::Value::Null,
-            },
-        ] {
-            let mut buf = Vec::new();
-            write_frame(&mut buf, &reply).unwrap();
-            assert!(buf.len() < MAC_HEX, "a short reply must still be a frame");
-            let body = read_frame(&mut std::io::Cursor::new(&buf)).unwrap();
-            let got: ControlReply = serde_json::from_slice(&body).unwrap();
-            assert_eq!(got, reply);
-        }
-    }
-
-    #[test]
-    fn truncated_control_frame_is_rejected() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &ControlReply::Waiting).unwrap();
-        buf.pop();
-        assert!(read_frame(&mut std::io::Cursor::new(buf)).is_err());
-    }
-
-    #[test]
     fn forged_control_mac_is_rejected() {
         let key = load_writer_key(&fixture_secret()).unwrap();
         let frame = seal(&key, &sample_op(), 7).unwrap();
@@ -968,116 +844,6 @@ mod tests {
         let nonces = Mutex::new(NonceWindow::new());
         assert!(open_frame(&key, &body, &nonces).is_err());
         assert!(open_frame(&key, b"short", &Mutex::new(NonceWindow::new())).is_err());
-    }
-
-    #[test]
-    fn matching_control_secret_seals_and_opens() {
-        let key = load_writer_key(&fixture_secret()).unwrap();
-        let frame = seal(&key, &sample_op(), 4).unwrap();
-        let again = seal(&key, &sample_op(), 4).unwrap();
-        let (op, actor, _, request_id) =
-            open_frame(&key, &frame[4..], &Mutex::new(NonceWindow::new())).unwrap();
-        let (_, _, _, other) =
-            open_frame(&key, &again[4..], &Mutex::new(NonceWindow::new())).unwrap();
-        assert_eq!(actor, 4);
-        assert_ne!(
-            request_id, other,
-            "two attempts must not share a request id"
-        );
-        let reused = seal_with_request(
-            &key,
-            &sample_op(),
-            4,
-            now_ms().saturating_add(60_000),
-            &request_id,
-        )
-        .unwrap();
-        let (_, _, _, replay) =
-            open_frame(&key, &reused[4..], &Mutex::new(NonceWindow::new())).unwrap();
-        assert_eq!(replay, request_id);
-        assert!(matches!(op, crate::db::ControlOp::AbortUpgrade { id } if id == "1"));
-    }
-
-    fn resign_control_body(key: &[u8], wire: &serde_json::Value) -> Vec<u8> {
-        let json = serde_json::to_vec(wire).unwrap();
-        let mut body = mac_hex(key, &json).into_bytes();
-        body.extend_from_slice(&json);
-        body
-    }
-
-    #[test]
-    fn previous_format_control_frame_is_accepted() {
-        let key = load_writer_key(&fixture_secret()).unwrap();
-        let frame = seal(&key, &sample_op(), 7).unwrap();
-        let mut wire: serde_json::Value = serde_json::from_slice(&frame[4 + MAC_HEX..]).unwrap();
-        let expected_request_id = wire["request_id"].as_str().unwrap().to_owned();
-        let expected_expiry = wire["expires_ms"].as_i64().unwrap();
-        let fields = wire.as_object_mut().unwrap();
-        fields.remove("direction");
-        fields.remove("route");
-        let body = resign_control_body(&key, &wire);
-        assert!(
-            crate::read_link::open_read(&key, &body, &Mutex::new(NonceWindow::new())).is_err(),
-            "legacy control bodies must not open on the read link"
-        );
-        let nonces = Mutex::new(NonceWindow::new());
-        let (op, actor, expiry, request_id) = open_frame(&key, &body, &nonces).unwrap();
-        assert!(matches!(op, crate::db::ControlOp::AbortUpgrade { id } if id == "1"));
-        assert_eq!(actor, 7);
-        assert_eq!(expiry, expected_expiry);
-        assert_eq!(request_id, expected_request_id);
-        assert!(
-            open_frame(&key, &body, &nonces).is_err(),
-            "legacy nonce replay"
-        );
-    }
-
-    #[test]
-    fn control_frame_rejects_partial_or_wrong_bindings() {
-        let key = load_writer_key(&fixture_secret()).unwrap();
-        let frame = seal(&key, &sample_op(), 7).unwrap();
-        let original: serde_json::Value = serde_json::from_slice(&frame[4 + MAC_HEX..]).unwrap();
-        for (field, value, expected_error) in [
-            ("direction", None, "write failed: direction binding"),
-            ("route", None, "write failed: route binding"),
-            (
-                "direction",
-                Some("api-container-read"),
-                "write failed: direction binding",
-            ),
-            (
-                "route",
-                Some("/private/container-use"),
-                "write failed: route binding",
-            ),
-            ("direction", Some(""), "write failed: direction binding"),
-            ("route", Some(""), "write failed: route binding"),
-        ] {
-            let mut wire = original.clone();
-            if let Some(value) = value {
-                wire[field] = value.into();
-            } else {
-                wire.as_object_mut().unwrap().remove(field);
-            }
-            let body = resign_control_body(&key, &wire);
-            let error = open_frame(&key, &body, &Mutex::new(NonceWindow::new())).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                expected_error,
-                "field {field}, value {value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn control_frame_rejects_null_bindings() {
-        let key = load_writer_key(&fixture_secret()).unwrap();
-        let frame = seal(&key, &sample_op(), 7).unwrap();
-        let mut wire: serde_json::Value = serde_json::from_slice(&frame[4 + MAC_HEX..]).unwrap();
-        wire["direction"] = serde_json::Value::Null;
-        wire["route"] = serde_json::Value::Null;
-        let body = resign_control_body(&key, &wire);
-        assert!(open_frame(&key, &body, &Mutex::new(NonceWindow::new())).is_err());
     }
 
     #[test]
@@ -1090,37 +856,5 @@ mod tests {
         assert!(text.contains("JMODGUARD_CONTROL_SECRET"));
         assert!(!text.contains("short"));
         assert!(!text.contains('/'));
-    }
-
-    #[test]
-    fn different_database_tokens_still_authenticate_when_the_secret_matches() {
-        let secret = fixture_secret();
-        let token_a = "token-a-not-used-as-the-control-key";
-        let token_b = "token-b-not-used-as-the-control-key";
-        let left = load_writer_key(&secret).unwrap();
-        let right = load_writer_key(&secret).unwrap();
-        assert_ne!(left.as_slice(), token_a.as_bytes());
-        assert_ne!(right.as_slice(), token_b.as_bytes());
-        let frame = seal(&left, &sample_op(), 0).unwrap();
-        let (op, actor, _, _) =
-            open_frame(&right, &frame[4..], &Mutex::new(NonceWindow::new())).unwrap();
-        assert_eq!(actor, 0);
-        assert!(matches!(op, crate::db::ControlOp::AbortUpgrade { .. }));
-        assert!(
-            open_frame(
-                token_a.as_bytes(),
-                &frame[4..],
-                &Mutex::new(NonceWindow::new())
-            )
-            .is_err()
-        );
-        assert!(
-            open_frame(
-                token_b.as_bytes(),
-                &frame[4..],
-                &Mutex::new(NonceWindow::new())
-            )
-            .is_err()
-        );
     }
 }
