@@ -199,30 +199,6 @@ pub async fn preview_settings_after_copy(db: &Db, src: i64, dst: i64) -> Result<
     .await
 }
 
-/// Writes a complete settings blob, then normalizes to a parent-relative
-/// partial override (same durable contract as `patch_settings`). Test helper
-/// only — production writers must use `patch_settings`.
-#[cfg(test)]
-pub(crate) async fn upsert_settings(
-    db: &Db,
-    guild_id: i64,
-    settings: &GuildSettings,
-) -> Result<()> {
-    let override_ = GuildSettingsOverride::from_complete(settings);
-    db.with_conn(move |conn| {
-        let tx = conn.transaction_immediate()?;
-        let defaults = terminal_defaults_conn(&tx)?;
-        let parent = parent_settings_conn(&tx, guild_id, &defaults)?;
-        let ov = normalize_settings_override_against_parent(&override_, &parent);
-        write_settings_override_conn(&tx, guild_id, &ov)?;
-        bump_config_version_conn(&tx)?;
-        invalidate_settings_heal_checksum_conn(&tx)?;
-        tx.commit()?;
-        Ok(())
-    })
-    .await
-}
-
 /// Patch settings fields into the guild/global override row.
 ///
 /// Each field uses [`crate::types::SettingsPatchField`]:
