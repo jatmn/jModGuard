@@ -900,9 +900,6 @@ struct Supervisor {
     /// Tests probe the socket after the next idle bind or child watcher returns.
     #[cfg(test)]
     health_handoff: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Test-only stall immediately before the post-exit `upgrade` read.
-    #[cfg(test)]
-    exit_control_gate: Option<TestGate>,
     /// Test-only handoff after a readiness error, before exit recovery.
     #[cfg(test)]
     readiness_error_gate: Option<(
@@ -930,8 +927,6 @@ struct Supervisor {
     rejected_candidate: Option<ComponentRelease>,
     persisted_candidate_digest: Option<String>,
     rejection_lookup: RejectionLookup,
-    #[cfg(test)]
-    fail_rejected_lookups: u32,
     #[cfg(test)]
     fail_rejected_candidate_write: bool,
     // Failed independent selection awaiting verified prior-service readiness.
@@ -1056,11 +1051,6 @@ impl Supervisor {
     async fn adopt_rejected_candidate(&mut self, state: &db::ComponentUpdate) -> Result<()> {
         if self.role != "bot" || self.rejection_lookup == RejectionLookup::Loaded {
             return Ok(());
-        }
-        #[cfg(test)]
-        if self.fail_rejected_lookups > 0 {
-            self.fail_rejected_lookups -= 1;
-            anyhow::bail!("rejected-candidate lookup failed");
         }
         let digest = self.control.rejected_candidate_digest(&self.role).await?;
         // An absent marker is a successful read. A failed read must retry.
@@ -2804,11 +2794,6 @@ impl Supervisor {
             if self.restart.auth_admission == AuthAdmission::Held {
                 return Ok(false);
             }
-            #[cfg(test)]
-            if let Some((entered, gate)) = self.exit_control_gate.take() {
-                let _ = entered.send(());
-                let _ = gate.await;
-            }
             // After a coordinated migration, never try a previous/baked child.
             if let Some(op) = self.control.upgrade().await?
                 && op.phase == Phase::Complete
@@ -3676,8 +3661,6 @@ async fn main() -> Result<()> {
         #[cfg(test)]
         health_handoff: None,
         #[cfg(test)]
-        exit_control_gate: None,
-        #[cfg(test)]
         readiness_error_gate: None,
         #[cfg(test)]
         before_idle_gate: None,
@@ -3691,8 +3674,6 @@ async fn main() -> Result<()> {
         rejected_candidate: None,
         persisted_candidate_digest: None,
         rejection_lookup: RejectionLookup::Unread,
-        #[cfg(test)]
-        fail_rejected_lookups: 0,
         #[cfg(test)]
         fail_rejected_candidate_write: false,
         rollback: None,
