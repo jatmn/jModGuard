@@ -1147,7 +1147,7 @@ async fn replayed_bulk_attachment_fallback_filter_and_non_retry_modes() {
     let core = CoreTemplate::new();
     let f = Fixture::from_core(&core, 30);
 
-    // 1. 403 on attachment delivers plain-text fallback.
+    // 1. 403 on attachment delivers plain-text fallback with exact embed structure.
     prepare_replayed_automod_bulk(&f, None).await;
     let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Forbidden).await;
     let before = f.app.log_delivery_failures.load(Ordering::Relaxed);
@@ -1161,9 +1161,29 @@ async fn replayed_bulk_attachment_fallback_filter_and_non_retry_modes() {
             && seen[1].contains("bulk fallback body")
     );
     assert_eq!(f.app.log_delivery_failures.load(Ordering::Relaxed), before);
-    for request in &seen {
+    for (index, request) in seen.iter().enumerate() {
         let payload = request_log_payload(request);
+        let embed = &payload["embeds"][0];
+        assert_eq!(embed["color"], jmodguard::log_embeds::RED);
         assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert!(payload.get("content").is_none() && payload.get("flags").is_none());
+        if index == 0 {
+            assert_eq!(embed["title"], "🗑️ Messages deleted");
+            assert_eq!(embed["fields"][0]["name"], "📍 Channel");
+            assert_eq!(embed["fields"][0]["value"], "<#456>");
+            assert!(
+                embed["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["name"] == "ℹ️ Details"
+                        && f["value"].as_str().unwrap() == "last observed: bulk fallback body")
+            );
+        } else {
+            assert_eq!(embed["title"], "Messages deleted");
+            let desc = embed["description"].as_str().unwrap();
+            assert!(desc.contains("bulk fallback body") && desc.encode_utf16().count() <= 4096);
+        }
     }
     server.abort();
 
