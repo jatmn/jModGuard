@@ -45,7 +45,6 @@ type AutomodVarsCaptureSlot = Arc<parking_lot::Mutex<Vec<BTreeMap<String, String
 #[cfg(test)]
 tokio::task_local! {
     static AUTOMOD_VARS_CAPTURE: AutomodVarsCaptureSlot;
-    static BEFORE_EDIT_DESTINATION_RECHECK: Box<dyn Fn() + Send + Sync>;
 }
 
 #[cfg(test)]
@@ -894,30 +893,6 @@ impl RejoinNoteDeliveries {
             RejoinOutcome::Undelivered => state.record_undelivered(key),
         }
         state.enforce_limit();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_settled_entry_count(&self) -> usize {
-        let state = self.inner.lock();
-        state.delivered.len() + state.undelivered.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_undelivered_queue_len(&self) -> usize {
-        self.inner.lock().undelivered_order.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_delivered_queue_len(&self) -> usize {
-        self.inner.lock().delivered_order.len()
-    }
-
-    #[cfg(test)]
-    pub fn test_age_undelivered(&self, guild: u64, user: u64, stay_id: &str, ago: Duration) {
-        let key = rejoin_stay_key(guild, user, stay_id);
-        if let Some(entry) = self.inner.lock().undelivered.get_mut(&key) {
-            entry.updated_at = Instant::now() - ago;
-        }
     }
 }
 
@@ -2095,10 +2070,6 @@ async fn emit_to_observed_with_audit(
             return Ok(Delivery::NothingToSend);
         }
         bound_log_template_vars(event, template, &mut vars);
-        #[cfg(test)]
-        if event == "message_edit" {
-            let _ = BEFORE_EDIT_DESTINATION_RECHECK.try_with(|recover| recover());
-        }
         if !app.activation.may_record() {
             return Ok(Delivery::Dropped);
         }
@@ -2524,16 +2495,6 @@ fn split_automod_proving_content(content: &str) -> (Option<String>, String) {
     (None, content.to_string())
 }
 
-#[cfg(test)]
-thread_local! {
-    static FLAT_LOG_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn flat_log_renders() -> usize {
-    FLAT_LOG_RENDERS.with(std::cell::Cell::get)
-}
-
 /// Flat review body for evidence-bound tests.
 #[cfg(test)]
 pub(crate) fn render_log_template(
@@ -2541,7 +2502,6 @@ pub(crate) fn render_log_template(
     template: &str,
     vars: &mut BTreeMap<String, String>,
 ) -> String {
-    FLAT_LOG_RENDERS.with(|renders| renders.set(renders.get() + 1));
     bound_log_template_vars(event, template, vars);
     templates::render_bounded(template, vars, 2000)
 }
@@ -3512,17 +3472,6 @@ fn finish_bulk_channel_delivery(
         );
     }
     record_delivery_failure(app);
-}
-
-#[cfg(test)]
-pub(crate) fn settle_bulk_channel_delivery(
-    app: &BotState,
-    recovery: crate::discord::RecoveryEpoch,
-    rest_target: crate::discord::DiscordRestTarget,
-    delivered: bool,
-    terminal_error: Option<&serenity::Error>,
-) {
-    finish_bulk_channel_delivery(app, recovery, rest_target, delivered, terminal_error);
 }
 
 fn take_utf16_prefix(text: &str, max_units: usize) -> (&str, &str) {
