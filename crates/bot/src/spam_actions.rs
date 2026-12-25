@@ -1468,7 +1468,6 @@ pub(crate) mod tests {
         pub method: String,
         pub path: String,
         pub body: String,
-        pub reason: String,
     }
 
     impl DiscordRequest {
@@ -1513,12 +1512,6 @@ pub(crate) mod tests {
         let header_end = buf.windows(4).position(|window| window == b"\r\n\r\n")?;
         let header = String::from_utf8_lossy(&buf[..header_end]);
         let mut parts = header.lines().next()?.split_whitespace();
-        let reason = header
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(key, _)| key.eq_ignore_ascii_case("x-audit-log-reason"))
-            .map(|(_, value)| value.trim().to_owned())
-            .unwrap_or_default();
         let method = parts.next()?.to_string();
         let path = parts.next()?.to_string();
         let length = header
@@ -1538,12 +1531,7 @@ pub(crate) mod tests {
             buf.extend_from_slice(&tmp[..n]);
         }
         let body = String::from_utf8(buf[header_end + 4..header_end + 4 + length].to_vec()).ok()?;
-        Some(DiscordRequest {
-            method,
-            path,
-            body,
-            reason,
-        })
+        Some(DiscordRequest { method, path, body })
     }
 
     pub(crate) fn serve_discord_stub<F>(
