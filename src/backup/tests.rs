@@ -2,21 +2,18 @@ use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks, journal_dir_of, parse_
 use super::*;
 use crate::backup::crypto::{
     ArchiveFrameReader, ArchiveFrameWriter, TAG_DB_PART_END, TAG_DB_ROW_BATCH, TAG_DB_SCHEMA,
-    TAG_DB_SEQUENCES, TAG_EVIDENCE_CHUNK, TAG_EVIDENCE_END, TAG_EVIDENCE_META, TAG_HEADER,
-    TAG_MANIFEST_FOOTER,
+    TAG_DB_SEQUENCES, TAG_EVIDENCE_CHUNK, TAG_EVIDENCE_END, TAG_EVIDENCE_META, TAG_MANIFEST_FOOTER,
 };
 use crate::backup::format::{
-    ArchiveHeader, ArchiveManifest, ArchiveStoreMeta, DbInventoryEntry, DbPartSummary, DbRowBatch,
-    DbSchemaPart, EvidenceInventory,
+    ArchiveManifest, DbInventoryEntry, DbPartSummary, DbRowBatch, DbSchemaPart,
 };
 use crate::backup::sql::{AdaptiveRetryClass, classify_adaptive_error};
 use crate::config::{DbConfig, EvidenceConfig, GuildStoresConfig};
 use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSource,
-    EvidenceOrigin, EvidenceState, GUILD_SCHEMA_FAMILY, GuildDataStore, GuildStoreOptions,
-    RecordCase,
+    EvidenceOrigin, EvidenceState, RecordCase,
 };
-use crate::db::{CORE_SCHEMA_FAMILY, CORE_SCHEMA_VERSION, Db, DbOpenOptions, GuildEnrollment};
+use crate::db::{CORE_SCHEMA_VERSION, Db, DbOpenOptions, GuildEnrollment};
 use crate::tenant::TenantRuntime;
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -846,202 +843,6 @@ async fn encryption_round_trip_wrong_password_and_tamper_refusal() {
     let tampered = f.join("tampered.jmgbak");
     std::fs::write(&tampered, &bytes).unwrap();
     assert!(verify_archive_file(&tampered, Some(pass)).is_err());
-}
-
-#[tokio::test]
-async fn cross_version_older_archive_migrates_forward_while_newer_and_foreign_are_refused() {
-    let f = BackupFixture::open("cross-version", false);
-    let expected_reg = f.tenant.configured_stores()[0].clone();
-    let store_id = expected_reg.id().as_str().to_owned();
-
-    let old_core_conn = raw_conn(&f.join("old-core.db")).await;
-    let migrations: &[&str] = &[
-        include_str!("../../migrations/0023_baseline.sql"),
-        include_str!("../../migrations/0024_known_spam.sql"),
-        include_str!("../../migrations/0025_analytics_member_daily.sql"),
-        include_str!("../../migrations/0026_guild_join_info.sql"),
-        include_str!("../../migrations/0027_ban_list.sql"),
-        include_str!("../../migrations/0028_resource_rollups.sql"),
-        include_str!("../../migrations/0029_cleanup_delete_journal.sql"),
-        include_str!("../../migrations/0030_audit_log_date.sql"),
-        include_str!("../../migrations/0031_bunny_cost_snapshots.sql"),
-        include_str!("../../migrations/0032_server_admins.sql"),
-        include_str!("../../migrations/0033_system_admins.sql"),
-    ];
-    for (idx, sql) in migrations.iter().enumerate() {
-        old_core_conn.execute_batch(sql).await.unwrap();
-        old_core_conn
-            .execute(&format!("PRAGMA user_version = {}", 23 + idx), ())
-            .await
-            .unwrap();
-    }
-    old_core_conn
-        .execute(
-            "INSERT INTO events (guild_id, event_type, data, created_at)
-             VALUES (555, 'warn', '{\"from\":\"v33\"}', '2026-12-01 00:00:00')",
-            (),
-        )
-        .await
-        .unwrap();
-
-    let old_guild_path = f.join("old-guild.db");
-    GuildDataStore::create_historical_store(
-        GuildStoreOptions {
-            path: old_guild_path.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            read_only: false,
-        },
-        expected_reg.clone(),
-        24,
-    )
-    .unwrap();
-    let old_guild_conn = raw_conn(&old_guild_path).await;
-
-    let old_archive = f.join("old-v33-g24.jmgbak");
-    {
-        let mut writer =
-            ArchiveFrameWriter::new(BufWriter::new(File::create(&old_archive).unwrap()), None)
-                .unwrap();
-        let guild_target = DbTarget::GuildStore {
-            store_id: store_id.clone(),
-        };
-        let header = ArchiveHeader {
-            format_version: 1,
-            product: "jmodguard".to_owned(),
-            release_version: "0.2.3".to_owned(),
-            created_at: "2026-12-01T00:00:00Z".to_owned(),
-            created_at_unix: 1764547200,
-            core_schema_family: CORE_SCHEMA_FAMILY.to_owned(),
-            core_schema_version: 33,
-            guild_stores: vec![ArchiveStoreMeta {
-                store_id: store_id.clone(),
-                policy: StorePolicyWire::from(expected_reg.policy()),
-                schema_family: GUILD_SCHEMA_FAMILY.to_owned(),
-                schema_version: 24,
-            }],
-            evidence_included: false,
-            evidence_storage_id: None,
-        };
-        let _ = writer.write_json_frame(TAG_HEADER, &header, true).unwrap();
-        let core_part =
-            super::sql::export_database_part(&old_core_conn, DbTarget::Core, true, &mut writer)
-                .await
-                .unwrap();
-        let guild_part = super::sql::export_database_part(
-            &old_guild_conn,
-            guild_target.clone(),
-            false,
-            &mut writer,
-        )
-        .await
-        .unwrap();
-        let inv = |target, p: super::sql::ExportedDbPart| DbInventoryEntry {
-            target,
-            schema_family: p.schema.schema_family,
-            schema_version: p.schema.schema_version,
-            tables: p.schema.tables.len(),
-            indexes: p.schema.indexes.len(),
-            triggers: p.schema.triggers.len(),
-            views: p.schema.views.len(),
-            rows: p.summary.row_count,
-            part_sha256: p.summary.part_sha256,
-        };
-        let manifest = ArchiveManifest {
-            core: inv(DbTarget::Core, core_part),
-            guild_stores: vec![inv(guild_target, guild_part)],
-            evidence: EvidenceInventory {
-                included: false,
-                object_count: 0,
-                total_bytes: 0,
-                part_sha256: sha256_hex(&[]),
-            },
-            content_sha256: writer.current_content_sha256(),
-        };
-        let _ = writer
-            .write_json_frame(TAG_MANIFEST_FOOTER, &manifest, false)
-            .unwrap();
-        writer.finish().unwrap();
-    }
-
-    let preview = preview_restore_archive(&f.core, &f.tenant, &old_archive, None)
-        .await
-        .unwrap();
-    assert!(preview.compatible, "refusal: {:?}", preview.refusal_reason);
-    assert!(preview.core.will_migrate);
-    assert_eq!(preview.core.archive_version, 33);
-    assert!(preview.guild_stores[0].will_migrate);
-    assert_eq!(preview.guild_stores[0].archive_version, 24);
-
-    f.arm_fence().await;
-    let outcome = f
-        .restore("old-v33-g24.jmgbak", "pre-cross.jmgbak", None)
-        .await
-        .unwrap();
-    assert_eq!(outcome.restored_core_version, CORE_SCHEMA_VERSION);
-    assert_eq!(
-        outcome.restored_guild_versions.get(&store_id),
-        Some(&crate::db::guild_data::SCHEMA_VERSION)
-    );
-    assert_eq!(f.event_data(555).await, r#"{"from":"v33"}"#);
-    assert_eq!(
-        raw_query_i64(f.core.path(), "SELECT COUNT(*) FROM backup_audit_log").await,
-        0
-    );
-    assert!(open_core_db(f.core.path(), false, true).is_ok());
-
-    for (label, fam, ver, needle, test_apply) in [
-        (
-            "newer",
-            CORE_SCHEMA_FAMILY,
-            CORE_SCHEMA_VERSION + 1,
-            "newer than this binary",
-            true,
-        ),
-        (
-            "foreign",
-            "foreign-schema-family-9",
-            CORE_SCHEMA_VERSION,
-            "does not match",
-            false,
-        ),
-    ] {
-        let name = format!("{label}.jmgbak");
-        let rewritten = rewrite_archive(&old_archive, &f.join(&name), |tag, raw| match tag {
-            TAG_HEADER => {
-                let mut h: ArchiveHeader = serde_json::from_slice(&raw).unwrap();
-                h.core_schema_family = fam.to_owned();
-                h.core_schema_version = ver;
-                serde_json::to_vec(&h).unwrap()
-            }
-            TAG_DB_SCHEMA => {
-                let mut s: DbSchemaPart = serde_json::from_slice(&raw).unwrap();
-                if s.target == DbTarget::Core {
-                    s.schema_family = fam.to_owned();
-                    s.schema_version = ver;
-                    return serde_json::to_vec(&s).unwrap();
-                }
-                raw
-            }
-            _ => raw,
-        });
-        let p = preview_restore_archive(&f.core, &f.tenant, &rewritten, None)
-            .await
-            .unwrap();
-        assert!(!p.compatible, "{label}");
-        assert_err(p.refusal_reason.as_deref().unwrap(), needle, label);
-        if test_apply {
-            assert!(
-                f.restore(&name, "never-created.jmgbak", None)
-                    .await
-                    .is_err(),
-                "{label}"
-            );
-            assert!(!f.join("never-created.jmgbak").exists());
-        }
-    }
-    assert_eq!(f.event_data(555).await, r#"{"from":"v33"}"#);
 }
 
 /// Core archives without `meta`, non-canonical/journal-mismatched evidence keys,

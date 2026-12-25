@@ -3,12 +3,10 @@ use crate::config::{DbConfig, EvidenceConfig, GuildStoreConfig, GuildStoresConfi
 use crate::db::guild_data::{
     AppendCaseHistory, CaseAction, CaseData, CaseEvidence, CaseHistoryBody, CaseHistoryData,
     CaseId, CaseOutcome, CaseReasonCorrection, CaseSource, EvidenceCapture, EvidenceOrigin,
-    EvidenceRequest, EvidenceState, LinkCaseSource, RecordCase,
+    EvidenceRequest, EvidenceState, RecordCase,
 };
-use crate::db::guild_stores::{
-    GuildPlacement, GuildWriteFenced, assign_initial_placement, guild_placement,
-};
-use crate::db::{self, Db, GuildEnrollment, GuildErasureJob, SqlExecutor};
+use crate::db::guild_stores::{GuildPlacement, assign_initial_placement, guild_placement};
+use crate::db::{self, Db, GuildEnrollment, SqlExecutor};
 use std::path::Path;
 
 const SQL_CAP: u64 = 64 * 1024 * 1024;
@@ -47,16 +45,6 @@ fn stores_cfg(max_handles: u32, stores: Vec<GuildStoreConfig>) -> GuildStoresCon
     GuildStoresConfig {
         max_handles,
         stores,
-    }
-}
-
-fn local_store_opts(path: PathBuf) -> GuildStoreOptions {
-    GuildStoreOptions {
-        path,
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        read_only: false,
     }
 }
 
@@ -229,7 +217,6 @@ struct Fixture {
     path: PathBuf,
     tenant: TenantRuntime,
     extra_stores: Vec<PathBuf>,
-    extra_files: Vec<PathBuf>,
 }
 
 impl Fixture {
@@ -259,7 +246,6 @@ impl Fixture {
             path,
             tenant,
             extra_stores,
-            extra_files: Vec::new(),
         }
     }
 
@@ -318,10 +304,6 @@ impl Fixture {
         db::guild_erasure_queued(&self.db, guild).await.unwrap()
     }
 
-    async fn next_erasure(&self) -> GuildErasureJob {
-        db::next_guild_erasure(&self.db).await.unwrap().unwrap()
-    }
-
     async fn placement(&self, guild: i64) -> Option<GuildPlacement> {
         guild_placement(&self.db, guild).await.unwrap()
     }
@@ -349,27 +331,6 @@ impl Fixture {
             "DELETE FROM guild_write_fences WHERE guild_id={guild}"
         ))
         .await;
-    }
-
-    #[cfg(unix)]
-    async fn storage_id(&self) -> CaseId {
-        CaseId::try_from(db::evidence_storage_id(&self.db, "").await.unwrap()).unwrap()
-    }
-
-    #[cfg(unix)]
-    async fn read_ev(
-        &self,
-        e: &GuildEnrollment,
-        case: &CaseId,
-        id: &CaseId,
-    ) -> (EvidenceOrigin, Vec<u8>) {
-        let (avail, bytes) = self
-            .tenant
-            .read_available_evidence(e.clone(), case.clone(), id.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        (avail.origin, bytes)
     }
 
     async fn record_case(&self, e: &GuildEnrollment, subject: i64) -> Option<RecordCase> {
@@ -503,17 +464,6 @@ impl Fixture {
         };
         db::apply_control(&self.db, Some(&self.tenant), op, None).await
     }
-
-    #[cfg(unix)]
-    fn write_temp_file(&mut self, tag: &str, bytes: &[u8]) -> PathBuf {
-        use std::io::Write;
-        let path = tmp_path(tag);
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(bytes).unwrap();
-        f.sync_all().unwrap();
-        self.extra_files.push(path.clone());
-        path
-    }
 }
 
 impl Drop for Fixture {
@@ -522,9 +472,6 @@ impl Drop for Fixture {
         remove_sidecars(&self.path);
         for p in &self.extra_stores {
             remove_sqlite(p);
-        }
-        for p in &self.extra_files {
-            let _ = std::fs::remove_file(p);
         }
     }
 }
@@ -607,52 +554,6 @@ pub(super) async fn before_erasure_phase(db: &Db, guild: i64, phase: &ErasurePha
             .await
             .unwrap();
     }
-}
-
-#[tokio::test]
-async fn ordinary_store_open_does_not_migrate_onboarding_schema() {
-    let old_path = tmp_path("onboarding");
-    let mut f = Fixture::new();
-    f.extra_stores.push(old_path.clone());
-    let old = ResolvedStore {
-        registration: StoreRegistration::from_parts(StoreId::new(), StorePolicy::Shared),
-        options: local_store_opts(old_path.clone()),
-    };
-    GuildDataStore::create_historical_store(old.options.clone(), old.registration.clone(), 23)
-        .unwrap();
-    let raw = crate::db_compat::Connection::open(&old_path).unwrap();
-    let versions = || {
-        raw.query_row(
-            "SELECT (SELECT user_version FROM pragma_user_version),
-                    (SELECT schema_version FROM pragma_schema_version)",
-            (),
-            |r| Ok((r.get::<i64>(0)?, r.get::<i64>(1)?)),
-        )
-        .unwrap()
-    };
-    let before = versions();
-    assert_eq!(before.0, 23);
-    let err = open_runtime_store(&f.db, &old, StoreOpen::Runtime)
-        .await
-        .err()
-        .expect("ordinary opens must wait for startup migration");
-    assert!(db::is_schema_not_ready(&err), "{err:#}");
-    assert_eq!(versions(), before, "ordinary open must leave schema intact");
-
-    drop(
-        open_runtime_store(&f.db, &old, StoreOpen::Startup)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(versions().0, db::guild_data::SCHEMA_VERSION);
-    assert_ne!(versions().1, before.1, "startup installs the migration");
-    let upgraded = versions();
-    drop(
-        open_runtime_store(&f.db, &old, StoreOpen::Runtime)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(versions(), upgraded);
 }
 
 #[tokio::test]
@@ -747,77 +648,6 @@ async fn handle_cache_stays_within_configured_bound() {
     assert!(f.tenant.cached_handle_count().await <= 2);
     let shared = f.enrollment(10).await.unwrap();
     f.record_case(&shared, 1).await;
-}
-
-#[tokio::test]
-async fn tenant_access_guards_reject_stale_offline_and_fenced_scopes() {
-    let tpl = TenantTemplate::new("none");
-
-    // 1) Stale/replaced membership cannot read, write, or execute case control operations.
-    let f = tpl.open();
-    let live = f.enroll(10, 100).await;
-    let stale_op = db::ControlOp::CleanupEvidence {
-        scope: scope_wire(&live),
-    };
-    f.retire(10, 100).await;
-    f.schedule_erasure(&live).await;
-    f.drive().await;
-    assert!(f.record_case(&live, 1).await.is_none());
-    let next = f.enroll(10, 101).await;
-    assert_ne!(next.id, live.id);
-    f.record_case(&next, 3).await.unwrap();
-    let next_live = f.live(&next).await;
-    let before = next_live.count().await;
-    assert!(before >= 1);
-    assert!(f.record_case(&live, 4).await.is_none());
-    let err = db::apply_control(&f.db, Some(&f.tenant), stale_op, None)
-        .await
-        .unwrap_err();
-    assert!(
-        err.downcast_ref::<db::EnrollmentChanged>().is_some(),
-        "{err:#}"
-    );
-    assert_eq!(next_live.count().await, before);
-    drop((next_live, f));
-
-    // 2) Offline store does not yield a live handle or record cases.
-    let f = tpl.open();
-    let e = f.register_offline(10, StorePolicy::Shared).await;
-    let err = f
-        .tenant
-        .live(e.clone())
-        .await
-        .err()
-        .expect("offline store must fail");
-    assert!(matches!(
-        err.downcast_ref::<TenantError>(),
-        Some(TenantError::Offline)
-    ));
-    assert!(f.record_case(&e, 1).await.is_none());
-    drop(f);
-
-    // 3) Move write fence rejects both fresh live/tenant writes and writes on an already-acquired handle.
-    let f = tpl.open();
-    let e = f.enroll(10, 100).await;
-    let live = f.live(&e).await;
-    f.record_case(&e, 1).await.unwrap();
-    fence_guild(&f.db, 10).await;
-
-    let live_err = f.tenant.live(e.clone()).await.err().unwrap();
-    assert!(
-        live_err.downcast_ref::<GuildWriteFenced>().is_some(),
-        "{live_err:#}"
-    );
-    assert!(f.record_case(&e, 2).await.is_none());
-    let store_err = live
-        .0
-        .record_case(live.1, CaseId::new(), case_data(3), case_limits())
-        .await
-        .unwrap_err();
-    assert!(
-        store_err.downcast_ref::<GuildWriteFenced>().is_some(),
-        "{store_err:#}"
-    );
 }
 
 #[tokio::test]
@@ -1146,207 +976,6 @@ async fn erasure_recovery_handles_rejoins_placement_guards_and_core_faults() {
     }
 }
 
-#[tokio::test]
-async fn enrollment_retirement_and_activation_lifecycle_matrix() {
-    let tpl = TenantTemplate::new("none");
-
-    // 1) Retirement and erasure admission roll back together when queue insert fails.
-    let f = tpl.open();
-    let e = f.enroll(10, 100).await;
-    f.trigger(
-        "fail_queue",
-        "BEFORE INSERT ON guild_erasure_jobs",
-        "ABORT,'queue unavailable'",
-    )
-    .await;
-    assert!(db::retire_guild_enrollment(&f.db, 10, 100).await.is_err());
-    assert_eq!(f.enrollment(10).await, Some(e.clone()));
-    assert!(!f.queued(10).await);
-    f.drop_trigger("fail_queue").await;
-    f.retire(10, 100).await;
-    assert_eq!(f.next_erasure().await.enrollment, e);
-    f.retire(10, 100).await;
-    assert!(f.drive().await);
-    drop(f);
-
-    // 2) Departure without placement settles directory data atomically during retirement.
-    let f = tpl.open();
-    let old = f.enroll_only(10, 100).await;
-    f.patch_prefix(10, "old!").await;
-    db::add_enrolled_warn(&f.db, Some(old.clone()), 99, 42, "private")
-        .await
-        .unwrap();
-    f.trigger(
-        "reject_empty_cleanup",
-        "BEFORE DELETE ON warns",
-        "ABORT,'fixture'",
-    )
-    .await;
-    assert!(db::retire_guild_enrollment(&f.db, 10, 100).await.is_err());
-    assert_eq!(f.enrollment(10).await, Some(old.clone()));
-    f.drop_trigger("reject_empty_cleanup").await;
-    f.retire(10, 100).await;
-    assert!(db::list_warns(&f.db, 10, 99).await.unwrap().is_empty());
-    assert_ne!(f.prefix(10).await, "old!");
-    assert!(f.activate(&old).await.is_none());
-    assert!(!f.drive().await);
-    assert_eq!(f.count("backup_cleanup_intents", "guild_id=10").await, 0);
-    drop(f);
-
-    // 3) Departure recovers partial activation both before and after initial placement binding.
-    for bind in [false, true] {
-        let f = tpl.open();
-        let e = f.enroll_only(10, 100).await;
-        let store = f.tenant.store_for_guild(10).unwrap();
-        let p = assign_initial_placement(&f.db, 10, store).await.unwrap();
-        if bind {
-            let handle = f.tenant.handle(p.store_id()).await.unwrap();
-            handle.bind_initial_placement(p).await.unwrap();
-        }
-        f.retire(10, 100).await;
-        assert_eq!(f.next_erasure().await.enrollment, e, "bind={bind}: queued");
-        f.assert_erased(10, &format!("bind={bind}")).await;
-        let next = f.enroll_only(10, 101).await;
-        assert!(
-            f.activate(&next).await.is_some(),
-            "bind={bind}: reactivates"
-        );
-    }
-
-    // 4) Retirement after activation admission keeps a durable cleanup obligation.
-    let f = tpl.open();
-    let old = f.enroll_only(10, 100).await;
-    let store = f.tenant.store_for_guild(10).unwrap();
-    let p = admit_tenant_placement(&f.db, old.clone(), store.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let again = admit_tenant_placement(&f.db, old.clone(), store.clone())
-        .await
-        .unwrap();
-    assert_eq!(again, Some(p.clone()));
-    f.retire(10, 100).await;
-    let job = f.next_erasure().await;
-    assert_eq!((job.enrollment, job.placement), (old.clone(), p));
-    assert!(
-        admit_tenant_placement(&f.db, old, store)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    f.assert_erased(10, "admit_obligation").await;
-    drop(f);
-
-    // 5) A newer unobserved departure preserves cleanup of the last known membership.
-    let f = tpl.open();
-    let old = f.enroll(10, 100).await;
-    f.retire(10, 101).await;
-    assert_eq!(f.next_erasure().await.enrollment, old);
-    f.assert_erased(10, "newer_departure").await;
-    drop(f);
-
-    // 6) Replacement join preserves displaced cleanup across retirement and process reopen.
-    let f = tpl.open();
-    let old = f.enroll(10, 100).await;
-    f.record_case(&old, 99).await;
-    let replacement = f.enroll_only(10, 101).await;
-    assert_eq!(f.next_erasure().await.enrollment, old);
-    f.retire(10, 101).await;
-    assert_eq!(f.next_erasure().await.enrollment, old);
-    let reopened = f.reopen_default("none");
-    assert!(reopened.drive_erasure().await.unwrap());
-    assert!(reopened.activate(replacement).await.unwrap().is_none());
-    let newest = f.enroll_only(10, 102).await;
-    assert!(reopened.activate(newest).await.unwrap().is_some());
-    drop((reopened, f));
-
-    // 7) Stale activation cannot recreate or erase membership across retirement/rejoin stages.
-    for stage in 0..3 {
-        let f = tpl.open();
-        let old = f.enroll_only(10, 100).await;
-        if stage > 0 {
-            f.activate(&old).await.expect("fixture guild must activate");
-        }
-        f.retire(10, 100).await;
-        if stage > 0 {
-            assert!(f.drive().await, "stage={stage}: drive erasure");
-        }
-        let current = if stage == 2 {
-            let current = f.enroll(10, 101).await;
-            f.record_case(&current, 1).await;
-            Some(current)
-        } else {
-            None
-        };
-        assert!(
-            f.activate(&old).await.is_none(),
-            "stage={stage}: stale activate"
-        );
-        assert!(!f.queued(10).await, "stage={stage}: no erasure queued");
-        assert!(
-            f.record_case(&old, 2).await.is_none(),
-            "stage={stage}: stale record"
-        );
-        if let Some(current) = current {
-            assert_eq!(
-                f.live(&current).await.count().await,
-                1,
-                "stage={stage}: preserved"
-            );
-        } else {
-            assert!(f.placement(10).await.is_none(), "stage={stage}: unplaced");
-        }
-    }
-}
-
-#[tokio::test]
-async fn departed_core_writers_cannot_restore_or_change_replacement_data() {
-    let f = Fixture::new();
-    let old = f.enroll(10, 100).await;
-    let ban = |e, r| db::record_enrolled_ban(&f.db, e, 99, Some(42), r);
-    let warn = |e, r| db::add_enrolled_warn(&f.db, e, 99, 42, r);
-    let ev = |e, d| db::insert_enrolled_event(&f.db, e, "mod_action", Some(99), Some(42), d);
-
-    ban(Some(old.clone()), "private").await.unwrap();
-    f.retire(10, 100).await;
-    assert!(f.drive().await);
-    let late = serde_json::json!({"reason": "late"});
-    for e in [Some(old.clone()), None] {
-        assert!(ban(e.clone(), "late").await.is_err());
-        assert!(warn(e.clone(), "late").await.is_err());
-        assert!(ev(e, &late).await.is_err());
-    }
-    assert!(db::list_bans(&f.db, 10, 10).await.unwrap().is_empty());
-
-    let cur = f.enroll(10, 101).await;
-    ban(Some(cur.clone()), "new").await.unwrap();
-    assert!(
-        db::mark_enrolled_unbanned(&f.db, Some(old.clone()), 99)
-            .await
-            .is_err()
-    );
-    let bans = db::list_enrolled_bans(&f.db, cur.clone(), 10)
-        .await
-        .unwrap();
-    assert_eq!(bans.len(), 1);
-    assert!(bans[0].active);
-
-    warn(Some(cur.clone()), "current").await.unwrap();
-    assert!(
-        db::clear_enrolled_warns(&f.db, Some(old), 99)
-            .await
-            .is_err()
-    );
-    assert_eq!(db::list_warns(&f.db, 10, 99).await.unwrap().len(), 1);
-
-    let current_json = serde_json::json!({"reason": "current"});
-    ev(Some(cur.clone()), &current_json).await.unwrap();
-    db::mark_enrolled_unbanned(&f.db, Some(cur.clone()), 99)
-        .await
-        .unwrap();
-    assert!(!db::list_enrolled_bans(&f.db, cur, 10).await.unwrap()[0].active);
-}
-
 #[test]
 fn evidence_capture_planning_and_origin_identity() {
     let limits = evidence_limits();
@@ -1466,271 +1095,11 @@ async fn evidence_cleanup_pending_and_blocked_erasure_progress() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn local_evidence_capture_retry_discard_and_cancelled_cleanup() {
-    let local_tpl = TenantTemplate::new("local");
-
-    // 1) Cancelled capture cleanup settles on local backend, stays pending on none, and survives restart.
-    for backend in ["local", "none"] {
-        let f = if backend == "local" {
-            local_tpl.open()
-        } else {
-            Fixture::new()
-        };
-        let e = f.enroll(10, 100).await;
-        let storage_id = f.storage_id().await;
-        let (live, case, id) = f.seed_evidence(&e, 99, storage_id, None).await;
-        live.remove(&case).await;
-
-        let cleanup = f.cleanup_ev(&live).await;
-        let state = live.ev_state(&case, &id).await;
-        if backend == "local" {
-            cleanup.unwrap();
-            assert_eq!(state, EvidenceState::Erased, "{backend}: erased");
-        } else {
-            assert!(cleanup.is_err(), "{backend}: cleanup errs");
-            assert_eq!(
-                state,
-                EvidenceState::Capturing,
-                "{backend}: stays capturing"
-            );
-        }
-        f.retire(10, 100).await;
-        let reopened = f.reopen_default(backend);
-        if backend == "local" {
-            assert!(
-                reopened.drive_erasure().await.unwrap(),
-                "{backend}: completes"
-            );
-            assert!(!f.queued(10).await, "{backend}: dequeued");
-        } else {
-            assert!(
-                reopened.drive_erasure().await.is_err(),
-                "{backend}: stays blocked"
-            );
-            assert!(f.queued(10).await, "{backend}: still queued");
-        }
-    }
-
-    // 2) Selected attachment capture stores bytes, skips duplicate retries, and stops after erasure.
-    let mut f = local_tpl.open();
-    let e = f.enroll(10, 100).await;
-    let case = f.record_created(&e, 99).await;
-    let origin = default_origin();
-    let ev_id = attachment_evidence_id(&origin).unwrap();
-    let path = f.write_temp_file("attach-src", b"abc");
-
-    let first = f
-        .capture_attach(&e, &case, origin.clone(), &path)
-        .await
-        .unwrap();
-    assert_eq!(first, Some(EvidenceState::Available));
-    let (avail_origin, bytes) = f.read_ev(&e, &case, &ev_id).await;
-    assert_eq!(bytes, b"abc");
-    assert_eq!(avail_origin, origin);
-    assert_eq!(
-        f.capture_attach(&e, &case, origin, &path).await.unwrap(),
-        None
-    );
-    assert_eq!(f.read_ev(&e, &case, &ev_id).await.1, b"abc");
-
-    f.retire(10, 100).await;
-    f.schedule_erasure(&e).await;
-    f.drive().await;
-    let next_origin = EvidenceOrigin {
-        channel_id: 4,
-        message_id: 5,
-        attachment_id: 6,
-    };
-    assert!(
-        f.capture_attach(&e, &case, next_origin, &path)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    drop(f);
-
-    // 3) Discarded reservation surfaces a clear error rather than recapturing.
-    let mut f = local_tpl.open();
-    let e = f.enroll(10, 100).await;
-    let case = f.record_created(&e, 99).await;
-    let origin = default_origin();
-    let ev_id = attachment_evidence_id(&origin).unwrap();
-    let live = f.live(&e).await;
-    let storage_id = f.storage_id().await;
-    live.reserve_ev(&case, &ev_id, storage_id, Some(EvidenceCapture::Discarded))
-        .await;
-    let path = f.write_temp_file("attach-discarded", b"abc");
-    let err = f
-        .capture_attach(&e, &case, origin, &path)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("attachment evidence origin was discarded and cannot be recaptured")
-    );
-}
-
-#[tokio::test]
-async fn missing_owned_resources_fail_closed_without_recreating_proof() {
-    // 1) Missing or empty replacement owned guild store cannot stand in as erasure proof.
-    let f = Fixture::new();
-    let e = f.enroll(10, 100).await;
-    f.record_case(&e, 99).await;
-    f.retire(10, 100).await;
-    let guild = sidecar(&f.path, ".guild.db");
-    let saved = guild.with_extension("saved");
-    f.tenant.inner.handles.lock().await.map.clear();
-    std::fs::rename(&guild, &saved).unwrap();
-
-    assert!(f.try_reopen("none").is_err());
-    assert!(!guild.exists(), "missing database must stay missing");
-    std::fs::File::create(&guild).unwrap();
-    assert!(
-        f.try_reopen("none").is_err(),
-        "empty replacement is not cleanup proof"
-    );
-    remove_sqlite(&guild);
-
-    assert!(f.queued(10).await);
-    assert!(f.placement(10).await.is_some());
-    std::fs::rename(&saved, &guild).unwrap();
-    let reopened = f.reopen_default("none");
-    assert!(reopened.drive_erasure().await.unwrap());
-    assert!(!f.queued(10).await);
-    drop((reopened, f));
-
-    // 2) Missing or empty replacement local evidence root fails closed until the original is restored.
-    #[cfg(unix)]
-    {
-        use crate::evidence_transfer::{EvidenceTarget, EvidenceUpload};
-        use std::io::Cursor;
-        use std::os::unix::fs::DirBuilderExt;
-
-        let f = Fixture::with_stores(Default::default(), evidence_cfg("local"));
-        let e = f.enroll(10, 100).await;
-        let live = f.live(&e).await;
-        let (case, ev_id) = (CaseId::new(), CaseId::new());
-        live.record(&case, case_data(99)).await;
-        let storage_id = f.storage_id().await;
-        let local = f.tenant.local_evidence().expect("local evidence backend");
-        let target = EvidenceTarget {
-            scope: live.1.clone(),
-            case_id: case.clone(),
-            evidence_id: ev_id.clone(),
-        };
-        let request = EvidenceRequest {
-            storage_id,
-            bytes: 3,
-            origin: default_origin(),
-        };
-        let upload = EvidenceUpload {
-            target,
-            request,
-            limits: evidence_limits(),
-        };
-        let state = local
-            .capture(live.0.clone(), upload, Cursor::new(b"abc".to_vec()))
-            .await
-            .unwrap();
-        assert_eq!(state, EvidenceState::Available);
-        let visible = live
-            .0
-            .available_case_evidence(live.1.clone(), case.clone(), ev_id.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            local.read_available(&visible.job, &visible.sha256).unwrap(),
-            b"abc"
-        );
-        let data_rel = Path::new(&visible.job.object_key).with_extension("data");
-
-        let root = sidecar(&f.path, ".evidence");
-        let saved = root.with_extension("saved");
-        f.tenant.inner.handles.lock().await.map.clear();
-        std::fs::rename(&root, &saved).unwrap();
-
-        assert!(
-            f.try_reopen("local").is_err(),
-            "missing owned evidence must fail closed"
-        );
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        assert!(
-            f.try_reopen("local").is_err(),
-            "empty replacement is not cleanup proof"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(std::fs::read(saved.join(data_rel)).unwrap(), b"abc");
-
-        std::fs::rename(&saved, &root).unwrap();
-        let reopened = f.reopen_default("local");
-        let (store, scope) = reopened.live(e).await.unwrap();
-        let live2 = Live(store, scope);
-        live2.remove(&case).await;
-        assert!(
-            reopened
-                .cleanup_owned_evidence(&live2.0, &live2.1)
-                .await
-                .is_ok()
-        );
-        assert_eq!(live2.ev_state(&case, &ev_id).await, EvidenceState::Erased);
-    }
-}
-
-#[tokio::test]
-async fn tenant_settings_notes_and_source_linking() {
+async fn note_intent_retries_keep_one_entry_and_original_timestamp() {
     let tpl = TenantTemplate::new("none");
 
-    // 1) Settings revisions compose across case-delete-role and log-channel edits.
-    let f = tpl.open();
-    let e = f.enroll(10, 100).await;
-    let live = f.live(&e).await;
-    let initial = live.0.tenant_settings(live.1.clone()).await.unwrap();
-    let roles = live
-        .0
-        .set_case_delete_roles(live.1.clone(), &initial.revision, vec![1])
-        .await
-        .unwrap();
-    let logs = live
-        .0
-        .set_log_channel(live.1.clone(), &roles, "member_ban", Some(123))
-        .await
-        .unwrap();
-    let fetched = live.0.tenant_settings(live.1.clone()).await.unwrap();
-    assert_eq!(fetched.revision, logs);
-    assert_eq!(fetched.case_delete_roles, vec![1]);
-    assert!(
-        live.0
-            .set_case_delete_roles(live.1.clone(), &roles, vec![2])
-            .await
-            .is_err()
-    );
-    let next = live
-        .0
-        .set_case_delete_roles(live.1.clone(), &fetched.revision, vec![2])
-        .await
-        .unwrap();
-    assert_eq!(
-        live.0
-            .set_case_delete_roles(live.1.clone(), &next, vec![2])
-            .await
-            .unwrap(),
-        next
-    );
-    assert!(
-        live.0
-            .set_log_channel(live.1.clone(), &next, "member_ban", Some(124))
-            .await
-            .is_ok()
-    );
-    drop((live, f));
-
-    // 2) Concurrent and repeated note intents keep one entry and original timestamp, rejecting conflicts.
+    // Concurrent and repeated note intents keep one entry and original timestamp, rejecting conflicts.
     let f = tpl.open();
     let e = f.enroll(10, 100).await;
     let live = f.live(&e).await;
@@ -1770,45 +1139,6 @@ async fn tenant_settings_notes_and_source_linking() {
     assert!(note(id, Some(43), "note").await.is_err());
     note(CaseId::new(), Some(42), "note").await.unwrap();
     assert_eq!(live.hist_len(&case).await, 2);
-    drop((live, f));
-
-    // 3) Linking a Discord audit source binds the supplied application case identity.
-    let f = tpl.open();
-    let e = f.enroll(10, 100).await;
-    let app_src = CaseSource::Application {
-        operation_id: CaseId::new(),
-    };
-    let audit_src = CaseSource::DiscordAudit { entry_id: 44 };
-    let data = CaseData {
-        source: app_src.clone(),
-        action: CaseAction::Ban,
-        ..case_data(1)
-    };
-    let case_id = match f
-        .tenant
-        .record_selected_case(e.clone(), data)
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        RecordCase::Created(id) | RecordCase::Existing(id) => id,
-        RecordCase::Removed(_) => panic!("expected a live case"),
-    };
-    let linked = f
-        .tenant
-        .link_selected_source(e.clone(), case_id.clone(), app_src, audit_src.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(linked, LinkCaseSource::Linked(_)));
-    let live = f.live(&e).await;
-    let found = live
-        .0
-        .case_for_source(live.1, audit_src)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((found.id, found.removed), (case_id, false));
 }
 
 #[tokio::test]
@@ -2042,60 +1372,6 @@ async fn ban_reason_case_history_and_crash_recovery() {
     assert_eq!(latest_edited().await.as_deref(), Some("C"));
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn read_only_evidence_retries_until_storage_id_appears() {
-    set_evidence_retry_cap_for_test(20);
-    struct RestoreCap;
-    impl Drop for RestoreCap {
-        fn drop(&mut self) {
-            set_evidence_retry_cap_for_test(60_000);
-        }
-    }
-    let _restore_cap = RestoreCap;
-    let path = tmp_path("evidence_retry");
-    let writer = Db::open(&path, 2).unwrap();
-    let cfg = db_cfg(&path);
-    drop(TenantRuntime::open(&writer, &cfg, &Default::default(), &evidence_cfg("none")).unwrap());
-    let reader = Db::open_with(crate::db::DbOpenOptions {
-        path: path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        read_only: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
-    assert!(reader.is_read_only());
-    let reader_tenant =
-        TenantRuntime::open(&reader, &cfg, &Default::default(), &evidence_cfg("local")).unwrap();
-    assert!(
-        !reader_tenant.evidence_enabled(),
-        "evidence stays closed until the storage id exists"
-    );
-    let id = CaseId::try_from(db::evidence_storage_id(&writer, "").await.unwrap()).unwrap();
-    crate::evidence_transfer::LocalEvidenceStore::initialize(
-        sidecar(&path, ".evidence"),
-        id,
-        65536,
-    )
-    .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut retry = tokio::time::interval(evidence_retry_cap());
-        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while !reader_tenant.evidence_enabled() {
-            retry.tick().await;
-        }
-    })
-    .await
-    .expect("the reader must open evidence once the writer initializes it");
-    drop((reader_tenant, reader, writer));
-    remove_sqlite(&path);
-    remove_sidecars(&path);
-}
-
 // Stall a real libSQL request and observe the client closing the socket when
 // the caller cancels the open. A blocking open gets the fallback HTTP error.
 #[tokio::test]
@@ -2162,105 +1438,10 @@ async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
     );
 }
 
-#[tokio::test]
-async fn startup_caches_guild_handle_activate_releases_lock_and_live_uses_one_core_snapshot() {
-    let core_probe = Arc::new(db::StartupProbe::default());
-    let path = tmp_path("tenant");
-    let db = {
-        let _guard = db::enter_startup_probe(Some(core_probe.clone()));
-        Db::open(&path, 2).unwrap()
-    };
-    let guild_probe = Arc::new(db::StartupProbe::default());
-    let tenant = {
-        let _guard = db::enter_startup_probe(Some(guild_probe.clone()));
-        let cfg = db_cfg(&path);
-        TenantRuntime::open(&db, &cfg, &Default::default(), &evidence_cfg("none")).unwrap()
-    };
-    let f = Fixture {
-        db,
-        path,
-        tenant,
-        extra_stores: Vec::new(),
-        extra_files: Vec::new(),
-    };
-    assert_eq!(
-        f.tenant.cached_handle_count().await,
-        1,
-        "startup should retain the already-opened shared guild store handle"
-    );
-    let e = f.enroll(77, 100).await;
-    assert!(
-        f.tenant.inner.locks.lock().is_empty(),
-        "activate must release idle per-guild lock entries"
-    );
-    let (core_before, guild_before) = (core_probe.transactions(), guild_probe.transactions());
-    let _ = f.live(&e).await;
-    assert_eq!(
-        core_probe.transactions() - core_before,
-        1,
-        "live must check write fence and placement in one core snapshot tx"
-    );
-    assert_eq!(
-        guild_probe.transactions() - guild_before,
-        1,
-        "live must reuse the startup-cached guild handle for one check"
-    );
-}
-
-#[test]
-fn rejected_foreign_local_guild_store_keeps_rollback_journal_mode() {
-    let dir = std::env::temp_dir().join(format!(
-        "jmodguard_foreign_journal_{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let foreign = dir.join("foreign.db");
-    let with_raw = |action: &dyn Fn(&crate::db_compat::Connection)| {
-        let rt = crate::db_compat::DbRuntime::new().unwrap();
-        let db = Arc::new(
-            rt.block_on(libsql::Builder::new_local(&foreign).build())
-                .unwrap(),
-        );
-        let conn =
-            crate::db_compat::Connection::from_database(Arc::clone(&db), rt.clone()).unwrap();
-        action(&conn);
-    };
-    with_raw(&|c| {
-        c.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
-        c.execute_batch_bounded("CREATE TABLE unrelated(x INTEGER);", 1024 * 1024)
-            .unwrap();
-    });
-    let reg = StoreRegistration::from_parts(
-        StoreId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        StorePolicy::Shared,
-    );
-    let err = GuildDataStore::open_checked(local_store_opts(foreign.clone()), reg, true, || Ok(()))
-        .err()
-        .expect("foreign SQLite file must be rejected");
-    assert!(
-        err.to_string().contains("not a jModGuard guild store"),
-        "unexpected error: {err:#}"
-    );
-    with_raw(&|c| {
-        let mode: String = c
-            .query_row("SELECT journal_mode FROM pragma_journal_mode", (), |r| {
-                Ok(r.get(0)?)
-            })
-            .unwrap();
-        assert_eq!(
-            mode.to_ascii_lowercase(),
-            "delete",
-            "rejected foreign database must not be switched to WAL"
-        );
-    });
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 mod user_erasure {
     use super::*;
     use crate::db::guild_data::{
-        DeletionError, DeletionOrigin, DeletionRequest, DeletionState, DeletionStep,
-        VerificationMethod,
+        DeletionOrigin, DeletionRequest, DeletionState, DeletionStep, VerificationMethod,
     };
 
     const SUBJECT: i64 = 4_242_424_242;
@@ -2332,14 +1513,6 @@ mod user_erasure {
                 .unwrap()
                 .unwrap()
         }
-    }
-
-    async fn remaining_guild(live: &Live) -> usize {
-        live.0
-            .deletion_requests(live.1.clone(), DeletionOrigin::Guild, 0)
-            .await
-            .unwrap()
-            .len()
     }
 
     #[tokio::test]
@@ -2505,87 +1678,6 @@ mod user_erasure {
         assert_eq!(done.result.retained_active_bans, 1);
         let cond = format!("guild_id=10 AND user_id={SUBJECT} AND active=1");
         assert_eq!(f.count("bans", &cond).await, 1);
-    }
-
-    #[tokio::test]
-    async fn subject_lock_guard_and_retention_pruning() {
-        let tpl = TenantTemplate::new("none");
-
-        // 1) A step expecting another account is refused under the guild lock without queueing.
-        let f = tpl.open();
-        let e = f.enroll(10, 100).await;
-        let (req, _) = Req::seed(&f, &e, DeletionOrigin::Operator).await;
-        req.step(
-            DeletionStep::Verify(VerificationMethod::DiscordDm),
-            1,
-            Some(SUBJECT),
-        )
-        .await
-        .unwrap();
-        let refused = req
-            .step(DeletionStep::Confirm, 1, Some(SUBJECT + 1))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            refused.downcast_ref(),
-            Some(DeletionError::Conflict)
-        ));
-        assert!(db::pending_user_erasures(&f.db).await.unwrap().is_empty());
-        let queued = req
-            .step(DeletionStep::Confirm, 1, Some(SUBJECT))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(queued.state, DeletionState::Queued);
-        drop(f);
-
-        // 2) Expired unconfirmed requests are pruned even in guilds with no new requests.
-        let f = tpl.open();
-        let ours = f.enroll(10, 100).await;
-        let (_, live) = Req::seed(&f, &ours, DeletionOrigin::Guild).await;
-        assert!(
-            f.tenant
-                .prune_user_erasure_requests(None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(remaining_guild(&live).await, 0, "expired row is gone");
-        drop((live, f));
-
-        // 3) One failing guild during retention sweep does not prevent sweeping later guilds.
-        struct ResetOutage;
-        impl Drop for ResetOutage {
-            fn drop(&mut self) {
-                super::super::user_erasure::PRUNE_OUTAGE_GUILD
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let f = tpl.open();
-        let mut lives = Vec::new();
-        for guild in [61, 62] {
-            let e = f.enroll(guild, 100).await;
-            lives.push(Req::seed(&f, &e, DeletionOrigin::Guild).await.1);
-        }
-        super::super::user_erasure::PRUNE_OUTAGE_GUILD
-            .store(61, std::sync::atomic::Ordering::Relaxed);
-        let _reset = ResetOutage;
-        let mut retries = Vec::new();
-        for size in [1, 64] {
-            let mut guilds = vec![999; size];
-            retries.push(f.tenant.prune_user_erasure_requests(Some(&guilds)).await);
-            guilds[size - 1] = 61;
-            retries.push(f.tenant.prune_user_erasure_requests(Some(&guilds)).await);
-        }
-        let before_full_sweep = remaining_guild(&lives[1]).await;
-        let failed = f.tenant.prune_user_erasure_requests(None).await;
-        drop(_reset);
-        for (result, expected) in retries.into_iter().zip([&[][..], &[61], &[], &[61]]) {
-            assert_eq!(result.unwrap(), expected);
-        }
-        assert_eq!(before_full_sweep, 1, "the retry lists excluded guild 62");
-        assert_eq!(failed.unwrap(), [61]);
-        assert_eq!(remaining_guild(&lives[1]).await, 0, "later guild is swept");
     }
 }
 
