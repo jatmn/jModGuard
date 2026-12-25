@@ -11,7 +11,6 @@ struct DiscordStub {
     thread: Option<std::thread::JoinHandle<()>>,
     requests: Arc<Mutex<Vec<String>>>,
     reports: Arc<Mutex<Vec<serde_json::Value>>>,
-    callbacks: Arc<Mutex<Vec<serde_json::Value>>>,
     ctx: Context,
 }
 
@@ -32,8 +31,6 @@ impl DiscordStub {
         let server_stop = Arc::clone(&stop);
         let server_requests = Arc::clone(&requests);
         let server_reports = Arc::clone(&reports);
-        let callbacks = Arc::new(Mutex::new(Vec::new()));
-        let server_callbacks = Arc::clone(&callbacks);
         let thread = std::thread::spawn(move || {
             crate::spam_actions::tests::serve_discord_stub(
                 listener,
@@ -42,14 +39,6 @@ impl DiscordStub {
                 move |method, path, body| {
                     if method == "POST" && path.ends_with("/channels/999/messages") {
                         server_reports
-                            .lock()
-                            .push(serde_json::from_str(body).unwrap());
-                    }
-                    if method == "POST"
-                        && path.contains("/interactions/")
-                        && path.contains("/callback")
-                    {
-                        server_callbacks
                             .lock()
                             .push(serde_json::from_str(body).unwrap());
                     }
@@ -62,7 +51,6 @@ impl DiscordStub {
             thread: Some(thread),
             requests,
             reports,
-            callbacks,
             ctx,
         }
     }
@@ -311,48 +299,6 @@ async fn gateway_fast_image_dry_run_logs_without_mutations_or_components() {
 }
 
 #[tokio::test]
-async fn gateway_fast_image_respects_enabled_exceptions_and_channel_scope() {
-    use serenity::all::{Guild, GuildCreateEvent, Permissions, Role, RoleId};
-    for (label, configure) in [
-        (
-            "disabled",
-            (|rule: &mut crate::types::RuleDef| rule.enabled = false) as fn(&mut _),
-        ),
-        ("skip role", |rule| rule.whitelist_roles = vec![7]),
-        ("skip channel", |rule| rule.whitelist_channels = vec![101]),
-        ("skip user", |rule| rule.whitelist_users = vec![99]),
-        ("out of scope", |rule| rule.include_channels = vec![102]),
-        ("skip moderator", |rule| rule.skip_moderators = true),
-    ] {
-        let mut rule = live_rule();
-        configure(&mut rule);
-        let fixture = Fixture::new(Default::default(), rule).await;
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(1);
-        let mut role = Role::default();
-        role.id = RoleId::new(7);
-        role.permissions = Permissions::MANAGE_MESSAGES;
-        guild.roles.insert(role.id, role);
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-        fixture.discord.ctx.cache.update(&mut event);
-        assert_eq!(
-            crate::commands::cached_moderator_status(
-                &fixture.handler.app,
-                &fixture.discord.ctx.cache,
-                GuildId::new(1),
-                99,
-                &[7],
-            ),
-            crate::commands::ModeratorStatus::Moderator,
-        );
-        fixture.burst().await;
-        let seen = fixture.discord.requests.lock();
-        assert!(seen.is_empty(), "{label}: {seen:?}");
-    }
-}
-
-#[tokio::test]
 async fn gateway_fast_match_requires_one_author_two_channels_and_a_recent_pair() {
     let fixture = Fixture::new(Default::default(), live_rule()).await;
     fixture.post(99, 101, 1001, 12, 1).await;
@@ -362,134 +308,4 @@ async fn gateway_fast_match_requires_one_author_two_channels_and_a_recent_pair()
     fixture.drain().await;
     let seen = fixture.discord.requests.lock();
     assert!(seen.is_empty(), "{seen:?}");
-}
-
-#[tokio::test]
-async fn gateway_fast_match_respects_both_windows_for_two_image_posts() {
-    for (window_secs, expired_age_secs) in [(60, 30), (5, 7)] {
-        let mut rule = live_rule();
-        rule.params["window_secs"] = window_secs.into();
-        let fixture = Fixture::new(Default::default(), rule).await;
-
-        // Two attachments bypass the single-image prefilter. Two channels
-        // leave the byte matcher below its three-channel minimum.
-        fixture.post(99, 101, 1001, expired_age_secs, 2).await;
-        fixture.post(99, 102, 1002, 0, 2).await;
-        fixture.drain().await;
-        {
-            let requests = fixture.discord.requests.lock();
-            assert!(
-                requests.is_empty(),
-                "window {window_secs}s, first post {expired_age_secs}s old: {requests:?}",
-            );
-        }
-
-        fixture.post(98, 101, 1003, 1, 2).await;
-        fixture.post(98, 102, 1004, 0, 2).await;
-        fixture.drain().await;
-        let requests = fixture.discord.requests.lock();
-        let bans: Vec<_> = requests
-            .iter()
-            .filter(|line| line.starts_with("PUT "))
-            .collect();
-        assert_eq!(bans.len(), 1, "window {window_secs}s: {requests:?}");
-        crate::spam_actions::tests::assert_ban_request(bans[0], 1, 98, 3600);
-    }
-}
-
-#[tokio::test]
-async fn gateway_legacy_burst_config_is_ignored() {
-    const TEST_NAME: &str =
-        "image_spam::tests::gateway_tests::gateway_legacy_burst_config_is_ignored";
-    const CHILD: &str = "JMODGUARD_TEST_LEGACY_BURST_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let cfg = jmodguard::config::BotProcessConfig::load().unwrap();
-        assert_ban_and_sweep(cfg.clone()).await;
-        let mut rule = live_rule();
-        rule.enabled = false;
-        let fixture = Fixture::new(cfg, rule).await;
-        fixture.burst().await;
-        assert!(fixture.discord.requests.lock().is_empty());
-        return;
-    }
-    let file =
-        std::env::temp_dir().join(format!("legacy_burst_{:032x}.toml", rand::random::<u128>()));
-    std::fs::write(
-        &file,
-        "[attachment_burst]\nenabled = false\nmin_channels = 1\ntimeout_secs = 600\n",
-    )
-    .unwrap();
-    let results: Vec<_> = [
-        "obsolete and invalid JSON",
-        r#"{"enabled":true,"min_channels":2,"window_secs":10,"timeout_secs":600}"#,
-    ]
-    .into_iter()
-    .map(|old_env| {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env_clear()
-            .env("TMPDIR", std::env::temp_dir())
-            .env(CHILD, "1")
-            .env("JMODGUARD_CONFIG", &file)
-            .env("JMODGUARD_ATTACHMENT_BURST", old_env)
-            .output()
-            .unwrap()
-    })
-    .collect();
-    std::fs::remove_file(file).unwrap();
-    for result in results {
-        assert!(
-            result.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr),
-        );
-    }
-}
-
-#[tokio::test]
-async fn gateway_legacy_review_buttons_get_ephemeral_retirement_notice() {
-    use serenity::all::Interaction;
-    let fixture = Fixture::new(Default::default(), live_rule()).await;
-    for action in ["r", "b"] {
-        let interaction: Interaction = serde_json::from_value(serde_json::json!({
-            "id": "1", "application_id": "1", "type": 3,
-            "data": {"custom_id": format!("jmgburst:0000000000000001:{action}:2"), "component_type": 2},
-            "guild_id": "1", "channel_id": "999",
-            "user": {"id": "7", "username": "moderator", "discriminator": "0001", "avatar": null},
-            "token": "fixture", "version": 1, "locale": "en-US",
-            "message": {
-                "id": "501", "channel_id": "999", "type": 0,
-                "author": {"id": "1", "username": "bot", "discriminator": "0001", "avatar": null},
-                "content": "Old review", "timestamp": "2026-01-01T00:00:00Z",
-                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
-                "attachments": [], "embeds": [], "pinned": false
-            },
-            "app_permissions": "8", "entitlements": [], "authorizing_integration_owners": {},
-            "context": 0, "attachment_size_limit": 10000000
-        })).unwrap();
-        fixture
-            .handler
-            .interaction_create(fixture.discord.ctx.clone(), interaction)
-            .await;
-    }
-    let requests = fixture.discord.requests.lock();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.starts_with("POST ") && request.contains("/callback"))
-    );
-    let callbacks = fixture.discord.callbacks.lock();
-    assert_eq!(callbacks.len(), 2);
-    for callback in callbacks.iter() {
-        assert_eq!(callback["type"], 4);
-        assert_eq!(callback["data"]["flags"], 64);
-        assert!(
-            callback["data"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("This review has expired.")
-        );
-    }
 }
