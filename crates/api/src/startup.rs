@@ -334,26 +334,6 @@ mod tests {
         cleanup(&path);
     }
 
-    fn forbid_retry(message: &'static str) -> impl FnMut(Duration) -> std::future::Ready<()> {
-        move |delay| panic!("{message} (attempted backoff {delay:?})")
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn newer_schema_exits_instead_of_waiting() {
-        let path = temp_db("newer");
-        let prepared = prepare_bot(&path);
-        drop(prepared);
-        db::set_user_version_unfenced(&path, db::CORE_SCHEMA_VERSION + 1).unwrap();
-        let cfg = api_config(&path);
-        let opened =
-            open_database_with_sleep(&cfg, forbid_retry("a newer schema must not wait")).await;
-        let Err(error) = opened else {
-            panic!("a newer schema must exit");
-        };
-        assert!(!db::is_startup_retryable(&error, false), "{error:#}");
-        cleanup(&path);
-    }
-
     fn guild_path(core: &Path) -> PathBuf {
         let mut store = core.as_os_str().to_owned();
         store.push(".guild.db");

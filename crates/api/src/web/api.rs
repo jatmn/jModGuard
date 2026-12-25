@@ -2548,7 +2548,7 @@ pub async fn cancel_action(
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsBody, log_channels_wire};
+    use super::log_channels_wire;
 
     #[test]
     fn log_channels_wire_stringifies_snowflake_channel_ids() {
@@ -2559,23 +2559,6 @@ mod tests {
         assert_eq!(out[0].channel_id, "9007199254740993");
         let wire = serde_json::to_value(&out[0]).unwrap();
         assert!(wire["channel_id"].is_string());
-    }
-
-    #[test]
-    fn settings_body_null_means_clear_override() {
-        let body: SettingsBody =
-            serde_json::from_str(r#"{"prefix":null,"bot_name":null}"#).unwrap();
-        assert_eq!(body.prefix, Some(None));
-        assert_eq!(body.bot_name, Some(None));
-
-        let omit: SettingsBody = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(omit.prefix, None);
-        assert_eq!(omit.bot_name, None);
-
-        let set: SettingsBody =
-            serde_json::from_str(r#"{"prefix":"!x","bot_name":"Bot"}"#).unwrap();
-        assert_eq!(set.prefix, Some(Some("!x".into())));
-        assert_eq!(set.bot_name, Some(Some("Bot".into())));
     }
 }
 

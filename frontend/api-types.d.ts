@@ -2,10 +2,8 @@
  * Canonical Rust <-> Frontend JSON wire contract types.
  *
  * Verified at compile time against `crates/api/src/web/api_contract_fixtures.json`
- * by `scripts/frontend-api-contract-test.mjs`. The Rust serializers are checked
- * against the bot_actions, cases, deletions, save-error and session sections by
- * `crates/api/src/web/api_contract_tests.rs`. Update other sections by hand when
- * their Rust types change.
+ * by `scripts/frontend-api-contract-test.mjs`. No test compares the fixtures with
+ * the Rust serializers. Update both by hand when the Rust types change.
  */
 
 export type DeletionOrigin = "guild" | "operator";

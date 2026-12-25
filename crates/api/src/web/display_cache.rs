@@ -119,15 +119,6 @@ impl<T> DisplayCache<T> {
         entries.recency.insert((last_used, user));
         entries.payload_bytes += payload_bytes;
     }
-
-    #[cfg(test)]
-    pub(super) fn clear(&self) {
-        let mut entries = self.entries.lock();
-        entries.users.clear();
-        entries.recency.clear();
-        entries.payload_bytes = 0;
-        entries.evicted_through = None;
-    }
 }
 
 impl DisplayCache<DiscordUser> {
