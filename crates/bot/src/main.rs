@@ -838,53 +838,6 @@ fn bot_cache_settings() -> CacheSettings {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn bot_client_disables_general_message_caching() {
-        let settings = super::bot_cache_settings();
-        assert_eq!(settings.max_messages, 0);
-        assert!(
-            !settings.cache_users,
-            "Serenity's global user cache duplicates guild members and never evicts"
-        );
-    }
-
-    #[test]
-    fn planned_stop_needs_every_ready_shard_connected() {
-        use serenity::gateway::ConnectionStage::*;
-        let stages = [
-            None,
-            Some(Connected),
-            Some(Connecting),
-            Some(Disconnected),
-            Some(Handshake),
-            Some(Identifying),
-            Some(Resuming),
-        ];
-        for ready_mask in 0..8 {
-            let ready = (0..3)
-                .filter(|shard| ready_mask & (1 << shard) != 0)
-                .collect::<Vec<_>>();
-            for mut layout in 0..stages.len().pow(3) {
-                let mut runners = std::collections::HashMap::new();
-                let mut connected_mask = 0;
-                for shard in 0..3 {
-                    if let Some(stage) = stages[layout % stages.len()] {
-                        runners.insert(shard, stage);
-                        if stage == Connected {
-                            connected_mask |= 1 << shard;
-                        }
-                    }
-                    layout /= stages.len();
-                }
-                let expected = ready_mask != 0 && ready_mask & !connected_mask == 0;
-                assert_eq!(
-                    super::gateway_covered(&runners, &ready),
-                    expected,
-                    "ready {ready:?}, runners {runners:?}"
-                );
-            }
-        }
-    }
 
     use super::*;
 

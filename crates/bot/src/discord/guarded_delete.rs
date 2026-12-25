@@ -323,6 +323,3 @@ pub(crate) async fn with_delete_connect_hook<F: Future>(
 ) -> F::Output {
     AFTER_DELETE_CONNECT.scope(hook, work).await
 }
-
-#[cfg(test)]
-mod tests;

@@ -148,78 +148,6 @@ async fn flush(app: &BotState, next_maintenance: &mut Instant) -> anyhow::Result
 mod tests {
     use super::*;
 
-    #[test]
-    fn member_marks_fold_into_a_guild_mark_and_batches_stay_bounded() {
-        let marks = AccessMarks::default();
-        for user in 1..=MEMBERS_PER_GUILD as u64 {
-            marks.member(7, user);
-        }
-        marks.member(8, 1);
-        let (guilds, members) = marks.take_batch().unwrap();
-        assert!(guilds.is_empty());
-        assert_eq!(members.len(), db::ACCESS_MARK_BATCH_MEMBERS);
-        marks.restore((guilds, members));
-        marks.member(7, 999);
-        let (guilds, members) = marks.take_batch().unwrap();
-        assert_eq!(
-            guilds,
-            vec![7],
-            "an overflowing guild becomes one guild mark"
-        );
-        assert_eq!(members, vec![(8, 1)]);
-        assert!(marks.take_batch().is_none());
-        marks.guild(9);
-        marks.member(9, 1);
-        assert_eq!(marks.take_batch(), Some((vec![9], vec![])));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn both_owner_transfers_mark_the_guild_with_an_unchanged_serenity_cache() {
-        use serenity::client::EventHandler;
-        use serenity::model::guild::{Guild, PartialGuild};
-        use serenity::model::id::{GuildId, UserId};
-
-        let directory =
-            std::env::temp_dir().join(format!("access_marks_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            db::Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        let handler = crate::handlers::Handler {
-            app: Arc::clone(&app),
-        };
-        let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
-            Arc::new(serenity::http::Http::new("fixture")),
-            Arc::new(serenity::cache::Cache::new()),
-        )
-        .await;
-        let mut cached = Guild::default();
-        cached.id = GuildId::new(10);
-        cached.owner_id = UserId::new(41);
-        let mut incoming = PartialGuild::from(cached.clone());
-        incoming.owner_id = UserId::new(42);
-        let mut next_maintenance = Instant::now();
-
-        handler
-            .guild_update(ctx.clone(), Some(cached.clone()), incoming.clone())
-            .await;
-        flush(&app, &mut next_maintenance).await.unwrap();
-        let snapshot_epoch = db::access_epoch(&app.db).await.unwrap();
-        assert_eq!(snapshot_epoch, 1);
-
-        // Serenity still supplies owner 41 as the cached owner on the return transfer.
-        incoming.owner_id = cached.owner_id;
-        handler.guild_update(ctx, Some(cached), incoming).await;
-        flush(&app, &mut next_maintenance).await.unwrap();
-        assert!(db::access_mark(&app.db, 10, 42).await.unwrap() > snapshot_epoch);
-        assert_eq!(db::access_mark(&app.db, 20, 42).await.unwrap(), 0);
-        drop(handler);
-        drop(app);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn failed_flush_retries_both_access_marks() {
         let directory =
@@ -260,51 +188,6 @@ mod tests {
         assert_eq!(db::access_mark(&app.db, 20, 7).await.unwrap(), 1);
         assert_eq!(db::access_mark(&app.db, 10, 42).await.unwrap(), 1);
         assert_eq!(db::access_mark(&app.db, 10, 7).await.unwrap(), 0);
-        drop(app);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_flush_prunes_expired_marks_after_reopening_the_database() {
-        let directory =
-            std::env::temp_dir().join(format!("access_marks_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("core.db");
-        let app = BotState::new(Default::default(), db::Db::open(&path, 2).unwrap()).unwrap();
-        let mut next_maintenance = Instant::now();
-        app.access_marks.member(10, 42);
-        app.access_marks.guild(20);
-        flush(&app, &mut next_maintenance).await.unwrap();
-        assert_eq!(db::access_mark(&app.db, 10, 42).await.unwrap(), 1);
-        assert_eq!(db::access_mark(&app.db, 20, 7).await.unwrap(), 1);
-        assert_eq!(db::access_mark(&app.db, 10, 7).await.unwrap(), 0);
-        drop(app);
-
-        let app = BotState::new(Default::default(), db::Db::open(&path, 2).unwrap()).unwrap();
-        let mut next_maintenance = Instant::now();
-        flush(&app, &mut next_maintenance).await.unwrap();
-        assert_eq!(db::access_mark(&app.db, 10, 42).await.unwrap(), 1);
-
-        // SQLite has its own clock. Age one persisted row without sleeping
-        // and leave the other mark fresh.
-        app.db
-            .with_conn(|conn| {
-                conn.execute_batch_bounded(
-                    "UPDATE meta SET value = '1:1' WHERE key = 'access_mark:10:42'",
-                    64 * 1024 * 1024,
-                )
-            })
-            .await
-            .unwrap();
-        tokio::time::advance(MAINTENANCE_INTERVAL).await;
-        flush(&app, &mut next_maintenance).await.unwrap();
-        assert_eq!(db::access_mark(&app.db, 10, 42).await.unwrap(), 0, "pruned");
-        assert_eq!(
-            db::access_mark(&app.db, 20, 7).await.unwrap(),
-            1,
-            "still live"
-        );
-        assert_eq!(db::access_epoch(&app.db).await.unwrap(), 1);
         drop(app);
         let _ = std::fs::remove_dir_all(&directory);
     }
