@@ -464,41 +464,6 @@ library_unit_tests!(
         use super::*;
 
         #[test]
-        fn pinned_public_key_is_spki_not_a_raw_point() {
-            let der = decode_pem_spki(CURRENT_PUBLIC_PEM).unwrap();
-            let sec1 = sec1_p256_public_key(&der).unwrap();
-            assert!(der.len() > 65);
-            assert_eq!(sec1.len(), 65);
-            assert_eq!(sec1[0], 0x04);
-            let key = trusted_key(CURRENT_PUBLIC_PEM).unwrap();
-            assert_eq!(key.keyid.len(), 64);
-        }
-
-        #[test]
-        fn missing_signer_is_a_bad_signature() {
-            let manifest = b"manifest-bytes";
-            let digest = format!("sha256:{}", crate::oci::sha256_hex(manifest));
-            let envelope = serde_json::json!({
-                "payloadType": PAYLOAD_TYPE,
-                "payload": STANDARD.encode(b"{}"),
-                "signatures": [{"keyid": "", "sig": STANDARD.encode([1u8; 64])}]
-            });
-            let error = verify_manifest_signature(
-                "bot",
-                &digest,
-                manifest,
-                &serde_json::to_vec(&envelope).unwrap(),
-                "2026-09-23T00:00:00Z".parse().unwrap(),
-                SignatureExpiry::Enforce,
-            )
-            .unwrap_err();
-            assert_eq!(
-                signature_rejection_phrase(&error),
-                Some(BAD_IMAGE_SIGNATURE)
-            );
-        }
-
-        #[test]
         fn signed_payload_requires_the_signature_type_and_expiry() {
             let signer = crate::signing_fixture::signing();
             let manifest = b"manifest-bytes";

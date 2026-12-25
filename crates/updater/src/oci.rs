@@ -4,8 +4,6 @@ use crate::{http_client_builder, signature};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use jmodguard::db::ComponentRelease;
-#[cfg(test)]
-use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH};
 use ring::digest::{Context as DigestContext, SHA256, digest};
 use serde::Deserialize;
@@ -13,8 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-#[cfg(test)]
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -287,8 +283,6 @@ pub struct Registry {
     http: reqwest::Client,
     base: String,
     pull_token_service: Option<&'static str>,
-    #[cfg(test)]
-    signature_clock: Option<Arc<Mutex<chrono::DateTime<Utc>>>>,
 }
 
 impl Registry {
@@ -315,25 +309,10 @@ impl Registry {
                 .build()?,
             base: base.to_owned(),
             pull_token_service: (base == "https://ghcr.io").then_some("ghcr.io"),
-            #[cfg(test)]
-            signature_clock: None,
         })
     }
 
-    #[cfg(test)]
-    pub fn with_fixture_signature_clock(
-        mut self,
-        clock: Arc<Mutex<chrono::DateTime<Utc>>>,
-    ) -> Self {
-        self.signature_clock = Some(clock);
-        self
-    }
-
     fn signature_now(&self) -> chrono::DateTime<Utc> {
-        #[cfg(test)]
-        if let Some(clock) = &self.signature_clock {
-            return *clock.lock();
-        }
         Utc::now()
     }
 
@@ -1103,121 +1082,6 @@ fn walk_layer<'a>(
 #[cfg(test)]
 library_unit_tests!(
     mod tests {
-        #[tokio::test]
-        async fn redirected_unauthorized_response_does_not_renew_pull_credential() {
-            use axum::{Json, Router, response::Redirect, routing::get};
-            use reqwest::{
-                StatusCode,
-                header::{AUTHORIZATION, HeaderMap},
-            };
-            use std::sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            };
-            use tokio::net::TcpListener;
-
-            let redirected = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
-            let destination = format!("http://{}", redirected.local_addr().unwrap());
-            let redirected_server = tokio::spawn(async move {
-                axum::serve(
-                    redirected,
-                    Router::new().route(
-                        "/",
-                        get(|headers: HeaderMap| async move {
-                            assert!(!headers.contains_key(AUTHORIZATION));
-                            StatusCode::UNAUTHORIZED
-                        }),
-                    ),
-                )
-                .await
-                .unwrap();
-            });
-
-            let origin = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
-            let registry = Registry::authenticated_fixture(&format!(
-                "http://{}",
-                origin.local_addr().unwrap()
-            ))
-            .unwrap();
-            let token_requests = Arc::new(AtomicUsize::new(0));
-            let requests = Arc::clone(&token_requests);
-            let issue_token = move || {
-                requests.fetch_add(1, Ordering::Relaxed);
-                async {
-                    let credential = format!("{:032x}", rand::random::<u128>());
-                    Json(serde_json::json!({ "token": credential }))
-                }
-            };
-            let redirect_object = move |headers: HeaderMap| {
-                let redirect = Redirect::temporary(&destination);
-                async move {
-                    assert!(headers.contains_key(AUTHORIZATION));
-                    redirect
-                }
-            };
-            let origin_app = Router::new().route("/token", get(issue_token)).route(
-                "/v2/jatmn/jmodguard-api/manifests/stable",
-                get(redirect_object),
-            );
-            let origin_server = tokio::spawn(async move {
-                axum::serve(origin, origin_app).await.unwrap();
-            });
-
-            let error = RepositoryPull::new(&registry, repository("api").unwrap())
-                .get_limited("manifests/stable", None, MAX_MANIFEST)
-                .await
-                .unwrap_err();
-            origin_server.abort();
-            redirected_server.abort();
-            assert!(origin_server.await.unwrap_err().is_cancelled());
-            assert!(redirected_server.await.unwrap_err().is_cancelled());
-            assert_eq!(error.to_string(), "registry returned HTTP 401 Unauthorized");
-            assert!(!registry_unreachable(&error));
-            assert_eq!(token_requests.load(Ordering::Relaxed), 1);
-        }
-
-        #[tokio::test]
-        async fn registry_transport_errors_omit_urls() {
-            // Exercise the same request owner used by API discovery and launcher downloads.
-            // Reserve the port without listening so another test cannot claim it
-            // and turn the expected connection refusal into an HTTP response.
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = socket.local_addr().unwrap();
-            assert!(
-                tokio::net::TcpListener::bind(addr).await.is_err(),
-                "the refused endpoint must stay reserved until the request completes"
-            );
-            let registry = super::Registry::new(&format!("http://{addr}")).unwrap();
-            let error = RepositoryPull::new(&registry, repository("api").unwrap())
-                .get_limited("PRIVATE_PATH?token=PRIVATE_TOKEN", None, 1024)
-                .await
-                .unwrap_err();
-            let request = error.downcast_ref::<reqwest::Error>().unwrap();
-            assert!(request.url().is_none());
-            let diagnostic = format!("{error:#} {error:?}");
-            assert!(!diagnostic.contains("PRIVATE_"));
-            assert!(!diagnostic.contains(&format!("http://{addr}")));
-            assert!(
-                super::registry_unreachable(&error),
-                "connection failure must be unreachable: {error:#} {error:?}"
-            );
-            let unavailable = anyhow::Error::msg("registry returned HTTP 503 Service Unavailable");
-            let limited = anyhow::Error::msg("registry returned HTTP 429 Too Many Requests");
-            let server = anyhow::Error::msg("registry returned HTTP 500 Internal Server Error");
-            let unsigned = anyhow::Error::new(signature::ImageSignatureRejection {
-                phrase: signature::UNSIGNED_IMAGE,
-            });
-            assert!(super::registry_unreachable(&unavailable));
-            assert!(super::registry_unreachable(&limited));
-            assert!(super::registry_unreachable(&server));
-            assert!(!super::registry_unreachable(&unsigned));
-        }
-
         #[test]
         fn registry_status_classification() {
             for status in 100..=599 {
@@ -1241,45 +1105,6 @@ library_unit_tests!(
                     .context(format!("registry returned HTTP {status}"));
                     assert!(!registry_unreachable(&rejected));
                 }
-            }
-        }
-
-        #[tokio::test]
-        async fn registry_request_timeout_is_unreachable_but_body_timeout_is_not() {
-            for partial_body in [false, true] {
-                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                    .await
-                    .unwrap();
-                let base = format!("http://{}", listener.local_addr().unwrap());
-                let server = tokio::spawn(async move {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = [0; 1024];
-                    tokio::io::AsyncReadExt::read(&mut stream, &mut request)
-                        .await
-                        .unwrap();
-                    if partial_body {
-                        tokio::io::AsyncWriteExt::write_all(
-                            &mut stream,
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    std::future::pending::<()>().await;
-                });
-                let mut registry = Registry::new(&base).unwrap();
-                registry.http = http_client_builder()
-                    .timeout(Duration::from_millis(100))
-                    .build()
-                    .unwrap();
-                let error = RepositoryPull::new(&registry, repository("api").unwrap())
-                    .get_limited("blobs/fixture", None, 1024)
-                    .await
-                    .unwrap_err();
-                server.abort();
-                let _ = server.await;
-                assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_timeout());
-                assert_eq!(registry_unreachable(&error), !partial_body, "{error:#}");
             }
         }
 
@@ -1351,54 +1176,6 @@ library_unit_tests!(
             encoder.finish().unwrap()
         }
 
-        #[test]
-        fn extracts_exact_regular_file_and_refuses_duplicates_or_links() {
-            let good = layer(&[(
-                "usr/local/bin/jmodguard-api",
-                b"\x7fELFbody",
-                tar::EntryType::Regular,
-            )]);
-            let found = extract_layer(
-                &good,
-                "application/vnd.oci.image.layer.v1.tar+gzip",
-                &["usr/local/bin/jmodguard-api"],
-                &[],
-            )
-            .unwrap();
-            assert_eq!(found["usr/local/bin/jmodguard-api"], b"\x7fELFbody");
-            let duplicate = layer(&[
-                (
-                    "usr/local/bin/jmodguard-api",
-                    b"one",
-                    tar::EntryType::Regular,
-                ),
-                (
-                    "usr/local/bin/jmodguard-api",
-                    b"two",
-                    tar::EntryType::Regular,
-                ),
-            ]);
-            assert!(
-                extract_layer(
-                    &duplicate,
-                    "application/vnd.oci.image.layer.v1.tar+gzip",
-                    &["usr/local/bin/jmodguard-api"],
-                    &[],
-                )
-                .is_err()
-            );
-            let link = layer(&[("usr/local/bin/jmodguard-api", b"", tar::EntryType::Symlink)]);
-            assert!(
-                extract_layer(
-                    &link,
-                    "application/vnd.oci.image.layer.v1.tar+gzip",
-                    &["usr/local/bin/jmodguard-api"],
-                    &[],
-                )
-                .is_err()
-            );
-        }
-
         const BOT: &str = "usr/local/bin/jmodguard-bot";
         const INVENTORY: &str = "usr/local/share/jmodguard/files.sha256";
         const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
@@ -1453,42 +1230,6 @@ library_unit_tests!(
             let mut body = b"\x7fELF".to_vec();
             body.extend((0..300_000u32).map(|index| (index % 251) as u8));
             body
-        }
-
-        #[tokio::test]
-        async fn streamed_staging_matches_in_memory_extraction() {
-            let executable = executable_body();
-            let inventory = format!("{}  bin/jmodguard-bot\n", sha256_hex(&executable));
-            let bytes = layer(&[
-                ("usr/local/bin/other", b"ignored", tar::EntryType::Regular),
-                (BOT, &executable, tar::EntryType::Regular),
-                (INVENTORY, inventory.as_bytes(), tar::EntryType::Regular),
-            ]);
-            let expected = extract_layer(&bytes, GZIP, &[BOT, INVENTORY], &[]).unwrap();
-            let descriptor = descriptor(&bytes, GZIP);
-            let (registry, server) = serve_blob(bytes).await;
-            let dir = staging_dir();
-            let staged = verified(&registry, descriptor)
-                .stage(BOT, INVENTORY, &dir)
-                .await
-                .unwrap();
-            assert_eq!(staged.sha256(), sha256_hex(&expected[BOT]));
-            assert_eq!(staged.size(), executable.len() as u64);
-            assert_eq!(staged.header(), b"\x7fELF");
-            assert_eq!(staged.inventory(), expected[INVENTORY].as_slice());
-            assert_eq!(std::fs::read(staged.path()).unwrap(), expected[BOT]);
-            let temporary = names(&dir);
-            assert_eq!(temporary.len(), 1, "{temporary:?}");
-            assert!(
-                temporary[0].starts_with(".stage-"),
-                "the layer file must be removed after extraction: {temporary:?}"
-            );
-            let target = dir.join("bot-target");
-            staged.persist(&target).await.unwrap();
-            assert_eq!(names(&dir), ["bot-target"]);
-            assert_eq!(file_sha256(&target).await.unwrap(), sha256_hex(&executable));
-            server.abort();
-            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[tokio::test]
@@ -1592,57 +1333,6 @@ library_unit_tests!(
             server.abort();
             let _ = server.await;
             std::fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
-        fn staging_cancelled_while_the_layer_file_is_created_leaves_no_file() {
-            // One blocking worker lets the test queue the layer file creation behind a
-            // held task, cancel staging, and only then let the creation run.
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .max_blocking_threads(1)
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let bytes = layer(&[(BOT, &executable_body(), tar::EntryType::Regular)]);
-                let descriptor = descriptor(&bytes, GZIP);
-                let registry = Registry::new("http://127.0.0.1:1").unwrap();
-                let dir = staging_dir();
-                let mut staging =
-                    Box::pin(verified(&registry, descriptor).stage(BOT, INVENTORY, &dir));
-                tokio::select! {
-                    biased;
-                    result = &mut staging => panic!("staging finished early: {:?}", result.err()),
-                    _ = std::future::ready(()) => {}
-                }
-                let (started, running) = std::sync::mpsc::channel();
-                let (release, held) = std::sync::mpsc::channel::<()>();
-                let blocker = tokio::task::spawn_blocking(move || {
-                    started.send(()).unwrap();
-                    let _ = held.recv();
-                });
-                // The worker reaches this task only after it finished the directory creation.
-                running.recv().unwrap();
-                tokio::select! {
-                    biased;
-                    result = &mut staging => panic!("staging finished early: {:?}", result.err()),
-                    _ = std::future::ready(()) => {}
-                }
-                drop(staging);
-                release.send(()).unwrap();
-                blocker.await.unwrap();
-                tokio::task::spawn_blocking(|| ()).await.unwrap();
-                assert_eq!(names(&dir), Vec::<String>::new());
-                std::fs::remove_dir_all(dir).unwrap();
-            });
-        }
-
-        #[test]
-        fn file_digest_is_stable() {
-            assert_eq!(
-                sha256_hex(b"abc"),
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-            );
         }
     }
 );

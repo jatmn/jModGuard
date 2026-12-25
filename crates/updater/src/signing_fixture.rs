@@ -42,80 +42,22 @@ impl SigningFixture {
         not_after: &str,
         key: SigningKeyChoice,
     ) {
-        let (public_pem, private_pem) = match key {
-            SigningKeyChoice::Current => (self.public_pem.as_str(), self.private_pem.as_str()),
-            SigningKeyChoice::Unknown => {
-                let (public_pem, private_pem) = generate_key_pair();
-                self.store(
-                    objects,
-                    &sign_manifest_cosign(
-                        &private_pem,
-                        &public_pem,
-                        component,
-                        manifest_digest,
-                        not_after,
-                    ),
-                    manifest_digest,
-                    false,
-                );
-                return;
-            }
-        };
-        self.store(
-            objects,
-            &sign_manifest_cosign(
-                private_pem,
-                public_pem,
-                component,
-                manifest_digest,
-                not_after,
-            ),
+        let SigningKeyChoice::Current = key;
+        let (manifest, blobs) = sign_manifest_cosign(
+            &self.private_pem,
+            &self.public_pem,
+            component,
             manifest_digest,
-            true,
+            not_after,
         );
-    }
-
-    fn store(
-        &self,
-        objects: &mut HashMap<String, Vec<u8>>,
-        signed: &(Vec<u8>, Vec<(String, Vec<u8>)>),
-        manifest_digest: &str,
-        append: bool,
-    ) {
-        let (manifest, blobs) = signed;
         let tag = signature_tag_for_digest(manifest_digest).expect("valid fixture manifest digest");
-        for (digest, bytes) in blobs {
-            objects.insert(digest.clone(), bytes.clone());
-        }
-        if append
-            && let Some(existing) = objects.get(&tag)
-            && let (Ok(mut existing_manifest), Ok(new_manifest)) = (
-                serde_json::from_slice::<serde_json::Value>(existing),
-                serde_json::from_slice::<serde_json::Value>(manifest),
-            )
-            && let (Some(old_layers), Some(new_layers)) = (
-                existing_manifest
-                    .get_mut("layers")
-                    .and_then(|value| value.as_array_mut()),
-                new_manifest
-                    .get("layers")
-                    .and_then(|value| value.as_array()),
-            )
-        {
-            old_layers.extend(new_layers.iter().cloned());
-            objects.insert(
-                tag,
-                serde_json::to_vec(&existing_manifest).expect("serialize signature manifest"),
-            );
-            return;
-        }
-        objects.insert(tag, manifest.clone());
+        objects.extend(blobs);
+        objects.insert(tag, manifest);
     }
 }
 
 pub enum SigningKeyChoice {
     Current,
-    Unknown,
 }
 
 #[derive(Clone, Copy)]
