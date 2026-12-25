@@ -40,9 +40,7 @@ impl SigningFixture {
         component: &str,
         manifest_digest: &str,
         not_after: &str,
-        key: SigningKeyChoice,
     ) {
-        let SigningKeyChoice::Current = key;
         let (manifest, blobs) = sign_manifest_cosign(
             &self.private_pem,
             &self.public_pem,
@@ -54,10 +52,6 @@ impl SigningFixture {
         objects.extend(blobs);
         objects.insert(tag, manifest);
     }
-}
-
-pub enum SigningKeyChoice {
-    Current,
 }
 
 #[derive(Clone, Copy)]
@@ -115,13 +109,7 @@ impl SigningFixture {
             }
             BadSignature::Expired => {
                 objects.remove(&tag);
-                self.sign(
-                    objects,
-                    component,
-                    manifest_digest,
-                    "2020-01-01T00:00:00Z",
-                    SigningKeyChoice::Current,
-                );
+                self.sign(objects, component, manifest_digest, "2020-01-01T00:00:00Z");
             }
             BadSignature::Untrusted => {
                 // The annotation path cannot name a signer. Untrusted means the

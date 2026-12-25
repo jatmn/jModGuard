@@ -391,7 +391,7 @@ fn is_managed(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signing_fixture::{SigningKeyChoice, signature_not_after_far_future, signing};
+    use crate::signing_fixture::{signature_not_after_far_future, signing};
     use axum::{
         Router,
         body::Bytes,
@@ -575,13 +575,7 @@ mod tests {
         let layer_digest = digest(&layer);
         objects.insert(layer_digest.clone(), layer);
         objects.insert(release.digest.clone(), manifest);
-        signing.sign(
-            &mut objects,
-            "webui",
-            &release.digest,
-            not_after,
-            SigningKeyChoice::Current,
-        );
+        signing.sign(&mut objects, "webui", &release.digest, not_after);
         let state = Arc::new(Mutex::new(RegistryFixture {
             objects,
             layer_path: format!("/v2/jatmn/jmodguard-webui/blobs/{layer_digest}"),

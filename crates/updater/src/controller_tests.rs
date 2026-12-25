@@ -4,7 +4,7 @@
 use super::*;
 use crate::signature::signature_rejection_phrase;
 use crate::signature::signature_tag_for_digest;
-use crate::signing_fixture::{BadSignature, SigningKeyChoice, signing as test_signing};
+use crate::signing_fixture::{BadSignature, signing as test_signing};
 use axum::{Router, body::Body, extract::State, http::Uri, response::Response, routing::get};
 use db::{Db, DbOpenOptions, SqlExecutor, params};
 use serde_json::json;
@@ -256,7 +256,6 @@ fn image_with_inventory_hash(
         role,
         &manifest_hash,
         &crate::signing_fixture::signature_not_after_far_future(),
-        SigningKeyChoice::Current,
     );
     ComponentRelease {
         component: role.into(),
@@ -502,7 +501,6 @@ fn controller(
         health_bind: None,
         control_read_entered: None,
         health_handoff: None,
-        exit_control_gate: None,
         readiness_error_gate: None,
         before_idle_gate: None,
         before_spawn_gate: None,
@@ -513,7 +511,6 @@ fn controller(
         rejected_candidate: None,
         persisted_candidate_digest: None,
         rejection_lookup: RejectionLookup::Unread,
-        fail_rejected_lookups: 0,
         fail_rejected_candidate_write: false,
         rollback: None,
         pending_failure: None,
@@ -3447,6 +3444,80 @@ async fn independent_non_auth_exit_before_readiness_still_rolls_back() {
     fx.finish().await;
 }
 
+#[tokio::test]
+async fn failed_required_launcher_download_keeps_the_live_bot() {
+    let root = TestRoot::new("launcher-download");
+    let baked = executable(&root, "old-bot").await;
+    let next = executable(&root, "new-bot").await;
+    let mut objects = HashMap::new();
+    let release = current_image(&mut objects, "bot", &tokio::fs::read(next).await.unwrap());
+    let db = Db::open(&root.join("core.db"), 2).unwrap();
+    let control = UpdateControl::from_application(&db);
+    let registry = Registry::new("http://127.0.0.1:1").unwrap();
+    let mut bot = controller("bot", baked, registry, control.clone(), &root);
+    wait_for_bot_ready(&mut bot).await;
+    let seen = control.component("bot").await.unwrap().observed.unwrap();
+    control.running("api", None, seen, now()).await.unwrap();
+    queue_install(&db, &control, &release, now()).await;
+    let live = bot.running.as_ref().unwrap().child.id().unwrap();
+    bot.launcher_revision = 0;
+    assert!(!bot.tick().await.unwrap());
+    assert_eq!(bot.running.as_ref().unwrap().child.id(), Some(live));
+    let failed = control.component("bot").await.unwrap();
+    assert!(failed.desired.is_none());
+    let error = failed.last_error.unwrap();
+    assert!(error.contains("required launcher failed"), "{error}");
+    shutdown_supervisor(&mut bot).await;
+}
+
+#[tokio::test]
+async fn recovered_candidate_rolls_back_on_readiness_timeout() {
+    let mut fx =
+        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
+            .await;
+    fx.bot.tick().await.unwrap();
+    let mut bot = reopen_supervisor(fx.bot).await;
+    tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
+        .await
+        .unwrap();
+    tokio::fs::write(fx.root.join("hold-desired-bot-ready"), "")
+        .await
+        .unwrap();
+    let starts = child_start_count(&fx.root, "desired-bot");
+    bot.tick().await.unwrap();
+    assert_eq!(running_digest(&bot), Some(fx.candidate.digest.as_str()));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_publication(&fx.root, || {
+            child_start_count(&fx.root, "desired-bot") > starts
+        }),
+    )
+    .await
+    .expect("recovered candidate did not record its start");
+    let elapsed = READY_TIMEOUT + Duration::from_secs(1);
+    let child = bot.running.as_mut().unwrap();
+    child.started_at -= elapsed.as_secs() as i64;
+    child.started -= elapsed;
+    bot.tick().await.unwrap();
+    assert_eq!(running_digest(&bot), Some(fx.installed.digest.as_str()));
+    let row = bot.control.component("bot").await.unwrap();
+    assert!(row.desired.is_none());
+    let rejected = bot.control.rejected_candidate_digest("bot").await.unwrap();
+    assert!(rejected.is_none());
+    wait_for_bot_ready(&mut bot).await;
+    assert_eq!(
+        independent_exit_starts(&fx.root).await,
+        [
+            "desired-bot.start",
+            "desired-bot.start",
+            "installed-bot.start"
+        ]
+    );
+    shutdown_supervisor(&mut bot).await;
+    fx.server.abort();
+    let _ = fx.server.await;
+}
+
 /// Container restart: drop the supervisor and open another on the same database.
 async fn reopen_supervisor(mut bot: Supervisor) -> Supervisor {
     let role = bot.role.clone();
@@ -3748,13 +3819,7 @@ fn assert_nothing_staged(root: &std::path::Path, staging: &std::path::Path) {
 fn expire_signature(objects: &mut HashMap<String, Vec<u8>>, component: &str, digest: &str) {
     let tag = signature_tag_for_digest(digest).unwrap();
     objects.remove(&tag);
-    test_signing().sign(
-        objects,
-        component,
-        digest,
-        "2020-01-01T00:00:00Z",
-        SigningKeyChoice::Current,
-    );
+    test_signing().sign(objects, component, digest, "2020-01-01T00:00:00Z");
 }
 
 #[tokio::test]

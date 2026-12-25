@@ -25,7 +25,7 @@ use oci::Registry;
 use parking_lot::Mutex;
 use serde_json::json;
 use signature::{signature_rejection_phrase, signature_tag_for_digest};
-use signing_fixture::{BadSignature, SigningKeyChoice, signature_not_after_far_future, signing};
+use signing_fixture::{BadSignature, signature_not_after_far_future, signing};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -204,7 +204,6 @@ fn image_for(
         component,
         &manifest_digest,
         &signature_not_after_far_future(),
-        SigningKeyChoice::Current,
     );
     manifest_digest
 }
@@ -487,7 +486,6 @@ async fn signature_binding_refuses_before_staging_download() {
                 "bot",
                 &selected,
                 &signature_not_after_far_future(),
-                SigningKeyChoice::Current,
             );
         }
 
@@ -520,4 +518,42 @@ async fn signature_binding_refuses_before_staging_download() {
         );
         assert_eq!(layer_requests.load(Ordering::Relaxed), 0, "{mismatch}");
     }
+}
+
+#[test]
+fn normal_library_rejects_the_test_signing_key() {
+    let manifest = b"manifest-bytes";
+    let digest = digest(manifest);
+    let now = chrono::Utc::now();
+    let fixture = signing();
+    let envelope = signature::test_support::sign_manifest(
+        &fixture.private_pem,
+        &fixture.public_pem,
+        "api",
+        &digest,
+        &signature_not_after_far_future(),
+    );
+    signature::verify_manifest_signature(
+        "api",
+        &digest,
+        manifest,
+        &envelope,
+        now,
+        signature::SignatureExpiry::Enforce,
+    )
+    .unwrap();
+    // The linked crate is built without cfg(test), like the shipped updater.
+    let error = jmodguard_updater::signature::verify_manifest_signature(
+        "api",
+        &digest,
+        manifest,
+        &envelope,
+        now,
+        jmodguard_updater::signature::SignatureExpiry::Enforce,
+    )
+    .unwrap_err();
+    assert_eq!(
+        jmodguard_updater::signature::signature_rejection_phrase(&error),
+        Some("image signature used an untrusted key")
+    );
 }
