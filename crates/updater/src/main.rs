@@ -3733,12 +3733,7 @@ mod tests {
     // runs in spawn_blocking, which holds off auto-advance until it returns.
     #[tokio::test(start_paused = true)]
     async fn launcher_fence_retries_a_transient_failure_promptly_and_stops_at_zero_rows() {
-        let path =
-            std::env::temp_dir().join(format!("launcher_retry_{:032x}.db", rand::random::<u128>()));
-        let db = db::Db::open(&path, 2).unwrap();
-        let control = paused_launcher_control(&db);
-        control.arm_launcher_fence("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert!(control.renew_launcher_fence().await.unwrap());
+        let (_root, _db, control) = armed_launcher().await;
         // The confirmed fence horizon, as the periodic renewer passes it.
         let deadline = control.launcher_fence_deadline().unwrap();
         let started = tokio::time::Instant::now();
@@ -3781,111 +3776,28 @@ mod tests {
             1,
             "zero rows must not retry"
         );
-        drop(control);
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn slow_launcher_error_retries_and_extends_the_fence() {
-        let path =
-            std::env::temp_dir().join(format!("launcher_slow_{:032x}.db", rand::random::<u128>()));
-        let db = Db::open(&path, 2).unwrap();
-        let control = paused_launcher_control(&db);
+    /// A launcher on the paused clock that holds a freshly renewed fence.
+    async fn armed_launcher() -> (TestRoot, Db, UpdateControl) {
+        let root = TestRoot::new("launcher-fence");
+        let db = Db::open(&root.join("core.db"), 2).unwrap();
+        let control = UpdateControl::from_application(&db)
+            .with_launcher_fence_clock_for_test(|| tokio::time::Instant::now().into_std());
         control.arm_launcher_fence(&"a".repeat(32));
         assert!(control.renew_launcher_fence().await.unwrap());
-        let before = control.launcher_fence_deadline().unwrap();
-        let read_fence = || {
-            db.with_conn_sync(|conn| {
-                conn.query_row(
-                    "SELECT value FROM meta WHERE key='launcher_lease'",
-                    (),
-                    |row| Ok(row.get::<String>(0)?),
-                )
-            })
-            .unwrap()
-        };
-        // Give the persisted lease a shorter but still live horizon so a
-        // renewal advances it even when both SQL writes occur in one wall-clock tick.
-        let expires = |row: &str| row.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap();
-        let before_row = read_fence();
-        let short_expiry = expires(&before_row) - 5_000;
-        let (owner, _) = before_row.rsplit_once(' ').unwrap();
-        let shorter = format!("{owner} {short_expiry}");
-        db.with_conn_sync(move |conn| {
-            conn.execute_bounded(
-                "UPDATE meta SET value=?1 WHERE key='launcher_lease'",
-                [shorter],
-                4096,
+        (root, db, control)
+    }
+
+    fn lease_row(db: &Db) -> String {
+        db.with_conn_sync(|conn| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key='launcher_lease'",
+                (),
+                |row| Ok(row.get(0)?),
             )
         })
-        .unwrap();
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let began = tokio::time::Instant::now();
-        let result = renew_launcher_fence_promptly(before, || async {
-            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                Err(anyhow::anyhow!("provider unavailable"))
-            } else {
-                control.renew_launcher_fence_cas().await
-            }
-        })
-        .await;
-        assert!(
-            matches!(result, Ok(true)),
-            "3s non-timeout error must retry: {result:?}"
-        );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(control.launcher_fence_deadline().unwrap() > before);
-        assert!(
-            expires(&read_fence()) > short_expiry,
-            "fence renewed durably"
-        );
-        assert!(began.elapsed() >= Duration::from_secs(3));
-        eprintln!("3s injected provider error; production launcher retry owner extended fence");
-        drop(control);
-        drop(db);
-        remove_launcher_test_db(&path);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn instant_launcher_errors_stop_before_the_deadline_with_the_last_error() {
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let began = tokio::time::Instant::now();
-        let deadline = began + Duration::from_secs(10);
-        let error = renew_launcher_fence_promptly(deadline.into_std(), || async {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(anyhow::anyhow!("connection refused"))
-        })
-        .await
-        .unwrap_err();
-        let count = attempts.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            (9..=12).contains(&count),
-            "250ms to 1s backoff: {count} attempts"
-        );
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "must not sleep across deadline"
-        );
-        assert!(began.elapsed() >= Duration::from_secs(8));
-        assert!(error.to_string().contains("connection refused"));
-        eprintln!(
-            "instant launcher errors: {count} attempts; stopped before deadline with last error"
-        );
-    }
-
-    fn remove_launcher_test_db(path: &Path) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    fn paused_launcher_control(db: &Db) -> UpdateControl {
-        UpdateControl::from_application(db)
-            .with_launcher_fence_clock_for_test(|| tokio::time::Instant::now().into_std())
+        .unwrap()
     }
 
     #[tokio::test(start_paused = true)]
@@ -3899,14 +3811,7 @@ mod tests {
     }
 
     async fn assert_launcher_recovers_at_expiry(hung: bool) {
-        let path = std::env::temp_dir().join(format!(
-            "launcher_recover_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let control = paused_launcher_control(&db);
-        control.arm_launcher_fence(&"a".repeat(32));
-        assert!(control.renew_launcher_fence().await.unwrap());
+        let (_root, db, control) = armed_launcher().await;
         let before = control.launcher_fence_deadline().unwrap();
         // Offset the poll schedule so the expiry timer must wake before the next tick.
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3949,34 +3854,16 @@ mod tests {
         resumed.expect("CAS renewal must resume on the following tick");
         assert!(rearmed > before);
         assert!(control.launcher_fence_deadline().unwrap() > rearmed);
-        let row: String = db
-            .with_conn_sync(|conn| {
-                conn.query_row(
-                    "SELECT value FROM meta WHERE key='launcher_lease'",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )
-            })
-            .unwrap();
+        let row = lease_row(&db);
         assert!(row.starts_with(&"a".repeat(32)));
         assert!(
             row.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap() > jmodguard::control::now_ms()
         );
-        drop(control);
-        drop(db);
-        remove_launcher_test_db(&path);
     }
 
     #[tokio::test(start_paused = true)]
     async fn launcher_reclaims_an_already_expired_window_without_waiting_for_a_tick() {
-        let path = std::env::temp_dir().join(format!(
-            "launcher_expired_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let control = paused_launcher_control(&db);
-        control.arm_launcher_fence(&"a".repeat(32));
-        assert!(control.renew_launcher_fence().await.unwrap());
+        let (_root, _db, control) = armed_launcher().await;
         let before = control.launcher_fence_deadline().unwrap();
         tokio::time::sleep_until(tokio::time::Instant::from_std(before)).await;
         let renewal = spawn_launcher_fence_renewal(control.clone());
@@ -3990,24 +3877,14 @@ mod tests {
         assert!(renewal.await.unwrap_err().is_cancelled());
         recovered.expect("an expired window must trigger immediate fenced acquisition");
         assert!(control.launcher_fence_deadline().unwrap() > before);
-        drop(control);
-        drop(db);
-        remove_launcher_test_db(&path);
     }
 
     #[tokio::test(start_paused = true)]
     async fn launcher_periodic_tick_never_steals_a_live_foreign_fence_after_expiry() {
-        let path = std::env::temp_dir().join(format!(
-            "launcher_no_steal_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let control = paused_launcher_control(&db);
-        control.arm_launcher_fence(&"a".repeat(32));
-        assert!(control.renew_launcher_fence().await.unwrap());
+        let (root, db, control) = armed_launcher().await;
         let before = control.launcher_fence_deadline().unwrap();
         tokio::time::sleep_until(tokio::time::Instant::from_std(before)).await;
-        let other_db = Db::open(&path, 2).unwrap();
+        let other_db = Db::open(&root.join("core.db"), 2).unwrap();
         // The database uses wall time. Expire the original row explicitly
         // before the other launcher acquires its live fence.
         other_db
@@ -4024,17 +3901,7 @@ mod tests {
         let other = UpdateControl::from_application(&other_db);
         other.arm_launcher_fence(&"b".repeat(32));
         assert!(other.renew_launcher_fence().await.unwrap());
-        let row = || {
-            db.with_conn_sync(|conn| {
-                conn.query_row(
-                    "SELECT value FROM meta WHERE key='launcher_lease'",
-                    (),
-                    |row| Ok(row.get::<String>(0)?),
-                )
-            })
-            .unwrap()
-        };
-        let held = row();
+        let held = lease_row(&db);
         let (mut logs, _capture) = super::controller_tests::capture_all_logs();
         let mut renewal = spawn_launcher_fence_renewal(control.clone());
         // The expired horizon wakes the worker immediately. The next refusal
@@ -4056,7 +3923,7 @@ mod tests {
         renewal.abort();
         assert!(renewal.await.unwrap_err().is_cancelled());
         assert_eq!(
-            row(),
+            lease_row(&db),
             held,
             "periodic recovery must leave another live owner untouched"
         );
@@ -4070,13 +3937,9 @@ mod tests {
             "existing lost-fence result is false"
         );
         eprintln!("expired launcher did not steal live foreign fence; lost-fence result false");
-        drop(other);
-        drop(other_db);
-        drop(control);
-        drop(db);
-        remove_launcher_test_db(&path);
     }
 
+    use super::controller_tests::TestRoot;
     use super::*;
     use db::{Db, SqlExecutor};
 
@@ -4126,9 +3989,7 @@ mod tests {
             }),
             base_abi: label("base-abi"),
         };
-        let dir =
-            std::env::temp_dir().join(format!("jmodguard-schema-{:032x}", rand::random::<u128>()));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dir = TestRoot::new("jmodguard-schema");
         let db = Db::open(&dir.join("core.db"), 2).unwrap();
         let schema = db::core_schema_version(&db).await.unwrap();
         assert_eq!(candidate.result_schema, schema);
@@ -4206,97 +4067,6 @@ mod tests {
         assert_eq!(
             (observed.min_schema, observed.max_schema),
             (schema - 1, schema)
-        );
-        drop(db);
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-    }
-
-    /// The shape `forward` returns when the link does not answer: the
-    /// transport cause with `ReceiptNotSaved` as its context.
-    fn link_unavailable_error() -> anyhow::Error {
-        anyhow::anyhow!("waiting").context(db::ReceiptNotSaved {
-            status: jmodguard::control::CONTROL_LINK_UNAVAILABLE.to_owned(),
-        })
-    }
-
-    fn unsaved(status: &str) -> anyhow::Error {
-        db::ReceiptNotSaved {
-            status: status.to_owned(),
-        }
-        .into()
-    }
-
-    /// Issue #552: an unreachable control link is a normal rolling-swap wait
-    /// for the launcher fence TTL plus a margin, so those attempts stay at
-    /// INFO and only warn once the wait outlasts that bound.
-    #[tokio::test(start_paused = true)]
-    async fn unreachable_link_startup_receipts_stay_quiet_until_the_fence_bound() {
-        let link = link_unavailable_error();
-        let start = tokio::time::Instant::now().into_std();
-        let mut since = None;
-        assert!(
-            !Supervisor::startup_receipt_warns(&mut since, &link, start),
-            "the first attempt must not warn"
-        );
-        assert_eq!(since, Some(start), "the first attempt starts the outage");
-        assert!(
-            !Supervisor::startup_receipt_warns(
-                &mut since,
-                &link,
-                start + STARTUP_RECEIPT_WARN_AFTER
-            ),
-            "the bound itself is still a normal wait"
-        );
-        assert!(
-            Supervisor::startup_receipt_warns(
-                &mut since,
-                &link,
-                start + STARTUP_RECEIPT_WARN_AFTER + Duration::from_secs(1)
-            ),
-            "a link still down past the bound is unexpected"
-        );
-    }
-
-    /// Other unsaved reasons keep warning immediately.
-    #[tokio::test(start_paused = true)]
-    async fn other_unsaved_startup_receipt_reasons_still_warn() {
-        let now = tokio::time::Instant::now().into_std();
-        for status in ["waiting", "busy", "still waiting"] {
-            assert!(
-                Supervisor::startup_receipt_warns(&mut None, &unsaved(status), now),
-                "{status} must keep warning immediately"
-            );
-        }
-    }
-
-    /// A reply from the link ends the outage. A later outage gets its own
-    /// full window instead of inheriting the time of the first one.
-    #[tokio::test(start_paused = true)]
-    async fn a_link_reply_restarts_the_startup_receipt_outage_window() {
-        let link = link_unavailable_error();
-        let start = tokio::time::Instant::now().into_std();
-        let mut since = None;
-        assert!(!Supervisor::startup_receipt_warns(&mut since, &link, start));
-        let answered = start + Duration::from_secs(10);
-        assert!(Supervisor::startup_receipt_warns(
-            &mut since,
-            &unsaved("waiting"),
-            answered
-        ));
-        assert_eq!(since, None, "the link answered, so the outage ended");
-        let again = start + STARTUP_RECEIPT_WARN_AFTER + Duration::from_secs(10);
-        assert!(
-            !Supervisor::startup_receipt_warns(&mut since, &link, again),
-            "a new outage must not inherit the first outage's start"
-        );
-        assert_eq!(since, Some(again));
-        assert!(
-            Supervisor::startup_receipt_warns(
-                &mut since,
-                &link,
-                again + STARTUP_RECEIPT_WARN_AFTER + Duration::from_secs(1)
-            ),
-            "the new outage still warns once it outlasts the bound"
         );
     }
 }

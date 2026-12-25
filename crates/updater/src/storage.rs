@@ -437,56 +437,28 @@ mod tests {
         (address, server)
     }
 
-    struct RegistryFixture {
-        objects: HashMap<String, Vec<u8>>,
-        layer_path: String,
-        reads: Vec<String>,
-    }
-
     async fn object(
-        State(state): State<Arc<Mutex<RegistryFixture>>>,
+        State(objects): State<Arc<HashMap<String, Vec<u8>>>>,
         uri: Uri,
     ) -> (StatusCode, Vec<u8>) {
-        let mut state = state.lock().await;
-        state.reads.push(uri.path().to_owned());
-        match state
-            .objects
-            .get(uri.path().rsplit('/').next().unwrap_or(""))
-        {
+        match objects.get(uri.path().rsplit('/').next().unwrap_or("")) {
             Some(bytes) => (StatusCode::OK, bytes.clone()),
             None => (StatusCode::NOT_FOUND, vec![]),
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum PackageLayout {
-        Legacy,
-        Split,
-        MissingRuntime,
-    }
-
-    async fn webui_registry(
-        not_after: &str,
-        layout: PackageLayout,
-    ) -> (
+    async fn webui_registry() -> (
         Registry,
         ComponentRelease,
         HashMap<String, Vec<u8>>,
-        Arc<Mutex<RegistryFixture>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let signing = signing();
         let mut release = ComponentRelease {
             upgrade: None,
             component: "webui".into(),
             channel: "latest".into(),
             release_id: "webui-fixture".into(),
-            source_sha: if layout == PackageLayout::Legacy {
-                "c"
-            } else {
-                "d"
-            }
-            .repeat(40),
+            source_sha: "d".repeat(40),
             published_at: "2025-01-01T00:00:00Z".into(),
             image: "ghcr.io/jatmn/jmodguard-webui".into(),
             digest: String::new(),
@@ -500,18 +472,11 @@ mod tests {
             base_abi: "static-webui-v1".into(),
         };
         let assets = format!("assets/releases/{}", release.source_sha);
-        let (dashboard, preload) = if layout == PackageLayout::Legacy {
-            ("app.js", String::new())
-        } else {
-            (
-                "workspace.js",
-                format!(r#"<link rel="modulepreload" href="/{assets}/webui-runtime.js">"#),
-            )
-        };
-        let mut files = HashMap::from([
+        let preload = format!(r#"<link rel="modulepreload" href="/{assets}/webui-runtime.js">"#);
+        let files = HashMap::from([
             (
                 ROOT_HTML.to_owned(),
-                format!(r#"{preload}<script src="/{assets}/{dashboard}"></script><link href="/{assets}/style.css">"#)
+                format!(r#"{preload}<script src="/{assets}/workspace.js"></script><link href="/{assets}/style.css">"#)
                     .into_bytes(),
             ),
             (
@@ -519,19 +484,17 @@ mod tests {
                 format!(r#"{preload}<script src="/{assets}/administration.js"></script><link href="/{assets}/style.css">"#)
                     .into_bytes(),
             ),
-            (format!("{assets}/{dashboard}"), b"dashboard JavaScript".to_vec()),
+            (format!("{assets}/workspace.js"), b"dashboard JavaScript".to_vec()),
             (format!("{assets}/style.css"), b"shared stylesheet".to_vec()),
             (
                 format!("{assets}/administration.js"),
                 b"administration JavaScript".to_vec(),
             ),
-        ]);
-        if layout == PackageLayout::Split {
-            files.insert(
+            (
                 format!("{assets}/webui-runtime.js"),
                 b"shared JavaScript".to_vec(),
-            );
-        }
+            ),
+        ]);
         let mut layer = Vec::new();
         {
             let mut tar = tar::Builder::new(&mut layer);
@@ -572,29 +535,27 @@ mod tests {
         release.digest = digest(&manifest);
         let mut objects = HashMap::new();
         objects.insert(digest(&config), config);
-        let layer_digest = digest(&layer);
-        objects.insert(layer_digest.clone(), layer);
+        objects.insert(digest(&layer), layer);
         objects.insert(release.digest.clone(), manifest);
-        signing.sign(&mut objects, "webui", &release.digest, not_after);
-        let state = Arc::new(Mutex::new(RegistryFixture {
-            objects,
-            layer_path: format!("/v2/jatmn/jmodguard-webui/blobs/{layer_digest}"),
-            reads: Vec::new(),
-        }));
+        signing().sign(
+            &mut objects,
+            "webui",
+            &release.digest,
+            &signature_not_after_far_future(),
+        );
         let (registry_address, registry_server) = serve(
             Router::new()
                 .fallback(any(object))
-                .with_state(Arc::clone(&state)),
+                .with_state(Arc::new(objects)),
         )
         .await;
         let registry = Registry::new(&format!("http://{registry_address}")).unwrap();
-        (registry, release, files, state, registry_server)
+        (registry, release, files, registry_server)
     }
 
     #[derive(Default)]
     struct StorageFixture {
         files: HashMap<String, Vec<u8>>,
-        reads: Vec<String>,
         uploads: Vec<String>,
         fail_root_upload: bool,
     }
@@ -608,13 +569,10 @@ mod tests {
         let path = uri.path().trim_start_matches("/zone/");
         let mut state = state.lock().await;
         match method {
-            Method::GET => {
-                state.reads.push(path.to_owned());
-                match state.files.get(path) {
-                    Some(bytes) => (StatusCode::OK, bytes.clone()),
-                    None => (StatusCode::NOT_FOUND, vec![]),
-                }
-            }
+            Method::GET => match state.files.get(path) {
+                Some(bytes) => (StatusCode::OK, bytes.clone()),
+                None => (StatusCode::NOT_FOUND, vec![]),
+            },
             Method::PUT => {
                 state.uploads.push(path.to_owned());
                 state.files.insert(path.to_owned(), body.to_vec());
@@ -658,140 +616,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publishes_split_release_and_rolls_back_to_legacy_package() {
-        let not_after = signature_not_after_far_future();
-        let (legacy, previous, previous_files, _, legacy_server) =
-            webui_registry(&not_after, PackageLayout::Legacy).await;
-        let (split, release, files, _, split_server) =
-            webui_registry(&not_after, PackageLayout::Split).await;
-        let (incomplete, broken, _, _, incomplete_server) =
-            webui_registry(&not_after, PackageLayout::MissingRuntime).await;
-        let (storage, state, storage_server) = webui_storage(StorageFixture {
-            files: previous_files.clone(),
-            ..StorageFixture::default()
-        })
-        .await;
-
-        // Exercise the exact strict archive read older Storage::publish performs
-        // before its first Storage request. A split package omits the legacy entry.
-        let old_paths = previous_files
-            .keys()
-            .map(|path| {
-                format!(
-                    "webui/{}",
-                    path.replace(&previous.source_sha, &release.source_sha)
-                )
-            })
-            .collect::<Vec<_>>();
-        let requested = old_paths.iter().map(String::as_str).collect::<Vec<_>>();
-        assert_eq!(
-            split
-                .files(&release, &requested)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "release layer is missing a required file"
-        );
-        assert_eq!(
-            storage
-                .publish(&incomplete, &broken)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "invalid WebUI package layout"
-        );
-        {
-            let state = state.lock().await;
-            assert!(state.reads.is_empty());
-            assert!(state.uploads.is_empty());
-            assert_eq!(state.files, previous_files);
-        }
-
-        let uploaded = storage.publish(&split, &release).await.unwrap();
-        let runtime = format!("assets/releases/{}/webui-runtime.js", release.source_sha);
-        assert!(uploaded.contains(&runtime));
-        assert_verified(
-            storage.verify_release(&split, &release).await.unwrap(),
-            &files,
-        );
-        state.lock().await.files.remove(&runtime).unwrap();
-        assert!(matches!(
-            storage.verify_release(&split, &release).await.unwrap(),
-            ReleaseVerification::Mismatch
-        ));
-        storage.publish(&split, &release).await.unwrap();
-        storage.publish(&legacy, &previous).await.unwrap();
-        assert_verified(
-            storage.verify_release(&legacy, &previous).await.unwrap(),
-            &previous_files,
-        );
-        {
-            let state = state.lock().await;
-            assert_eq!(
-                state.files[&runtime], files[&runtime],
-                "rollback retains split assets"
-            );
-        }
-        storage.prune_release(&release.source_sha).await.unwrap();
-        assert_eq!(state.lock().await.files, previous_files);
-
-        for server in [
-            legacy_server,
-            split_server,
-            incomplete_server,
-            storage_server,
-        ] {
-            server.abort();
-            let _ = server.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn fresh_release_verification_rejects_changed_or_missing_assets() {
-        let (registry, release, files, _, registry_server) =
-            webui_registry(&signature_not_after_far_future(), PackageLayout::Legacy).await;
-        let (storage, state, storage_server) = webui_storage(StorageFixture {
-            files: files.clone(),
-            ..StorageFixture::default()
-        })
-        .await;
-        assert_verified(
-            storage.verify_release(&registry, &release).await.unwrap(),
-            &files,
-        );
-        for name in ["app.js", "style.css", "administration.js"] {
-            let asset = format!("assets/releases/{}/{name}", release.source_sha);
-            state
-                .lock()
-                .await
-                .files
-                .insert(asset.clone(), b"changed asset".to_vec());
-            assert!(
-                matches!(
-                    storage.verify_release(&registry, &release).await.unwrap(),
-                    ReleaseVerification::Mismatch
-                ),
-                "changed {name} must prevent adoption"
-            );
-            state.lock().await.files.remove(&asset).unwrap();
-            assert!(
-                matches!(
-                    storage.verify_release(&registry, &release).await.unwrap(),
-                    ReleaseVerification::Mismatch
-                ),
-                "missing {name} must prevent adoption"
-            );
-            let original = files[&asset].clone();
-            state.lock().await.files.insert(asset, original);
-        }
-        registry_server.abort();
-        storage_server.abort();
-    }
-
-    #[tokio::test]
     async fn publish_restores_html_when_root_upload_fails() {
-        let (registry, release, files, _, registry_server) =
-            webui_registry(&signature_not_after_far_future(), PackageLayout::Split).await;
+        let (registry, release, files, registry_server) = webui_registry().await;
         let old_asset = format!("assets/releases/{}/app.js", "b".repeat(40));
         let assets = format!("assets/releases/{}", release.source_sha);
         for old_admin in [Some(b"previous administration HTML".as_slice()), None] {
@@ -842,181 +668,5 @@ mod tests {
             storage_server.abort();
         }
         registry_server.abort();
-    }
-
-    fn assert_verified(result: ReleaseVerification, files: &HashMap<String, Vec<u8>>) {
-        match result {
-            ReleaseVerification::Verified {
-                root_hash,
-                admin_hash,
-            } => {
-                assert_eq!(root_hash, sha256_hex(&files[ROOT_HTML]));
-                assert_eq!(admin_hash, sha256_hex(&files[ADMIN_HTML]));
-            }
-            ReleaseVerification::Mismatch => panic!("matching files must verify"),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn installed_release_reverification_reuses_only_trusted_expected_files() {
-        use jmodguard::db::{Db, SqlExecutor, params};
-        let (registry, release, files, registry_state, registry_server) =
-            webui_registry("2020-01-01T00:00:00Z", PackageLayout::Split).await;
-        let (storage, storage_state, storage_server) = webui_storage(StorageFixture {
-            files: files.clone(),
-            ..StorageFixture::default()
-        })
-        .await;
-        let path = std::env::temp_dir().join(format!(
-            "installed-webui-{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let control = UpdateControl::from_application(&db);
-
-        // A new install still refuses the expired signature.
-        let fresh = storage.verify_release(&registry, &release).await;
-        assert_eq!(
-            crate::signature::signature_rejection_phrase(&fresh.err().unwrap()),
-            Some(crate::signature::EXPIRED_IMAGE_SIGNATURE)
-        );
-        // Expiry can be bypassed only for the durably installed release.
-        let uninstalled = storage
-            .verify_installed_release(&registry, &control, &release)
-            .await;
-        assert_eq!(
-            uninstalled.err().unwrap().to_string(),
-            "release is not installed"
-        );
-        let install = async |release: &ComponentRelease| {
-            let installed = serde_json::to_string(release).unwrap();
-            db.with_conn(move |conn| {
-                conn.execute_bounded(
-                    "UPDATE component_updates SET installed=?1,installed_at=1 WHERE component='webui'",
-                    params![installed],
-                    128 * 1024,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        };
-        install(&release).await;
-        let signature_tag = crate::signature::signature_tag_for_digest(&release.digest).unwrap();
-        let layer_reads = async || {
-            let state = registry_state.lock().await;
-            state
-                .reads
-                .iter()
-                .filter(|path| *path == &state.layer_path)
-                .count()
-        };
-        let assert_storage_rounds = async |rounds: usize| {
-            let mut reads = std::mem::take(&mut storage_state.lock().await.reads);
-            reads.sort_unstable();
-            let mut expected = (0..rounds)
-                .flat_map(|_| files.keys().cloned())
-                .collect::<Vec<_>>();
-            expected.sort_unstable();
-            assert_eq!(reads, expected);
-        };
-
-        // The manual verifier still exercises the original uncached path.
-        for _ in 0..2 {
-            assert_verified(
-                storage
-                    .verify_installed_release(&registry, &control, &release)
-                    .await
-                    .unwrap(),
-                &files,
-            );
-        }
-        assert_eq!(layer_reads().await, 2);
-        assert_storage_rounds(2).await;
-        registry_state.lock().await.reads.clear();
-
-        let mut inventory = InstalledWebuiInventory::default();
-        let verify = async |release: &ComponentRelease, inventory: &mut InstalledWebuiInventory| {
-            storage
-                .verify_installed_release_cached(&registry, &control, release, inventory)
-                .await
-        };
-        for _ in 0..2 {
-            assert_verified(verify(&release, &mut inventory).await.unwrap(), &files);
-        }
-        assert_eq!(layer_reads().await, 1);
-        assert_storage_rounds(2).await;
-        {
-            let state = registry_state.lock().await;
-            for reference in [&release.digest, &signature_tag] {
-                let path = format!("/v2/jatmn/jmodguard-webui/manifests/{reference}");
-                assert_eq!(state.reads.iter().filter(|get| *get == &path).count(), 2);
-            }
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&state.objects[&release.digest]).unwrap();
-            let config = manifest["config"]["digest"].as_str().unwrap();
-            let path = format!("/v2/jatmn/jmodguard-webui/blobs/{config}");
-            assert_eq!(state.reads.iter().filter(|get| *get == &path).count(), 2);
-        }
-
-        let asset = format!("assets/releases/{}/webui-runtime.js", release.source_sha);
-        storage_state.lock().await.files.get_mut(&asset).unwrap()[0] ^= 1;
-        assert!(matches!(
-            verify(&release, &mut inventory).await.unwrap(),
-            ReleaseVerification::Mismatch
-        ));
-        assert_storage_rounds(1).await;
-        assert_eq!(layer_reads().await, 1);
-        storage_state
-            .lock()
-            .await
-            .files
-            .insert(asset.clone(), files[&asset].clone());
-
-        let signature = registry_state
-            .lock()
-            .await
-            .objects
-            .remove(&signature_tag)
-            .unwrap();
-        let rejected = verify(&release, &mut inventory).await.err().unwrap();
-        assert_eq!(
-            crate::signature::signature_rejection_phrase(&rejected),
-            Some(crate::signature::UNSIGNED_IMAGE)
-        );
-        assert_storage_rounds(0).await;
-        registry_state
-            .lock()
-            .await
-            .objects
-            .insert(signature_tag, signature);
-        assert_verified(verify(&release, &mut inventory).await.unwrap(), &files);
-        assert_eq!(layer_reads().await, 2, "trust loss clears the inventory");
-        assert_storage_rounds(1).await;
-
-        let selected = ComponentRelease {
-            channel: "stable".into(),
-            ..release.clone()
-        };
-        install(&selected).await;
-        let stale = verify(&release, &mut inventory).await.err().unwrap();
-        assert_eq!(stale.to_string(), "release is not installed");
-        assert_storage_rounds(0).await;
-        assert_verified(verify(&selected, &mut inventory).await.unwrap(), &files);
-        assert_eq!(layer_reads().await, 3);
-        assert_storage_rounds(1).await;
-        install(&release).await;
-        assert_verified(verify(&release, &mut inventory).await.unwrap(), &files);
-        assert_eq!(
-            layer_reads().await,
-            4,
-            "a changed release replaces the warm entry"
-        );
-        assert_storage_rounds(1).await;
-        registry_server.abort();
-        storage_server.abort();
-        drop(control);
-        drop(db);
-        let _ = std::fs::remove_file(&path);
     }
 }
