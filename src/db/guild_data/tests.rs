@@ -439,6 +439,67 @@ async fn guild_commit_does_not_land_when_the_lease_moves_before_the_final_reread
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn guild_commit_does_not_wait_for_the_core_writer() {
+    let f = Fixture::new();
+    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
+    let placement = f.placement(&reg, 24).await;
+    let store = GuildDataStore::initialize(f.options(), reg)
+        .unwrap()
+        .with_core_write_fence(f.catalog.clone());
+    assert!(
+        claim_active_bot(
+            &f.catalog,
+            &"ab".repeat(16),
+            crate::control::now_ms(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
+    );
+    raise_held(&store, &f.catalog).await;
+
+    let (begin_tx, begin_rx) = tokio::sync::oneshot::channel();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    f.catalog.arm_before_final_lease_reread(move || {
+        begin_tx.send(()).unwrap();
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    });
+    let core = f.catalog.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), begin_rx)
+            .await
+            .expect("guild operation must reach its final lease check")
+            .unwrap();
+        core.with_conn(move |conn| {
+            let tx = conn.transaction_primary_write()?;
+            held_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            tx.finish_read()
+        })
+        .await
+    });
+    let write_store = store.clone();
+    let write_placement = placement.clone();
+    let mut guild =
+        tokio::spawn(async move { write_store.bind_initial_placement(write_placement).await });
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(1), &mut guild).await;
+    release_tx.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    let independent = finished.is_ok();
+    match finished {
+        Ok(result) => result.unwrap().unwrap(),
+        Err(_) => guild.await.unwrap().unwrap(),
+    }
+    store.verify_placement(placement).await.unwrap();
+    assert!(independent, "guild commit waited for core's writer lock");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn guild_commits_release_remote_core_for_concurrent_writes() {
     use crate::db::tests::remote_stream::HranaFixture;
     use std::time::Duration;

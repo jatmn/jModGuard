@@ -1157,11 +1157,7 @@ async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
         guild: 789,
         channel: 456,
     };
-    let recovery = f
-        .app
-        .remembered_discord_targets
-        .capture_recovery_epoch(rest_target);
-    let fallback = deliver_bulk_text_fallback_parts(
+    let outcome = deliver_attached_bulk(
         &f.app,
         &http,
         &BulkDeliveryRequest {
@@ -1173,21 +1169,23 @@ async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
             deadline: Duration::from_secs(30),
             started: f.app.start,
         },
-        recovery,
         None,
     )
     .await;
-    assert!(
-        fallback.terminal_error.is_none(),
-        "unexpected discord error: {:?}",
-        fallback.terminal_error
-    );
-    assert_eq!(fallback.outcome, BulkDeliveryOutcome::Delivered);
+    assert_eq!(outcome, BulkDeliveryOutcome::Delivered);
+    let requests = requests.lock();
+    let (attachment, texts) = requests.split_first().unwrap();
+    assert!(request_names_transcript(attachment));
     assert_eq!(
-        requests.lock().len(),
+        texts.len(),
         parts.len(),
         "every text fallback part must reach Discord"
     );
+    for (request, part) in texts.iter().zip(&parts) {
+        let payload = request_log_payload(&String::from_utf8_lossy(request));
+        assert_eq!(payload["embeds"][0]["description"], part.as_str());
+    }
+    drop(requests);
     server.abort();
 }
 
