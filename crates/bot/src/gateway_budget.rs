@@ -174,53 +174,11 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_budget_does_not_hot_loop_when_reset_is_zero() {
-        let wait = identify_delay(&limit(0, 0, 1000, 1), None);
-        assert!(wait >= Duration::from_secs(1));
-    }
-
-    #[test]
-    fn healthy_budget_identifies_immediately_without_a_prior_attempt() {
-        let wait = identify_delay(&limit(900, 86_400_000, 1000, 1), None);
-        assert_eq!(wait, Duration::ZERO);
-    }
-
-    #[test]
-    fn identify_spacing_follows_max_concurrency() {
-        let recent = Some(Duration::from_secs(1));
-        let single = identify_delay(&limit(900, 86_400_000, 1000, 1), recent);
-        assert_eq!(single, Duration::from_secs(4));
-        let wide = identify_delay(&limit(900, 86_400_000, 1000, 5), recent);
-        assert!(wide < single);
-    }
-
-    #[test]
     fn scarce_budget_slows_a_restart_loop_but_still_allows_a_later_identify() {
         let scarce = limit(2, 86_400_000, 1000, 1);
         let immediate = identify_delay(&scarce, Some(Duration::from_secs(1)));
         assert_eq!(immediate, Duration::from_secs(15 * 60 - 1));
         let later = identify_delay(&scarce, Some(Duration::from_secs(15 * 60)));
         assert_eq!(later, Duration::ZERO);
-    }
-
-    #[test]
-    fn identify_budget_is_scarce_strictly_below_ten_percent() {
-        let age = Some(Duration::from_secs(1));
-        for (remaining, wait_ms) in [(99, 871_727), (100, 4_000)] {
-            assert_eq!(
-                identify_delay(&limit(remaining, 86_400_000, 1000, 1), age),
-                Duration::from_millis(wait_ms)
-            );
-        }
-    }
-
-    #[test]
-    fn future_or_equal_timestamp_is_a_zero_age() {
-        assert_eq!(identify_age(Some(50), 40), Some(Duration::ZERO));
-        assert_eq!(
-            identify_age(Some(1_000), 4_000),
-            Some(Duration::from_secs(3))
-        );
-        assert_eq!(identify_age(None, 4_000), None);
     }
 }

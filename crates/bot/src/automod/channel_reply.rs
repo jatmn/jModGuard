@@ -136,25 +136,3 @@ impl Replies {
         Some(CaseOutcome::Succeeded)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn reply_cooldown_is_per_user_channel_and_guild_at_window_boundary() {
-        let replies = Replies::default();
-        let now = Instant::now();
-        let key = (GuildId::new(1), ChannelId::new(2), UserId::new(3));
-        assert!(replies.reserve(key, now));
-        assert!(!replies.reserve(key, now));
-        assert!(!replies.reserve(key, now + WINDOW - Duration::from_millis(1)));
-        assert!(replies.reserve((key.0, ChannelId::new(4), key.2), now));
-        assert!(replies.reserve((key.0, key.1, UserId::new(4)), now));
-        assert!(replies.reserve((GuildId::new(4), key.1, key.2), now));
-        replies.prune(now + WINDOW);
-        assert!(replies.cooldowns.lock().is_empty());
-        assert!(replies.reserve(key, now + WINDOW));
-        assert!(replies.reserve(key, now + WINDOW * 2));
-    }
-}

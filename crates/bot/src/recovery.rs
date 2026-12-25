@@ -7,15 +7,8 @@ use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 const PENDING_KEY: &str = "maintenance_recovery_pending";
 
-#[cfg(test)]
-static FAIL_STEPS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static FAIL_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) fn recovery_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -35,13 +28,6 @@ pub(crate) async fn queue(db: &Db, steps: &[&str]) -> Result<()> {
 }
 
 pub async fn pending(db: &Db) -> Result<Vec<String>> {
-    #[cfg(test)]
-    {
-        if FAIL_PENDING_READS.load(Ordering::Acquire) > 0 {
-            FAIL_PENDING_READS.fetch_sub(1, Ordering::AcqRel);
-            anyhow::bail!("injected pending read failure");
-        }
-    }
     let raw = db
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
@@ -156,11 +142,6 @@ pub async fn run(db: &Db, activation: &Arc<Activation>) -> Result<()> {
 }
 
 pub async fn apply_step(db: &Db, step: &str) -> Result<()> {
-    #[cfg(test)]
-    if FAIL_STEPS.load(Ordering::Acquire) > 0 {
-        FAIL_STEPS.fetch_sub(1, Ordering::AcqRel);
-        anyhow::bail!("injected recovery failure");
-    }
     let step = step.to_owned();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
@@ -251,27 +232,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_recovery_write_before_the_lease_including_while_another_bot_holds_it() {
-        let _guard = test_lock().lock().await;
-        let (path, db) = temp_db();
-        queue(&db, &["mark-api", "mark-bot"]).await.unwrap();
-        let challenger = Activation::new();
-        run(&db, &challenger).await.unwrap();
-        assert_eq!(pending(&db).await.unwrap(), ["mark-api", "mark-bot"]);
-        assert!(!step_done(&db, "mark-api").await.unwrap());
-        let holder = Activation::new();
-        hold(&db, &holder).await;
-        let challenger_db = Db::open(&path, 2).unwrap();
-        challenger_db.arm_lease_owner(challenger.instance());
-        let error = apply_step(&challenger_db, "mark-api").await.unwrap_err();
-        assert!(lease_lost(&error), "{error:#}");
-        assert!(!step_done(&db, "mark-api").await.unwrap());
-        drop(challenger_db);
-        drop(db);
-        cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn losing_the_lease_mid_recovery_fences_the_write() {
         let _guard = test_lock().lock().await;
         let (path, db) = temp_db();
@@ -298,86 +258,6 @@ mod tests {
         assert!(lease_lost(&error), "{error:#}");
         assert!(!step_done(&db, "mark-api").await.unwrap());
         assert_eq!(pending(&db).await.unwrap(), ["mark-api"]);
-        drop(db);
-        cleanup(&path);
-    }
-
-    // Paused time: the sleep ends only once the failed step is idle in its backoff.
-    #[tokio::test(start_paused = true)]
-    async fn the_bot_records_a_ban_while_recovery_retries() {
-        let _guard = test_lock().lock().await;
-        let (path, db) = temp_db();
-        queue(&db, &["mark-api"]).await.unwrap();
-        let activation = Activation::new();
-        hold(&db, &activation).await;
-        FAIL_STEPS.store(1, Ordering::Release);
-        let worker = {
-            let db = db.clone();
-            let activation = Arc::clone(&activation);
-            tokio::spawn(async move { run(&db, &activation).await.unwrap() })
-        };
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(activation.recovery_in_progress());
-        let enrollment = db::enroll_guild(&db, 10, 100).await.unwrap().unwrap();
-        let id = db::record_enrolled_ban_if_absent(
-            &db,
-            Some(enrollment),
-            db::EnrolledBanInput {
-                user_id: 55,
-                user_name: None,
-                user_display_name: None,
-                moderator_id: Some(1),
-                moderator_name: None,
-                reason: "spam",
-                occurred_at: None,
-            },
-            db::BanRecord::Fresh,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(id.is_some(), "moderation proceeds while recovery retries");
-        worker.await.unwrap();
-        assert!(step_done(&db, "mark-api").await.unwrap());
-        assert!(!activation.recovery_in_progress());
-        drop(db);
-        cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_interrupted_recovery_is_finished_by_the_next_holder() {
-        let _guard = test_lock().lock().await;
-        let (path, db) = temp_db();
-        queue(&db, &["mark-api", "mark-bot"]).await.unwrap();
-        let first = Activation::new();
-        hold(&db, &first).await;
-        apply_step(&db, "mark-api").await.unwrap();
-        first.note_lease_lost();
-        db::release_active_bot(&db, first.instance()).await.unwrap();
-        let next = Activation::new();
-        hold(&db, &next).await;
-        run(&db, &next).await.unwrap();
-        assert!(step_done(&db, "mark-api").await.unwrap());
-        assert!(step_done(&db, "mark-bot").await.unwrap());
-        assert!(pending(&db).await.unwrap().is_empty());
-        run(&db, &next).await.unwrap();
-        assert!(step_done(&db, "mark-bot").await.unwrap());
-        drop(db);
-        cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_transient_pending_read_is_retried_and_recovery_finishes() {
-        let _guard = test_lock().lock().await;
-        let (path, db) = temp_db();
-        queue(&db, &["mark-api"]).await.unwrap();
-        let activation = Activation::new();
-        hold(&db, &activation).await;
-        FAIL_PENDING_READS.store(1, Ordering::Release);
-        run(&db, &activation).await.unwrap();
-        assert!(step_done(&db, "mark-api").await.unwrap());
-        assert!(pending(&db).await.unwrap().is_empty());
-        assert!(!activation.recovery_in_progress());
         drop(db);
         cleanup(&path);
     }

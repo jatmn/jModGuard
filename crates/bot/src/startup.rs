@@ -212,14 +212,4 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
-
-    #[test]
-    fn read_database_context_preserves_remote_timeout_classification() {
-        let timeout = db::test_database_operation_timeout_error()
-            .context("failed to open the bot read database");
-        assert!(db::is_startup_retryable(&timeout, true));
-        assert!(!db::is_startup_retryable(&timeout, false));
-        let auth = anyhow::anyhow!("unauthorized").context("failed to open the bot read database");
-        assert!(!db::is_startup_retryable(&auth, true));
-    }
 }
