@@ -73,18 +73,6 @@ fn audit_reason_header(reason: &str) -> reqwest::header::HeaderValue {
 
 pub(crate) type OnGlobalRateLimitCallback = dyn Fn(crate::handlers::RateLimitWait) + Send + Sync;
 
-#[cfg(test)]
-pub(crate) fn ignore_global_rate_limit(_: crate::handlers::RateLimitWait) {}
-
-#[cfg(test)]
-pub(crate) fn member_sync_global_rate_limit_hook(
-    app: std::sync::Arc<crate::state::BotState>,
-) -> impl Fn(crate::handlers::RateLimitWait) + Send + Sync {
-    move |wait| {
-        crate::handlers::observe_member_sync_rate_limit_wait(&app, wait);
-    }
-}
-
 /// Bounds every reconciliation REST attempt so one half-open Discord request
 /// cannot stall durable work for every guild indefinitely.
 pub const DISCORD_REST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
