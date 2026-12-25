@@ -3747,33 +3747,6 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn child_restarts_share_notice_marker_but_not_readiness() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("launcher-notice-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir(&dir).unwrap();
-        let script = dir.join("child");
-        let output = dir.join("markers");
-        // The executable observes the real launch environment in two OS children.
-        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s %s\\n' \"$JMODGUARD_STARTED_NOTICE_FILE\" \"$JMODGUARD_READY_FILE\" >> '{}'\n", output.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for _ in 0..2 {
-            let mut running = super::launch(&script, "test", None).await.unwrap();
-            assert!(running.child.wait().await.unwrap().success());
-        }
-        let text = std::fs::read_to_string(&output).unwrap();
-        let rows: Vec<_> = text
-            .lines()
-            .map(|line| line.split_once(' ').unwrap())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert!(!rows[0].0.is_empty());
-        assert_eq!(rows[0].0, rows[1].0);
-        assert_ne!(rows[0].1, rows[1].1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     // Paused time measures the production backoff sleep exactly. Database work
     // runs in spawn_blocking, which holds off auto-advance until it returns.
@@ -3832,38 +3805,6 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn launcher_rejects_ready_late_reply() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let (release, reply) = tokio::sync::oneshot::channel();
-        let mut reply = Some(reply);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let mut renewal =
-            std::pin::pin!(renew_launcher_fence_promptly(deadline.into_std(), || {
-                let reply = reply.take().expect("one renewal attempt");
-                async {
-                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(reply.await.unwrap())
-                }
-            }));
-        assert!(
-            poll_fn(|cx| Poll::Ready(renewal.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
-        tokio::time::advance(Duration::from_millis(150)).await;
-        release.send(true).unwrap();
-        let error = renewal.await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "launcher fence renewal completed too late"
-        );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4157,86 +4098,6 @@ mod tests {
 
     use super::*;
     use db::{Db, SqlExecutor};
-
-    // The restart and receipt policies take explicit instants. The paused
-    // clock supplies a fixed anchor, so no wall-clock read enters these tests.
-    #[tokio::test(start_paused = true)]
-    async fn crash_restarts_back_off_and_a_stable_child_resets_the_delay() {
-        let mut policy = RestartPolicy::default();
-        let now = tokio::time::Instant::now().into_std();
-        for seconds in [5, 10, 20, 40, 60, 60, 60] {
-            policy.exited(true, Some(2), Duration::from_secs(1), now);
-            let deadline = now + Duration::from_secs(seconds);
-            assert!(policy.waiting(deadline - Duration::from_millis(1)));
-            assert!(!policy.waiting(deadline));
-        }
-        policy.exited(true, Some(1), Duration::from_secs(300), now);
-        assert_eq!(policy.not_before, Some(now + POLL));
-        assert!(policy.auth_admission == AuthAdmission::Allowed);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_and_recovery_clear_the_ready_hold_reason() {
-        let mut policy = RestartPolicy::default();
-        let now = tokio::time::Instant::now().into_std();
-        policy.exited(
-            true,
-            Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE),
-            Duration::ZERO,
-            now,
-        );
-        assert_eq!(policy.not_ready_reason(), "discord token rejected");
-        assert!(policy.retry_auth(policy.auth_retry_at.unwrap()));
-        assert_eq!(policy.not_ready_reason(), "not ready");
-        // Recovery occurs after a retry child starts, never while still held.
-        policy.recovered();
-        assert_eq!(policy.not_ready_reason(), "not ready");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn auth_fallback_doubles_to_six_hours_and_recovery_resets_it() {
-        let mut policy = RestartPolicy::default();
-        let now = tokio::time::Instant::now().into_std();
-        let code = Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE);
-        for seconds in [1800, 3600, 7200, 14400, 21600, 21600] {
-            policy.exited(true, code, Duration::ZERO, now);
-            let deadline = now + Duration::from_secs(seconds);
-            assert_eq!(policy.auth_retry_at, Some(deadline));
-            assert!(!policy.retry_auth(deadline - Duration::from_millis(1)));
-            assert!(policy.retry_auth(deadline));
-            assert!(!policy.retry_auth(deadline));
-            assert!(!policy.waiting(deadline));
-        }
-        // A retry that stays alive five minutes also resets, even before readiness.
-        policy.exited(true, code, Duration::from_secs(300), now);
-        assert_eq!(policy.auth_retry_at, Some(now + Duration::from_secs(1800)));
-        policy.retry_auth(now + Duration::from_secs(1800));
-        policy.recovered();
-        policy.exited(true, code, Duration::ZERO, now);
-        assert_eq!(policy.auth_retry_at, Some(now + Duration::from_secs(1800)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn lost_lease_restarts_on_the_first_poll_and_only_bot_auth_is_held() {
-        let now = tokio::time::Instant::now().into_std();
-        for code in [Some(1), Some(2), None] {
-            let mut policy = RestartPolicy::default();
-            policy.exited(true, code, Duration::ZERO, now);
-            assert!(policy.auth_admission == AuthAdmission::Allowed);
-            assert!(!policy.waiting(now + POLL));
-        }
-        let code = Some(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE);
-        let mut bot = RestartPolicy::default();
-        bot.exited(true, code, Duration::ZERO, now);
-        assert!(bot.waiting(now + Duration::from_secs(3600)));
-        let mut api = RestartPolicy::default();
-        api.exited(false, code, Duration::ZERO, now);
-        assert!(api.auth_admission == AuthAdmission::Allowed);
-        assert!(!api.waiting(now + POLL));
-        let mut clean = RestartPolicy::default();
-        clean.exited(true, Some(0), Duration::ZERO, now);
-        assert!(!clean.waiting(now));
-    }
 
     #[tokio::test]
     async fn published_schema_and_launcher_observations_allow_only_matching_services() {

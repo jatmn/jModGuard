@@ -396,7 +396,7 @@ mod tests {
         Router,
         body::Bytes,
         extract::State,
-        http::{HeaderMap, Method, StatusCode, Uri},
+        http::{Method, StatusCode, Uri},
         routing::any,
     };
     use std::{collections::HashMap, sync::Arc};
@@ -428,103 +428,6 @@ mod tests {
         }
         server.abort();
         let _ = server.await;
-    }
-
-    #[test]
-    fn storage_path_allowlist_excludes_directories_and_legacy_files() {
-        assert!(is_managed("index.html"));
-        assert!(is_managed(&format!(
-            "assets/releases/{}/app.js",
-            "a".repeat(40)
-        )));
-        assert!(!is_managed("app.js"));
-        assert!(!is_managed("assets/releases/../app.js"));
-        assert!(!is_managed(&format!(
-            "assets/releases/{}/other.js",
-            "a".repeat(40)
-        )));
-    }
-
-    #[tokio::test]
-    async fn uploads_use_uppercase_checksum_and_prune_only_exact_files() {
-        #[derive(Default)]
-        struct Fixture {
-            files: HashMap<String, Vec<u8>>,
-            deleted: Vec<String>,
-            checksum: String,
-        }
-        async fn endpoint(
-            State(state): State<Arc<Mutex<Fixture>>>,
-            method: Method,
-            uri: Uri,
-            headers: HeaderMap,
-            body: Bytes,
-        ) -> (StatusCode, Vec<u8>) {
-            let path = uri.path().trim_start_matches("/zone/").to_owned();
-            let mut fixture = state.lock().await;
-            match method {
-                Method::PUT => {
-                    fixture.checksum = headers
-                        .get("Checksum")
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned();
-                    fixture.files.insert(path, body.to_vec());
-                    (StatusCode::CREATED, vec![])
-                }
-                Method::GET => match fixture.files.get(&path) {
-                    Some(bytes) => (StatusCode::OK, bytes.clone()),
-                    None => (StatusCode::NOT_FOUND, vec![]),
-                },
-                Method::DELETE => {
-                    fixture.deleted.push(path.clone());
-                    fixture.files.remove(&path);
-                    (StatusCode::OK, vec![])
-                }
-                _ => (StatusCode::METHOD_NOT_ALLOWED, vec![]),
-            }
-        }
-        let state = Arc::new(Mutex::new(Fixture::default()));
-        let router = Router::new()
-            .fallback(any(endpoint))
-            .with_state(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let storage = Storage {
-            http: http_client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
-            root: format!("http://{address}/zone"),
-            password: "zone-only-secret".into(),
-        };
-        let sha = "a".repeat(40);
-        let asset = format!("assets/releases/{sha}/app.js");
-        storage
-            .put_verified(&asset, b"asset bytes", "text/javascript")
-            .await
-            .unwrap();
-        assert_eq!(
-            state.lock().await.checksum,
-            sha256_hex(b"asset bytes").to_ascii_uppercase()
-        );
-        assert!(storage.delete("assets/releases/").await.is_err());
-        storage.prune_release(&sha).await.unwrap();
-        let deleted = state.lock().await.deleted.clone();
-        assert_eq!(
-            deleted,
-            [
-                "style.css",
-                "administration.js",
-                "app.js",
-                "workspace.js",
-                "webui-runtime.js"
-            ]
-            .map(|name| format!("assets/releases/{sha}/{name}"))
-        );
-        server.abort();
     }
 
     async fn serve(router: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

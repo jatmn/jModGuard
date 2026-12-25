@@ -55,46 +55,6 @@ where
     AUTOMOD_VARS_CAPTURE.scope(capture, f).await
 }
 
-#[cfg(test)]
-pub(crate) struct AutomodEmitPause {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl AutomodEmitPause {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        })
-    }
-
-    pub(crate) async fn wait_entered(&self) {
-        self.entered.notified().await;
-    }
-
-    pub(crate) fn release(&self) {
-        self.release.notify_one();
-    }
-}
-
-#[cfg(test)]
-type AutomodEmitPauseSlot = Arc<AutomodEmitPause>;
-
-#[cfg(test)]
-tokio::task_local! {
-    static AUTOMOD_EMIT_PAUSE: AutomodEmitPauseSlot;
-}
-
-#[cfg(test)]
-pub(crate) async fn with_automod_emit_pause<F, T>(pause: AutomodEmitPauseSlot, f: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    AUTOMOD_EMIT_PAUSE.scope(pause, f).await
-}
-
 /// Display-only correlation state. No entry may explain two reports, and an
 /// unresolved observation must not donate a delayed entry to a later action.
 #[derive(Default)]
@@ -1961,13 +1921,6 @@ async fn emit_to_observed_with_audit(
                 return Ok(Delivery::Unconfigured);
             }
         }
-        #[cfg(test)]
-        if event == "automod"
-            && let Ok(pause) = AUTOMOD_EMIT_PAUSE.try_with(Arc::clone)
-        {
-            pause.entered.notify_one();
-            pause.release.notified().await;
-        }
         vars.insert("event".into(), event.to_owned());
         vars.entry("time".into())
             .or_insert_with(|| chrono::Utc::now().to_rfc3339());
@@ -2493,17 +2446,6 @@ fn split_automod_proving_content(content: &str) -> (Option<String>, String) {
         return (Some(hashes), head);
     }
     (None, content.to_string())
-}
-
-/// Flat review body for evidence-bound tests.
-#[cfg(test)]
-pub(crate) fn render_log_template(
-    event: &str,
-    template: &str,
-    vars: &mut BTreeMap<String, String>,
-) -> String {
-    bound_log_template_vars(event, template, vars);
-    templates::render_bounded(template, vars, 2000)
 }
 
 /// Evidence bounds applied before rendering fields or a custom description.

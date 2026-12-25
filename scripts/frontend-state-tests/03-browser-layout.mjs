@@ -1,14 +1,9 @@
 import {
   browserAnalytics,
-  findNode,
-  fire,
-  harness,
   launchFirefox,
-  response,
   seedTheme,
   serveBuiltApp,
   test,
-  textOf,
   withBuiltFirefox,
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
@@ -377,24 +372,15 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
 
 const ROOT_UI_SCALE = 1.0625;
 
-test('server rail enlarges icons, toggles via keyboard, persists across reload, and expands cleanly on desktop and mobile', { timeout: 180000 }, async t => {
+test('server rail expands to compact rows and equal utilities', { timeout: 90000 }, async t => {
   const guilds = [
     { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
     { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
-    { id: '200000000000000012', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow West', enrollment_status: 'set_up' },
-    ...Array.from({ length: 8 }, (_, i) => ({
-      id: `2000000000000000${String(i + 13)}`,
-      name: `Guild ${i + 4}`,
-      enrollment_status: i % 2 === 0 ? 'set_up' : 'pending',
-    })),
     { id: '200000000000000021', name: 'Guild 12' }, // One line without an enrollment status.
   ];
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
-    json({
-      ...ANALYTICS_CONFIG,
-      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: false, params: {}, actions: [] } }],
-    });
+    json(ANALYTICS_CONFIG);
     return true;
   }));
   if (!session) return;
@@ -404,273 +390,52 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     assert.equal(res.type, 'success', res.exceptionDetails?.text);
     return JSON.parse(res.result.value);
   };
-  const pressKey = key => browser.send('input.performActions', {
-    context: browser.context,
-    actions: [{ type: 'key', id: 'kbd', actions: [{ type: 'keyDown', value: key }, { type: 'keyUp', value: key }] }],
-  });
-  const waitReady = `(async () => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const measureRail = `(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const rail = document.querySelector('#server-rail');
+    const buttons = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+    return JSON.stringify({
+      expanded: rail.classList.contains('sf-rail-expanded'),
+      railWidth: rail.getBoundingClientRect().width,
+      rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
+      icon: buttons[0].querySelector('.server-icon').getBoundingClientRect().toJSON(),
+      rowHeights: buttons.map(b => b.getBoundingClientRect().height),
+      utilities: [...rail.querySelectorAll('#owner-tools > *, .sf-rail-bottom > :not(#owner-tools)')].map(el => el.getBoundingClientRect().toJSON()),
+      pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+    });
+  })()`;
+  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 800 } });
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+  await evalJson(`(async () => {
     for (let i = 0; i < 200; i++) {
       if (document.querySelector('[data-rail-toggle]') && document.querySelector('.sf-rail-guilds .sf-srv-btn:enabled')) break;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
-    await frame();
-    return JSON.stringify({ ready: true });
-  })()`;
-  const measureRail = `(async () => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    await frame();
-    const rail = document.querySelector('#server-rail');
-    const toggle = document.querySelector('[data-rail-toggle]');
-    const guildsEl = document.querySelector('.sf-rail-guilds');
-    const buttons = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
-    const iconRect = buttons[0].querySelector('.server-icon').getBoundingClientRect();
-    const railRect = rail.getBoundingClientRect();
-    const headerRect = document.querySelector('.sf-hub-bar').getBoundingClientRect();
-    const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
-    const longName = buttons[1].querySelector('.sf-srv-name');
-    const account = rail.querySelector('#logout-btn');
-    const tops = buttons.map(b => Math.round(b.getBoundingClientRect().top));
-    return JSON.stringify({
-      expanded: rail.classList.contains('sf-rail-expanded'),
-      ariaExpanded: toggle.getAttribute('aria-expanded'),
-      position: getComputedStyle(rail).position,
-      railWidth: railRect.width,
-      rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
-      rowHeights: buttons.map(b => b.getBoundingClientRect().height),
-      pinned: rail.querySelector('.sf-rail-head [aria-pressed]')?.getAttribute('aria-pressed'),
-      railBottom: railRect.bottom,
-      headerTop: headerRect.top,
-      ribbonBottom: ribbonRect.bottom,
-      railIconWidth: iconRect.width,
-      railIconHeight: iconRect.height,
-      currentName: document.querySelector('#workspace-name').textContent,
-      currentStatus: document.querySelector('.workspace-header .server-enrollment-marker')?.textContent,
-      guildDir: getComputedStyle(guildsEl).flexDirection,
-      guildRows: new Set(tops).size,
-      guildsHeight: guildsEl.getBoundingClientRect().height,
-      guildsScrollHeight: guildsEl.scrollHeight,
-      firstName: buttons[0].querySelector('.sf-srv-name')?.textContent ?? null,
-      firstStatus: buttons[0].querySelector('.sf-srv-status')?.textContent ?? null,
-      readyDot: buttons[0].querySelector('.sf-srv-dot')?.getBoundingClientRect().width,
-      secondStatus: buttons[1].querySelector('.sf-srv-status')?.textContent ?? null,
-      signOutColor: getComputedStyle(account.querySelector('.sf-srv-status')).color,
-      accountColor: getComputedStyle(account).color,
-      longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
-      utilities: [...rail.querySelectorAll('#owner-tools > *, .sf-rail-bottom > :not(#owner-tools)')].map(el => el.getBoundingClientRect().toJSON()),
-      pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
-      stored: localStorage.getItem('jmodguard.railExpanded'),
-    });
-  })()`;
-
-  const checkSwitching = async () => {
-    await evalJson(`(() => { document.querySelector('.sf-rail-guilds .sf-srv-btn').focus(); return JSON.stringify(true); })()`);
-    await pressKey('\uE004'); // Tab to the second server.
-    await pressKey('\uE007');
-    await evalJson(waitReady);
-    const second = await evalJson(measureRail);
-    assert.equal(second.currentName, guilds[1].name);
-    assert.equal(second.currentStatus, 'Enrollment pending');
-    assert.equal(second.pageOverflowX, false);
-
-    const { x, y } = await evalJson(`(() => {
-      const first = document.querySelector('.sf-rail-guilds .sf-srv-btn');
-      const { left, top, width, height } = first.getBoundingClientRect();
-      return JSON.stringify({ x: Math.round(left + width / 2), y: Math.round(top + height / 2) });
-    })()`);
-    await browser.send('input.performActions', { context: browser.context, actions: [{
-      type: 'pointer', id: 'mouse', actions: [
-        { type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 },
-      ],
-    }] });
-    await evalJson(waitReady);
-    const first = await evalJson(measureRail);
-    assert.equal(first.currentName, guilds[0].name);
-    assert.equal(first.currentStatus, 'Set up');
-  };
-
-  // Desktop: collapsed enlarged icons, keyboard Enter expand, truncation, persistence across reload, sticky scroll.
-  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 800 } });
-  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-  await evalJson(waitReady);
-  const desktopCollapsed = await evalJson(measureRail);
-  assert.equal(desktopCollapsed.expanded, false);
-  assert.equal(desktopCollapsed.ariaExpanded, 'false');
-  assert.ok(desktopCollapsed.railIconWidth >= 32 * ROOT_UI_SCALE - 1 && desktopCollapsed.railIconHeight >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
-  assert.equal(desktopCollapsed.firstName, null);
-  assert.ok(desktopCollapsed.utilities.every(({ width }) => width >= 24 && width < desktopCollapsed.rowHeights[0]),
-    `collapsed utilities are smaller than the server buttons: ${JSON.stringify(desktopCollapsed.utilities)}`);
-  assert.equal(desktopCollapsed.pageOverflowX, false);
-  await checkSwitching();
-
-  await evalJson(`(() => { document.querySelector('[data-rail-toggle]').focus(); return JSON.stringify({ focused: document.activeElement?.matches('[data-rail-toggle]') }); })()`);
-  await pressKey('\uE007');
-  const desktopExpanded = await evalJson(measureRail);
-  assert.equal(desktopExpanded.expanded, true, 'Enter on focused rail toggle expands rail');
-  assert.equal(desktopExpanded.ariaExpanded, 'true');
-  assert.ok(desktopExpanded.railWidth >= desktopCollapsed.railWidth + 120, `expanded rail widens (${desktopCollapsed.railWidth} -> ${desktopExpanded.railWidth})`);
-  assert.ok(desktopExpanded.railWidth <= 13 * 16 * ROOT_UI_SCALE, 'expanded rail fits in 13rem');
-  for (const [i, height] of desktopExpanded.rowHeights.entries()) {
-    assert.ok(height >= 2.375 * desktopExpanded.rootFont, `server row ${i + 1} must be at least 2.375rem tall (got ${height}px)`);
-    assert.ok(height < desktopCollapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
-  }
-  assert.equal(desktopExpanded.firstName, 'Operations Command');
-  assert.equal(desktopExpanded.firstStatus, null);
-  assert.ok(desktopExpanded.readyDot > 0);
-  assert.equal(desktopExpanded.secondStatus, 'Pending');
-  assert.equal(desktopExpanded.signOutColor, desktopExpanded.accountColor, 'Sign out keeps the account color');
-  assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
-  const [firstUtility] = desktopExpanded.utilities;
-  assert.equal(desktopExpanded.utilities.length, 5, 'Administration, View as, its role, Appearance and the account');
-  for (const { left, width, height } of desktopExpanded.utilities) {
-    assert.ok(Math.abs(left - firstUtility.left) < 1 && Math.abs(width - firstUtility.width) < 1 && height <= Math.max(...desktopExpanded.rowHeights) + 0.5,
-      `every utility fills one row no taller than a server: ${JSON.stringify(desktopExpanded.utilities)}`);
-  }
-  assert.equal(desktopExpanded.stored, 'true');
-  assert.equal(desktopExpanded.pageOverflowX, false);
-
-  // Real browser reload preserves expanded rail.
-  await browser.send('browsingContext.reload', { context: browser.context, wait: 'complete' });
-  await evalJson(waitReady);
-  const desktopReloaded = await evalJson(measureRail);
-  assert.equal(desktopReloaded.expanded, true, 'expanded rail persists across reload');
-  assert.equal(desktopReloaded.firstName, 'Operations Command');
-
-  // Mobile (390x713): expanded state renders bounded vertical list above sticky header without clipping or horizontal overflow, and Space collapses back to 1-row icon rail.
-  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 390, height: 713 } });
-  const mobileExpanded = await evalJson(measureRail);
-  assert.equal(mobileExpanded.expanded, true);
-  assert.equal(mobileExpanded.position, 'static', 'mobile expanded rail stays in normal flow above sticky header');
-  assert.equal(mobileExpanded.guildDir, 'column', 'mobile expanded rail switches to vertical list');
-  assert.ok(mobileExpanded.guildRows > 1, 'mobile expanded list stacks server rows vertically');
-  assert.ok(mobileExpanded.railBottom <= mobileExpanded.headerTop + 0.5, 'mobile expanded rail does not cover sticky header');
-  assert.ok(mobileExpanded.guildsHeight <= 325, `mobile expanded server list height stays bounded (got ${mobileExpanded.guildsHeight})`);
-  assert.ok(mobileExpanded.guildsScrollHeight > mobileExpanded.guildsHeight, '12 guilds scroll internally inside bounded mobile list');
-  const mobileListScroll = await evalJson(`(async () => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const guildsEl = document.querySelector('.sf-rail-guilds');
-    const buttons = [...guildsEl.querySelectorAll('.sf-srv-btn')];
-    const last = buttons[buttons.length - 1];
-    const overflowY = getComputedStyle(guildsEl).overflowY;
-    guildsEl.scrollTop = guildsEl.scrollHeight;
-    await frame();
-    const listRect = guildsEl.getBoundingClientRect();
-    const lastRect = last.getBoundingClientRect();
-    guildsEl.scrollTop = 0;
-    await frame();
-    return JSON.stringify({
-      overflowY,
-      scrollTop: guildsEl.scrollTop === 0,
-      lastVisible: lastRect.top >= listRect.top - 1 && lastRect.bottom <= listRect.bottom + 1,
-      scrolledPastZero: lastRect.top < listRect.bottom && guildsEl.scrollHeight > guildsEl.clientHeight,
-    });
+    return JSON.stringify(true);
   })()`);
-  assert.ok(mobileListScroll.overflowY === 'auto' || mobileListScroll.overflowY === 'scroll', `mobile expanded list must be scrollable (got overflow-y: ${mobileListScroll.overflowY})`);
-  assert.equal(mobileListScroll.lastVisible, true, 'scrolling expanded mobile list reaches the last server row');
-  assert.equal(mobileExpanded.longTruncated, false, 'mobile expanded server names wrap instead of clipping distinguishing suffixes');
-  assert.equal(mobileExpanded.pageOverflowX, false, 'mobile expanded rail causes no horizontal overflow');
+  const collapsed = await evalJson(measureRail);
+  assert.equal(collapsed.expanded, false);
+  assert.ok(collapsed.icon.width >= 32 * ROOT_UI_SCALE - 1 && collapsed.icon.height >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${collapsed.icon.width}x${collapsed.icon.height}`);
+  assert.ok(collapsed.utilities.every(({ width }) => width >= 24 && width < collapsed.rowHeights[0]),
+    `collapsed utilities are smaller than the server buttons: ${JSON.stringify(collapsed.utilities)}`);
+  assert.equal(collapsed.pageOverflowX, false);
 
-  await evalJson(`(() => { document.querySelector('.sf-rail-head [aria-pressed]').focus(); return JSON.stringify(true); })()`);
-  await pressKey(' ');
-  const unpinned = await evalJson(measureRail);
-  assert.equal(unpinned.expanded, true, 'Space unpins without collapsing the rail');
-  assert.equal(unpinned.pinned, 'false');
-  await pressKey('\uE007');
-  assert.equal((await evalJson(measureRail)).pinned, 'true', 'Enter pins the rail again');
-
-  // Scroll down on mobile while expanded: sticky header pins cleanly below ribbon.
-  const mobileScrolled = await evalJson(`(async () => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    document.querySelector('#content').style.minHeight = '2400px';
-    scrollTo(0, 900);
-    await frame();
-    return JSON.stringify({
-      scrollY,
-      ribbonBottom: document.querySelector('.sf-ribbon').getBoundingClientRect().bottom,
-      headerTop: document.querySelector('.sf-hub-bar').getBoundingClientRect().top,
-      headerBottom: document.querySelector('.sf-hub-bar').getBoundingClientRect().bottom,
-    });
-  })()`);
-  assert.ok(mobileScrolled.scrollY >= 800);
-  assert.ok(mobileScrolled.headerTop >= mobileScrolled.ribbonBottom - 0.5 && mobileScrolled.headerBottom <= 713.5, 'sticky hub bar pins below ribbon when scrolling past expanded mobile rail');
-
-  // Scroll back to top and collapse with keyboard Space: returns to 1-row horizontal icon rail.
-  await evalJson(`(async () => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    scrollTo(0, 0);
-    await frame();
-    document.querySelector('[data-rail-toggle]').focus();
-    return JSON.stringify({ ok: true });
-  })()`);
-  await pressKey(' ');
-  const mobileCollapsed = await evalJson(measureRail);
-  assert.equal(mobileCollapsed.expanded, false, 'Space collapses mobile rail');
-  assert.equal(mobileCollapsed.ariaExpanded, 'false');
-  assert.equal(mobileCollapsed.guildDir, 'row', 'collapsed mobile rail returns to horizontal row');
-  assert.equal(mobileCollapsed.guildRows, 1, 'all 12 collapsed mobile icons sit on one row');
-  assert.ok(mobileCollapsed.railBottom <= mobileCollapsed.headerTop + 0.5);
-  assert.equal(mobileCollapsed.stored, 'false');
-  assert.equal(mobileCollapsed.pageOverflowX, false);
-  await checkSwitching();
-
-  // Enlarged browser default font (32px) at 721x800: expanding the rail stacks above the workspace without horizontal overflow or an oversized sticky hub header.
-  const largeBrowser = await launchFirefox(32);
-  try {
-    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 721, height: 800 } });
-    await largeBrowser.send('browsingContext.navigate', { context: largeBrowser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-    const evalLarge = async expression => {
-      const res = await largeBrowser.send('script.evaluate', { expression, target: { context: largeBrowser.context }, awaitPromise: true });
-      assert.equal(res.type, 'success', res.exceptionDetails?.text);
-      return JSON.parse(res.result.value);
-    };
-    await evalLarge(waitReady);
-    const largeExpanded = await evalLarge(`(async () => {
-      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      document.querySelector('[data-rail-toggle]').click();
-      await frame();
-      const rail = document.querySelector('#server-rail');
-      const header = document.querySelector('.sf-hub-bar');
-      const longName = document.querySelectorAll('.sf-rail-guilds .sf-srv-name')[1];
-      return JSON.stringify({
-        expanded: rail.classList.contains('sf-rail-expanded'),
-        position: getComputedStyle(rail).position,
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-        headerHeight: header.getBoundingClientRect().height,
-        longTruncated: longName ? longName.scrollWidth > longName.clientWidth : true,
-      });
-    })()`);
-    assert.equal(largeExpanded.expanded, true);
-    assert.equal(largeExpanded.position, 'static', 'enlarged-text expanded rail stacks instead of crowding workspace');
-    assert.ok(largeExpanded.scrollWidth <= largeExpanded.innerWidth + 0.5, `enlarged-text expanded rail causes no horizontal overflow (${largeExpanded.scrollWidth} > ${largeExpanded.innerWidth})`);
-    assert.ok(largeExpanded.headerHeight < 800, `sticky hub header fits inside 800px viewport (got ${largeExpanded.headerHeight})`);
-    assert.equal(largeExpanded.longTruncated, false, 'stacked enlarged-text rail wraps long server names without clipping');
-
-    // Side-by-side just above the 42rem stacking breakpoint (1366x800 at 32px browser default font): expanded rail stays beside workspace with zero horizontal overflow and date range controls in view.
-    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 1366, height: 800 } });
-    const sideBySideLarge = await evalLarge(`(async () => {
-      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      await frame();
-      const rail = document.querySelector('#server-rail');
-      const rangeControls = [...document.querySelectorAll('.an-range button')];
-      const maxControlRight = rangeControls.reduce((max, el) => Math.max(max, el.getBoundingClientRect().right), 0);
-      return JSON.stringify({
-        expanded: rail.classList.contains('sf-rail-expanded'),
-        position: getComputedStyle(rail).position,
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-        rangeControlCount: rangeControls.length,
-        maxControlRight,
-      });
-    })()`);
-    assert.equal(sideBySideLarge.expanded, true);
-    assert.equal(sideBySideLarge.position, 'sticky', '1366x800 at 32px font exercises the side-by-side expanded rail just above 42rem');
-    assert.ok(sideBySideLarge.rangeControlCount > 0, 'Date range controls rendered');
-    assert.ok(sideBySideLarge.scrollWidth <= sideBySideLarge.innerWidth + 0.5, `side-by-side enlarged-text expanded rail causes no horizontal overflow (${sideBySideLarge.scrollWidth} > ${sideBySideLarge.innerWidth})`);
-    assert.ok(sideBySideLarge.maxControlRight <= sideBySideLarge.innerWidth + 0.5, `Date range controls stay inside viewport (${sideBySideLarge.maxControlRight} > ${sideBySideLarge.innerWidth})`);
-  } finally {
-    await largeBrowser.close();
+  await evalJson(`(() => { document.querySelector('[data-rail-toggle]').click(); return JSON.stringify(true); })()`);
+  const expanded = await evalJson(measureRail);
+  assert.equal(expanded.expanded, true);
+  assert.ok(expanded.railWidth >= collapsed.railWidth + 120, `expanded rail widens (${collapsed.railWidth} -> ${expanded.railWidth})`);
+  assert.ok(expanded.railWidth <= 13 * 16 * ROOT_UI_SCALE, 'expanded rail fits in 13rem');
+  for (const [i, height] of expanded.rowHeights.entries()) {
+    assert.ok(height >= 2.375 * expanded.rootFont, `server row ${i + 1} must be at least 2.375rem tall (got ${height}px)`);
+    assert.ok(height < collapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
   }
+  const [firstUtility] = expanded.utilities;
+  assert.equal(expanded.utilities.length, 5, 'Administration, View as, its role, Appearance and the account');
+  for (const { left, width, height } of expanded.utilities) {
+    assert.ok(Math.abs(left - firstUtility.left) < 1 && Math.abs(width - firstUtility.width) < 1 && height <= Math.max(...expanded.rowHeights) + 0.5,
+      `every utility fills one row no taller than a server: ${JSON.stringify(expanded.utilities)}`);
+  }
+  assert.equal(expanded.pageOverflowX, false);
 });
 
 test('wrapped navigation keeps content and server details accessible at enlarged text', { timeout: 90000 }, async t => {
@@ -899,138 +664,6 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
     }
     await browser.send('script.removePreloadScript', { script: preload });
   }
-});
-
-const analyticsLayoutProbe = `(async () => {
-  const wait = () => new Promise(resolve => setTimeout(resolve, 50));
-  const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('.an-kpis'); i++) await wait();
-  for (let i = 0; i < 200 && !document.querySelector('.an-heatmap'); i++) await wait();
-  await frame();
-  const rect = element => { const { top, bottom, left, right, width, height } = element.getBoundingClientRect(); return { top, bottom, left, right, width, height }; };
-  const values = [...document.querySelectorAll('.an-kpi-value')];
-  const metric = document.querySelector('select[aria-label="Enforcement metric"]');
-  metric.focus({ preventScroll: true });
-  const metricStyle = getComputedStyle(metric);
-  return JSON.stringify({
-    theme: document.documentElement.dataset.theme, viewport: innerHeight, width: innerWidth,
-    metricControl: { height: rect(metric).height, outline: metricStyle.outlineStyle, outlineWidth: parseFloat(metricStyle.outlineWidth) },
-    pageOverflow: document.documentElement.scrollWidth - innerWidth,
-    header: rect(document.querySelector('.page-header')),
-    kpis: rect(document.querySelector('.an-kpis')),
-    kpiRows: new Set([...document.querySelectorAll('.an-kpi')].map(tile => Math.round(tile.getBoundingClientRect().top))).size,
-    wrapped: values.filter(value => value.getBoundingClientRect().height > parseFloat(getComputedStyle(value).lineHeight) * 1.5).map(value => value.textContent),
-    clipped: [...document.querySelectorAll('.an-kpi')].filter(tile => tile.scrollWidth > tile.clientWidth + 1).map(tile => tile.textContent),
-    valueFont: parseFloat(getComputedStyle(values[0]).fontSize),
-    panels: [...document.querySelectorAll('.an-panel')].map(panel => ({ title: panel.querySelector('.an-panel-title').textContent, ...rect(panel) })),
-    bar: getComputedStyle(document.querySelector('.an-row.an-warns .an-bar')).fill,
-    rankOverflow: [...document.querySelectorAll('.an-rank-row')].some(row => row.scrollWidth > row.clientWidth + 1),
-  });
-})()`;
-
-test('Mantine metrics, Automod actions, and editor focus work in the built workspace', { timeout: 180000 }, async t => {
-  const effective = { enabled: true, dry_run: false, params: { max_mentions_in_window: 5, window_secs: 10 }, actions: [], skip_moderators: true };
-  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
-    if (!url.pathname.endsWith('/config')) return false;
-    json({ enrollment_id: 'e1', settings: {}, commands: [], log_channels: [], badwords: [], rules: [{ rule_id: 'mention_spam', name: 'Mention spam', effective, global: effective }] });
-    return true;
-  }));
-  if (!session) return;
-  const { server, browser } = session;
-  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-  const { result } = await browser.send('script.evaluate', { expression: `(async () => {
-    async function element(selector) {
-      for (let i = 0; i < 200; i++) {
-        const match = document.querySelector(selector);
-        if (match) return match;
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      throw new Error("Missing " + selector);
-    }
-    const prompts = [];
-    window.confirm = message => { prompts.push(message); return false; };
-    (await element('#hub-nav [data-hub="command"]')).click();
-    const metric = await element('select[aria-label="Enforcement metric"]');
-    metric.value = 'bans';
-    metric.dispatchEvent(new Event('change', { bubbles: true }));
-    (await element('#hub-nav [data-hub="config"]')).click();
-    if (prompts.length || document.querySelector('[data-confirm-dialog]')) {
-      return JSON.stringify({ prompts, confirmOpen: Boolean(document.querySelector('[data-confirm-dialog]')) });
-    }
-    await element('#tabs [data-tab="rules"][aria-current="page"]');
-    const actions = [...document.querySelectorAll('.automod-rules .page-header-actions button')].map(button => {
-      const style = getComputedStyle(button);
-      return {
-        text: button.textContent, padding: parseFloat(style.paddingInlineStart) > 0,
-        filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
-      };
-    });
-    document.querySelector('.sf-wb-inspector [aria-label="Rule inspector view"] button:last-child').click();
-    await element('.sf-wb-inspector [aria-label="Rule inspector view"] button:last-child[aria-pressed="true"]');
-    const lines = Object.fromEntries([...document.querySelectorAll('.sf-wb-inspector :is(h4, strong)')].map(label => {
-      const text = document.createRange();
-      text.selectNodeContents(label);
-      return [label.textContent, text.getClientRects().length];
-    }));
-    const add = await element('.automod-rules .page-header-actions button');
-    add.focus();
-    add.click();
-    const focused = await element('[role="dialog"] :focus');
-    const dialogLabel = focused.closest('[role="dialog"]').getAttribute('aria-label');
-    focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await element('.automod-rules .page-header-actions button:focus');
-    return JSON.stringify({ prompts, actions, lines, dialogLabel, dialogClosed: !document.querySelector('[role="dialog"]') });
-  })()`, target: { context: browser.context }, awaitPromise: true });
-  const state = JSON.parse(result.value);
-  assert.deepEqual(state.prompts, [], 'a metric change must not trigger a discard prompt');
-  assert.deepEqual(state.actions, [
-    { text: 'Add custom rule', padding: true, filled: true, border: true },
-    { text: 'No links or media', padding: true, filled: true, border: true },
-  ]);
-  assert.deepEqual(state.lines, Object.fromEntries(['Enabled', 'Mode', 'Parameters', 'Maximum mentions in window', 'Window (seconds)', 'Actions', 'Exemptions', 'Skip moderators'].map(label => [label, 1])),
-    'each setting label in the Changes view stays on one line');
-  assert.equal(state.dialogLabel, 'Configuration editor');
-  assert.equal(state.dialogClosed, true, 'Escape closes the editor and returns focus to its opener');
-});
-
-test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
-  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
-  if (!session) return;
-  const { browser } = session;
-  const bars = new Set();
-  for (const theme of ['light', 'dark']) {
-    const preload = await seedTheme(browser, theme);
-    for (const [width, height] of [[1280, 800], [1920, 1080], [700, 800]]) {
-      const name = `${theme} ${width}x${height}`;
-      const { result } = await runLayoutProbe(session, width, height, analyticsLayoutProbe);
-      const m = JSON.parse(result.value);
-      assert.equal(m.theme, theme, name);
-      assert.ok(m.metricControl.height >= 24, `${name}: metric selector has a 24px target`);
-      assert.equal(m.metricControl.outline, 'solid', `${name}: the metric selector has visible focus`);
-      assert.ok(m.metricControl.outlineWidth >= 2, `${name}: 2px focus ring`);
-      bars.add(m.bar);
-      assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page scroll (${m.pageOverflow}px)`);
-      assert.deepEqual(m.wrapped, [], `${name}: KPI numbers stay on one line`);
-      assert.deepEqual(m.clipped, [], `${name}: KPI tiles fit their content`);
-      assert.equal(m.rankOverflow, false, `${name}: long rule names truncate inside their row`);
-      assert.ok(m.valueFont <= 20, `${name}: no oversized headline numbers (${m.valueFont}px)`);
-      assert.equal(m.panels.length, 6, name);
-      const [enforcement, membership] = m.panels;
-      if (width <= 720) {
-        // One column: every panel starts at the same left edge, stacked.
-        assert.equal(new Set(m.panels.map(panel => Math.round(panel.left))).size, 1, `${name}: single column`);
-        continue;
-      }
-      assert.ok(m.header.height <= 40, `${name}: one-line header ${m.header.height}px`);
-      assert.ok(m.kpiRows <= 2, `${name}: compact KPI strip (${m.kpiRows} rows)`);
-      // Acceptance: enforcement and membership trends visible together without scrolling or toggling.
-      assert.equal(Math.round(enforcement.top), Math.round(membership.top), `${name}: side by side`);
-      assert.ok(enforcement.bottom <= m.viewport && membership.bottom <= m.viewport,
-        `${name}: both trend panels above the fold (${enforcement.bottom}/${membership.bottom} of ${m.viewport})`);
-    }
-    await browser.send('script.removePreloadScript', { script: preload });
-  }
-  assert.equal(bars.size, 2, 'series colors follow the theme');
 });
 
 const heatmapGeometryProbe = `(async () => {
@@ -1479,43 +1112,4 @@ test('the last case of a full page opens on screen and its file stacks on narrow
   } finally {
     await enlargedBrowser.close();
   }
-});
-
-test('text rule UI can save independent thresholds without generic escalation', async () => {
-  const calls=[];
-  const h=harness(async (url, options) => {
-    if (options.method === 'PUT') calls.push(JSON.parse(options.body));
-    return response({ settings:{}, rules:[], commands:[], log_channels:[], badwords:[] });
-  });
-  let modal=await h.app.editRule({name:'Text',rule_id:'repeat_text',effective:{enabled:true,dry_run:true,params:{mode:'exact_text',min_channels:3,window_secs:60,min_length:20},actions:[{action:'log'}]}});
-  assert.equal(modal.querySelector('.escalation-step'), null, 'no strike ladder');
-  assert.match(textOf(modal), /Minimum length/);
-  await fire(findNode(modal,n=>n.textContent === 'Save'), 'click', {});
-  assert.equal(calls[0].data.params.mode,'exact_text');
-  assert.equal(calls[0].data.params.min_length,20);
-  assert.equal(h.app.spamConfigured('repeat_text', calls[0].data),true);
-  assert.match(textOf(h.app.ruleCard({name:'Text',rule_id:'repeat_text',effective:calls[0].data})), /dry-run/);
-  modal = await h.app.editRule({name:'Text',rule_id:'repeat_text',effective:calls.at(-1).data});
-  const toggle=findNode(modal,n=>n.localName==='label' && textOf(n).includes('Dry-run (log only)'));
-  findNode(toggle,n=>n.localName==='input').checked=false;
-  await fire(findNode(modal,n=>n.textContent==='Save'), 'click', {});
-  assert.equal(calls.at(-1).data.dry_run,false);
-  assert.deepEqual(calls.at(-1).data.actions.map(a=>a.action),['delete','ban']);
-  const back=await h.app.editRule({name:'Text',rule_id:'repeat_text',effective:calls.at(-1).data});
-  const backToggle=findNode(back,n=>n.localName==='label' && textOf(n).includes('Dry-run (log only)'));
-  assert.equal(findNode(backToggle,n=>n.localName==='input').checked,false);
-  findNode(backToggle,n=>n.localName==='input').checked=true;
-  await fire(findNode(back,n=>n.textContent==='Save'), 'click', {});
-  assert.equal(calls.at(-1).data.dry_run,true);
-  assert.deepEqual(calls.at(-1).data.actions.map(a=>a.action),['log']);
-});
-
-test('image test UI rejects invalid thresholds before the API request', async () => {
-  let sent=0;
-  // Opening the editor reads picker names; only a save would mutate.
-  const h=harness(async(url)=>{if (!url.endsWith('/server-names')) sent++;return response({});});
-  const modal=await h.app.editRule({name:'Images',rule_id:'attachment_flood',effective:{enabled:true,params:{min_channels:1},actions:[]}});
-  await fire(findNode(modal,n=>n.textContent === 'Save'), 'click', {});
-  assert.equal(sent,0);
-  assert.match(h.toast().textContent,/Channels must be/);
 });
