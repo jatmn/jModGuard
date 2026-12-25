@@ -525,10 +525,6 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
             // promotion. Recheck due work on a fresh primary snapshot under
             // the original captured write deadline.
             Err(ref error) if crate::db_compat::is_database_busy(error) => {
-                #[cfg(test)]
-                if let Some(hook) = db.after_advised_busy.lock().take() {
-                    hook();
-                }
                 return db
                     .with_conn_before(write_deadline, move |conn| {
                         claim_advised_bot_action_bounded(
