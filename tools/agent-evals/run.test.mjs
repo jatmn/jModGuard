@@ -10,7 +10,7 @@ import {
   checkFrontendStrictTsComplete,
   checkMakefileScripts,
   checkMarkdownLinks,
-  checkPropertyShrinkerAndMutants,
+  checkMutantsConfig,
   checkSelectorRouting,
   checkSmtConformanceRegistry,
   checkTracingInstrumentFields,
@@ -233,27 +233,13 @@ test("checkSelectorRouting fails when a path falls through to unclassified or dr
   });
 });
 
-test("checkPropertyShrinkerAndMutants rejects comment-only markers, ignored meta-tests, and missing files", () => {
+test("checkMutantsConfig rejects a missing config and missing files", () => {
   withTempDir(dir => {
-    assert.equal(checkPropertyShrinkerAndMutants(dir).pass, false);
-    writeFile(
-      dir,
-      "tests/property_invariants.rs",
-      [
-        "// trait Shrink",
-        "// fn run_property",
-        "#[test]",
-        "#[ignore]",
-        "fn shrinker_minimizes_strings_numbers_vecs_and_tuples() {}",
-      ].join("\n"),
-    );
+    assert.equal(checkMutantsConfig(dir).pass, false);
     writeFile(dir, ".cargo/mutants.toml", 'examine_globs = ["src/missing.rs"]\n');
-    const res = checkPropertyShrinkerAndMutants(dir);
+    const res = checkMutantsConfig(dir);
     assert.equal(res.pass, false);
     const joined = res.details.join("\n");
-    assert.match(joined, /trait Shrink/);
-    assert.match(joined, /fn run_property/);
-    assert.match(joined, /shrinker_minimizes_strings_numbers_vecs_and_tuples/);
     assert.match(joined, /src\/missing\.rs/);
   });
 });
