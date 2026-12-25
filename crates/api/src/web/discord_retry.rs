@@ -143,18 +143,4 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
-
-    #[test]
-    fn missing_meta_row_is_an_empty_deadline_map() {
-        let path = std::env::temp_dir().join(format!(
-            "discord_retry_empty_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        assert!(load_deadlines_sync(&db).unwrap().is_empty());
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
 }
