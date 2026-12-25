@@ -597,8 +597,6 @@ pub struct Db {
     during_leased_guild_commit: DuringLeasedGuildCommit,
     #[cfg(test)]
     after_advised_due_read: Arc<Mutex<Option<AdvisedClaimHook>>>,
-    #[cfg(test)]
-    after_advised_busy: Arc<Mutex<Option<AdvisedClaimHook>>>,
     #[cfg(debug_assertions)]
     test_config_snapshot: Arc<Mutex<Option<(u64, String, ConfigParts)>>>,
 }
@@ -1482,8 +1480,6 @@ impl Db {
                 during_leased_guild_commit: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
                 after_advised_due_read: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
-                after_advised_busy: Arc::new(Mutex::new(None)),
                 #[cfg(debug_assertions)]
                 test_config_snapshot: Arc::new(Mutex::new(None)),
             })

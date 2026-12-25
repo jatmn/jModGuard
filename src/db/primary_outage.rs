@@ -53,12 +53,6 @@ impl PrimaryOutageGate {
         self.0.lock().failures.as_ref().map_or(0, |f| f.count)
     }
 
-    #[cfg(test)]
-    pub(super) fn elapse_probe_cooldown(&self) {
-        let mut state = self.0.lock();
-        state.retry_at = Some(state.retry_at.unwrap() - PROBE_INTERVAL);
-    }
-
     pub(super) fn admit(&self) -> Result<Admission<'_>> {
         let mut state = self.0.lock();
         match state.retry_at {

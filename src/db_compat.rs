@@ -2380,12 +2380,6 @@ impl Connection {
         self.health.is_tainted()
     }
 
-    /// Stable for one pooled connection, including after it is checked out again.
-    #[cfg(test)]
-    pub(crate) fn pool_identity(&self) -> usize {
-        Arc::as_ptr(&self.health) as usize
-    }
-
     pub fn take_config_version(&self) -> u64 {
         self.config_version.swap(0, Ordering::AcqRel)
     }
