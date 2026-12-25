@@ -524,7 +524,7 @@ async fn signature_binding_refuses_before_staging_download() {
 fn normal_library_rejects_the_test_signing_key() {
     let manifest = b"manifest-bytes";
     let digest = digest(manifest);
-    let now = chrono::Utc::now();
+    let now = "2026-09-23T00:00:00Z".parse().unwrap();
     let fixture = signing();
     let envelope = signature::test_support::sign_manifest(
         &fixture.private_pem,

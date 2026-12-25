@@ -3448,12 +3448,11 @@ async fn independent_non_auth_exit_before_readiness_still_rolls_back() {
 async fn failed_required_launcher_download_keeps_the_live_bot() {
     let root = TestRoot::new("launcher-download");
     let baked = executable(&root, "old-bot").await;
-    let next = executable(&root, "new-bot").await;
-    let mut objects = HashMap::new();
-    let release = current_image(&mut objects, "bot", &tokio::fs::read(next).await.unwrap());
+    let release = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
-    let registry = Registry::new("http://127.0.0.1:1").unwrap();
+    let (address, _refused) = refused_registry().await;
+    let registry = Registry::new(&address).unwrap();
     let mut bot = controller("bot", baked, registry, control.clone(), &root);
     wait_for_bot_ready(&mut bot).await;
     let seen = control.component("bot").await.unwrap().observed.unwrap();
@@ -3462,11 +3461,16 @@ async fn failed_required_launcher_download_keeps_the_live_bot() {
     let live = bot.running.as_ref().unwrap().child.id().unwrap();
     bot.launcher_revision = 0;
     assert!(!bot.tick().await.unwrap());
-    assert_eq!(bot.running.as_ref().unwrap().child.id(), Some(live));
+    let child = &mut bot.running.as_mut().unwrap().child;
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(child.id(), Some(live));
     let failed = control.component("bot").await.unwrap();
     assert!(failed.desired.is_none());
     let error = failed.last_error.unwrap();
-    assert!(error.contains("required launcher failed"), "{error}");
+    assert!(
+        error.contains("required launcher failed") && error.contains("Connection refused"),
+        "{error}"
+    );
     shutdown_supervisor(&mut bot).await;
 }
 
