@@ -1,6 +1,6 @@
 # Historical regression properties
 
-The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate commits from the 773 commits reachable at `87e1dfed74a0`. Candidates came from fix markers in commit titles, squash bodies and published fix notes. Each property row names the contract, its executable test and the historical commit. A multi-fix commit can have additional unexamined contracts. Historical names on open rows are starting points for reading the original patch.
+The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate commits from the 773 commits reachable at `87e1dfed74a0`. Candidates came from fix markers in commit titles, squash bodies and published fix notes. Each property row names the contract, its executable test and the historical commit. A multi-fix commit can have additional unexamined contracts. Historical names on open rows are starting points for reading the original patch. The test reduction in #1378 later removed some of the named tests. Check out `1ad3cc77` to run them.
 
 | Evidence | Commits |
 | --- | ---: |
@@ -20,7 +20,7 @@ Run the two solver models with `z3 tests/models/case-pagination.smt2` and `z3 te
 
 ## Reproducing the performance fixture
 
-Use the same optimized build and CPU affinity for both revisions. The benchmark runs a real scoped read on a local guild with 24,000 live cases, eight matches, newest first, page size 25 and totals disabled. It checks the exact ordered IDs, continuation and total on every read. Each invocation records 25 samples after one warm-up per query. For the baseline, copy the benchmark module into the same test directory at `87e1dfed74a0` and add `mod latency;` to `tests/cases.rs` under `src/db/guild_data/`.
+Use the same optimized build and CPU affinity for both revisions. The benchmark runs a real scoped read on a local guild with 24,000 live cases, eight matches, newest first, page size 25 and totals disabled. It checks the exact ordered IDs, continuation and total on every read. Each invocation records 25 samples after one warm-up per query. The benchmark is no longer in the test suite. Take `tests/cases/latency.rs` from `1ad3cc77`, copy it into the same test directory of each revision and add `mod latency;` to `tests/cases.rs` under `src/db/guild_data/`.
 
 ```sh
 cargo --config 'profile.release.package.jmodguard.debug-assertions=true' test \
