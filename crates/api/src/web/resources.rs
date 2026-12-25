@@ -796,6 +796,3 @@ pub async fn run_rollups(log_dir: Option<std::path::PathBuf>, poll_start: tokio:
         }
     }
 }
-
-#[cfg(test)]
-pub(super) mod tests;

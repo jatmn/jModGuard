@@ -354,11 +354,6 @@ impl Cache {
         self.set_state(state);
     }
 
-    #[cfg(test)]
-    pub(super) fn configure_for_test(&self, get: impl Fn(&str) -> Option<String>) {
-        self.enable(&Config::load(get));
-    }
-
     fn publish(&self, service: Service, feed: &Feed) {
         let feed = feed.clone();
         let mut cache = self.0.write();

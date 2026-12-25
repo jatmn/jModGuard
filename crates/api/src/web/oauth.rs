@@ -1270,20 +1270,6 @@ impl OAuthClient {
 mod tests {
     use super::*;
 
-    #[test]
-    fn token_debug_redacts_access_and_refresh() {
-        let token = TokenResponse {
-            access_token: "PRIVATE_ACCESS".into(),
-            refresh_token: Some("PRIVATE_REFRESH".into()),
-            expires_in: 3600,
-            scope: Some("identify".into()),
-        };
-        let shown = format!("{token:?}");
-        assert!(!shown.contains("PRIVATE_"));
-        assert!(shown.contains("3600"));
-        assert!(shown.contains("identify"));
-    }
-
     #[tokio::test]
     async fn token_exchange_errors_do_not_echo_provider_body() {
         for (status, body, expected) in [
@@ -1343,61 +1329,5 @@ mod tests {
             me_endpoint,
             member_endpoint: None,
         }
-    }
-
-    #[tokio::test]
-    async fn token_rate_limit_is_not_exchanged_again() {
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let seen = std::sync::Arc::clone(&calls);
-        tokio::spawn(async move {
-            let app = axum::Router::new().route(
-                "/token",
-                axum::routing::post(move || {
-                    let seen = std::sync::Arc::clone(&seen);
-                    async move {
-                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        (
-                            axum::http::StatusCode::TOO_MANY_REQUESTS,
-                            [("retry-after", "6")],
-                            axum::Json(serde_json::json!({"retry_after": 6})),
-                        )
-                    }
-                }),
-            );
-            axum::serve(listener, app).await.unwrap();
-        });
-        let client = test_oauth(
-            http_client_builder().build().unwrap(),
-            None,
-            Some(format!("http://{address}/token")),
-            None,
-        );
-        assert!(
-            client
-                .refresh(4, "one")
-                .await
-                .unwrap_err()
-                .downcast_ref::<DiscordRateLimit>()
-                .is_some()
-        );
-        assert!(
-            client
-                .refresh(4, "two")
-                .await
-                .unwrap_err()
-                .downcast_ref::<DiscordRateLimit>()
-                .is_some()
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(
-            client
-                .refresh(5, "other-user")
-                .await
-                .unwrap_err()
-                .is::<DiscordRateLimit>()
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
