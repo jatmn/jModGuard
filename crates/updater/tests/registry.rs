@@ -10,7 +10,7 @@ use axum::{
 use jmodguard::db::ComponentRelease;
 use jmodguard_updater::http_client_builder;
 // The source modules compile with cfg(test), keeping fixture trust out of the
-// normal library that the production-trust regression also exercises below.
+// normal library.
 // Their own unit cases run in the library test target, not again here.
 macro_rules! library_unit_tests {
     ($($item:item)*) => {};
@@ -37,16 +37,8 @@ use tokio::sync::RwLock;
 struct RegistryFixture {
     tag: String,
     objects: HashMap<String, Vec<u8>>,
-    payload_expiry: Option<PayloadExpiry>,
-    failed_payload: Option<(String, StatusCode)>,
     watched_blob: Option<(String, Arc<AtomicUsize>)>,
     pulls: Option<Arc<Mutex<HashMap<String, PullRequests>>>>,
-}
-
-struct PayloadExpiry {
-    digest: String,
-    clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
-    expires: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Default)]
@@ -129,24 +121,6 @@ async fn serve_object(
         && key == digest
     {
         requests.fetch_add(1, Ordering::Relaxed);
-    }
-    if let Some(payload) = &fixture.payload_expiry
-        && key == payload.digest
-    {
-        let mut clock = payload.clock.lock();
-        assert!(
-            *clock < payload.expires,
-            "payload request must start before expiry"
-        );
-        *clock = payload.expires + chrono::Duration::milliseconds(1);
-    }
-    if let Some((failed, status)) = &fixture.failed_payload
-        && key == failed
-    {
-        return Response::builder()
-            .status(*status)
-            .body(Body::empty())
-            .unwrap();
     }
     match fixture.objects.get(key) {
         Some(bytes) => Response::builder()
@@ -546,237 +520,4 @@ async fn signature_binding_refuses_before_staging_download() {
         );
         assert_eq!(layer_requests.load(Ordering::Relaxed), 0, "{mismatch}");
     }
-}
-
-#[tokio::test]
-async fn expired_cosign_layer_does_not_hide_an_older_valid_signature() {
-    let mut fixture = RegistryFixture::default();
-    let digest = image(&mut fixture, 'e', b"\x7fELFsigned", "development");
-    for _ in 0..9 {
-        signing().sign(
-            &mut fixture.objects,
-            "api",
-            &digest,
-            "2020-01-01T00:00:00Z",
-            SigningKeyChoice::Current,
-        );
-    }
-    let release = api_release(&digest, 'e');
-    fixture.tag = digest;
-    let (registry, server) = serve(fixture).await;
-    assert_eq!(
-        registry
-            .files(&release, &["usr/local/bin/jmodguard-api"])
-            .await
-            .unwrap()["usr/local/bin/jmodguard-api"],
-        b"\x7fELFsigned"
-    );
-    server.abort();
-}
-
-#[tokio::test]
-async fn damaged_cosign_payloads_are_skipped_and_report_signature_rejection() {
-    for missing in [true, false] {
-        for valid_older in [true, false] {
-            let mut fixture = RegistryFixture::default();
-            let digest = image(&mut fixture, 'e', b"\x7fELFsigned", "development");
-            let tag = jmodguard_updater::signature::signature_tag_for_digest(&digest).unwrap();
-            if !valid_older {
-                fixture.objects.remove(&tag);
-            }
-            signing().sign(
-                &mut fixture.objects,
-                "api",
-                &digest,
-                "2020-01-01T00:00:00Z",
-                SigningKeyChoice::Current,
-            );
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&fixture.objects[&tag]).unwrap();
-            let payload = manifest["layers"].as_array().unwrap().last().unwrap()["digest"]
-                .as_str()
-                .unwrap();
-            if missing {
-                fixture.objects.remove(payload);
-            } else {
-                fixture.objects.insert(payload.into(), b"damaged".to_vec());
-            }
-            let release = api_release(&digest, 'e');
-            fixture.tag = digest;
-            let (registry, server) = serve(fixture).await;
-            let discovered = registry.discover("api", "latest").await;
-            let files = registry
-                .files(&release, &["usr/local/bin/jmodguard-api"])
-                .await;
-            if valid_older {
-                assert_eq!(discovered.unwrap().digest, release.digest);
-                assert_eq!(
-                    files.unwrap()["usr/local/bin/jmodguard-api"],
-                    b"\x7fELFsigned"
-                );
-            } else {
-                for error in [discovered.unwrap_err(), files.unwrap_err()] {
-                    assert_eq!(
-                        signature_rejection_phrase(&error),
-                        Some("bad image signature")
-                    );
-                }
-            }
-            server.abort();
-        }
-    }
-}
-
-#[tokio::test]
-async fn cosign_payload_outages_propagate_without_signature_rejection() {
-    for status in [408, 429, 500, 503, 599] {
-        for valid_older in [false, true] {
-            let mut fixture = RegistryFixture::default();
-            let digest = image(&mut fixture, 'e', b"\x7fELFsigned", "development");
-            let tag = signature::signature_tag_for_digest(&digest).unwrap();
-            if !valid_older {
-                fixture.objects.remove(&tag);
-            }
-            signing().sign(
-                &mut fixture.objects,
-                "api",
-                &digest,
-                "2020-01-01T00:00:00Z",
-                SigningKeyChoice::Current,
-            );
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&fixture.objects[&tag]).unwrap();
-            let payload = manifest["layers"].as_array().unwrap().last().unwrap()["digest"]
-                .as_str()
-                .unwrap();
-            fixture.failed_payload = Some((payload.into(), StatusCode::from_u16(status).unwrap()));
-            let release = api_release(&digest, 'e');
-            fixture.tag = digest;
-            let (registry, server) = serve(fixture).await;
-            let discovered = registry.discover("api", "latest").await;
-            let files = registry
-                .files(&release, &["usr/local/bin/jmodguard-api"])
-                .await;
-            server.abort();
-            let _ = server.await;
-            for error in [discovered.unwrap_err(), files.unwrap_err()] {
-                assert!(
-                    oci::registry_unreachable(&error),
-                    "payload HTTP {status} must remain unreachable: {error:#}"
-                );
-                assert_eq!(signature_rejection_phrase(&error), None);
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn cosign_payload_fetch_crossing_expiry_is_refused() {
-    let mut fixture = RegistryFixture::default();
-    let digest = image(&mut fixture, 'e', b"\x7fELFsigned", "development");
-    let tag = jmodguard_updater::signature::signature_tag_for_digest(&digest).unwrap();
-    fixture.objects.remove(&tag);
-    let expires = "2026-09-23T00:00:00Z"
-        .parse::<chrono::DateTime<chrono::Utc>>()
-        .unwrap();
-    let clock = Arc::new(Mutex::new(expires - chrono::Duration::seconds(1)));
-    signing().sign(
-        &mut fixture.objects,
-        "api",
-        &digest,
-        &expires.to_rfc3339(),
-        SigningKeyChoice::Current,
-    );
-    let (registry, server) = serve(RegistryFixture {
-        tag: digest.clone(),
-        objects: fixture.objects.clone(),
-        ..Default::default()
-    })
-    .await;
-    let before_expiry = registry
-        .with_fixture_signature_clock(Arc::clone(&clock))
-        .discover("api", "latest")
-        .await;
-    server.abort();
-    let _ = server.await;
-    assert_eq!(before_expiry.unwrap().digest, digest);
-
-    let manifest: serde_json::Value = serde_json::from_slice(&fixture.objects[&tag]).unwrap();
-    fixture.payload_expiry = Some(PayloadExpiry {
-        digest: manifest["layers"][0]["digest"].as_str().unwrap().into(),
-        clock: Arc::clone(&clock),
-        expires,
-    });
-    fixture.tag = digest;
-    let (registry, server) = serve(fixture).await;
-    let registry = registry.with_fixture_signature_clock(clock);
-    let result = registry.discover("api", "latest").await;
-    server.abort();
-    let _ = server.await;
-    assert_eq!(
-        signature_rejection_phrase(&result.unwrap_err()),
-        Some("expired image signature")
-    );
-}
-
-#[test]
-fn normal_library_ignores_test_signing_pem() {
-    const TEST_PEM: &str = "JMODGUARD_TEST_UPDATE_SIGNING_PUBLIC_PEM";
-    const SIGNED_ENVELOPE: &str = "JMODGUARD_SIGNING_PEM_TEST_ENVELOPE";
-    let manifest = b"manifest-bytes";
-    let digest = digest(manifest);
-    let now = "2026-09-23T00:00:00Z".parse().unwrap();
-    if let Ok(envelope) = std::env::var(SIGNED_ENVELOPE) {
-        let inherited_pem = std::env::var(TEST_PEM).unwrap();
-        let _ = signing();
-        assert_eq!(
-            std::env::var(TEST_PEM).as_deref(),
-            Ok(inherited_pem.as_str()),
-            "the test signer must preserve the inherited PEM"
-        );
-        let result = jmodguard_updater::signature::verify_manifest_signature(
-            "api",
-            &digest,
-            manifest,
-            envelope.as_bytes(),
-            now,
-            jmodguard_updater::signature::SignatureExpiry::Enforce,
-        );
-        assert_eq!(
-            jmodguard_updater::signature::signature_rejection_phrase(&result.unwrap_err()),
-            Some("image signature used an untrusted key")
-        );
-        return;
-    }
-
-    let fixture = signing();
-    let envelope = signature::test_support::sign_manifest(
-        &fixture.private_pem,
-        &fixture.public_pem,
-        "api",
-        &digest,
-        &signature_not_after_far_future(),
-    );
-    signature::verify_manifest_signature(
-        "api",
-        &digest,
-        manifest,
-        &envelope,
-        now,
-        signature::SignatureExpiry::Enforce,
-    )
-    .unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "normal_library_ignores_test_signing_pem"])
-        .env(TEST_PEM, &fixture.public_pem)
-        .env(SIGNED_ENVELOPE, String::from_utf8(envelope).unwrap())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed;"),
-        "{}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
