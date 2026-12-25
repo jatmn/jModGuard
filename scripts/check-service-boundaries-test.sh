@@ -241,15 +241,15 @@ if ! grep -Fq 'calls shared_remote()' <<<"$real_out"; then
   fail 'real remote_database_smoke.rs was not checked for shared_remote()'
 fi
 
-# 20. The approval tests from the remote smoke file must be named when their
+# 20. Two tests from the remote smoke file must be named when their
 # shared_remote() calls are removed and the other tests still hold the lock.
 seed_project
 mkdir -p "$project/crates/integration-tests/tests"
 awk '
-  /^async fn server_approval_binds_an_unapproved_remote_membership\(/ { drop = 1 }
-  /^async fn server_approval_requires_application_on_the_remote_writer\(/ { drop = 1 }
+  /^async fn bot_bootstrap_and_api_share_remote_database\(/ { drop = 1 }
+  /^async fn leased_commit_checks_rerun_after_a_failed_guard\(/ { drop = 1 }
   /^#\[tokio::test/ { drop = 0 }
-  /^async fn / && $0 !~ /^async fn server_approval_(binds_an_unapproved_remote_membership|requires_application_on_the_remote_writer)\(/ { drop = 0 }
+  /^async fn / && $0 !~ /^async fn (bot_bootstrap_and_api_share_remote_database|leased_commit_checks_rerun_after_a_failed_guard)\(/ { drop = 0 }
   /^fn / { drop = 0 }
   drop && /shared_remote\(\)/ { next }
   { print }
@@ -261,11 +261,11 @@ stripped_rc=$?
 set -e
 if [[ "$stripped_rc" -eq 0 ]]; then
   printf '%s\n' "$stripped_out" >&2
-  fail 'approval tests without shared_remote() must fail the lock check'
+  fail 'remote smoke tests without shared_remote() must fail the lock check'
 fi
 for name in \
-  server_approval_binds_an_unapproved_remote_membership \
-  server_approval_requires_application_on_the_remote_writer
+  bot_bootstrap_and_api_share_remote_database \
+  leased_commit_checks_rerun_after_a_failed_guard
 do
   if ! grep -Fq "$name must call shared_remote()" <<<"$stripped_out"; then
     printf '%s\n' "$stripped_out" >&2

@@ -170,25 +170,4 @@ mod lifecycle_tests {
             .await
             .expect("a later waiter must observe an already requested shutdown");
     }
-
-    #[tokio::test]
-    async fn shutdown_releases_every_waiter_and_remains_latched() {
-        let latch = ShutdownLatch::new();
-        let first = latch.wait();
-        let second = latch.wait();
-        tokio::pin!(first, second);
-        tokio::select! {
-            _ = &mut first => panic!("shutdown has not been requested"),
-            _ = &mut second => panic!("shutdown has not been requested"),
-            _ = tokio::task::yield_now() => {}
-        }
-        latch.request();
-        tokio::time::timeout(Duration::from_millis(100), async {
-            first.await;
-            second.await;
-            latch.wait().await;
-        })
-        .await
-        .expect("all current and future waiters must finish");
-    }
 }

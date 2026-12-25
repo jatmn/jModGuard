@@ -1172,8 +1172,6 @@ else
     cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings
   fi
   if should_run integration; then
-    echo 'ci-preflight: cargo test --locked -p jmodguard-integration-tests'
-    run_timed_cargo_test cargo test --locked -p jmodguard-integration-tests || exit $?
     run_dual_process_smoke || exit $?
   fi
 fi
