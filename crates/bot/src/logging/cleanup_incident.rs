@@ -675,11 +675,6 @@ impl Incidents {
 }
 
 impl CleanupIncidents {
-    #[cfg(test)]
-    pub(crate) async fn hold_journal_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.journal_writer.lock().await
-    }
-
     async fn wait_until_due(&self) {
         let next = {
             let state = self.inner.lock();
