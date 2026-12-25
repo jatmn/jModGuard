@@ -126,6 +126,148 @@ async fn writable_store_queues_for_the_writer_lock_like_the_bot_core() {
     );
 }
 
+#[tokio::test]
+async fn existing_registration_does_not_relabel_unreadable_identity_as_schema_mismatch() {
+    let f = Fixture::new();
+    {
+        let raw = Connection::open(&f.store_path).unwrap();
+        raw.execute_batch_bounded("CREATE TABLE sentinel(value TEXT)", 64 * 1024 * 1024)
+            .unwrap();
+    }
+    let unmarked = format!(
+        "{:#}",
+        GuildDataStore::existing_registration(f.options()).unwrap_err()
+    );
+    assert!(
+        unmarked.contains("unsupported guild-store schema")
+            && unmarked.contains("no store identity marker")
+            && unmarked.contains("user_version 0"),
+        "{unmarked}"
+    );
+    // SQLite resolves table names case-insensitively, so a differently cased marker is present.
+    for name in ["store_identity", "STORE_IDENTITY"] {
+        {
+            let raw = Connection::open(&f.store_path).unwrap();
+            raw.execute_batch_bounded(
+                &format!("CREATE TABLE {name}(singleton INTEGER, schema_family TEXT, store_id TEXT, dedicated_guild_id INTEGER)"),
+                64 * 1024 * 1024,
+            )
+            .unwrap();
+        }
+        // A present but empty marker is a missing row, not an absent marker.
+        let empty = format!(
+            "{:#}",
+            GuildDataStore::existing_registration(f.options()).unwrap_err()
+        );
+        assert!(
+            empty.contains("no identity row") && !empty.contains("not a jModGuard guild store"),
+            "{name}: {empty}"
+        );
+        let raw = Connection::open(&f.store_path).unwrap();
+        raw.execute_batch_bounded(&format!("DROP TABLE {name}"), 64 * 1024 * 1024)
+            .unwrap();
+    }
+    {
+        let raw = Connection::open(&f.store_path).unwrap();
+        raw.execute_batch_bounded(
+            "CREATE TABLE store_identity(singleton INTEGER)",
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+    }
+    // The marker table exists but its read fails, as a remote read error would.
+    let unreadable = format!(
+        "{:#}",
+        GuildDataStore::existing_registration(f.options()).unwrap_err()
+    );
+    assert!(
+        !unreadable.contains("unsupported guild-store schema")
+            && unreadable.contains("no such column"),
+        "a failed identity read must surface its own cause: {unreadable}"
+    );
+}
+
+#[tokio::test]
+async fn store_refuses_foreign_core_newer_or_unmarked_schema_without_adoption() {
+    let f = Fixture::new();
+    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
+    assert!(GuildDataStore::initialize(options(&f.catalog_path), reg.clone()).is_err());
+    assert_eq!(
+        store_registration(&f.catalog, reg.id()).await.unwrap(),
+        Some(reg.clone())
+    );
+    {
+        let raw = Connection::open(&f.store_path).unwrap();
+        raw.execute_batch_bounded(
+            "CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep')",
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+    }
+    assert!(GuildDataStore::initialize(f.options(), reg.clone()).is_err());
+    {
+        let raw = Connection::open(&f.store_path).unwrap();
+        assert_eq!(
+            raw.query_row(
+                "SELECT value FROM sentinel",
+                (),
+                |r| Ok(r.get::<String>(0)?)
+            )
+            .unwrap(),
+            "keep"
+        );
+        raw.execute_batch_bounded("DROP TABLE sentinel", 64 * 1024 * 1024)
+            .unwrap();
+    }
+    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    for version in [0, VERSION + 1] {
+        store
+            .test_db()
+            .with_conn(move |c| c.pragma_update(None, "user_version", version))
+            .await
+            .unwrap();
+        let refusals = [
+            GuildDataStore::open(f.options(), reg.clone()).err(),
+            GuildDataStore::initialize(f.options(), reg.clone()).err(),
+        ];
+        for refusal in refusals {
+            let text = format!("{:#}", refusal.expect("mismatched version must be refused"));
+            assert!(
+                text.contains(reg.id().as_str())
+                    && text.contains("shared")
+                    && text.contains(&format!("version {version}"))
+                    && text.contains(&format!("expects {VERSION}")),
+                "refusal must name the store and both versions: {text}"
+            );
+            assert_eq!(
+                text.contains("never downgraded"),
+                version > VERSION,
+                "only a newer store gets the newer-release action: {text}"
+            );
+            assert!(
+                !text.contains("start the bot"),
+                "a refused store must not be told the bot will migrate it: {text}"
+            );
+        }
+    }
+    store
+        .test_db()
+        .with_conn(|c| c.pragma_update(None, "user_version", VERSION))
+        .await
+        .unwrap();
+    store
+        .test_db()
+        .with_conn(|c| {
+            c.execute_batch_bounded("DROP TRIGGER guild_binding_owner", 64 * 1024 * 1024)
+        })
+        .await
+        .unwrap();
+    assert!(
+        GuildDataStore::open(f.options(), reg).is_err(),
+        "missing schema guard must fail verification"
+    );
+}
+
 mod snapshots;
 mod tenant_logs;
 mod write_fences;
