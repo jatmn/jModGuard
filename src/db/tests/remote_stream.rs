@@ -48,6 +48,7 @@ struct HranaState {
     write_locked: bool,
     closes: usize,
     commit_hung: bool,
+    statement_hung: bool,
     blocked_lease_requests: usize,
     begin_hung: bool,
     progress: Arc<Notify>,
@@ -77,6 +78,7 @@ struct ProviderModel {
     clock: ProviderClock,
     timeouts: AtomicUsize,
     committed_durations: Mutex<Vec<Duration>>,
+    stall_select_cursor: AtomicBool,
 }
 
 enum ProviderClock {
@@ -100,6 +102,7 @@ impl ProviderModel {
             clock,
             timeouts: AtomicUsize::new(0),
             committed_durations: Mutex::new(Vec::new()),
+            stall_select_cursor: AtomicBool::new(false),
         })
     }
 
@@ -294,6 +297,18 @@ async fn provider_response(
         if let Some(write) = write {
             tokio::task::spawn_blocking(write).await.unwrap();
         }
+    }
+    if model.transactions.lock().contains_key(&baton)
+        && path == "/v3/cursor"
+        && first_sql.trim_end_matches(';') == "SELECT 1"
+        && model.stall_select_cursor.swap(false, Ordering::SeqCst)
+    {
+        {
+            let mut guard = state.lock();
+            guard.statement_hung = true;
+            guard.progress.notify_waiters();
+        }
+        std::future::pending::<()>().await;
     }
     model.charge_request_latency().await;
     let mut responses = Vec::new();
@@ -1794,6 +1809,21 @@ async fn idle_remote_cursor_baton_is_reset_before_pool_reuse() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fresh_remote_schema_reconciles_a_lost_migration_commit_response() {
+    let (fixture, db) = HranaFixture::sqlite_backed_database(Path::new(":memory:")).await;
+    fixture.drop_next_commit_response();
+    db.with_conn(migrate_conn)
+        .await
+        .expect("fresh schema bootstrap should reconcile the lost COMMIT response");
+    assert!(!fixture.state.lock().drop_next_commit_response);
+    let version = db
+        .with_conn(|conn| Ok(super::migration_fixtures::user_version(conn)))
+        .await
+        .unwrap();
+    assert_eq!(version, CORE_SCHEMA_VERSION);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn remote_commit_error_is_reconciled_against_durable_rows() {
     let mut h = TmpRemote::sqlite("remote_commit_receipt").await;
     let request =
@@ -2275,6 +2305,48 @@ async fn api_deadline_mid_write_releases_the_lock_for_the_next_writer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn abandoned_write_releases_the_connection_for_the_next_writer() {
+    let fixture = HranaFixture::start().await;
+    let db = fixture.db();
+    let held = Arc::clone(&db.permits).acquire_owned().await.unwrap();
+    fixture.state.lock().hang_next_commit = true;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer = db.clone();
+    let first = tokio::spawn(async move {
+        let call = writer.with_conn(|conn| conn.transaction_primary_write()?.commit());
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            _ = cancel_rx => {}
+            _ = &mut call => panic!("hung commit returned before cancel"),
+        }
+    });
+    fixture.wait_until(|s| s.commit_hung).await;
+    cancel_tx.send(()).unwrap();
+    first.await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.wait_until(|s| s.rollback_requests >= 1 && !s.write_locked),
+    )
+    .await
+    .expect("abandoned write kept the writer lock");
+
+    let next = db.clone();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::spawn(async move {
+            next.with_conn(|conn| conn.transaction_primary_write()?.commit())
+                .await
+        }),
+    )
+    .await
+    .expect("next writer did not get a connection")
+    .unwrap()
+    .expect("next writer must commit");
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_survives_provider_bulk_writer() {
     let (h, clock, model) = TmpRemote::manual_provider(
         "lease_provider_contention",
@@ -2741,6 +2813,133 @@ async fn lease_window_three_second_response_extends_authority() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_window_four_point_eight_second_writer_extends_authority() {
     lease_window_provider_case(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_snapshot_releases_lease_inside_ttl() {
+    for prepared in [false, true] {
+        let (h, clock, model) = TmpRemote::manual_provider(
+            "lease_stalled_snapshot",
+            Duration::ZERO,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            true,
+        )
+        .await;
+        let refuse = Arc::new(AtomicBool::new(false));
+        let initial = 1_000_000;
+        assert!(
+            claim_active_bot(&h.local, OWNER_A, initial, Arc::clone(&refuse))
+                .await
+                .unwrap()
+        );
+        let before = meta_val(&h.local, "active_bot_lease").unwrap();
+        h.remote
+            .arm_writer_term(OWNER_A, h.local.leased_generation().unwrap());
+
+        let reader_model = Arc::clone(&model);
+        let drive_deadlines = async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                h.fixture.wait_until(|s| s.statement_hung),
+            )
+            .await
+            .expect("the snapshot cursor must reach the provider");
+            let lease_wait = Duration::from_secs(1);
+            let renewal = renew_active_bot(
+                &h.remote,
+                OWNER_A,
+                initial + 1,
+                clock.now().into_std() + lease_wait,
+                Arc::clone(&refuse),
+            );
+            let expire_cas = async {
+                h.fixture
+                    .wait_until(|s| s.blocked_lease_requests == 1)
+                    .await;
+                clock.advance(lease_wait);
+            };
+            let (blocked, ()) = tokio::join!(renewal, expire_cas);
+            let blocked = blocked.expect_err("a CAS blocked by the snapshot must fail");
+            assert!(
+                blocked
+                    .to_string()
+                    .contains("active-bot lease renewal timed out"),
+                "{blocked:#}"
+            );
+            assert!(!is_database_operation_timeout(&blocked), "{blocked:#}");
+            assert!(h.remote.lease_connection.lock().is_none());
+            assert_eq!(meta_val(&h.local, "active_bot_lease").unwrap(), before);
+            clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET - lease_wait);
+        };
+        let release = async {
+            let mut snapshot = std::pin::pin!(h.remote.with_conn(move |conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                if prepared {
+                    let mut stmt = tx.prepare("SELECT 1")?;
+                    reader_model
+                        .stall_select_cursor
+                        .store(true, Ordering::SeqCst);
+                    stmt.query_map((), |row| Ok(row.get::<i64>(0)?))?
+                        .collect::<Result<Vec<_>>>()?;
+                    tx.finish_read()
+                } else {
+                    reader_model
+                        .stall_select_cursor
+                        .store(true, Ordering::SeqCst);
+                    tx.query_row("SELECT 1", (), |_| Ok(()))?;
+                    Ok(())
+                }
+            }));
+            tokio::select! {
+                () = drive_deadlines => (),
+                result = &mut snapshot => panic!("snapshot returned early: {result:?}"),
+            }
+            let error = tokio::time::timeout(Duration::from_secs(2), snapshot)
+                .await
+                .expect("stalled cursor must return when its read budget expires")
+                .expect_err("the stalled query must fail on the read budget");
+            assert!(is_database_operation_timeout(&error), "{error:#}");
+            assert!(!error.to_string().contains("30s"), "{error:#}");
+            assert!(model.transactions.lock().is_empty());
+            assert!(
+                h.fixture
+                    .state
+                    .lock()
+                    .statements
+                    .iter()
+                    .any(|sql| sql.trim_end_matches(';').eq_ignore_ascii_case("ROLLBACK"))
+            );
+            assert_eq!(model.timeouts.load(Ordering::SeqCst), 0);
+        };
+        let ttl = Duration::from_millis(u64::try_from(ACTIVE_BOT_LEASE_TTL_MS).unwrap());
+        tokio::time::timeout(ttl, async {
+            tokio::time::timeout(Duration::from_secs(2), release)
+                .await
+                .expect("snapshot held the writer beyond its provider lifetime");
+            let now = initial + i64::try_from(clock.elapsed().as_millis()).unwrap();
+            assert!(
+                renew_with_clock(&h.remote, &clock, OWNER_A, now, &refuse)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                meta_val(&h.local, "active_bot_lease").unwrap(),
+                format!("{OWNER_A} {}", now + ACTIVE_BOT_LEASE_TTL_MS)
+            );
+            assert!(now > initial && now < initial + ACTIVE_BOT_LEASE_TTL_MS);
+            assert!(h.remote.lease_connection.lock().is_some());
+        })
+        .await
+        .expect("renewal must finish inside the original TTL");
+        h.remote
+            .with_conn_sync(|conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                tx.query_row("SELECT 1", (), |_| Ok(()))?;
+                tx.finish_read()
+            })
+            .expect("pool must accept a new snapshot");
+    }
 }
 
 fn open_remote_counted(fixture: &HranaFixture, read_only: bool) -> (Db, u64, u64) {
