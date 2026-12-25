@@ -2946,6 +2946,26 @@ mod tests {
     }
 
     #[test]
+    fn exact_common_set_allows_extras_order_and_rejects_overlap_chain() {
+        let now = fixture_epoch();
+        let a = post(1, 1, now, &[1, 2]);
+        let b = post(2, 2, now, &[2, 1, 3]);
+        let c = post(3, 3, now, &[1, 2]);
+        assert_eq!(
+            common_images(&[&a, &b, &c], &policy(), 100_000)
+                .unwrap()
+                .unwrap()
+                .messages,
+            vec![(1, 1), (2, 2), (3, 3)]
+        );
+        for (channel, values) in [(3, &[2, 3][..]), (3, &[1, 1]), (2, &[1, 2])] {
+            let c = post(3, channel, now, values);
+            assert_eq!(common_images(&[&a, &b, &c], &policy(), 100_000), Ok(None));
+        }
+        assert_eq!(common_images(&[&a, &b, &c], &policy(), 1), Err(()));
+    }
+
+    #[test]
     fn candidates_are_author_guild_and_channel_scoped_and_metadata_is_not_proof() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());

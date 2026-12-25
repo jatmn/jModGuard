@@ -460,6 +460,7 @@ async fn guild_commit_does_not_wait_for_the_core_writer() {
 
     let (begin_tx, begin_rx) = tokio::sync::oneshot::channel();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     f.catalog.arm_before_final_lease_reread(move || {
         begin_tx.send(()).unwrap();
@@ -476,6 +477,7 @@ async fn guild_commit_does_not_wait_for_the_core_writer() {
         core.with_conn(move |conn| {
             let tx = conn.transaction_primary_write()?;
             held_tx.send(()).unwrap();
+            locked_tx.send(()).unwrap();
             release_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
@@ -487,6 +489,8 @@ async fn guild_commit_does_not_wait_for_the_core_writer() {
     let write_placement = placement.clone();
     let mut guild =
         tokio::spawn(async move { write_store.bind_initial_placement(write_placement).await });
+    // Time only the commit, not how long the core writer took to lock.
+    locked_rx.await.expect("core writer must take its lock");
     let finished = tokio::time::timeout(std::time::Duration::from_secs(1), &mut guild).await;
     release_tx.send(()).unwrap();
     writer.await.unwrap().unwrap();
