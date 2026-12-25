@@ -372,6 +372,72 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
 
 const ROOT_UI_SCALE = 1.0625;
 
+test('server rail expands to compact rows and equal utilities', { timeout: 90000 }, async t => {
+  const guilds = [
+    { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
+    { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
+    { id: '200000000000000021', name: 'Guild 12' }, // One line without an enrollment status.
+  ];
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json(ANALYTICS_CONFIG);
+    return true;
+  }));
+  if (!session) return;
+  const { server, browser } = session;
+  const evalJson = async expression => {
+    const res = await browser.send('script.evaluate', { expression, target: { context: browser.context }, awaitPromise: true });
+    assert.equal(res.type, 'success', res.exceptionDetails?.text);
+    return JSON.parse(res.result.value);
+  };
+  const measureRail = `(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const rail = document.querySelector('#server-rail');
+    const buttons = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+    return JSON.stringify({
+      expanded: rail.classList.contains('sf-rail-expanded'),
+      railWidth: rail.getBoundingClientRect().width,
+      rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
+      icon: buttons[0].querySelector('.server-icon').getBoundingClientRect().toJSON(),
+      rowHeights: buttons.map(b => b.getBoundingClientRect().height),
+      utilities: [...rail.querySelectorAll('#owner-tools > *, .sf-rail-bottom > :not(#owner-tools)')].map(el => el.getBoundingClientRect().toJSON()),
+      pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+    });
+  })()`;
+  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 800 } });
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+  await evalJson(`(async () => {
+    for (let i = 0; i < 200; i++) {
+      if (document.querySelector('[data-rail-toggle]') && document.querySelector('.sf-rail-guilds .sf-srv-btn:enabled')) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return JSON.stringify(true);
+  })()`);
+  const collapsed = await evalJson(measureRail);
+  assert.equal(collapsed.expanded, false);
+  assert.ok(collapsed.icon.width >= 32 * ROOT_UI_SCALE - 1 && collapsed.icon.height >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${collapsed.icon.width}x${collapsed.icon.height}`);
+  assert.ok(collapsed.utilities.every(({ width }) => width >= 24 && width < collapsed.rowHeights[0]),
+    `collapsed utilities are smaller than the server buttons: ${JSON.stringify(collapsed.utilities)}`);
+  assert.equal(collapsed.pageOverflowX, false);
+
+  await evalJson(`(() => { document.querySelector('[data-rail-toggle]').click(); return JSON.stringify(true); })()`);
+  const expanded = await evalJson(measureRail);
+  assert.equal(expanded.expanded, true);
+  assert.ok(expanded.railWidth >= collapsed.railWidth + 120, `expanded rail widens (${collapsed.railWidth} -> ${expanded.railWidth})`);
+  assert.ok(expanded.railWidth <= 13 * 16 * ROOT_UI_SCALE, 'expanded rail fits in 13rem');
+  for (const [i, height] of expanded.rowHeights.entries()) {
+    assert.ok(height >= 2.375 * expanded.rootFont, `server row ${i + 1} must be at least 2.375rem tall (got ${height}px)`);
+    assert.ok(height < collapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
+  }
+  const [firstUtility] = expanded.utilities;
+  assert.equal(expanded.utilities.length, 5, 'Administration, View as, its role, Appearance and the account');
+  for (const { left, width, height } of expanded.utilities) {
+    assert.ok(Math.abs(left - firstUtility.left) < 1 && Math.abs(width - firstUtility.width) < 1 && height <= Math.max(...expanded.rowHeights) + 0.5,
+      `every utility fills one row no taller than a server: ${JSON.stringify(expanded.utilities)}`);
+  }
+  assert.equal(expanded.pageOverflowX, false);
+});
+
 test('wrapped navigation keeps content and server details accessible at enlarged text', { timeout: 90000 }, async t => {
   let preview = false;
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));

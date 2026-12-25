@@ -195,6 +195,13 @@ test("dark shield and rule selections keep a visible edge inside the segmented c
   }
 });
 
+test("dark command selection stays visible when keyboard focus moves", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const selectedRow = resolveCssColor(declaration(rule(".sf-cmd-row-selected td"), "background"), dark);
+  assert.equal(declaration(rule('[data-theme="dark"] .sf-cmd-row-selected td:first-child'), "box-shadow"), "inset 3px 0 var(--accent)");
+  assert.ok(contrast(dark["--accent"], selectedRow) >= 3);
+});
+
 function rule(selector, source = css) {
   const at = source.split("\n").findIndex((line) => line.startsWith(`${selector} {`));
   assert.ok(at >= 0, `missing rule ${selector}`);
@@ -232,6 +239,23 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     }
   });
 }
+
+test("dark modal and confirmation frames stand out against the dimmed page and panel", () => {
+  const selector = ':root[data-theme="dark"]';
+  const dark = tokens(selector);
+  // Read all eight digits because tokens() only captures RGB.
+  const overlay = declaration(rule(selector), "--overlay");
+  assert.match(overlay, /^#[\da-f]{8}$/i);
+  const rgba = Buffer.from(overlay.slice(1), "hex");
+  const alpha = rgba[3] / 255;
+  for (const surface of ["--bg", "--panel"]) {
+    const base = Buffer.from(dark[surface].slice(1), "hex");
+    const dimmed = base.map((channel, i) => Math.round(rgba[i] * alpha + channel * (1 - alpha)));
+    const ratio = contrast(dark["--shell-border"], `#${dimmed.toString("hex")}`);
+    // The 2:1 floor guards visual separation in this palette.
+    assert.ok(ratio >= 2, `dark dialog frame over dimmed ${surface}: ${ratio.toFixed(3)}:1`);
+  }
+});
 
 test("Mantine CSS variables resolve to the single first-party token source of truth", () => {
   assert.doesNotMatch(appearanceSource, /#[\da-f]{3,8}\b/i, "appearance.js must not duplicate hex palette literals");
