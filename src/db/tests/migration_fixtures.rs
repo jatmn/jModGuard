@@ -107,12 +107,6 @@ impl CoreMigrationFile {
     pub(in crate::db) fn path(&self) -> &Path {
         &self.0
     }
-
-    pub(in crate::db) fn copy_closed(&self, label: &str) -> Self {
-        let copy = Self::new(label);
-        copy_closed_db(self.path(), copy.path());
-        copy
-    }
 }
 
 impl Drop for CoreMigrationFile {
