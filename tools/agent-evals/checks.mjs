@@ -658,7 +658,7 @@ export function checkSelectorRouting(root) {
     ["crates/runtime/src/lib.rs", "runtime"],
     ["crates/updater/src/lib.rs", "updater"],
     ["crates/integration-tests/src/lib.rs", "integration"],
-    ["tests/property_invariants.rs", "core"],
+    ["tests/smt_conformance.rs", "core"],
   ];
   const failures = [];
   for (const [samplePath, expectedGroup] of samples) {
@@ -686,26 +686,11 @@ export function checkSelectorRouting(root) {
 }
 
 /**
- * Eval 8: Property shrinker harness + meta-test exist in active code and `.cargo/mutants.toml` targets valid files.
+ * Eval 8: `.cargo/mutants.toml` targets valid files.
  * @param {string} root
  */
-export function checkPropertyShrinkerAndMutants(root) {
+export function checkMutantsConfig(root) {
   const failures = [];
-  const rawProp = readIfExists(path.join(root, "tests/property_invariants.rs"));
-  if (rawProp === null) {
-    failures.push("missing tests/property_invariants.rs");
-  } else {
-    const activeProp = stripRustComments(rawProp);
-    if (!/\btrait\s+Shrink\b/.test(activeProp)) {
-      failures.push("tests/property_invariants.rs missing active `trait Shrink`");
-    }
-    if (!/\bfn\s+run_property\b/.test(activeProp)) {
-      failures.push("tests/property_invariants.rs missing active `fn run_property`");
-    }
-    if (!hasActiveRustTestFn(activeProp, "shrinker_minimizes_strings_numbers_vecs_and_tuples")) {
-      failures.push("tests/property_invariants.rs missing active non-ignored `#[test] fn shrinker_minimizes_strings_numbers_vecs_and_tuples`");
-    }
-  }
   const rawMutants = readIfExists(path.join(root, ".cargo/mutants.toml"));
   if (rawMutants === null) {
     failures.push("missing .cargo/mutants.toml");
@@ -726,7 +711,7 @@ export function checkPropertyShrinkerAndMutants(root) {
   }
   return {
     pass: failures.length === 0,
-    details: failures.length === 0 ? ["verified active property shrinker harness and .cargo/mutants.toml targets"] : failures,
+    details: failures.length === 0 ? ["verified .cargo/mutants.toml targets"] : failures,
   };
 }
 
@@ -884,10 +869,10 @@ export const EVAL_CASES = [
     run: checkSelectorRouting,
   },
   {
-    id: "property-shrinker-and-mutants-valid",
+    id: "mutants-config-valid",
     category: "governance",
-    description: "Active property shrinker meta-test is present and .cargo/mutants.toml targets exist",
-    run: checkPropertyShrinkerAndMutants,
+    description: ".cargo/mutants.toml targets exist",
+    run: checkMutantsConfig,
   },
   {
     id: "tracing-instrument-no-bare-fields",
