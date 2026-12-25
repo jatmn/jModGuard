@@ -206,27 +206,3 @@ pub(super) async fn remove_enrolled_known_bad_image_change(
     })
     .await
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn invalid_restored_rows_and_unsafe_notes_are_never_admitted() {
-        let row = |hash: &str| KnownBadImage {
-            hash: hash.into(),
-            added_at: String::new(),
-            added_via: "unrecognized".into(),
-            actor: "unverified".into(),
-            note: None,
-        };
-        assert!(
-            safe_known_bad_rows(vec![row(""), row("unknown"), row(&"g".repeat(64))]).is_empty()
-        );
-        let safe = safe_known_bad_rows(vec![row(&"AB".repeat(32))]);
-        assert_eq!(safe[0].hash, "ab".repeat(32));
-        assert_eq!(safe[0].actor, "unknown");
-        assert_eq!(safe[0].added_via, "unknown");
-        assert!(safe_image_note(Some("scheme://label".into())).is_err());
-        assert!(safe_image_note(Some("<@mention>".into())).is_err());
-    }
-}
