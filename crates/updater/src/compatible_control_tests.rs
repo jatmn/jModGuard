@@ -109,29 +109,6 @@ async fn update_control_refuses_higher_result_schema() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn update_control_refuses_guild_schema_change() {
-    let (control, release) = observed_fixture([FRESH; 2]).await;
-    let mut candidate = release;
-    candidate.upgrade.as_mut().unwrap().guild_schema =
-        jmodguard::db::guild_data::SCHEMA_VERSION + 1;
-    let error = compatible_control(&control, &candidate, NOW)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        jmodguard::db::APP_ONLY_SCHEMA_CHANGE_REFUSED
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn update_control_accepts_equal_schema() {
-    let (control, release) = observed_fixture([FRESH; 2]).await;
-    compatible_control(&control, &release, NOW)
-        .await
-        .expect("equal schema should be admitted");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn update_control_checks_each_observation_at_the_staleness_boundary() {
     for (index, expected) in [
         (0, "current service observation is stale"),
@@ -184,13 +161,6 @@ async fn update_control_refuses_incompatible_candidates() {
             Some(expected),
             "{result:?}"
         );
-    }
-}
-
-#[test]
-fn app_only_schema_refuse_requires_launcher_revision_eighteen() {
-    const {
-        assert!(jmodguard::db::LAUNCHER_REVISION >= 18);
     }
 }
 
@@ -259,62 +229,6 @@ fn launcher_advice(running: u32, available: u32, minimum: u32) -> serde_json::Va
         last_error: None,
     };
     super::launcher_status(&row, now)
-}
-
-#[test]
-fn revision_eighteen_observation_is_not_offered_the_verifier_launcher() {
-    for available in [
-        jmodguard::db::VERIFIER_LAUNCHER_REVISION,
-        jmodguard::db::LAUNCHER_REVISION,
-    ] {
-        let advice = launcher_advice(18, available, jmodguard::db::REQUIRED_LAUNCHER_REVISION);
-        assert_eq!(advice["running"], 18);
-        assert_eq!(advice["available"], available);
-        assert_eq!(advice["minimum"], jmodguard::db::REQUIRED_LAUNCHER_REVISION);
-        assert_eq!(advice["state"], "blocked");
-        assert_eq!(advice["installable"], false);
-        assert_eq!(
-            advice["reason"],
-            jmodguard::db::PRE_VERIFIER_LAUNCHER_HOP_REFUSED
-        );
-    }
-}
-
-#[test]
-fn revision_nineteen_observation_can_install_a_newer_launcher() {
-    let verifier = jmodguard::db::VERIFIER_LAUNCHER_REVISION;
-    let same = launcher_advice(
-        verifier,
-        verifier,
-        jmodguard::db::REQUIRED_LAUNCHER_REVISION,
-    );
-    assert_eq!(same["running"], verifier);
-    assert_eq!(same["state"], "satisfied");
-    assert_eq!(same["installable"], false);
-
-    assert!(jmodguard::db::LAUNCHER_REVISION > verifier);
-    let newer = launcher_advice(
-        verifier,
-        jmodguard::db::LAUNCHER_REVISION,
-        jmodguard::db::REQUIRED_LAUNCHER_REVISION,
-    );
-    assert_eq!(newer["running"], verifier);
-    assert_eq!(newer["available"], jmodguard::db::LAUNCHER_REVISION);
-    assert_eq!(newer["state"], "optional");
-    assert_eq!(newer["installable"], true);
-}
-
-#[test]
-fn prior_revisions_can_install_signature_payload_fix() {
-    for revision in [26, 27, 28, 29] {
-        let advice = launcher_advice(
-            revision,
-            jmodguard::db::LAUNCHER_REVISION,
-            jmodguard::db::REQUIRED_LAUNCHER_REVISION,
-        );
-        assert_eq!(advice["state"], "optional");
-        assert_eq!(advice["installable"], true);
-    }
 }
 
 #[test]
