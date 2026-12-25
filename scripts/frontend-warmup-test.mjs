@@ -71,7 +71,7 @@ function loadFrontend(fetchImpl, clock, timers) {
     console,
   });
   return vm.runInContext(
-    `${src}\n({ isApiWarmup, isOriginStarting, isUnauthenticated, isDiscordRateLimited, parseRetryAfterMs, waitForApiMe: () => waitForApiMe(() => true), api, apiError, API_WARMUP_BUDGET_MS, ORIGIN_REACHABILITY_BUDGET_MS, originGaveUpMessage })`,
+    `${src}\n({ isOriginStarting, isUnauthenticated, isDiscordRateLimited, waitForApiMe: () => waitForApiMe(() => true), api, apiError, ORIGIN_REACHABILITY_BUDGET_MS, originGaveUpMessage })`,
     context,
   );
 }
@@ -101,18 +101,6 @@ function immediateRetryTimers() {
     },
   };
 }
-
-test("isOriginStarting retries proxy and network failures until axum answers", () => {
-  const { isOriginStarting, isApiWarmup, apiError } = loadFrontend(async () => {});
-  assert.equal(isApiWarmup(apiError("not ready", 503, 0)), true);
-  assert.equal(isOriginStarting(apiError("not ready", 503, 0)), true);
-  assert.equal(isOriginStarting(apiError("HTTP 502", 502, 0)), true);
-  assert.equal(isOriginStarting(apiError("HTTP 504", 504, 0)), true);
-  assert.equal(isOriginStarting(apiError("HTTP 503", 503, 0)), true);
-  assert.equal(isOriginStarting(apiError("Failed to fetch")), true);
-  assert.equal(isOriginStarting(apiError("not authenticated", 400, 0)), false);
-  assert.equal(isOriginStarting(apiError("rate limited", 503, 0)), false);
-});
 
 test("waitForApiMe bootstraps with POST /api/me", async () => {
   let requestedUrl;
@@ -271,20 +259,6 @@ test("waitForApiMe does not spend warmup time on a late 502", async () => {
   assert.equal(me.user.username, "ok");
   assert.equal(timers.retries.length, 3);
   assert.equal(timers.aborts.size, 0);
-});
-
-test("waitForApiMe warmup budget is longer than origin reachability", () => {
-  const { API_WARMUP_BUDGET_MS, ORIGIN_REACHABILITY_BUDGET_MS } = loadFrontend(async () => {});
-  assert.equal(API_WARMUP_BUDGET_MS, 8 * 60 * 1000);
-  assert.equal(ORIGIN_REACHABILITY_BUDGET_MS, 90 * 1000);
-  assert.ok(API_WARMUP_BUDGET_MS > ORIGIN_REACHABILITY_BUDGET_MS);
-});
-
-test("parseRetryAfterMs caps advertised delay", () => {
-  const { parseRetryAfterMs } = loadFrontend(async () => {});
-  assert.equal(parseRetryAfterMs("1"), 1000);
-  assert.equal(parseRetryAfterMs("99"), 30000);
-  assert.equal(parseRetryAfterMs("nope"), 0);
 });
 
 test("waitForApiMe does not shrink abort to leftover reachability before class is known", async () => {

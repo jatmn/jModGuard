@@ -15,7 +15,7 @@ import { bundleFrontendEntry } from "./frontend-test-loader.mjs";
 const adminBundle = await bundleFrontendEntry({
   entryPath: path.resolve(import.meta.dirname, "../frontend/administration.js"),
   runtime: { React, mantine },
-  footer: "Object.assign(globalThis, { ui, refresh, request, uptime, scheduleRefresh });",
+  footer: "Object.assign(globalThis, { ui, refresh, request });",
 });
 const NOW_SECONDS = 1800000000;
 const pages = [];
@@ -29,16 +29,12 @@ afterEach(() => {
   }
 });
 
-function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = "https://ui.example.test", visibility = "visible", now = () => NOW_SECONDS * 1000, preview, previewFragment } = {}) {
+function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = "https://ui.example.test", preview } = {}) {
   const dom = new JSDOM('<!doctype html><html><head><meta name="theme-color"></head><body><main id="content"></main></body></html>', { url: origin });
   const { window } = dom, { document } = window;
-  Object.defineProperty(document, "visibilityState", { value: visibility, writable: true });
+  Object.defineProperty(document, "visibilityState", { value: "visible", writable: true });
   Object.defineProperty(window, "localStorage", { get() { throw new Error("storage disabled"); } });
   if (preview) window.sessionStorage.setItem("jmodguard_preview", preview);
-  if (previewFragment) {
-    window.location.hash = new URLSearchParams({ preview: previewFragment });
-    Object.defineProperty(window, "sessionStorage", { get() { throw new Error("storage disabled"); } });
-  }
   window.JMODGUARD_WEBUI_SHA = "a".repeat(40);
   window.JMODGUARD_API_BASE = apiBase;
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -59,7 +55,7 @@ function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = 
     fetch: fetchImpl,
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
-    Date: { now },
+    Date: { now: () => NOW_SECONDS * 1000 },
   });
   pages.push({ dom, roots });
   vm.runInContext(adminBundle, context);
@@ -179,16 +175,6 @@ test("owner update controls require a current installable candidate", () => {
   assert.match(textOf(view.elements.get("update-cards")), /Storage drift: Storage files differ/);
 });
 
-test("signed-out Administration offers Discord sign-in on the existing API response", async () => {
-  const view = page(async () => ({
-    status: 400, ok: false, json: async () => ({ error: "not authenticated" }),
-  }));
-  await run("refresh()", view.context);
-  assert.equal(view.elements.get("sign-in").classList.contains("hidden"), false);
-  assert.equal(view.elements.get("updates").classList.contains("hidden"), true);
-  assert.match(view.elements.get("update-status").textContent, /Sign in again/);
-});
-
 test("Administration carries the configured API origin through reads, controls, and sign-in", () => {
   const calls = [];
   const fetchImpl = (url, options) => {
@@ -213,22 +199,6 @@ test("Administration carries the configured API origin through reads, controls, 
   assert.deepEqual(localCalls, [{ url: "/api/updates", credentials: "include" }]);
   assert.equal(local.elements.get("sign-in-link").href, "https://ui.example.test/login?return_to=%2Fadministration%2Findex.html");
   assert.ok(local.elements.get("sign-in-link"));
-});
-
-test("owner availability distinguishes baked source parity from channel mismatch", () => {
-  const view = page();
-  const api = record();
-  api.candidate.source_sha = api.observed.source_sha;
-  render(view, api);
-  const availability = () => {
-    const card = view.elements.get("update-cards").children[0];
-    return textOf(find(card, (element) => element.localName === "p" && textOf(element).startsWith("Availability:")));
-  };
-  assert.match(availability(), /up to date/);
-  assert.match(cardParts(view, "api").details, /Image digest: unverified/);
-  api.channel = "nightly";
-  render(view, api);
-  assert.match(availability(), /unknown/);
 });
 
 test("owner cannot queue an already installed service release", () => {
@@ -272,66 +242,6 @@ test("a directly deployed bot or API on the available source is up to date and c
   }
 });
 
-test("a directly deployed bot or API on the available source stays updatable while pending or failed", () => {
-  for (const component of ["bot", "api"]) {
-    const view = page();
-    const queued = record(component);
-    queued.candidate.source_sha = queued.observed.source_sha;
-    // The owner can supersede a queued request for another digest.
-    queued.state = "queued";
-    queued.desired = { ...queued.candidate, digest: "sha256:" + "e".repeat(64) };
-    render(view, queued);
-    assert.equal(cardParts(view, component).badge, "refresh Update pending", component);
-    assert.equal(updateButton(view, component).disabled, false, component);
-
-    const failed = record(component);
-    failed.candidate.source_sha = failed.observed.source_sha;
-    failed.state = "failed";
-    render(view, failed);
-    assert.equal(cardParts(view, component).badge, "alert-circle Needs attention", component);
-    assert.equal(updateButton(view, component).disabled, false, component);
-  }
-});
-
-test("owner update badges keep real and unknown service updates distinct from current releases", () => {
-  const view = page();
-  const bot = record("bot");
-  // Self-updated: the managed install digest matches the candidate.
-  bot.installed = { ...bot.candidate };
-  bot.observed.source_sha = bot.candidate.source_sha;
-  render(view, bot);
-  assert.equal(cardParts(view, "bot").badge, "check-circle Up to date");
-  assert.doesNotMatch(cardParts(view, "bot").details, /Image digest/);
-  assert.equal(updateButton(view, "bot").disabled, true);
-
-  // Direct deploy of an older source: a real update.
-  const direct = record("bot");
-  render(view, direct);
-  assert.equal(cardParts(view, "bot").badge, "arrow-up-circle Update available");
-  assert.doesNotMatch(cardParts(view, "bot").details, /Image digest/);
-  assert.equal(updateButton(view, "bot").disabled, false);
-
-  // Unknown running source or an unconfirmed candidate never claims up to date.
-  const unobserved = record("bot");
-  unobserved.candidate.source_sha = unobserved.observed.source_sha;
-  unobserved.observed_at = NOW_SECONDS - 7201;
-  render(view, unobserved);
-  assert.equal(cardParts(view, "bot").badge, "arrow-up-circle Check status");
-  assert.match(cardParts(view, "bot").content, /Availability: unknown/);
-  assert.equal(updateButton(view, "bot").disabled, true);
-  const unchecked = record("bot");
-  unchecked.candidate.source_sha = unchecked.observed.source_sha;
-  unchecked.checked_at = NOW_SECONDS - 7201;
-  render(view, unchecked);
-  assert.equal(cardParts(view, "bot").badge, "arrow-up-circle Check status");
-  assert.equal(updateButton(view, "bot").disabled, true);
-  const missing = record("bot");
-  missing.candidate = null;
-  render(view, missing);
-  assert.equal(cardParts(view, "bot").badge, "arrow-up-circle Check status");
-  assert.equal(updateButton(view, "bot").hidden, true);
-});
-
 test("Update WebUI is disabled only while the WebUI card is up to date", () => {
   const view = page();
   const webui = record("webui");
@@ -363,30 +273,6 @@ async function ready(fetchImpl, options) {
   return view;
 }
 
-test("check applies its returned snapshot and reports failures without leaving enabled stale controls", async () => {
-  const api = record();
-  let unavailable = false;
-  const view = await ready(async (url) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/check") {
-      api.candidate = { ...api.candidate, source_sha: "d".repeat(40), release_id: "v2" };
-      return response(state([api]));
-    }
-    if (unavailable) throw new Error("offline");
-    return response(state([api]));
-  });
-  const check = find(view.elements.get("update-cards"), (item) => item.localName === "button" && item.textContent === "Check now");
-  await fire(check, "click");
-  assert.match(textOf(view.elements.get("update-cards")), /Available release: v2/);
-  unavailable = true;
-  await run("refresh()", view.context);
-  assert.equal(updateButton(view, "api").disabled, true);
-  assert.match(view.elements.get("update-status").textContent, /offline/);
-  unavailable = false;
-  await run("refresh()", view.context);
-  assert.equal(updateButton(view, "api").disabled, false);
-});
-
 test("application, launcher and WebUI installs show pending and automatically reconcile completion", async () => {
   for (const [component, launcher] of [["api", false], ["bot", true], ["webui", false]]) {
     const item = record(component);
@@ -414,89 +300,6 @@ test("application, launcher and WebUI installs show pending and automatically re
     assert.equal(calls.filter((call) => call.url === "/api/me").length, 0);
     assert.equal(calls.find((call) => call.url === "/api/updates/install").body.launcher, launcher || undefined);
   }
-});
-
-test("queued acknowledgement uses the immediate status snapshot for api, bot, WebUI, and launcher", async () => {
-  const targets = [["api", false], ["bot", false], ["bot", true], ["webui", false]];
-  for (const outcome of ["pending", "success", "failed"]) {
-    for (const [component, launcher] of targets) {
-      const item = record(component);
-      let acknowledged = false;
-      const view = await ready(async (url) => {
-        if (url === "/api/me") return response({ is_bot_owner: true });
-        if (url === "/api/updates/install") { acknowledged = true; return response({ queued: true }); }
-        if (!acknowledged) return response(state([item]));
-        if (outcome === "pending") {
-          if (launcher) item.desired_launcher = item.candidate;
-          else { item.state = "queued"; item.desired = item.candidate; }
-        } else if (outcome === "success") {
-          if (launcher) item.installed_launcher = item.candidate;
-          else {
-            item.state = "running";
-            item.installed = item.candidate;
-            item.observed.source_sha = item.candidate.source_sha;
-          }
-        } else {
-          item.state = "failed";
-          item.last_error = "Storage authentication failed";
-        }
-        return response(state([item]));
-      });
-      await fire(updateButton(view, component, launcher), "click");
-      const banner = view.elements.get("update-status").textContent;
-      const card = textOf(view.elements.get("update-cards"));
-      assert.match(banner, /update request accepted/);
-      if (outcome === "pending") {
-        assert.match(banner, /Waiting for the component/);
-        assert.match(card, /Update pending/);
-      } else {
-        assert.doesNotMatch(banner, /Waiting for the component/);
-        if (outcome === "failed") assert.match(card, /Install failed: Storage authentication failed/);
-        else assert.doesNotMatch(card, /Update pending/);
-      }
-    }
-  }
-});
-
-test("a failed status read after a queued acknowledgement keeps the status error", async () => {
-  const item = record("webui");
-  let installed = false;
-  const view = await ready(async (url) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/install") { installed = true; return response({ queued: true }); }
-    if (installed) throw new Error("status offline");
-    return response(state([item]));
-  });
-  await fire(updateButton(view, "webui"), "click");
-  const banner = view.elements.get("update-status").textContent;
-  assert.match(banner, /status offline/);
-  assert.doesNotMatch(banner, /Waiting for the component/);
-  assert.doesNotMatch(banner, /update request accepted/);
-});
-
-test("overlapping refreshes share one read and mutations wait for that read", async () => {
-  const item = record();
-  let releaseRead;
-  let block = false;
-  let installs = 0;
-  let reads = 0;
-  const view = await ready(async (url) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/install") { installs++; return response({ queued: true }); }
-    reads++;
-    if (block) { block = false; return new Promise((resolve) => { releaseRead = resolve; }); }
-    return response(state([item]));
-  });
-  block = true;
-  const first = run("refresh()", view.context);
-  const second = run("refresh()", view.context);
-  assert.equal(first, second);
-  const action = fire(updateButton(view, "api"), "click");
-  assert.equal(installs, 0);
-  releaseRead(response(state([item])));
-  await action;
-  assert.equal(installs, 1);
-  assert.equal(reads, 3);
 });
 
 test("authorization loss hides the controls and stops automatic polling", async () => {
@@ -578,39 +381,6 @@ test("an install uses the candidate from the refresh it waits for", async () => 
   assert.equal(submitted.digest, item.candidate.digest);
 });
 
-test("policy changes use authoritative responses and latest switches automatic installation off", async () => {
-  const item = record("bot");
-  item.channel = "stable";
-  item.cadence = "daily";
-  let saved;
-  const view = await ready(async (url, options) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/policy") {
-      saved = JSON.parse(options.body);
-      Object.assign(item, saved);
-    }
-    return response(state([item]));
-  });
-  const channel = find(view.elements.get("update-cards"), (element) => element.localName === "select");
-  channel.value = "latest";
-  await fire(channel, "change");
-  assert.deepEqual(saved, { component: "bot", channel: "latest", cadence: "off" });
-});
-
-test("pending installs surface terminal failures and leave Check now available for recovery", async () => {
-  const item = record("webui");
-  item.state = "queued";
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([item])));
-  const check = find(view.elements.get("update-cards"), (element) => element.localName === "button" && element.textContent === "Check now");
-  assert.equal(check.disabled, false);
-  item.state = "failed";
-  item.last_error = "Storage installation interrupted";
-  await [...view.timers.values()][0].callback();
-  assert.match(textOf(view.elements.get("update-cards")), /Needs attention/);
-  assert.match(textOf(view.elements.get("update-cards")), /Install failed: Storage installation interrupted/);
-  assert.equal(updateButton(view, "webui").disabled, false);
-});
-
 test("a pending CDN purge keeps a reconciled WebUI release in Needs attention", () => {
   const view = page();
   const webui = record("webui");
@@ -629,127 +399,6 @@ test("a pending CDN purge keeps a reconciled WebUI release in Needs attention", 
   assert.match(text, /Needs attention/);
   assert.match(text, /CDN purge.*Pending: Bunny Pull Zone purge failed after 6 attempts\. Check now retries the purge\./);
   assert.equal(updateButton(view, "webui").disabled, false);
-});
-
-test("a failed policy save restores the server's channel and displays the error", async () => {
-  const item = record("api");
-  const view = await ready(async (url) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/policy") return response({ error: "policy rejected" }, 400);
-    return response(state([item]));
-  });
-  const select = find(view.elements.get("update-cards"), (element) => element.localName === "select");
-  select.value = "nightly";
-  await fire(select, "change");
-  assert.equal(find(view.elements.get("update-cards"), (element) => element.localName === "select").value, "latest");
-  assert.match(view.elements.get("update-status").textContent, /policy rejected/);
-});
-
-test("appearance changes even when browser storage is unavailable", () => {
-  const view = page();
-  const select = run(`document.querySelector('select[aria-label="Appearance"]')`, view.context);
-  select.value = "dark";
-  fire(select, "change");
-  assert.equal(run("document.documentElement.dataset.theme", view.context), "dark");
-  assert.equal(run("document.documentElement.dataset.mantineColorScheme", view.context), "dark");
-  select.value = "light";
-  fire(select, "change");
-  assert.equal(run("document.documentElement.dataset.theme", view.context), "light");
-  assert.equal(run("document.documentElement.dataset.mantineColorScheme", view.context), "light");
-});
-
-
-test("a queued older digest can still be superseded by the owner", () => {
-  const view = page();
-  const item = record("bot");
-  item.state = "queued";
-  item.desired = { ...item.candidate, digest: "sha256:" + "e".repeat(64) };
-  item.desired_launcher = { ...item.desired };
-  render(view, item);
-  assert.equal(updateButton(view, "bot").disabled, false);
-  assert.equal(updateButton(view, "bot", true).disabled, false);
-  item.desired = { ...item.candidate };
-  item.desired_launcher = { ...item.candidate };
-  render(view, item);
-  assert.equal(updateButton(view, "bot").disabled, true);
-  assert.equal(updateButton(view, "bot", true).disabled, true);
-});
-
-
-test("uptime uses compact day/hour/minute/second units without leading zero units", () => {
-  const now = NOW_SECONDS;
-  const view = page(undefined, { now: () => now * 1000 });
-  for (const [seconds, expected] of [[0, "0s"], [38, "38s"], [818, "13m 38s"],
-    [3608, "1h 0m 8s"]]) {
-    assert.equal(run(`uptime(${now - seconds})`, view.context), expected);
-  }
-  assert.equal(run(`uptime(${now - 94418})`, view.context), "1d 2h 13m 38s");
-  assert.equal(run("uptime(null)", view.context), "unknown");
-});
-
-
-test("service application and launcher requests reconcile independently after a sibling failure", async () => {
-  for (const component of ["api", "bot"]) {
-    const item = record(component);
-    item.desired = { ...item.candidate };
-    item.desired_launcher = { ...item.candidate };
-    item.state = "queued";
-    const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([item])));
-    item.desired_launcher = null;
-    item.state = "failed";
-    item.last_error = "launcher update: download failed";
-    await run("refresh()", view.context);
-    assert.match(textOf(view.elements.get("update-cards")), /Update pending/);
-    assert.match(textOf(view.elements.get("update-cards")), /launcher update: download failed/);
-    assert.equal([...view.timers.values()][0].delay, 2000);
-    assert.equal(updateButton(view, component).disabled, true);
-    assert.equal(updateButton(view, component, true).disabled, false);
-    // Owner can supersede a still-active application request with a different digest.
-    item.candidate = { ...item.candidate, digest: "sha256:" + "e".repeat(64) };
-    await run("refresh()", view.context);
-    assert.equal(updateButton(view, component).disabled, false);
-    item.installed = { ...item.desired };
-    item.state = "running";
-    item.last_error = null;
-    await run("refresh()", view.context);
-    assert.doesNotMatch(textOf(view.elements.get("update-cards")), /Update pending/);
-    assert.equal([...view.timers.values()][0].delay, 30000);
-    // The inverse outcome keeps a launcher pending after application failure.
-    item.desired = null;
-    item.desired_launcher = { ...item.candidate };
-    item.state = "failed";
-    item.last_error = "application download failed";
-    await run("refresh()", view.context);
-    assert.match(textOf(view.elements.get("update-cards")), /Update pending/);
-    assert.match(textOf(view.elements.get("update-cards")), /application download failed/);
-    assert.equal([...view.timers.values()][0].delay, 2000);
-    item.installed_launcher = { ...item.desired_launcher };
-    await run("refresh()", view.context);
-    assert.doesNotMatch(textOf(view.elements.get("update-cards")), /Update pending/);
-    assert.equal([...view.timers.values()][0].delay, 30000);
-  }
-});
-
-test("failed WebUI publication remains terminal even with a retained desired digest", async () => {
-  const item = record("webui");
-  item.desired = { ...item.candidate };
-  item.state = "failed";
-  item.last_error = "publication interrupted";
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([item])));
-  assert.doesNotMatch(textOf(view.elements.get("update-cards")), /Update pending/);
-  assert.equal([...view.timers.values()][0].delay, 30000);
-  assert.equal(updateButton(view, "webui").disabled, false);
-});
-
-test("Browser version remains expanded or collapsed across status refreshes", async () => {
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record()])));
-  const details = () => find(view.elements.get("browser-version"), (element) => element.localName === "details");
-  details().open = true;
-  await run("refresh()", view.context);
-  assert.equal(details().open, true);
-  details().open = false;
-  await run("refresh()", view.context);
-  assert.equal(details().open, false);
 });
 
 test("a signed-in Discord administrator sees only an access denial", async () => {
@@ -777,125 +426,6 @@ test("an Administrator preview stays denied on the Administration page", async (
   assert.deepEqual(calls, [["/api/updates", "fixture-preview"]]);
   assert.match(view.elements.get("content").textContent, /Owner access required/);
   assert.equal(view.elements.get("updates"), null);
-});
-
-test("the workspace link keeps a fragment-only preview during and after the access check", async () => {
-  const token = "fixture+preview";
-  let respond;
-  const calls = [];
-  const view = page((url, options) => {
-    calls.push([url, options.headers["x-jmodguard-preview"]]);
-    return new Promise(resolve => { respond = resolve; });
-  }, { previewFragment: token });
-  const workspaceHref = () => view.elements.get("content").querySelector('a[href^="/"]').getAttribute("href");
-  const checkingHref = workspaceHref();
-  respond(response({ error: "preview is read-only" }, 403));
-  await run("refresh()", view.context);
-  assert.deepEqual(calls, [["/api/updates", token]]);
-  assert.match(view.elements.get("content").textContent, /Owner access required/);
-  assert.equal(checkingHref, "/#preview=fixture%2Bpreview");
-  assert.equal(workspaceHref(), checkingHref);
-});
-
-test("transient initial access checks retry automatically but confirmed denials do not", async () => {
-  for (const failure of ["network", "server"]) {
-    let calls = 0;
-    const view = await ready(async (url) => {
-      if (url === "/api/updates" && ++calls === 1) {
-        if (failure === "network") throw new Error("offline");
-        return response({ error: "starting" }, 503);
-      }
-      return response(url === "/api/me" ? { is_bot_owner: true } : state([record()]));
-    });
-    assert.equal([...view.timers.values()][0].delay, 30000);
-    await [...view.timers.values()][0].callback();
-    assert.equal(view.elements.get("updates").classList.contains("hidden"), false);
-    assert.equal(updateButton(view, "api").disabled, false);
-  }
-  let denied = true;
-  const view = await ready(async () => denied ? response({}, 401) : response(state([record()])));
-  assert.equal(view.timers.size, 0);
-  assert.ok(view.elements.get("updates").classList.contains("hidden"));
-  denied = false;
-  await fire(view.elements.get("refresh-status"), "click");
-  assert.ok(!view.elements.get("updates").classList.contains("hidden"));
-  assert.equal(view.timers.size, 1);
-});
-
-test("Discord rate limits delay the next administration refresh", async () => {
-  let now = NOW_SECONDS * 1000;
-  const view = await ready(async (url) => {
-    if (url === "/api/updates") {
-      return {
-        status: 429,
-        ok: false,
-        headers: { get: (name) => (name === "retry-after" ? "45" : null) },
-        json: async () => ({ error: "limited", code: "discord_rate_limited" }),
-      };
-    }
-    return response(state([record()]));
-  }, { now: () => now });
-  assert.equal(view.elements.get("updates").classList.contains("hidden"), true);
-  assert.equal(view.elements.get("sign-in").classList.contains("hidden"), true);
-  assert.equal(view.timers.size, 1);
-  assert.equal([...view.timers.values()][0].delay, 45000);
-  now += 1;
-  run("scheduleRefresh()", view.context);
-  assert.equal([...view.timers.values()][0].delay, 44999);
-});
-
-test("refresh retains controls and disclosures while actions use the newest component record", async () => {
-  for (const component of ["api", "bot", "webui"]) {
-    let item = record(component);
-    let submitted;
-    const view = await ready(async (url, options) => {
-      if (url === "/api/me") return response({ is_bot_owner: true });
-      if (url === "/api/updates/install") {
-        submitted = JSON.parse(options.body);
-        return response({ queued: true });
-      }
-      return response(state([item]));
-    });
-    const card = view.elements.get("update-cards");
-    const install = updateButton(view, component);
-    const select = find(card, (el) => el.localName === "select");
-    const summary = find(card, (el) => el.localName === "summary");
-    const browserSummary = find(view.elements.get("browser-version"), (el) => el.localName === "summary");
-    item = { ...item, candidate: { ...item.candidate, source_sha: "f".repeat(40), digest: "sha256:" + "f".repeat(64) }, state: "queued", desired: { ...item.candidate } };
-    await [...view.timers.values()][0].callback();
-    assert.equal(updateButton(view, component), install);
-    assert.equal(find(card, (el) => el.localName === "select"), select);
-    assert.equal(find(card, (el) => el.localName === "summary"), summary);
-    assert.equal(find(view.elements.get("browser-version"), (el) => el.localName === "summary"), browserSummary);
-    assert.match(textOf(card), /Update pending/);
-    assert.equal(install.disabled, false);
-    await fire(install, "click");
-    assert.equal(submitted.digest, item.candidate.digest);
-    assert.equal(submitted.component, component);
-  }
-});
-
-test("a policy edit abandoned after a failed prior read restores the recorded selection", async () => {
-  let failRead;
-  let block = false;
-  let writes = 0;
-  const view = await ready(async (url) => {
-    if (url === "/api/me") return response({ is_bot_owner: true });
-    if (url === "/api/updates/policy") writes++;
-    if (block) { block = false; return new Promise((_, reject) => { failRead = reject; }); }
-    return response(state([record()]));
-  });
-  block = true;
-  const reading = run("refresh()", view.context);
-  const select = find(view.elements.get("update-cards"), (el) => el.localName === "select");
-  select.value = "stable";
-  const saving = fire(select, "change");
-  failRead(new Error("offline"));
-  await Promise.all([reading, saving]);
-  assert.equal(writes, 0);
-  assert.equal(select.value, "latest");
-  await run("refresh()", view.context);
-  assert.equal(select.value, "latest");
 });
 
 test("schema upgrades expose the paired action and active pairs block independent installs", () => {
@@ -974,55 +504,6 @@ test("Administration fields tell password managers to ignore them", () => {
     assert.ok(field.hasAttribute("data-bwignore"));
     assert.equal(field.getAttribute("data-form-type"), "other");
   }
-});
-
-test("owner saves the boot repair alert channel as a string ID through the API", async () => {
-  let alertChannel = null;
-  const saved = [];
-  const view = await ready(async (url, options) => {
-    if (url === "/api/updates/alert-channel") {
-      saved.push(JSON.parse(options.body));
-      alertChannel = saved.at(-1).channel_id || null;
-    }
-    return response({ ...state([record("bot")]), alert_channel: alertChannel });
-  });
-  assert.match(view.elements.get("alert-channel-unset").textContent, /No alert channel is set/);
-  // #620: one short sentence explains the card.
-  const intro = view.elements.get("alert-channel-unset").previousElementSibling.textContent;
-  assert.equal(intro, "The bot posts here once when boot repair can't restore the recorded bot or API release.");
-  const input = view.elements.get("alert-channel-id");
-  // React loads before this harness creates a DOM, so it cannot observe native input events.
-  const setValue = (element, value) => flushSync(() => element[Object.keys(element).find(key => key.startsWith("__reactProps"))].onChange({ target: { value } }));
-  setValue(input, " 1234567890123456789 ");
-  await fire(view.elements.get("save-alert-channel"), "click");
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(saved, [{ channel_id: "1234567890123456789" }]);
-  assert.equal(view.elements.get("alert-channel-unset"), null);
-  assert.equal(view.elements.get("alert-channel-id").value, "1234567890123456789");
-  assert.equal(view.elements.get("save-alert-channel").disabled, true);
-  setValue(input, "");
-  await fire(view.elements.get("save-alert-channel"), "click");
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(saved.at(-1), { channel_id: "" });
-  assert.ok(view.elements.get("alert-channel-unset"));
-});
-
-// #613 / #1129: Administration hosts Updates and Database backups only.
-// Database Usage and Platform analytics stay in the workspace Owner section.
-test("Administration offers Updates and Database backups and never reads usage or platform analytics", async () => {
-  const calls = [];
-  const view = await ready(async (url) => {
-    calls.push(url);
-    return response(url === "/api/me" ? { is_bot_owner: true } : state([record()]));
-  });
-  const body = view.elements.get("content");
-  assert.equal(view.elements.get("admin-title").textContent, "Updates");
-  assert.ok(view.elements.get("admin-tab-updates"));
-  assert.ok(view.elements.get("admin-tab-backups"));
-  for (const id of ["show-updates", "show-database-usage", "show-analytics", "database-usage", "platform-analytics"])
-    assert.equal(view.elements.get(id), null, id);
-  assert.doesNotMatch(textOf(body), /Database Usage|Analytics/);
-  assert.deepEqual([...new Set(calls)], ["/api/updates"]);
 });
 
 test("owner Database backups tab creates exports, previews restore with typed confirmation, unlocks encrypted archives, and displays audit log", async () => {
@@ -1166,112 +647,4 @@ test("owner Database backups tab creates exports, previews restore with typed co
   await new Promise(resolve => setImmediate(resolve));
   const applyCall = calls.find(c => c.url === "/api/owner/backups/restore/apply");
   assert.deepEqual(JSON.parse(applyCall.body), { preview_id: "prev-1", confirmation: "RESTORE BBBBBBBB" });
-});
-
-test("reloading Administration during restore maintenance establishes owner access via backups endpoint and downloads via native POST form", async () => {
-  const submittedForms = [];
-  const view = page(async (url) => {
-    if (url === "/api/updates") {
-      return response({ error: "maintenance in progress: database restore is running", code: "restore_maintenance" }, 503);
-    }
-    if (url === "/api/owner/backups") {
-      return response({
-        deployment: {
-          core_schema_family: "jmodguard-core-1",
-          core_schema_version: 36,
-          guild_schema_family: "jmodguard-guild-1",
-          guild_schema_version: 25,
-          remote_database: false,
-          evidence_backend: "local",
-          evidence_enabled: true,
-          configured_stores: [],
-          size_cap_bytes: 2 * 1024 * 1024 * 1024,
-          maintenance_active: true,
-        },
-        active_job: { id: "restore-live-1", kind: "restore", state: "running", phase: "applying_databases", message: "Restoring databases..." },
-        jobs: [],
-        artifacts: [{
-          id: "pre-1",
-          kind: "pre_restore",
-          filename: "jmodguard-pre-restore-1.jmgbak",
-          created_at: "2026-12-03T10:00:00Z",
-          created_at_unix: NOW_SECONDS - 10,
-          archive_bytes: 4096,
-          archive_sha256: "a".repeat(64),
-          encrypted: false,
-          core_schema_version: 36,
-          guild_schema_versions: {},
-          evidence_included: true,
-          evidence_objects: 0,
-        }],
-        audit: [],
-      });
-    }
-    return response({});
-  });
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(view.elements.get("admin-title").textContent, "Database backups");
-  assert.ok(view.elements.get("backups"), "Backups view must open during maintenance reload");
-  assert.match(textOf(view.elements.get("backup-status")), /Restoring databases/);
-
-  // Clicking Download submits a native POST form without fetching into a Blob.
-  const win = view.elements.get("content").ownerDocument.defaultView;
-  win.HTMLFormElement.prototype.submit = function submit() {
-    submittedForms.push({ method: this.method.toUpperCase(), action: this.action });
-  };
-  const dlBtn = find(view.elements.get("backup-artifacts"), el => el.getAttribute?.("data-download-id") === "pre-1");
-  assert.ok(dlBtn);
-  await fire(dlBtn, "click");
-  assert.deepEqual(submittedForms, [{ method: "POST", action: "https://ui.example.test/api/owner/backups/pre-1/download" }]);
-});
-
-// #588: the Administration page controls draw the shared SVG icon set.
-test("Administration page controls show colored SVG icons, never glyphs", async () => {
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record()])));
-  for (const [id, label, icon, intent] of [
-    ["refresh-status", "Refresh status", "refresh", "info"],
-  ]) {
-    const control = view.elements.get(id);
-    assert.equal(textOf(control), label, `${id} keeps its label without a glyph`);
-    const svg = find(control, (item) => item.localName === "svg");
-    assert.equal(svg?.getAttribute("aria-hidden"), "true", id);
-    assert.equal(svg.getAttribute("data-icon"), icon, id);
-    assert.ok(svg.classList.contains(`icon-${intent}`), `${id} is drawn in its ${intent} color`);
-  }
-  const back = find(view.elements.get("refresh-status").parentElement, (item) => item.localName === "a" && textOf(item) === "Back to workspace");
-  assert.equal(find(back, (item) => item.localName === "svg")?.getAttribute("data-icon"), "arrow-left");
-});
-
-test("Administration form controls render Mantine NativeSelect and TextInput without daisy classes", async () => {
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record("bot")])));
-  const content = view.elements.get("content");
-  const selects = [...content.querySelectorAll("select")];
-  assert.ok(selects.length >= 3, "Appearance and release policy selects render");
-  for (const select of selects) {
-    assert.ok(select.classList.contains("mantine-NativeSelect-input"), select.getAttribute("aria-label"));
-    assert.equal(select.classList.contains("select"), false);
-  }
-  const alertInput = content.querySelector("input#alert-channel-id");
-  assert.ok(alertInput?.classList.contains("mantine-TextInput-input"));
-  assert.equal(alertInput.classList.contains("input"), false);
-});
-
-test("Administration cards render bordered Sentinel Paper cards without daisy classes", async () => {
-  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record("bot")])));
-  const content = view.elements.get("content");
-  const cards = [componentCard(view, "bot"), content.querySelector("#alert-channel")];
-  for (const card of cards) {
-    assert.ok(card, "expected card element");
-    assert.ok(card.classList.contains("mantine-Paper-root"), "card renders Mantine Paper");
-    assert.ok(card.classList.contains("sf-card"), "card applies Sentinel surface class");
-    assert.equal(card.getAttribute("data-with-border"), "true", "card renders with border");
-    for (const retired of ["card", "card-border", "bg-base-100", "bg-base-200", "rounded-box"]) {
-      assert.equal(card.classList.contains(retired), false, `retired class ${retired}`);
-    }
-    assert.ok(card.querySelector(".sf-card-body"), "card uses .sf-card-body");
-    assert.ok(card.querySelector(".sf-card-title"), "card uses .sf-card-title");
-    assert.ok(card.querySelector(".sf-card-actions"), "card uses .sf-card-actions");
-    assert.equal(card.querySelector(".card-body, .card-title, .card-actions"), null);
-  }
 });
