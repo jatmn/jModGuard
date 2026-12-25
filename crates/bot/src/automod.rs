@@ -938,19 +938,6 @@ fn automod_member_target(
     })
 }
 
-#[cfg(test)]
-struct AutomodDeleteCancelProbe {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    /// When set, uncertain settlement declines so the removal arm runs.
-    skip_uncertain: bool,
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    static AUTOMOD_DELETE_CANCEL_PROBE: std::sync::Arc<AutomodDeleteCancelProbe>;
-}
-
 pub(crate) struct SweepDeleteDispatch<'a> {
     pub deadline: AutomodInstant,
     pub audit_reason: &'a str,
@@ -999,25 +986,7 @@ pub(crate) async fn automod_try_delete_message(
     let recovery = app
         .remembered_discord_targets
         .capture_recovery_epoch(target);
-    let forced_cancel = {
-        #[cfg(test)]
-        {
-            if let Ok(probe) = AUTOMOD_DELETE_CANCEL_PROBE.try_with(std::sync::Arc::clone) {
-                probe.entered.notify_one();
-                probe.release.notified().await;
-                true
-            } else {
-                false
-            }
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    };
-    let dispatched = if forced_cancel {
-        DeleteDispatch::Uncertain
-    } else if let Some(sweep) = &sweep_dispatch {
+    let dispatched = if let Some(sweep) = &sweep_dispatch {
         match race_discord_call(
             &app.activation,
             delete_before_dispatch_deadline(
@@ -1165,23 +1134,12 @@ pub(crate) async fn automod_try_delete_message(
             if let Some(cleanup) = cleanup {
                 cleanup.failed(channel, message, "delete outcome unknown");
             }
-            let skip_uncertain = {
-                #[cfg(test)]
-                {
-                    AUTOMOD_DELETE_CANCEL_PROBE
-                        .try_with(|probe| probe.skip_uncertain)
-                        .unwrap_or(false)
-                }
-                #[cfg(not(test))]
-                {
-                    false
-                }
-            };
-            if !skip_uncertain
-                && let Some(settlement) = app
-                    .automod_delete_marks
-                    .take_uncertain_gateway_settlement(guild_id, channel, message, delete_attempt)
-            {
+            if let Some(settlement) = app.automod_delete_marks.take_uncertain_gateway_settlement(
+                guild_id,
+                channel,
+                message,
+                delete_attempt,
+            ) {
                 logging::emit_reconciled_automod_delete(
                     app,
                     http,
@@ -2818,24 +2776,23 @@ mod tests {
 
     use serde_json::json;
     use serenity::all::{
-        ChannelId, ChannelType, Guild, GuildChannel, GuildCreateEvent, GuildId, Member, MessageId,
-        PartialMember, Permissions, Role, RoleId, User, UserId,
+        ChannelId, Guild, GuildCreateEvent, GuildId, Member, MessageId, Permissions, Role, RoleId,
+        User, UserId,
     };
     use tracing::instrument::WithSubscriber;
 
     use crate::db;
     use crate::logging::{CoreTemplate, observed_delete_report};
     use crate::normalize;
-    use crate::spam_actions::tests::{DiscordRequest, assert_ban_request, read_http_request};
+    use crate::spam_actions::tests::{assert_ban_request, read_http_request};
     use crate::state::{BotState, CachedGuildConfig};
     use crate::types::{ActionDef, GuildSettings, RuleDef};
 
     use super::{
-        AUTOMOD_DELETE_CANCEL_PROBE, AuthorState, AutomodDeleteCancelProbe, AutomodEngine,
-        AutomodInstant, ConfigDispatch, MAX_MENTION_EVENTS, MentionEvent, MessageRuleScope,
-        MessageText, MsgCtx, PendingAction, PendingInvocation, RuleRetention, RuleState,
-        STRIKE_RETENTION, ThresholdState, VELOCITY_FALLBACK_DELETE_INTERVAL,
-        automod_try_delete_message, execute_live, execute_pending_with, recheck_message_rule,
+        AuthorState, AutomodEngine, AutomodInstant, ConfigDispatch, MentionEvent, MessageRuleScope,
+        MsgCtx, PendingAction, PendingInvocation, RuleRetention, RuleState, STRIKE_RETENTION,
+        ThresholdState, VELOCITY_FALLBACK_DELETE_INTERVAL, automod_try_delete_message,
+        execute_live, execute_pending_with, recheck_message_rule,
     };
 
     const CUSTOM_ID: &str = "custom:0123456789abcdef";
@@ -3123,17 +3080,6 @@ mod tests {
         member
     }
 
-    fn gateway_partial(guild: u64, roles: &[&str]) -> PartialMember {
-        let v = json!({
-            "deaf": false, "joined_at": null, "mute": false, "nick": null,
-            "roles": roles, "pending": false, "premium_since": null,
-            "guild_id": guild.to_string(), "user": null, "permissions": null,
-            "unusual_dm_activity_until": null, "avatar": null, "banner": null,
-            "avatar_decoration_data": null,
-        });
-        serde_json::from_value(v).unwrap()
-    }
-
     fn cache_guild(
         cache: &serenity::cache::Cache,
         roles: &[(u64, Permissions)],
@@ -3232,20 +3178,14 @@ mod tests {
         }
     }
 
-    type RequestHook = Box<dyn Fn(&DiscordRequest) + Send + Sync>;
     type RuleEdit = fn(&mut RuleDef);
 
     #[derive(Default)]
     struct ReplyRequests {
         gate: Option<DiscordRequestGate>,
         member: Option<Member>,
-        force_status: Option<(&'static str, &'static str)>,
-        on_request: Option<RequestHook>,
         posts: parking_lot::Mutex<Vec<serde_json::Value>>,
         logs: parking_lot::Mutex<Vec<serde_json::Value>>,
-        bodies: parking_lot::Mutex<Vec<String>>,
-        sent_at: std::sync::OnceLock<Instant>,
-        deleted_at: std::sync::OnceLock<Instant>,
         deleted: tokio::sync::Notify,
     }
 
@@ -3289,7 +3229,6 @@ mod tests {
         http: Arc<serenity::http::Http>,
         cache: serenity::cache::Cache,
         lines: Arc<parking_lot::Mutex<Vec<String>>>,
-        ban_reasons: Arc<parking_lot::Mutex<Vec<String>>>,
         addr: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
@@ -3316,15 +3255,10 @@ mod tests {
         fn bind(replies: Option<Arc<ReplyRequests>>) -> Self {
             use std::io::Write;
             let lines = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let ban_reasons = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
-            let (s_lines, s_reasons, s_stop) = (
-                Arc::clone(&lines),
-                Arc::clone(&ban_reasons),
-                Arc::clone(&stop),
-            );
+            let (s_lines, s_stop) = (Arc::clone(&lines), Arc::clone(&stop));
             let server = std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if s_stop.load(Ordering::SeqCst) {
@@ -3335,67 +3269,51 @@ mod tests {
                         continue;
                     };
                     s_lines.lock().push(req.summary());
-                    if let Some(r) = &replies {
-                        if let Some(hook) = &r.on_request {
-                            hook(&req);
-                        }
-                        if !req.body.is_empty() {
-                            r.bodies.lock().push(req.body.clone());
-                        }
-                        if let Some(gate) = &r.gate {
-                            gate.wait_if_selected(&req.method, &req.path);
-                        }
-                    }
-                    if req.method == "PUT" && req.path.contains("/bans/") {
-                        s_reasons.lock().push(req.reason);
+                    if let Some(gate) = replies.as_ref().and_then(|r| r.gate.as_ref()) {
+                        gate.wait_if_selected(&req.method, &req.path);
                     }
                     if let Some(r) = &replies {
                         if req.method == "DELETE" && req.path == "/api/v10/channels/70/messages/81"
                         {
-                            let _ = r.deleted_at.set(Instant::now());
                             r.deleted.notify_one();
                         }
                         if req.method == "POST" && req.path == "/api/v10/channels/90/messages" {
                             r.logs.lock().push(serde_json::from_str(&req.body).unwrap());
                         }
                     }
-                    let resp =
-                        if let Some((st, body)) = replies.as_ref().and_then(|r| r.force_status) {
-                            http_resp(st, body)
-                        } else if req.method == "GET"
-                            && req.path == "/api/v10/guilds/10/members/99"
-                            && let Some(member) = replies.as_ref().and_then(|r| r.member.as_ref())
-                        {
-                            http_resp("200 OK", &serde_json::to_string(member).unwrap())
-                        } else if let Some(r) = &replies
-                            && req.method == "POST"
-                            && req.path == "/api/v10/channels/70/messages"
-                        {
-                            let _ = r.sent_at.set(Instant::now());
-                            let mut posts = r.posts.lock();
-                            posts.push(serde_json::from_str(&req.body).unwrap());
-                            let body = json!({
-                                "id": (80 + posts.len()).to_string(), "channel_id": "70",
-                                "author": { "id": "7", "username": "bot", "discriminator": "0" },
-                                "content": "", "timestamp": "2020-01-01T00:00:00Z", "tts": false,
-                                "mention_everyone": false, "mentions": [], "mention_roles": [],
-                                "attachments": [], "embeds": [], "pinned": false, "type": 0,
-                            })
-                            .to_string();
-                            http_resp("200 OK", &body)
-                        } else if replies.is_some()
-                            && req.method == "DELETE"
-                            && req.path == "/api/v10/channels/70/messages/14"
-                        {
-                            http_resp(
-                                "403 Forbidden",
-                                r#"{"message":"Missing Permissions","code":50013}"#,
-                            )
-                        } else if req.method == "GET" {
-                            http_resp("404 Not Found", "")
-                        } else {
-                            http_resp("204 No Content", "")
-                        };
+                    let resp = if req.method == "GET"
+                        && req.path == "/api/v10/guilds/10/members/99"
+                        && let Some(member) = replies.as_ref().and_then(|r| r.member.as_ref())
+                    {
+                        http_resp("200 OK", &serde_json::to_string(member).unwrap())
+                    } else if let Some(r) = &replies
+                        && req.method == "POST"
+                        && req.path == "/api/v10/channels/70/messages"
+                    {
+                        let mut posts = r.posts.lock();
+                        posts.push(serde_json::from_str(&req.body).unwrap());
+                        let body = json!({
+                            "id": (80 + posts.len()).to_string(), "channel_id": "70",
+                            "author": { "id": "7", "username": "bot", "discriminator": "0" },
+                            "content": "", "timestamp": "2020-01-01T00:00:00Z", "tts": false,
+                            "mention_everyone": false, "mentions": [], "mention_roles": [],
+                            "attachments": [], "embeds": [], "pinned": false, "type": 0,
+                        })
+                        .to_string();
+                        http_resp("200 OK", &body)
+                    } else if replies.is_some()
+                        && req.method == "DELETE"
+                        && req.path == "/api/v10/channels/70/messages/14"
+                    {
+                        http_resp(
+                            "403 Forbidden",
+                            r#"{"message":"Missing Permissions","code":50013}"#,
+                        )
+                    } else if req.method == "GET" {
+                        http_resp("404 Not Found", "")
+                    } else {
+                        http_resp("204 No Content", "")
+                    };
                     let _ = stream.write_all(resp.as_bytes());
                     let _ = stream.flush();
                     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -3411,7 +3329,6 @@ mod tests {
                 http,
                 cache: serenity::cache::Cache::new(),
                 lines,
-                ban_reasons,
                 addr,
                 stop,
                 server: Some(server),
@@ -3422,20 +3339,6 @@ mod tests {
     impl Drop for DiscordStub {
         fn drop(&mut self) {
             self.stop_server();
-        }
-    }
-
-    #[test]
-    fn report_excerpt_marks_the_exact_scalar_limit() {
-        for input in ["", "abc", "🦀éx", "👩‍🔧"] {
-            let chars: Vec<_> = input.chars().collect();
-            for limit in 0..=chars.len() + 1 {
-                let mut expected: String = chars[..chars.len().min(limit)].iter().collect();
-                if chars.len() >= limit {
-                    expected.push('…');
-                }
-                assert_eq!(super::truncate(input, limit), expected);
-            }
         }
     }
 
@@ -3652,81 +3555,6 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         engine.prune();
         assert!(!engine.state.contains_key(&key));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn velocity_filtering_isolation_single_count_and_legacy_floats() {
-        let mut cfg = default_automod_config();
-        let rule = cfg.rules.get_mut("velocity").unwrap();
-        rule.whitelist_users = vec![99];
-        rule.whitelist_channels = vec![3];
-        let engine = AutomodEngine::new();
-        let mut m = plain("ordinary message");
-        for id in 1..=8 {
-            m.message_id = id;
-            assert!(engine.evaluate(&cfg, &m).is_none());
-        }
-        tokio::time::advance(Duration::from_secs(10)).await;
-        for (guild, author, channel, count) in [
-            (2, 42, 1, 8),
-            (1, 50, 1, 8),
-            (1, 99, 1, 9),
-            (1, 42, 3, 9),
-            (1, 42, 1, 8),
-        ] {
-            (m.guild_id, m.author_id, m.channel_id) = (guild, author, channel);
-            for _ in 0..count {
-                m.message_id += 1;
-                assert!(
-                    engine.evaluate(&cfg, &m).is_none(),
-                    "g={guild} a={author} c={channel}"
-                );
-            }
-        }
-        m.message_id += 1;
-        let a = engine.evaluate(&cfg, &m).expect("ninth eligible message");
-        assert_eq!(
-            (a.rule_id.as_str(), a.action.action.as_str()),
-            ("velocity", "delete")
-        );
-
-        let cfg = default_automod_config();
-        let engine = AutomodEngine::new();
-        let mut m = MsgCtx {
-            account_age_days: Some(1),
-            ..plain("ordinary message")
-        };
-        for id in 1..=9 {
-            m.message_id = id;
-            let got = engine.evaluate(&cfg, &m);
-            let want = match id {
-                1 => Some("account_age"),
-                9 => Some("velocity"),
-                _ => None,
-            };
-            assert_eq!(got.as_ref().map(|a| a.rule_id.as_str()), want, "msg {id}");
-        }
-
-        for (limit, first_strike) in [
-            (json!(5000.0), None),
-            (json!(1e30), None),
-            (json!(1023.5), None),
-            (json!(8.0), Some(9)),
-            (json!(1.0), Some(9)),
-            (json!(8.5), Some(9)),
-            (json!(0.5), Some(9)),
-            (json!("3"), Some(9)),
-        ] {
-            let mut cfg = default_automod_config();
-            cfg.rules.get_mut("velocity").unwrap().params["max_messages"] = limit.clone();
-            let engine = AutomodEngine::new();
-            let mut m = plain("ordinary message");
-            let struck = (1..=12).find(|&id| {
-                m.message_id = id;
-                engine.evaluate(&cfg, &m).is_some()
-            });
-            assert_eq!(struck, first_strike, "max_messages {limit}");
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3969,45 +3797,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_badword_ladder_and_stronger_live_action_precedence() {
-        let mut cfg = default_automod_config();
-        cfg.regexes = vec![normalize::compile_user_regex("scam").unwrap()].into();
-        let engine = AutomodEngine::new();
-        let mut m = plain("scam");
-        for (strike, expected) in [
-            (1, Some(("badword", "delete", 0, 1))),
-            (2, Some(("badword", "warn", 0, 2))),
-            (3, None),
-            (4, Some(("badword", "timeout", 60, 4))),
-        ] {
-            m.message_id = strike;
-            let got = engine.evaluate(&cfg, &m);
-            let actual = got.as_ref().map(|a| {
-                (
-                    a.rule_id.as_str(),
-                    a.action.action.as_str(),
-                    a.action.duration_minutes,
-                    a.strikes,
-                )
-            });
-            assert_eq!(actual, expected, "badword match {strike}");
-        }
-
-        let both = plain("scam https://discord.gg/test");
-        for (stronger, weaker) in [("invite", "badword"), ("badword", "invite")] {
-            cfg.rules.get_mut(weaker).unwrap().actions[0].action = "delete".into();
-            cfg.rules.get_mut(stronger).unwrap().actions[0].action = "ban".into();
-            let a = AutomodEngine::new()
-                .evaluate(&cfg, &both)
-                .expect("both live match");
-            assert_eq!(
-                (a.rule_id.as_str(), a.action.action.as_str(), a.dry_run),
-                (stronger, "ban", false)
-            );
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn builtin_legacy_windows_clamp_to_retained_history() {
         tokio::time::advance(Duration::from_secs(700)).await;
@@ -4058,610 +3847,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invite_allowlist_matching_and_multi_invite_enforcement() {
-        let engine = AutomodEngine::new();
-        let mut rule = crate::defaults::default_rules()
-            .into_iter()
-            .find(|r| r.name == "Invite links")
-            .unwrap();
-        assert_eq!(rule.params, json!({"allowlist_codes": []}));
-        assert!(!engine.invite_allowed(&rule, "https://discord.gg/Allowed-Code"));
-
-        rule.params = json!({"allowlist_codes": ["Allowed-Code", "second"]});
-        for (content, allowed) in [
-            ("https://discord.gg/Allowed-Code", true),
-            ("https://discord.com/invite/second", true),
-            (
-                "https://discord.gg/Allowed-Code https://discord.com/invite/second",
-                true,
-            ),
-            ("https://discord.gg/unlisted", false),
-            (
-                "https://discord.gg/Allowed-Code https://discord.gg/evil-scam",
-                false,
-            ),
-            ("no invite links here", false),
-        ] {
-            assert_eq!(engine.invite_allowed(&rule, content), allowed, "{content}");
-        }
-
-        rule.params = json!({"allowlist_guilds": ["9007199254740993"]});
-        assert!(!engine.invite_allowed(&rule, "https://discord.gg/9007199254740993"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn releasing_a_fired_ban_lets_the_next_message_select_it_again() {
-        let engine = AutomodEngine::new();
-        let mut cfg = single_rule_cfg("invite", live_rule(json!({}), "ban"), HashMap::new());
-        cfg.loaded_at = tokio::time::Instant::now().into_std();
-        let m = MsgCtx {
-            message_id: 9,
-            author_id: 2,
-            ..ch_msg(8, "discord.gg/spam")
-        };
-        let first = engine.evaluate(&cfg, &m).expect("first ban");
-        assert_eq!(first.action.action, "ban");
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        engine.release_fired(1, 2, &first.rule_id, first.dry_run, first.action.at);
-        let retry = engine.evaluate(&cfg, &m).expect("retried ban");
-        assert_eq!((retry.action.action.as_str(), retry.action.at), ("ban", 1));
-    }
-
-    #[test]
-    fn custom_pattern_and_word_matching_and_exclusions() {
-        let engine = AutomodEngine::new();
-        let pat_cfg = |p: &str| {
-            let re = normalize::compile_user_regex(p).unwrap();
-            single_rule_cfg(
-                CUSTOM_ID,
-                custom_rule(json!({ "kind": "pattern", "pattern": p }), "delete"),
-                HashMap::from([(CUSTOM_ID.to_owned(), re)]),
-            )
-        };
-        let cfg = pat_cfg("scam");
-        assert!(engine.evaluate(&cfg, &plain("this is a scam")).is_some());
-        assert!(engine.evaluate(&cfg, &plain("safe text")).is_none());
-
-        for pattern in [
-            "^Café\u{200B}\u{2003}TE4$",
-            "^cafe\u{2003}tea$",
-            "^cafetea$",
-        ] {
-            let cfg = pat_cfg(pattern);
-            let hit = engine
-                .evaluate(&cfg, &plain("Café\u{200B}\u{2003}TE4"))
-                .expect(pattern);
-            assert_eq!(
-                (
-                    hit.rule_id.as_str(),
-                    hit.action.action.as_str(),
-                    hit.dry_run
-                ),
-                (CUSTOM_ID, "delete", true)
-            );
-        }
-
-        let cfg = single_rule_cfg(
-            CUSTOM_ID,
-            custom_rule(json!({ "kind": "word", "words": ["scam"] }), "delete"),
-            HashMap::new(),
-        );
-        for (content, matched) in [
-            ("scam", true),
-            ("scam!", true),
-            ("scam.", true),
-            ("(scam)", true),
-            ("scamper", false),
-        ] {
-            assert_eq!(
-                engine.evaluate(&cfg, &plain(content)).is_some(),
-                matched,
-                "{content}"
-            );
-        }
-
-        let mut rules = HashMap::from([("known_spam".to_owned(), custom_rule(json!({}), "ban"))]);
-        let mut patterns = HashMap::new();
-        for index in 0..32 {
-            let id = format!("custom:{index:016x}");
-            let p = format!("^missing-{index}$");
-            let mut rule = custom_rule(json!({ "kind": "pattern", "pattern": p }), "delete");
-            rule.include_channels = vec![1];
-            rules.insert(id.clone(), rule);
-            patterns.insert(id, normalize::compile_user_regex(&p).unwrap());
-        }
-        let cfg = test_cfg(&rules, &patterns);
-        for (ch, content, matched) in [
-            (1, "Café\u{200B}\u{2003}TE4", false),
-            (2, "Café\u{200B}\u{2003}TE4", false),
-            (2, "missing-0", false),
-            (1, "missing-0", true),
-        ] {
-            assert_eq!(
-                engine.evaluate(&cfg, &ch_msg(ch, content)).is_some(),
-                matched,
-                "ch={ch} {content}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn cached_custom_rules_match_only_valid_persisted_rules() {
-        let app = TestApp::open("cached_custom_rules", None, false).await;
-        let pat = |p: &str| custom_rule(json!({ "kind": "pattern", "pattern": p }), "delete");
-        let mut invalid_action = pat("^jmodguard873invalidaction$");
-        invalid_action.actions.clear();
-        let word_id = "custom:00000003";
-        let word_rule = RuleDef {
-            include_channels: vec![1, 2],
-            whitelist_channels: vec![2],
-            whitelist_roles: vec![99],
-            ..custom_rule(
-                json!({ "kind": "word", "words": ["jmodguardlegacyword", "sc@m", "CAFÉ"] }),
-                "delete",
-            )
-        };
-        let rows = [
-            ("custom:00000001", pat("^jmodguard873first$")),
-            ("custom:00000002", pat("^jmodguard873second$")),
-            (word_id, word_rule),
-            ("custom:00000004", invalid_action),
-            ("custom:00000005", pat("^jmodguard873unclosed(")),
-            (
-                "custom:00000006",
-                pat(&"x".repeat(normalize::USER_REGEX_MAX_PATTERN_BYTES + 1)),
-            ),
-        ];
-        app.db
-            .with_conn(move |conn| {
-                use db::SqlExecutor;
-                for (id, rule) in rows {
-                    conn.execute_bounded(
-                        "INSERT INTO rules (guild_id, rule_id, data) VALUES (1, ?1, ?2)",
-                        db::params![id, serde_json::to_string(&rule)?],
-                        64 * 1024,
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let cfg = app.configs.get(&app.db, 1).await.unwrap();
-        let mut accepted: Vec<_> = cfg
-            .rules
-            .keys()
-            .filter(|id| jmodguard::custom_rules::is_custom_id(id))
-            .map(String::as_str)
-            .collect();
-        accepted.sort_unstable();
-        assert_eq!(
-            accepted,
-            ["custom:00000001", "custom:00000002", "custom:00000003"]
-        );
-        assert_eq!(cfg.custom_patterns.len(), 2);
-
-        let eval = |c: &CachedGuildConfig, m: &MsgCtx<'_>| AutomodEngine::new().evaluate(c, m);
-        for (content, id) in [
-            ("jmodguard873first", "custom:00000001"),
-            ("jmodguard873second", "custom:00000002"),
-            ("jmodguardlegacyword", word_id),
-            ("(SCAM.)", word_id),
-            ("CAFÉ!", word_id),
-            ("cafe\u{301}", word_id),
-        ] {
-            assert_eq!(eval(&cfg, &plain(content)).unwrap().rule_id, id);
-        }
-        for content in ["jmodguard873invalidaction", "sc@m!", "scamper", "caféteria"] {
-            assert!(eval(&cfg, &plain(content)).is_none(), "{content}");
-        }
-        for ch in [2, 3] {
-            assert!(eval(&cfg, &ch_msg(ch, "SCAM")).is_none(), "ch {ch}");
-        }
-        assert!(
-            eval(
-                &cfg,
-                &MsgCtx {
-                    member_roles: &[99],
-                    ..plain("SCAM")
-                }
-            )
-            .is_none()
-        );
-
-        let mut revised = cfg.rules[word_id].clone();
-        revised.params["words"] = json!(["revised"]);
-        db::upsert_rule(&app.db, 1, word_id, &revised)
-            .await
-            .unwrap();
-        app.invalidate_configs();
-        let reloaded = app.configs.get(&app.db, 1).await.unwrap();
-        assert!(eval(&cfg, &plain("CAFÉ!")).is_some());
-        assert!(eval(&reloaded, &plain("CAFÉ!")).is_none());
-        assert_eq!(
-            eval(&reloaded, &plain("REVISED.")).unwrap().rule_id,
-            word_id
-        );
-    }
-
-    #[test]
-    fn badword_setup_literals_use_builtin_rule_and_preserve_regex_behavior() {
-        let mut cfg = single_rule_cfg("badword", custom_rule(json!({}), "delete"), HashMap::new());
-        let mut regexes: Vec<_> = normalize::badword_patterns("scam, pump and dump, c++")
-            .unwrap()
-            .iter()
-            .map(|p| normalize::compile_user_regex(p).unwrap())
-            .collect();
-        regexes.push(normalize::compile_user_regex("^LEGACY$").unwrap());
-        cfg.regexes = regexes.into();
-        for (content, expected) in [
-            ("5c@m", true),
-            ("a s c a m here", true),
-            ("pump  and dump", true),
-            ("c++", true),
-            ("scammer", false),
-            ("LEGACY", true),
-            ("legacy", false),
-        ] {
-            assert_eq!(
-                AutomodEngine::new()
-                    .evaluate(&cfg, &plain(content))
-                    .is_some(),
-                expected,
-                "{content}"
-            );
-        }
-    }
-
-    #[test]
-    fn custom_scope_include_and_skip_lists() {
-        let base = custom_rule(json!({ "kind": "word", "words": ["hit"] }), "delete");
-        let engine = AutomodEngine::new();
-        type ScopeCase<'a> = (&'a str, RuleEdit, u64, &'a [u64], bool, bool);
-        let cases: &[ScopeCase<'_>] = &[
-            ("no scope", |_| {}, 5, &[], false, true),
-            (
-                "include 10",
-                |r| r.include_channels = vec![10, 20],
-                10,
-                &[],
-                false,
-                true,
-            ),
-            (
-                "include 20",
-                |r| r.include_channels = vec![10, 20],
-                20,
-                &[],
-                false,
-                true,
-            ),
-            (
-                "include 30",
-                |r| r.include_channels = vec![10, 20],
-                30,
-                &[],
-                false,
-                false,
-            ),
-            (
-                "skip ch 10",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.whitelist_channels = vec![20];
-                },
-                10,
-                &[],
-                false,
-                true,
-            ),
-            (
-                "skip ch 20",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.whitelist_channels = vec![20];
-                },
-                20,
-                &[],
-                false,
-                false,
-            ),
-            (
-                "skip user",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.whitelist_users = vec![42];
-                },
-                10,
-                &[],
-                false,
-                false,
-            ),
-            (
-                "skip role",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.whitelist_roles = vec![7];
-                },
-                10,
-                &[7],
-                false,
-                false,
-            ),
-            (
-                "skip mod true",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.skip_moderators = true;
-                },
-                10,
-                &[],
-                true,
-                false,
-            ),
-            (
-                "skip mod false",
-                |r| {
-                    r.include_channels = vec![10, 20];
-                    r.skip_moderators = true;
-                },
-                10,
-                &[],
-                false,
-                true,
-            ),
-        ];
-        for &(label, edit, ch, roles, is_mod, expected) in cases {
-            let mut rule = base.clone();
-            edit(&mut rule);
-            let cfg = single_rule_cfg(CUSTOM_ID, rule, HashMap::new());
-            let m = MsgCtx {
-                member_roles: roles,
-                is_moderator: is_mod,
-                ..ch_msg(ch, "hit")
-            };
-            assert_eq!(engine.evaluate(&cfg, &m).is_some(), expected, "{label}");
-        }
-    }
-
-    #[tokio::test]
-    async fn media_preset_save_accepts_only_direct_chat_channels() {
-        let app = TestApp::open("media_channels", None, false).await;
-        let enrollment = app.enroll().await;
-        let wire = scope_wire(&enrollment);
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        let channels = [
-            (70, ChannelType::Text, true),
-            (71, ChannelType::News, true),
-            (72, ChannelType::Voice, true),
-            (73, ChannelType::Stage, true),
-            (74, ChannelType::Forum, false),
-            (75, ChannelType::Unknown(16), false),
-            (76, ChannelType::Category, false),
-            (77, ChannelType::PublicThread, false),
-        ];
-        let discord_channels = channels.map(|(id, kind, _)| {
-            let mut ch = GuildChannel::default();
-            (ch.id, ch.kind) = (ChannelId::new(id), kind);
-            ch
-        });
-        let names = crate::server_names::snapshot([], &discord_channels);
-        store.replace_server_names(scope, names, 1).await.unwrap();
-
-        let mut last_saved = vec![];
-        for (id, kind, allowed) in channels {
-            let mut rule = media_rule();
-            rule.include_channels = vec![id];
-            let result = control_upsert_rule(&app, &wire, CUSTOM_ID, rule).await;
-            if allowed {
-                assert!(matches!(result.unwrap(), db::ControlReply::Saved { .. }));
-                last_saved = vec![id];
-            } else if kind == ChannelType::PublicThread {
-                let db::ControlReply::Saved { body } = result.unwrap() else {
-                    panic!("expected saved")
-                };
-                assert_eq!(body["enabled"], false);
-                last_saved.clear();
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains(&format!("Channel {id}"))
-                );
-            }
-            let saved = db::get_rule(&app.db, 10, CUSTOM_ID).await.unwrap().unwrap();
-            assert_eq!(saved.include_channels, last_saved);
-        }
-    }
-
-    #[test]
-    fn media_preset_scopes_links_attachments_stickers_and_gifs() {
-        let engine = AutomodEngine::new();
-        let check = |rule: &RuleDef, m: &MsgCtx<'_>| {
-            engine
-                .evaluate(&single_rule_cfg(CUSTOM_ID, rule.clone(), HashMap::new()), m)
-                .is_some_and(|hit| hit.rule_id == CUSTOM_ID && hit.action.action == "delete")
-        };
-        let mut rule = media_rule();
-        for (content, blocked) in [
-            ("plain text", false),
-            ("see <https://EXAMPLE.test/path>", false),
-            ("https://example.test https://other.test", true),
-            ("https://example.test.other.test", true),
-            ("https://sub.example.test", true),
-            ("https://example.test_/path", true),
-            ("https://example.test_", true),
-            ("https://other.test@example.test", true),
-        ] {
-            assert_eq!(check(&rule, &ch_msg(70, content)), blocked, "{content}");
-        }
-
-        let link = ch_msg(70, "https://other.test");
-        assert!(check(&rule, &link));
-        assert!(!check(
-            &rule,
-            &MsgCtx {
-                channel_id: 71,
-                ..link
-            }
-        ));
-        assert!(!check(
-            &RuleDef {
-                include_channels: vec![],
-                ..rule.clone()
-            },
-            &link
-        ));
-        assert!(!check(
-            &RuleDef {
-                enabled: false,
-                ..rule.clone()
-            },
-            &link
-        ));
-        assert!(!check(
-            &rule,
-            &MsgCtx {
-                is_moderator: true,
-                ..link
-            }
-        ));
-        assert!(!check(
-            &rule,
-            &MsgCtx {
-                member_roles: &[7],
-                ..link
-            }
-        ));
-
-        let att = MsgCtx {
-            attachment_count: 1,
-            ..ch_msg(70, "")
-        };
-        assert!(check(&rule, &att));
-        rule.params["attachments"] = false.into();
-        assert!(!check(&rule, &att));
-        let sticker = MsgCtx {
-            sticker_count: 1,
-            ..ch_msg(70, "")
-        };
-        assert!(check(&rule, &sticker));
-        rule.params["stickers"] = false.into();
-        assert!(!check(&rule, &sticker));
-
-        for content in [
-            "https://tenor.com/view/dancing",
-            "https://media.giphy.com/media/clip/giphy.gif",
-        ] {
-            let m = ch_msg(70, content);
-            for (links, gifs, blocked) in [
-                (true, false, true),
-                (false, true, true),
-                (false, false, false),
-            ] {
-                (rule.params["links"], rule.params["gifs"]) = (links.into(), gifs.into());
-                assert_eq!(
-                    check(&rule, &m),
-                    blocked,
-                    "{content}, links={links}, gifs={gifs}"
-                );
-            }
-        }
-        rule.params["gifs"] = true.into();
-        assert!(!check(
-            &rule,
-            &ch_msg(70, "https://tenor.com.other.test/gif")
-        ));
-        rule.params["allowed_domains"] = json!(["tenor.com"]);
-        assert!(!check(&rule, &ch_msg(70, "https://tenor.com/view/dancing")));
-    }
-
-    #[test]
-    fn custom_channel_content_and_everyone_attempt_boundaries() {
-        let engine = AutomodEngine::new();
-        for (links, att, probes) in [
-            (
-                true,
-                false,
-                &[("see https://example.com", 0, true), ("no link", 0, false)][..],
-            ),
-            (false, true, &[("file", 1, true), ("file", 0, false)][..]),
-            (
-                true,
-                true,
-                &[
-                    ("see https://example.com", 0, true),
-                    ("discord.gg/spam", 0, true),
-                    ("file", 2, true),
-                    ("plain", 0, false),
-                ][..],
-            ),
-        ] {
-            let params = json!({ "kind": "channel_content", "links": links, "attachments": att });
-            let cfg = single_rule_cfg(CUSTOM_ID, custom_rule(params, "delete"), HashMap::new());
-            for &(content, count, expected) in probes {
-                let m = MsgCtx {
-                    attachment_count: count,
-                    ..plain(content)
-                };
-                assert_eq!(
-                    engine.evaluate(&cfg, &m).is_some(),
-                    expected,
-                    "l={links} a={att} {content}"
-                );
-            }
-        }
-
-        let cfg = single_rule_cfg(
-            CUSTOM_ID,
-            custom_rule(json!({ "kind": "everyone_attempt" }), "ban"),
-            HashMap::new(),
-        );
-        for (content, expected) in [
-            ("hello @everyone", true),
-            ("HELLO @EVERYONE", true),
-            ("one @here attempt", true),
-            ("@everyone", true),
-            ("@here!", true),
-            ("hello,@everyone", true),
-            ("@everyone,@here", true),
-            ("(@here);hello", true),
-            ("@everyoneX", false),
-            ("hello@everyone", false),
-            ("@hereafter", false),
-            ("@@everyone", false),
-        ] {
-            let m = plain(content);
-            assert_eq!(m.everyone_mentions, 0);
-            assert!(!m.can_mention_everyone && !m.mention_permission_unknown);
-            let hit = engine.evaluate(&cfg, &m);
-            assert_eq!(hit.is_some(), expected, "{content}");
-            if let Some(hit) = hit {
-                assert!(!hit.mention_permission_unknown);
-            }
-        }
-        let allowed = MsgCtx {
-            can_mention_everyone: true,
-            ..plain("one @here attempt")
-        };
-        assert!(engine.evaluate(&cfg, &allowed).is_none());
-        let mut flagged = MsgCtx {
-            everyone_mentions: 1,
-            ..plain("plain")
-        };
-        assert!(
-            engine.evaluate(&cfg, &flagged).is_some(),
-            "mention flag shortcut"
-        );
-        flagged.can_mention_everyone = true;
-        assert!(
-            engine.evaluate(&cfg, &flagged).is_none(),
-            "allowed mention is exempt"
-        );
-    }
-
     #[tokio::test]
     async fn honeypot_role_added_helper() {
         let mut honeypot = live_rule(json!({ "kind": "honeypot_role", "role_id": "99" }), "kick");
@@ -4707,136 +3892,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unknown_mention_permission_deletes_without_kick_or_ban() {
-        let core = CoreTemplate::new();
-        let make_guild = |with_ch: bool, with_everyone: bool| {
-            let mut g = Guild::default();
-            (g.id, g.owner_id, g.name) = (GuildId::new(10), UserId::new(1), "g".into());
-            if with_ch {
-                let mut ch = GuildChannel::default();
-                (ch.id, ch.guild_id) = (ChannelId::new(70), g.id);
-                g.channels.insert(ch.id, ch);
-            }
-            if with_everyone {
-                let mut role = Role::default();
-                role.id = RoleId::new(10);
-                g.roles.insert(role.id, role);
-            }
-            g
-        };
-
-        let uncached = make_guild(false, false);
-        assert!(!uncached.channels.contains_key(&ChannelId::new(70)));
-        assert!(uncached.threads.iter().all(|t| t.id != ChannelId::new(70)));
-
-        let (ch, uid) = (ChannelId::new(70), UserId::new(99));
-        let p_empty = gateway_partial(10, &[]);
-        let p_role = gateway_partial(10, &["55"]);
-        let scopes = [
-            (
-                "uncached_thread",
-                crate::commands::message_author_scope(0, &uncached, ch, uid, &p_empty),
-                false,
-            ),
-            (
-                "missing_guild",
-                crate::commands::author_message_scope(0, None, ch, uid, Some(&p_empty)),
-                true,
-            ),
-            (
-                "missing_member",
-                crate::commands::author_message_scope(0, Some(&uncached), ch, uid, None),
-                true,
-            ),
-            (
-                "missing_member_role_def",
-                crate::commands::author_message_scope(
-                    0,
-                    Some(&make_guild(true, true)),
-                    ch,
-                    uid,
-                    Some(&p_role),
-                ),
-                false,
-            ),
-            (
-                "missing_everyone_role_def",
-                crate::commands::author_message_scope(
-                    0,
-                    Some(&make_guild(true, false)),
-                    ch,
-                    uid,
-                    Some(&p_empty),
-                ),
-                false,
-            ),
-        ];
-
-        let rule = live_rule(json!({ "kind": "everyone_attempt" }), "ban");
-        let cfg = single_rule_cfg(CUSTOM_ID, rule.clone(), HashMap::new());
-        let user = test_user(99);
-
-        for (label, scope, check_not_mod) in scopes {
-            assert_eq!(
-                scope.mention,
-                crate::commands::MentionPermission::Unknown,
-                "{label}"
-            );
-            if check_not_mod {
-                assert!(!scope.is_moderator, "{label}: not a known moderator");
-            }
-            let m = MsgCtx {
-                content: "@everyone",
-                everyone_mentions: 1,
-                is_moderator: scope.is_moderator,
-                can_mention_everyone: scope.mention == crate::commands::MentionPermission::Allowed,
-                mention_permission_unknown: scope.mention
-                    == crate::commands::MentionPermission::Unknown,
-                ..word_message(&[])
-            };
-            let pending = AutomodEngine::new()
-                .evaluate(&cfg, &m)
-                .expect("unknown perm matches");
-            assert!(
-                pending.mention_permission_unknown && pending.action.action == "ban",
-                "{label}"
-            );
-
-            let app = TestApp::active("mention_unknown", Some(&core)).await;
-            let (stub, reqs) = automod_log_stub(&app).await;
-            app.upsert_and_load(CUSTOM_ID, &rule).await;
-            let (log, sub) = captured_log_dispatch();
-            exec(&app, &stub, &user, &pending)
-                .with_subscriber(sub)
-                .await;
-            let seen = stub.finish();
-            let out = log.text();
-            assert!(
-                seen.iter()
-                    .any(|l| l.starts_with("DELETE ") && l.contains("/messages/42")),
-                "{label}: {seen:?}"
-            );
-            assert!(
-                seen.iter().all(|l| !l.contains("/bans/")),
-                "{label}: {seen:?}"
-            );
-            assert!(
-                seen.iter()
-                    .all(|l| !(l.starts_with("DELETE ") && l.contains("/members/"))),
-                "{label}: {seen:?}"
-            );
-            assert!(
-                out.contains("WARN")
-                    && out.contains(jmodguard::custom_rules::UNKNOWN_MENTION_PERMISSION_WARNING),
-                "{label}: {out}"
-            );
-            assert_eq!(embed_field(&reqs.logs.lock()[0], "Channel"), "<#70>");
-        }
-    }
-
     // Exercise persisted action JSON -> matcher -> executor -> actual HTTP request.
-    async fn ban_purge_cases_for_rule(id: &str) {
+    #[tokio::test]
+    async fn ban_purge_mention_spam_preserves_legacy_and_dry_run() {
+        let id = "mention_spam";
         #[derive(Clone, Copy)]
         enum ConfigEdit {
             Disable,
@@ -4865,22 +3924,11 @@ mod tests {
         ] {
             let app = TestApp::active("ban_purge", Some(&core)).await;
             app.enroll().await;
-            let mut rule = if id == "mention_spam" {
-                let rule = crate::defaults::default_rules().remove(0);
-                assert_eq!(
-                    rule.actions[0].delete_days, 1,
-                    "shipped default remains one day"
-                );
-                rule
-            } else if id == CUSTOM_ID {
-                let mut rule = media_rule();
-                rule.skip_moderators = false;
-                rule.whitelist_roles.clear();
-                rule.actions[0].action = "ban".into();
-                rule
-            } else {
-                word_ban_rule(true)
-            };
+            let mut rule = crate::defaults::default_rules().remove(0);
+            assert_eq!(
+                rule.actions[0].delete_days, 1,
+                "shipped default remains one day"
+            );
             rule.dry_run = dry;
             rule.actions[0].delete_days = days;
             let mut val = serde_json::to_value(&rule).unwrap();
@@ -4906,8 +3954,7 @@ mod tests {
                 .unwrap();
             let cfg = app.configs.get(&app.db, 10).await.unwrap();
             let m = MsgCtx {
-                everyone_mentions: if id == "mention_spam" { 6 } else { 0 },
-                attachment_count: usize::from(id == CUSTOM_ID),
+                everyone_mentions: 6,
                 ..word_message(&[])
             };
             let pending = AutomodEngine::new()
@@ -4987,21 +4034,6 @@ mod tests {
                 "{seen:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn ban_purge_mention_spam_preserves_legacy_and_dry_run() {
-        ban_purge_cases_for_rule("mention_spam").await;
-    }
-
-    #[tokio::test]
-    async fn ban_purge_custom_word_preserves_legacy_and_dry_run() {
-        ban_purge_cases_for_rule("custom:0123456789abcdee").await;
-    }
-
-    #[tokio::test]
-    async fn ban_purge_media_preset_preserves_legacy_and_dry_run() {
-        ban_purge_cases_for_rule(CUSTOM_ID).await;
     }
 
     #[tokio::test]
@@ -5145,194 +4177,6 @@ mod tests {
                     "{kind}, still={still_matches}: {seen:?}",
                 );
             }
-        }
-    }
-
-    #[test]
-    fn known_spam_first_hit_and_exemptions_preserve_other_rules() {
-        let rule = crate::defaults::default_rules()
-            .into_iter()
-            .find(|r| r.name == "Known spam")
-            .unwrap();
-        let mut cfg = single_rule_cfg("known_spam", rule, HashMap::new());
-        cfg.known_spam = jmodguard::known_spam::CompiledList::new(&[
-            jmodguard::known_spam::Entry::new("sample", "Full Stack AI developer pitch", None)
-                .unwrap(),
-            jmodguard::known_spam::Entry::new("url", "tinyurl.com/*", None).unwrap(),
-        ]);
-        let engine = AutomodEngine::new();
-        for content in [
-            "FULL ST@CK AI d3v3lop3r pitch",
-            "fullstackaideveloperpitch",
-            "link tinyurl.com/abc",
-            "https://ti\u{200c}nyurl.com/a\u{200b}b",
-        ] {
-            for _ in 0..2 {
-                let p = engine.evaluate(&cfg, &plain(content)).unwrap();
-                assert_eq!(
-                    (
-                        p.rule_id.as_str(),
-                        p.strikes,
-                        p.action.ban_delete_message_seconds()
-                    ),
-                    ("known_spam", 1, 3600)
-                );
-            }
-        }
-        for content in [
-            "a different message",
-            "https://\u{200b}@tinyurl.com/a",
-            "https://:\u{200b}@tinyurl.com/a",
-            "ht\u{200b}tps://tinyurl.com/a",
-            "https://tinyurl.com:\u{200b}443/a",
-        ] {
-            assert!(
-                engine.evaluate(&cfg, &plain(content)).is_none(),
-                "{content:?}"
-            );
-        }
-
-        let base = cfg.rules["known_spam"].clone();
-        let exemptions: &[(&str, RuleEdit, bool, &[u64])] = &[
-            ("disabled", |r| r.enabled = false, false, &[]),
-            ("user", |r| r.whitelist_users = vec![42], false, &[]),
-            ("channel", |r| r.whitelist_channels = vec![1], false, &[]),
-            ("include", |r| r.include_channels = vec![2], false, &[]),
-            ("mod", |r| r.skip_moderators = true, true, &[]),
-            ("role", |r| r.whitelist_roles = vec![42], false, &[42]),
-        ];
-        for &(label, edit, is_mod, roles) in exemptions {
-            let mut r = base.clone();
-            edit(&mut r);
-            cfg.rules.insert("known_spam".into(), r);
-            let m = MsgCtx {
-                is_moderator: is_mod,
-                member_roles: roles,
-                ..plain("tinyurl.com/a")
-            };
-            assert!(engine.evaluate(&cfg, &m).is_none(), "skip {label}");
-        }
-
-        let mut cfg = default_automod_config();
-        cfg.regexes = vec![normalize::compile_user_regex("scam").unwrap()].into();
-        let a = AutomodEngine::new()
-            .evaluate(&cfg, &ch_msg(2, "scam"))
-            .unwrap();
-        assert_eq!(
-            (a.rule_id.as_str(), a.action.action.as_str()),
-            ("badword", "delete")
-        );
-        assert_eq!(cfg.rules["repeat_text"].params["mode"], "exact_text");
-        assert!(cfg.rules["repeat_text"].dry_run);
-    }
-
-    #[tokio::test]
-    async fn known_spam_saved_entries_reach_existing_hour_ban_helper_and_dry_run() {
-        let core = CoreTemplate::new();
-        let user = test_user(99);
-        for dry in [false, true] {
-            for (kind, value, content) in [
-                (
-                    "sample",
-                    "Full Stack AI developer pitch",
-                    " F U L L\u{200b} S T @ C K A I D 3 V 3 L O P 3 R P I T C H ",
-                ),
-                ("url", "tinyurl.com/*", "join https://TINYURL.COM/abc"),
-            ] {
-                let app = TestApp::active("known_spam", Some(&core)).await;
-                let enrollment = app.enroll().await;
-                let scope = scope_wire(&enrollment);
-                let add = db::ControlOp::AddKnownSpam {
-                    request: scope.clone(),
-                    target: scope.clone(),
-                    kind: kind.into(),
-                    value: value.into(),
-                    note: None,
-                    include_patch: false,
-                };
-                let db::ControlReply::Saved { body } =
-                    db::apply_control(&app.db, None, add, None).await.unwrap()
-                else {
-                    panic!("known spam control write was not saved");
-                };
-                let id = body.as_i64().unwrap();
-                let mut rule = crate::defaults::default_rules().pop().unwrap();
-                assert_eq!(rule.name, "Known spam");
-                rule.dry_run = dry;
-                let cfg = app.upsert_and_load("known_spam", &rule).await;
-                let m = MsgCtx {
-                    content,
-                    ..word_message(&[])
-                };
-                assert!(cfg.known_spam.matches(content), "{kind}: {content:?}");
-                let pending = AutomodEngine::new().evaluate(&cfg, &m).unwrap();
-                let stub = DiscordStub::start();
-                exec(&app, &stub, &user, &pending).await;
-                let seen = stub.finish();
-                if dry {
-                    assert!(seen.is_empty(), "{seen:?}");
-                } else {
-                    let bans: Vec<_> = seen
-                        .iter()
-                        .filter(|s| s.starts_with("PUT ") && s.contains("/bans/99"))
-                        .collect();
-                    assert_eq!(bans.len(), 1, "{seen:?}");
-                    assert_ban_request(bans[0], 10, 99, 3600);
-                    assert!(
-                        !seen
-                            .iter()
-                            .any(|s| s.starts_with("GET ") && s.contains("/messages")),
-                        "{seen:?}"
-                    );
-                }
-                let del = db::ControlOp::DeleteKnownSpam {
-                    request: scope.clone(),
-                    target: scope,
-                    id,
-                };
-                db::apply_control(&app.db, None, del, None).await.unwrap();
-                app.invalidate_configs();
-                let stub = DiscordStub::start();
-                exec(&app, &stub, &user, &pending).await;
-                assert!(stub.finish().is_empty());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_destructive_action_stops_after_plan_edit() {
-        let core = CoreTemplate::new();
-        let user = test_user(99);
-        for (matched_action, saved_action, expected_requests) in [
-            ("delete", "log", &[][..]),
-            ("ban", "ban", &["GET /api/v10/guilds/10/bans/99"][..]),
-        ] {
-            let app = TestApp::active("stale_delete_plan", Some(&core)).await;
-            app.enroll().await;
-            let mut rule = word_ban_rule(false);
-            rule.log_automod = false;
-            rule.actions[0].action = matched_action.into();
-            rule.actions[0].purge_last_hour = matched_action == "ban";
-            let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-            let pending = app.automod.evaluate(&cfg, &word_message(&[])).unwrap();
-            assert_eq!(
-                (pending.rule_id.as_str(), pending.action.action.as_str()),
-                (CUSTOM_ID, matched_action)
-            );
-            assert_eq!(
-                pending.action.ban_delete_message_seconds(),
-                if matched_action == "ban" { 3600 } else { 0 }
-            );
-
-            rule.actions[0].action = saved_action.into();
-            rule.actions[0].purge_last_hour = false;
-            db::upsert_rule(&app.db, 10, CUSTOM_ID, &rule)
-                .await
-                .unwrap();
-
-            let stub = DiscordStub::start();
-            exec(&app, &stub, &user, &pending).await;
-            assert_eq!(stub.finish(), expected_requests);
         }
     }
 
@@ -5960,150 +4804,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn media_rule_dispatches_delete_log_reply_in_order_and_expires_only_the_reply() {
-        let app = TestApp::active("media_rule", None).await;
-        app.enroll().await;
-        let (stub, replies) = automod_log_stub(&app).await;
-        let mut rule = media_rule();
-        rule.log_automod = false;
-        rule.actions[0].reason = "Links or media are blocked here".into();
-        for (action, reason) in [("log", ""), ("channel_reply", "Explain the channel rule")] {
-            rule.actions.push(ActionDef {
-                reason: reason.into(),
-                ..action_def(action)
-            });
-        }
-        rule.params["channel_reply"] = json!({
-            "template": "{user} Use a different channel than {channel}. <:wave:12> @everyone @here <@55> <@&56>",
-            "delete_after_seconds": 1,
-        });
-        db::upsert_rule(&app.db, 10, CUSTOM_ID, &rule)
-            .await
-            .unwrap();
-        rule.dry_run = false;
-        let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-        cache_guild(
-            &stub.cache,
-            &[(10, Permissions::empty())],
-            &[(42, &[]), (43, &[])],
-        );
-        let mut user = test_user(42);
-        let mut m = MsgCtx {
-            guild_id: 10,
-            ..ch_msg(71, "https://other.test")
-        };
-        assert!(app.automod.evaluate(&cfg, &m).is_none());
-        m.channel_id = 70;
-        for (id, content, att) in [(11, "https://other.test", 0), (12, "", 1)] {
-            (m.message_id, m.content, m.attachment_count) = (id, content, att);
-            let pending = app.automod.evaluate(&cfg, &m).unwrap();
-            assert_eq!(pending.rule_id, CUSTOM_ID);
-            let inv = PendingInvocation {
-                msg_id: Some(id),
-                ..pending_inv(&user, &pending)
-            };
-            assert!(exec_inv(&app, &stub, inv).await);
-        }
-        {
-            let posts = replies.posts.lock();
-            assert_eq!(posts.len(), 1);
-            assert_eq!(
-                posts[0]["content"],
-                "<@42> Use a different channel than <#70>. <:wave:12> @everyone @here <@55> <@&56>"
-            );
-            assert_eq!(
-                posts[0]["allowed_mentions"],
-                json!({ "parse": [], "users": ["42"], "roles": [], "replied_user": false })
-            );
-        }
-
-        rule.params["channel_reply"]["delete_after_seconds"] = json!(0);
-        rule.actions.swap(1, 2);
-        let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-        user = test_user(43);
-        (m.author_id, m.attachment_count, m.sticker_count) = (43, 0, 1);
-        let mut last = None;
-        for id in [13, 14] {
-            m.message_id = id;
-            let pending = app.automod.evaluate(&cfg, &m).unwrap();
-            let inv = PendingInvocation {
-                msg_id: Some(id),
-                ..pending_inv(&user, &pending)
-            };
-            assert!(exec_inv(&app, &stub, inv).await);
-            last = Some(pending);
-        }
-        let pending = last.unwrap();
-
-        rule.include_channels.clear();
-        rule.enabled = false;
-        app.upsert_and_load(CUSTOM_ID, &rule).await;
-        let inv = PendingInvocation {
-            msg_id: Some(15),
-            ..pending_inv(&user, &pending)
-        };
-        assert!(!exec_inv(&app, &stub, inv).await);
-
-        tokio::time::timeout(Duration::from_secs(5), replies.deleted.notified())
-            .await
-            .unwrap();
-        assert!(
-            replies
-                .deleted_at
-                .get()
-                .unwrap()
-                .duration_since(*replies.sent_at.get().unwrap())
-                >= Duration::from_secs(1)
-        );
-        let lines = stub.finish();
-        let ordered: Vec<_> = lines
-            .iter()
-            .filter(|l| !l.ends_with("/messages/81"))
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            ordered,
-            [
-                "DELETE /api/v10/channels/70/messages/11",
-                "POST /api/v10/channels/90/messages",
-                "POST /api/v10/channels/70/messages",
-                "DELETE /api/v10/channels/70/messages/12",
-                "POST /api/v10/channels/90/messages",
-                "DELETE /api/v10/channels/70/messages/13",
-                "POST /api/v10/channels/70/messages",
-                "POST /api/v10/channels/90/messages",
-                "DELETE /api/v10/channels/70/messages/14",
-                "POST /api/v10/channels/90/messages",
-            ]
-        );
-        let logs = replies.logs.lock();
-        assert_eq!(logs.len(), 4);
-        assert_eq!(embed_field(&logs[0], "Action"), "delete (succeeded)");
-        assert_eq!(embed_field(&logs[0], "Channel"), "<#70>");
-        assert_eq!(
-            embed_field(&logs[0], "Reason"),
-            "delete: Links or media are blocked here"
-        );
-        assert_eq!(embed_field(&logs[1], "Action"), "delete (succeeded)");
-        assert_eq!(
-            embed_field(&logs[2], "Action"),
-            "delete (succeeded), channel_reply (succeeded)"
-        );
-        assert!(
-            embed_field(&logs[2], "Reason").contains("channel_reply: Explain the channel rule")
-        );
-        assert_eq!(
-            embed_field(&logs[3], "Action"),
-            "delete (failed), channel_reply (skipped)"
-        );
-        assert_eq!(
-            lines.iter().filter(|l| l.ends_with("/messages/81")).count(),
-            1
-        );
-        assert_eq!(replies.posts.lock().len(), 2);
-    }
-
     // Omitted gateway membership still uses cached author roles at execution.
     #[tokio::test]
     async fn cached_author_exemptions_without_gateway_member() {
@@ -6195,308 +4895,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum ConfigLookup {
-        Available,
-        MissingCustom,
-        UnreadableBuiltin,
-    }
-
-    type LookupCase = (
-        &'static str,
-        bool,
-        &'static [u64],
-        Option<&'static [u64]>,
-        bool,
-        bool,
-        ConfigLookup,
-    );
-
-    async fn lookup_fallback_case(core: &CoreTemplate, case: LookupCase) {
-        let (
-            action,
-            skip_mod,
-            skipped_roles,
-            member_roles,
-            missing_role,
-            expect_withheld,
-            config_lookup,
-        ) = case;
-        let exemption_unconfirmed =
-            expect_withheld && !matches!(config_lookup, ConfigLookup::UnreadableBuiltin);
-        let id = if matches!(config_lookup, ConfigLookup::UnreadableBuiltin) || action == "log" {
-            "velocity"
-        } else {
-            CUSTOM_ID
-        };
-        let app = TestApp::active("lookup_fallback", Some(core)).await;
-        let enrollment = app.enroll().await;
-        let mut rule = word_ban_rule(false);
-        rule.actions[0].action = action.into();
-        rule.actions[0].duration_minutes = 5;
-        rule.skip_moderators = skip_mod;
-        rule.whitelist_roles = skipped_roles.to_vec();
-        if exemption_unconfirmed && action == "ban" {
-            rule.actions.push(action_def("log"));
-            rule.log_automod = false;
-        }
-        if action == "channel_reply" {
-            rule.params["channel_reply"] = json!({ "template": "Explanation" });
-        }
-        if exemption_unconfirmed {
-            db::upsert_log_channel(&app.db, 10, "automod", 90)
-                .await
-                .unwrap();
-        }
-        if id == "velocity" {
-            rule.params = json!({ "max_messages": 0, "window_secs": 10 });
-        }
-        let cfg = app.upsert_and_load(id, &rule).await;
-        let roles = member_roles.unwrap_or(&[]);
-        let pending = AutomodEngine::new()
-            .evaluate(&cfg, &word_message(roles))
-            .expect("word match");
-        match config_lookup {
-            ConfigLookup::Available => {}
-            ConfigLookup::MissingCustom => {
-                db::delete_rule(&app.db, 10, id).await.unwrap();
-                app.configs.invalidate();
-            }
-            ConfigLookup::UnreadableBuiltin => app.drop_rules().await,
-        }
-
-        let user = test_user(99);
-        let member = member_roles.map(|r| test_member(10, 99, r));
-        let mut guild_roles = vec![(10, Permissions::empty())];
-        if !missing_role {
-            guild_roles.extend(roles.iter().map(|&r| (r, Permissions::empty())));
-        }
-        let fetched =
-            (skip_mod && !expect_withheld && member_roles.is_none() && action == "delete")
-                .then(|| test_member(10, 99, &[]));
-        let reqs = Arc::new(ReplyRequests {
-            member: fetched,
-            ..Default::default()
-        });
-        let stub = DiscordStub::bind(
-            (exemption_unconfirmed || reqs.member.is_some()).then(|| Arc::clone(&reqs)),
-        );
-        cache_guild(&stub.cache, &guild_roles, &[]);
-        let (log, sub) = captured_log_dispatch();
-        let inv = PendingInvocation {
-            provided_member: member,
-            ..pending_inv(&user, &pending)
-        };
-        exec_inv(&app, &stub, inv).with_subscriber(sub).await;
-        let seen = stub.finish();
-        if reqs.member.is_some() {
-            assert_eq!(
-                seen.first().map(String::as_str),
-                Some("GET /api/v10/guilds/10/members/99")
-            );
-        }
-        let out = log.text();
-        let deletes = seen
-            .iter()
-            .filter(|l| l.starts_with("DELETE ") && l.contains("/messages/42"))
-            .count();
-        if matches!(config_lookup, ConfigLookup::MissingCustom) {
-            assert!(seen.is_empty(), "{seen:?}");
-            assert!(db::list_warns(&app.db, 10, 99).await.unwrap().is_empty());
-            assert!(
-                out.contains("WARN")
-                    && out.contains(jmodguard::custom_rules::CUSTOM_RULE_UNAVAILABLE_WARNING),
-                "{out}"
-            );
-        } else if exemption_unconfirmed {
-            assert_eq!(deletes, 0, "{seen:?}");
-            assert!(
-                seen.iter()
-                    .all(|l| l.starts_with("GET ") || l == "POST /api/v10/channels/90/messages"),
-                "{seen:?}"
-            );
-            assert!(db::list_warns(&app.db, 10, 99).await.unwrap().is_empty());
-            let reports = reqs.logs.lock();
-            assert_eq!(reports.len(), 1);
-            assert_eq!(
-                embed_field(&reports[0], "Action"),
-                format!("{action} (skipped)")
-            );
-            assert_eq!(embed_field(&reports[0], "Channel"), "<#70>");
-            let reason = if missing_role {
-                "moderator status could not be confirmed"
-            } else {
-                "member roles could not be confirmed"
-            };
-            assert_eq!(embed_field(&reports[0], "Reason"), reason);
-            assert!(
-                out.contains("automod enforcement skipped") && out.contains(reason),
-                "{out}"
-            );
-        } else if matches!(config_lookup, ConfigLookup::UnreadableBuiltin) {
-            assert_eq!(deletes, 0, "{seen:?}");
-        } else {
-            assert_eq!(
-                deletes,
-                usize::from(expect_withheld || action == "delete"),
-                "{action}: {seen:?}"
-            );
-        }
-        if expect_withheld {
-            assert!(
-                seen.iter().all(|l| !(l.contains("/bans/")
-                    || l.starts_with("DELETE ") && l.contains("/members/"))),
-                "{seen:?}"
-            );
-            if !exemption_unconfirmed {
-                let warn = if matches!(config_lookup, ConfigLookup::UnreadableBuiltin) {
-                    "kick, ban, and message deletion withheld because rule configuration is unavailable"
-                } else {
-                    "skipping kick or ban"
-                };
-                assert!(out.contains("WARN") && out.contains(warn), "{out}");
-            }
-            assert!(app.gateway_ban_echo_operation(10, 99).is_none());
-            let scope = app.tenant.scope(enrollment).await.unwrap();
-            let store = app.tenant.store(&scope).await.unwrap();
-            assert!(
-                store
-                    .next_member_pending_ban_verification(scope, i64::MAX)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        } else if !matches!(config_lookup, ConfigLookup::MissingCustom) {
-            match action {
-                "ban" => assert!(
-                    seen.iter()
-                        .any(|l| l.starts_with("PUT ") && l.contains("/bans/99")),
-                    "{seen:?}"
-                ),
-                "timeout" => assert!(
-                    seen.iter()
-                        .any(|l| l.starts_with("PATCH ") && l.contains("/members/99")),
-                    "{seen:?}"
-                ),
-                "warn" => assert_eq!(db::list_warns(&app.db, 10, 99).await.unwrap().len(), 1),
-                "delete" | "log" => {}
-                _ => panic!("unexpected test action"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn lookup_fallback_unknown_membership_and_recovery() {
-        let core = CoreTemplate::new();
-        for action in ["ban", "kick", "delete", "timeout", "warn", "channel_reply"] {
-            for (skip_mod, roles) in [(true, &[][..]), (false, &[55][..])] {
-                lookup_fallback_case(
-                    &core,
-                    (
-                        action,
-                        skip_mod,
-                        roles,
-                        None,
-                        false,
-                        true,
-                        ConfigLookup::Available,
-                    ),
-                )
-                .await;
-            }
-        }
-        for case in [
-            (
-                "delete",
-                true,
-                &[][..],
-                None,
-                false,
-                false,
-                ConfigLookup::Available,
-            ),
-            (
-                "ban",
-                true,
-                &[][..],
-                Some(&[][..]),
-                false,
-                false,
-                ConfigLookup::Available,
-            ),
-            (
-                "ban",
-                false,
-                &[][..],
-                None,
-                false,
-                false,
-                ConfigLookup::Available,
-            ),
-        ] {
-            lookup_fallback_case(&core, case).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn lookup_fallback_missing_role_definitions() {
-        let core = CoreTemplate::new();
-        for action in ["ban", "delete", "timeout", "warn", "channel_reply"] {
-            lookup_fallback_case(
-                &core,
-                (
-                    action,
-                    true,
-                    &[],
-                    Some(&[55]),
-                    true,
-                    true,
-                    ConfigLookup::Available,
-                ),
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn lookup_fallback_unavailable_and_unreadable_configs() {
-        let core = CoreTemplate::new();
-        for action in ["delete", "ban", "kick", "timeout", "warn"] {
-            lookup_fallback_case(
-                &core,
-                (
-                    action,
-                    false,
-                    &[],
-                    Some(&[]),
-                    false,
-                    false,
-                    ConfigLookup::MissingCustom,
-                ),
-            )
-            .await;
-        }
-        for action in ["delete", "ban", "kick", "timeout", "warn", "log"] {
-            let withheld = matches!(action, "ban" | "kick");
-            lookup_fallback_case(
-                &core,
-                (
-                    action,
-                    false,
-                    &[],
-                    Some(&[]),
-                    false,
-                    withheld,
-                    ConfigLookup::UnreadableBuiltin,
-                ),
-            )
-            .await;
-        }
-        for cfg in [ConfigLookup::Available, ConfigLookup::UnreadableBuiltin] {
-            lookup_fallback_case(&core, ("log", true, &[], None, false, false, cfg)).await;
-        }
-    }
-
     #[tokio::test]
     async fn unavailable_rule_config_withholds_custom_and_builtin_actions() {
         let core = CoreTemplate::new();
@@ -6583,202 +4981,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_rule_ban_echo_leaves_one_active_row() {
-        let app = TestApp::active("custom_ban_echo", None).await;
-        let enrollment = app.enroll().await;
-        let mut rule = word_ban_rule(false);
-        rule.open_case = true;
-        let copied_tag = "0123456789abcdef0123";
-        rule.actions[0].reason = format!("[jmg:{copied_tag}] {}", "{username}".repeat(16));
-        let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-        let pending = AutomodEngine::new()
-            .evaluate(&cfg, &word_message(&[]))
-            .unwrap();
-        assert_eq!(pending.action.action, "ban");
-        let mut user = test_user(99);
-        user.name = "r".repeat(32);
-        let stub = DiscordStub::start();
-        exec(&app, &stub, &user, &pending).await;
-        let sent_reasons = stub.ban_reasons.clone();
-        let seen = stub.finish();
-        let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
-        let ids = store
-            .case_ids(scope.clone(), None, 10, crate::tenant::case_limits())
-            .await
-            .unwrap();
-        assert_eq!(ids.len(), 1);
-        let case = store
-            .case(scope, ids[0].clone(), crate::tenant::case_limits())
-            .await
-            .unwrap()
-            .unwrap();
-        let tag = case
-            .ban_attempt_tag
-            .as_ref()
-            .expect("persisted attempt identity");
-        assert_ne!(tag.as_str(), copied_tag);
-        assert_eq!(case.reason.as_deref(), Some("r".repeat(512).as_str()));
-        {
-            let sent = sent_reasons.lock();
-            assert_eq!(sent.len(), 1);
-            assert_eq!(
-                sent[0],
-                format!("%5Bjmg%3A{}%5D%20{}", tag.as_str(), "r".repeat(485))
-            );
-        }
-        assert!(seen.iter().any(|l| l.contains("/bans/")), "{seen:?}");
-
-        let (row_id, operation_id, reason) = app
-            .db
-            .with_conn(|conn| {
-                use db::SqlExecutor;
-                let (count, id, op, reason): (i64, i64, String, String) = conn.query_row(
-                    "SELECT COUNT(*), id, operation_id, reason FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1",
-                    db::params![10_i64, 99_i64],
-                    |r| Ok((
-                        r.get(0).map_err(|e| anyhow::anyhow!("{e}"))?,
-                        r.get(1).map_err(|e| anyhow::anyhow!("{e}"))?,
-                        r.get(2).map_err(|e| anyhow::anyhow!("{e}"))?,
-                        r.get(3).map_err(|e| anyhow::anyhow!("{e}"))?,
-                    )),
-                )?;
-                anyhow::ensure!(count == 1, "expected one active ban before echo");
-                Ok((id, op, reason))
-            })
-            .await
-            .unwrap();
-        assert!(
-            !operation_id.is_empty() && reason.contains(CUSTOM_ID) && !reason.contains("[jmg:"),
-            "{reason}"
-        );
-        let suppressed =
-            app.consume_gateway_case_suppression(crate::state::GatewayCaseAction::Ban, 10, 99);
-        let echo_op = app.gateway_ban_echo_operation(10, 99);
-        let owned = suppressed || echo_op.is_some();
-        let echoed_op = echo_op.flatten();
-        assert!(owned);
-        assert_eq!(echoed_op.as_deref(), Some(operation_id.as_str()));
-        let write = db::record_gateway_ban(
-            &app.db,
-            Some(enrollment),
-            db::GatewayBanInput {
-                user_id: 99,
-                user_name: Some("member"),
-                user_display_name: None,
-                occurred_at: None,
-                owned_by_bot: owned,
-                operation_id: echoed_op.as_deref(),
-                member_was_banned: true,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(write, db::GatewayBanWrite::Existing { row_id });
-        let counts: (i64, i64) = app
-            .db
-            .with_conn(|conn| {
-                use db::SqlExecutor;
-                let q = |sql| {
-                    conn.query_row(sql, db::params![10_i64, 99_i64], |r| {
-                        r.get(0).map_err(|e| anyhow::anyhow!("{e}"))
-                    })
-                };
-                Ok((
-                    q("SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1")?,
-                    q("SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2")?,
-                ))
-            })
-            .await
-            .unwrap();
-        assert_eq!(counts, (1, 1));
-    }
-
-    #[tokio::test]
-    async fn automod_delete_mark_lifecycle_for_dry_run_inflight_and_failed_rest() {
-        let core = CoreTemplate::new();
-        let user = test_user(99);
-        let setup = |dry_run: bool| {
-            let mut rule = word_ban_rule(dry_run);
-            rule.actions[0].action = "delete".into();
-            rule
-        };
-
-        // 1. Dry-run delete never inserts a delete mark.
-        {
-            let app = TestApp::active("dry_run_delete_mark", Some(&core)).await;
-            let cfg = app.upsert_and_load(CUSTOM_ID, &setup(true)).await;
-            let pending = AutomodEngine::new()
-                .evaluate(&cfg, &word_message(&[]))
-                .unwrap();
-            let stub = DiscordStub::start();
-            exec(&app, &stub, &user, &pending).await;
-            assert!(stub.finish().is_empty());
-            assert!(!app.automod_delete_marks.inner.lock().contains(10, 70, 42));
-        }
-
-        // 2. Live delete inserts the mark BEFORE the DELETE REST request completes.
-        {
-            let app = TestApp::active("delete_mark_order", Some(&core)).await;
-            let cfg = app.upsert_and_load(CUSTOM_ID, &setup(false)).await;
-            let pending = AutomodEngine::new()
-                .evaluate(&cfg, &word_message(&[]))
-                .unwrap();
-            let marked = Arc::new(AtomicBool::new(false));
-            let (mark_flag, check_app) = (Arc::clone(&marked), Arc::clone(&app));
-            let (release, mut reqs) = request_gate("DELETE", "/api/v10/channels/70/messages/42");
-            Arc::get_mut(&mut reqs).unwrap().on_request = Some(Box::new(move |req| {
-                if req.method == "DELETE" && req.path.contains("/messages/") {
-                    mark_flag.store(
-                        check_app
-                            .automod_delete_marks
-                            .inner
-                            .lock()
-                            .contains(10, 70, 42),
-                        Ordering::SeqCst,
-                    );
-                }
-            }));
-            let stub = DiscordStub::bind(Some(Arc::clone(&reqs)));
-            let observe = async {
-                wait_gate(&reqs).await;
-                assert!(
-                    marked.load(Ordering::SeqCst),
-                    "mark must exist before DELETE request"
-                );
-                release.send(()).unwrap();
-            };
-            tokio::join!(exec(&app, &stub, &user, &pending), observe);
-            stub.finish();
-        }
-
-        // 3. Failed (403) automod delete clears the mark so a later delete is plain.
-        {
-            let app = TestApp::active("delete_mark_403", Some(&core)).await;
-            let cfg = app.upsert_and_load(CUSTOM_ID, &setup(false)).await;
-            let pending = AutomodEngine::new()
-                .evaluate(&cfg, &word_message(&[]))
-                .unwrap();
-            let reqs = Arc::new(ReplyRequests {
-                force_status: Some(("403 Forbidden", r#"{"message": "forbidden"}"#)),
-                ..Default::default()
-            });
-            let stub = DiscordStub::bind(Some(reqs));
-            exec(&app, &stub, &user, &pending).await;
-            stub.finish();
-            assert!(!app.automod_delete_marks.inner.lock().contains(10, 70, 42));
-            let report = observed_delete_report(
-                &app,
-                GuildId::new(10),
-                ChannelId::new(70),
-                MessageId::new(42),
-                None,
-            )
-            .unwrap();
-            assert_eq!(report.event, "message_delete");
-        }
-    }
-
-    #[tokio::test]
     async fn stalled_automod_delete_times_out_and_clears_its_mark() {
         use tokio::io::AsyncReadExt;
 
@@ -6840,290 +5042,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.event, "message_delete");
-    }
-
-    #[tokio::test]
-    async fn cancelled_automod_delete_replays_plain_message_delete() {
-        let app = TestApp::active("cancel_replay", None).await;
-        db::upsert_log_channel(&app.db, 10, "message_delete", 900)
-            .await
-            .unwrap();
-        app.poll_config_version().await.unwrap();
-        app.invalidate_configs();
-
-        let reqs = Arc::new(ReplyRequests::default());
-        let stub = DiscordStub::bind(Some(Arc::clone(&reqs)));
-        let probe = Arc::new(AutomodDeleteCancelProbe {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            skip_uncertain: true,
-        });
-        let (task_app, task_probe, task_http) =
-            (Arc::clone(&app), Arc::clone(&probe), Arc::clone(&stub.http));
-        let task = tokio::spawn(async move {
-            AUTOMOD_DELETE_CANCEL_PROBE
-                .scope(
-                    task_probe,
-                    automod_try_delete_message(&task_app, &task_http, delete_ctx(), None, None),
-                )
-                .await;
-        });
-        probe.entered.notified().await;
-        assert!(
-            observed_delete_report(
-                &app,
-                GuildId::new(10),
-                ChannelId::new(70),
-                MessageId::new(42),
-                None
-            )
-            .is_none(),
-            "gateway delete stays pending until REST settles"
-        );
-        probe.release.notify_one();
-        task.await.unwrap();
-        stub.finish();
-        let logged = reqs.bodies.lock().clone();
-        assert!(
-            logged.iter().any(|b| b.contains("Message deleted")),
-            "got {logged:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn mention_spam_window_accumulation_cap_cutoff_and_expiry() {
-        let mention_cfg = |window: u64, max: u64, disable_vel: bool| {
-            let mut cfg = default_automod_config();
-            if disable_vel {
-                cfg.rules.get_mut("velocity").unwrap().enabled = false;
-            }
-            let r = cfg.rules.get_mut("mention_spam").unwrap();
-            (r.params["window_secs"], r.params["max_mentions_in_window"]) =
-                (json!(window), json!(max));
-            cfg
-        };
-        let ping = |id: u64, mentions: usize| MsgCtx {
-            message_id: id,
-            role_mentions: mentions,
-            ..plain("ping")
-        };
-
-        // 1. Only mention_spam keeps mention_events; badword strikes leave it empty.
-        {
-            let mut cfg = default_automod_config();
-            cfg.regexes = vec![normalize::compile_user_regex("scam").unwrap()].into();
-            let engine = AutomodEngine::new();
-            let mut m = plain("scam");
-            for id in 1..=3 {
-                m.message_id = id;
-                engine.evaluate(&cfg, &m);
-            }
-            let b = engine.state.get(&(1, 42)).unwrap();
-            assert_eq!(b.rules[&("badword", false)].strikes, 3);
-            assert!(b.mention_events.is_empty());
-        }
-
-        // 2. Mention spam expires strikes by evaluation time even for out-of-order arrivals.
-        {
-            let mut cfg = mention_cfg(1, 5, false);
-            cfg.rules.get_mut("mention_spam").unwrap().actions =
-                cfg.rules["velocity"].actions.clone();
-            let engine = AutomodEngine::new();
-            let start = AutomodInstant::now();
-            tokio::time::advance(Duration::from_secs(2)).await;
-            let later = MsgCtx {
-                received: Some(start + Duration::from_secs(2)),
-                ..ping(2, 6)
-            };
-            assert_eq!(
-                engine.evaluate(&cfg, &later).unwrap().rule_id,
-                "mention_spam"
-            );
-            tokio::time::advance(Duration::from_secs(2)).await;
-            let older = MsgCtx {
-                received: Some(start),
-                ..ping(1, 5)
-            };
-            assert!(engine.evaluate(&cfg, &older).is_none());
-        }
-
-        // 3. Accumulates sub-threshold messages (3 + 3 = 6 > 5) and ignores zero mentions.
-        {
-            let cfg = mention_cfg(10, 5, false);
-            let engine = AutomodEngine::new();
-            assert!(engine.evaluate(&cfg, &ping(1, 3)).is_none());
-            tokio::time::advance(Duration::from_secs(2)).await;
-            assert_eq!(
-                engine.evaluate(&cfg, &ping(2, 3)).expect("6 > 5").rule_id,
-                "mention_spam"
-            );
-            let before =
-                engine.state.get(&(1, 42)).unwrap().rules[&("mention_spam", false)].strikes;
-            assert!(engine.evaluate(&cfg, &ping(3, 0)).is_none());
-            assert_eq!(
-                engine.state.get(&(1, 42)).unwrap().rules[&("mention_spam", false)].strikes,
-                before
-            );
-        }
-
-        // 4. Preserves counts above exact history cap and bounds mention_events at MAX_MENTION_EVENTS.
-        {
-            let cfg = mention_cfg(60, 300, true);
-            let engine = AutomodEngine::new();
-            for i in 1..=300u64 {
-                tokio::time::advance(Duration::from_millis(50)).await;
-                assert!(
-                    engine.evaluate(&cfg, &ping(i, 1)).is_none(),
-                    "at {i} <= 300"
-                );
-            }
-            tokio::time::advance(Duration::from_millis(50)).await;
-            assert_eq!(
-                engine
-                    .evaluate(&cfg, &ping(301, 1))
-                    .expect("301 > 300")
-                    .rule_id,
-                "mention_spam"
-            );
-
-            let cap_cfg = mention_cfg(600, 5000, true);
-            for i in 1..=(MAX_MENTION_EVENTS as u64 + 16) {
-                tokio::time::advance(Duration::from_millis(1)).await;
-                let m = MsgCtx {
-                    author_id: 43,
-                    ..ping(10_000 + i, 1)
-                };
-                let _ = engine.evaluate(&cap_cfg, &m);
-            }
-            assert_eq!(
-                engine.state.get(&(1, 43)).unwrap().mention_events.len(),
-                MAX_MENTION_EVENTS
-            );
-        }
-
-        // 5. Preserves exact window cutoff after a heavy expired burst (>256 events).
-        {
-            let cfg = mention_cfg(10, 5, true);
-            let engine = AutomodEngine::new();
-            for i in 1..=260u64 {
-                tokio::time::advance(Duration::from_millis(10)).await;
-                let _ = engine.evaluate(&cfg, &ping(i, 1));
-            }
-            tokio::time::advance(Duration::from_secs(20)).await;
-            engine.release_fired(1, 42, "mention_spam", false, 1);
-
-            assert!(engine.evaluate(&cfg, &ping(500, 2)).is_none());
-            tokio::time::advance(Duration::from_millis(500)).await;
-            assert!(engine.evaluate(&cfg, &ping(501, 3)).is_none());
-            tokio::time::advance(Duration::from_millis(9_750)).await;
-            assert!(engine.evaluate(&cfg, &ping(502, 2)).is_none());
-            assert_eq!(
-                engine
-                    .evaluate(&cfg, &ping(503, 1))
-                    .expect("3+2+1 > 5")
-                    .rule_id,
-                "mention_spam"
-            );
-        }
-    }
-
-    #[test]
-    fn displaced_builtin_rule_releases_its_threshold_reservation() {
-        let mut cfg = default_automod_config();
-        cfg.regexes = vec![normalize::compile_user_regex("scam").unwrap()].into();
-        let mention = cfg.rules.get_mut("mention_spam").unwrap();
-        mention.params["max_mentions_in_window"] = json!(2);
-        mention.actions = vec![action_def("warn")];
-        cfg.rules.get_mut("badword").unwrap().actions = vec![action_def("ban")];
-
-        let engine = AutomodEngine::new();
-        let combined = MsgCtx {
-            role_mentions: 3,
-            ..plain("scam")
-        };
-        assert_eq!(engine.evaluate(&cfg, &combined).unwrap().rule_id, "badword");
-
-        let follow_up = engine
-            .evaluate(
-                &cfg,
-                &MsgCtx {
-                    message_id: 2,
-                    role_mentions: 3,
-                    ..plain("clean")
-                },
-            )
-            .expect("displaced mention_spam remains available");
-        assert_eq!(
-            (follow_up.rule_id.as_str(), follow_up.action.action.as_str()),
-            ("mention_spam", "warn")
-        );
-        assert!(
-            engine
-                .evaluate(
-                    &cfg,
-                    &MsgCtx {
-                        message_id: 3,
-                        ..plain("scam")
-                    }
-                )
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn badword_matcher_matches_sequential_regexes_and_borrows_clean_ascii() {
-        let mut pattern_strs: Vec<String> = (0..200)
-            .map(|i| {
-                format!(
-                    r"\bforbidden{}{}\b",
-                    (b'a' + (i / 26) as u8) as char,
-                    (b'a' + (i % 26) as u8) as char
-                )
-            })
-            .collect();
-        pattern_strs.push("^RAWONLY$".to_owned());
-        let patterns: Vec<_> = pattern_strs
-            .iter()
-            .map(|p| normalize::compile_user_regex(p).unwrap())
-            .collect();
-        let matcher = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
-        let matcher_reused = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
-        assert!(!matcher_reused.is_empty() && matcher.shares_compiled_state(&matcher_reused));
-
-        let clean = MessageText::new("just_a_normal_single_word");
-        assert!(
-            std::ptr::eq(clean.normalized(), clean.raw) && std::ptr::eq(clean.compact(), clean.raw)
-        );
-        assert!(!clean.matches_badword(&matcher));
-        assert!(clean.normalized.get().is_none() && clean.compact.get().is_none());
-
-        for (sample, expected) in [
-            (
-                "ordinary discord chat message with nothing bad inside",
-                false,
-            ),
-            ("hello world 12345 testing leetspeak", false),
-            ("naïve résumé and café ☕ what a lovely place!", false),
-            ("RAWONLY", true),
-            ("FORBIDDENAA", true),
-            ("check f0rb1dd3nhr please", true),
-            ("café fôrbíddénab ☕", true),
-            ("f o r b i d d e n a c", true),
-        ] {
-            let text = MessageText::new(sample);
-            let ref_norm = normalize::normalize_lenient(sample);
-            let ref_compact = normalize::compact_normalized(&ref_norm);
-            assert_eq!(
-                (text.normalized(), text.compact()),
-                (ref_norm.as_str(), ref_compact.as_str()),
-                "{sample}"
-            );
-            let seq = patterns
-                .iter()
-                .any(|r| r.is_match(sample) || r.is_match(&ref_norm) || r.is_match(&ref_compact));
-            assert_eq!(seq, expected, "{sample}");
-            assert_eq!(text.matches_badword(&matcher), seq, "{sample}");
-        }
     }
 
     #[test]

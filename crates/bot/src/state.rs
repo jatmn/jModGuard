@@ -2978,15 +2978,6 @@ impl BadwordMatcher {
             inner.individual.iter().any(|re| re.is_match(text))
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn shares_compiled_state(&self, other: &Self) -> bool {
-        match (&self.inner, &other.inner) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
 }
 
 impl From<Vec<Regex>> for BadwordMatcher {
