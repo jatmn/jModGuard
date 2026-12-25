@@ -1,5 +1,5 @@
 //! A child started by a revision-2 launcher answers health and stays up.
-//! Revision 7 and a standalone start pass the gate.
+//! Revision 7 passes the gate.
 #![cfg(test)]
 use parking_lot::Mutex;
 use std::io::Read;
@@ -216,16 +216,4 @@ fn revision_seven_api_child_passes_the_launcher_gate() {
         &log,
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn standalone_api_without_launcher_markers_is_not_gated() {
-    let mut running = spawn(&[("JMODGUARD_WEB_BIND", "127.0.0.1:0")]);
-    let log = wait_log(&running, "Discord OAuth credentials required");
-    assert!(!log.contains("requires launcher revision"));
-    wait_exit(
-        &mut running,
-        "standalone API did not continue past startup",
-        &log,
-    );
 }

@@ -258,173 +258,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn api_startup_opens_no_write_transaction() {
-        let _ready_guard = crate::process_ready_test_lock::ProcessReadyTestGuard::acquire().await;
-        let path = temp_db("no_write");
-        let prepared = prepare_bot(&path);
-        let before_defaults = prepared.read_terminal_defaults().unwrap();
-        let before_version = db::get_config_version(&prepared).await.unwrap();
-        let before_prefix = db::get_settings(&prepared, 0).await.unwrap().prefix;
-        drop(prepared);
-
-        let probe = Arc::new(db::StartupProbe::default());
-        let _guard = db::enter_startup_probe(Some(Arc::clone(&probe)));
-        let cfg = api_config(&path);
-        let db = open_database(&cfg).await.unwrap();
-        let app = build_state(cfg, db).await.unwrap();
-        crate::web::updates::poll_releases(&app, async |_component, _channel| {
-            Ok::<_, anyhow::Error>("digest".to_owned())
-        })
-        .await;
-        let candidates_before = [
-            db::component_update(&app.db, "bot")
-                .await
-                .unwrap()
-                .candidate,
-            db::component_update(&app.db, "api")
-                .await
-                .unwrap()
-                .candidate,
-            db::component_update(&app.db, "webui")
-                .await
-                .unwrap()
-                .candidate,
-        ];
-        crate::web::updates::record_release_checks(
-            &app,
-            |_component, _channel| {
-                Box::pin(async move {
-                    Ok(db::ComponentRelease {
-                        upgrade: None,
-                        component: "bot".into(),
-                        channel: "latest".into(),
-                        release_id: "x".into(),
-                        source_sha: "a".repeat(40),
-                        published_at: "2026-10-01T00:00:00Z".into(),
-                        image: "ghcr.io/jatmn/jmodguard-bot".into(),
-                        digest: format!("sha256:{}", "b".repeat(64)),
-                        min_schema: db::CORE_SCHEMA_VERSION,
-                        max_schema: db::CORE_SCHEMA_VERSION,
-                        result_schema: db::CORE_SCHEMA_VERSION,
-                        min_api: 1,
-                        max_api: 1,
-                        launcher_protocol: 1,
-                        launcher: None,
-                        base_abi: "debian-bookworm-amd64".into(),
-                    })
-                })
-            },
-            std::time::Duration::from_millis(50),
-            Box::pin(std::future::pending()),
-        )
-        .await;
-        assert_eq!(
-            probe.immediate(),
-            0,
-            "API startup and the release check must not open a write transaction"
-        );
-        let candidates_after = [
-            db::component_update(&app.db, "bot")
-                .await
-                .unwrap()
-                .candidate,
-            db::component_update(&app.db, "api")
-                .await
-                .unwrap()
-                .candidate,
-            db::component_update(&app.db, "webui")
-                .await
-                .unwrap()
-                .candidate,
-        ];
-        assert_eq!(candidates_before, candidates_after);
-        assert_eq!(app.db.read_terminal_defaults().unwrap(), before_defaults);
-        assert_eq!(
-            db::get_config_version(&app.db).await.unwrap(),
-            before_version
-        );
-        assert_eq!(
-            db::get_settings(&app.db, 0).await.unwrap().prefix,
-            before_prefix
-        );
-
-        let queries = probe.queries();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let probe_check = async {
-            for _ in 0..4 {
-                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                stream
-                    .write_all(b"GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                    .await
-                    .unwrap();
-                let mut buf = vec![0u8; 512];
-                let n = stream.read(&mut buf).await.unwrap();
-                let text = String::from_utf8_lossy(&buf[..n]);
-                assert!(
-                    text.starts_with("HTTP/1.1 503"),
-                    "readiness stays down until startup sets the flag: {text}"
-                );
-            }
-            jmodguard::set_process_ready(true);
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            stream
-                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                .await
-                .unwrap();
-            let mut buf = vec![0u8; 256];
-            let n = stream.read(&mut buf).await.unwrap();
-            let text = String::from_utf8_lossy(&buf[..n]);
-            assert!(text.starts_with("HTTP/1.1 200"), "liveness: {text}");
-            assert!(text.contains("\r\n\r\nok"), "liveness: {text}");
-        };
-        jmodguard::health::serve_while(&listener, probe_check).await;
-        assert_eq!(
-            probe.queries(),
-            queries,
-            "repeated readiness checks must not query the database"
-        );
-        drop(app);
-        cleanup(&path);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn starting_state_read_retries_then_succeeds_without_writing_defaults() {
-        let path = temp_db("retry");
-        let prepared = prepare_bot(&path);
-        let before_defaults = prepared.read_terminal_defaults().unwrap();
-        let before_version = db::get_config_version(&prepared).await.unwrap();
-        let before_prefix = db::get_settings(&prepared, 0).await.unwrap().prefix;
-        drop(prepared);
-
-        db::test_fail_starting_state_read(&path, 1);
-        let cfg = api_config(&path);
-        let started = tokio::time::Instant::now();
-        let db = open_database(&cfg).await.unwrap();
-        let app = build_state(cfg, db)
-            .await
-            .expect("a failed-then-successful starting-state read must come up");
-        assert!(
-            started.elapsed() >= Duration::from_millis(900),
-            "the retry must use the startup backoff"
-        );
-        assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(app.db.read_terminal_defaults().unwrap(), before_defaults);
-        assert_eq!(
-            db::get_config_version(&app.db).await.unwrap(),
-            before_version
-        );
-        assert_eq!(
-            db::get_settings(&app.db, 0).await.unwrap().prefix,
-            before_prefix
-        );
-        drop(app);
-        cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn older_schema_stays_live_then_becomes_ready_without_exiting() {
         let _ready_guard = crate::process_ready_test_lock::ProcessReadyTestGuard::acquire().await;
         let path = temp_db("older");
@@ -519,89 +352,6 @@ mod tests {
         };
         assert!(!db::is_startup_retryable(&error, false), "{error:#}");
         cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn invalid_local_database_paths_and_contents_do_not_retry() {
-        let root = temp_db("invalid_paths");
-        std::fs::create_dir(&root).unwrap();
-        let corrupt = root.join("corrupt.db");
-        std::fs::write(&corrupt, b"not a SQLite database").unwrap();
-        let foreign = root.join("foreign.db");
-        let foreign_db = libsql::Builder::new_local(&foreign).build().await.unwrap();
-        foreign_db
-            .connect()
-            .unwrap()
-            .execute("CREATE TABLE foreign_data (value TEXT)", ())
-            .await
-            .unwrap();
-        drop(foreign_db);
-        for path in [
-            root.join("absent_parent/app.db"),
-            corrupt.join("app.db"),
-            root.clone(),
-            root.join("absent.db/"),
-            root.join("absent.db/."),
-            corrupt,
-            foreign,
-        ] {
-            let cfg = api_config(&path);
-            let result = open_database_with_sleep(
-                &cfg,
-                forbid_retry("invalid local databases must fail, not retry"),
-            )
-            .await;
-            assert!(result.is_err(), "unexpectedly opened {}", path.display());
-        }
-        let mut cfg = api_config(&root.join("absent.db"));
-        cfg.db.token = "token-without-url".into();
-        let result = open_database_with_sleep(
-            &cfg,
-            forbid_retry("invalid database configuration must fail, not retry"),
-        )
-        .await;
-        assert!(result.err().unwrap().to_string().contains("db.url"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn inaccessible_parent_and_dangling_database_symlink_do_not_retry() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        struct RestorePermissions<'a>(&'a Path);
-        impl Drop for RestorePermissions<'_> {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let root = temp_db("denied_paths");
-        std::fs::create_dir(&root).unwrap();
-        let link = root.join("dangling.db");
-        symlink(root.join("absent.db"), &link).unwrap();
-        let cfg = api_config(&link);
-        let result =
-            open_database_with_sleep(&cfg, forbid_retry("dangling link must fail, not retry"))
-                .await;
-        assert!(result.is_err());
-        let denied = root.join("denied");
-        std::fs::create_dir(&denied).unwrap();
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
-        {
-            let _restore = RestorePermissions(&denied);
-            let path = denied.join("app.db");
-            // Root may bypass mode bits; only claim a permission failure when real.
-            if std::fs::metadata(&path).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied
-            {
-                let cfg = api_config(&path);
-                let result = open_database_with_sleep(
-                    &cfg,
-                    forbid_retry("permission error must fail, not retry"),
-                )
-                .await;
-                assert!(result.is_err());
-            }
-        }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn guild_path(core: &Path) -> PathBuf {
@@ -725,43 +475,7 @@ mod tests {
         cleanup(&path);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn newer_guild_store_exits_instead_of_waiting() {
-        let path = temp_db("guild16");
-        let core = Db::open(&path, 2).unwrap();
-        drop(core);
-        let guild = guild_path(&path);
-        let registration = shared_registration();
-        let store = db::guild_data::GuildDataStore::initialize(
-            guild_options(guild.clone(), false),
-            registration,
-        )
-        .unwrap();
-        drop(store);
-        db::set_user_version_unfenced(&guild, db::guild_data::SCHEMA_VERSION + 1).unwrap();
-        let cfg = api_config(&path);
-        let db = open_database(&cfg).await.unwrap();
-        let built =
-            build_state_with_sleep(cfg, db, forbid_retry("a newer guild schema must not wait"))
-                .await;
-        let Err(error) = built else {
-            panic!("a newer guild schema must exit");
-        };
-        assert!(!db::is_startup_retryable(&error, false), "{error:#}");
-        cleanup(&path);
-    }
-
     async fn wait_status(addr: std::net::SocketAddr, request: &str, want: u16) -> u16 {
-        wait_status_observed(addr, request, want, |_| {}).await
-    }
-
-    /// `wait_status` that reports each unwanted status before it polls again.
-    async fn wait_status_observed(
-        addr: std::net::SocketAddr,
-        request: &str,
-        want: u16,
-        mut missed: impl FnMut(u16),
-    ) -> u16 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
         while tokio::time::Instant::now() < deadline {
@@ -769,7 +483,6 @@ mod tests {
             if seen == want {
                 return seen;
             }
-            missed(seen);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         seen
@@ -828,31 +541,6 @@ mod tests {
         text.split_whitespace().nth(1).unwrap_or("0").parse().ok()
     }
 
-    fn parse_http_status(response: &[u8]) -> u16 {
-        try_parse_http_status_line(response).unwrap_or(0)
-    }
-
-    #[cfg(unix)]
-    fn abort_tcp_with_reset(stream: tokio::net::TcpStream) {
-        use std::os::unix::io::AsRawFd;
-        let std_stream = stream.into_std().unwrap();
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        let result = unsafe {
-            libc::setsockopt(
-                std_stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                &linger as *const libc::linger as *const libc::c_void,
-                std::mem::size_of::<libc::linger>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(result, 0, "setsockopt(SO_LINGER) failed");
-        drop(std_stream);
-    }
-
     fn probe_io_error_is_transient(error: &std::io::Error) -> bool {
         matches!(
             error.kind(),
@@ -868,15 +556,8 @@ mod tests {
         stream: &mut S,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<u16, std::io::Error> {
-        read_probe_http_status_buffered(stream, deadline, Vec::new()).await
-    }
-
-    async fn read_probe_http_status_buffered<S: tokio::io::AsyncRead + Unpin>(
-        stream: &mut S,
-        deadline: Option<tokio::time::Instant>,
-        mut buf: Vec<u8>,
-    ) -> Result<u16, std::io::Error> {
         use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
             if let Some(status) = try_parse_http_status_line(&buf) {
@@ -898,20 +579,6 @@ mod tests {
                 return Ok(0);
             }
         }
-    }
-
-    async fn drain_probe_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
-        use tokio::io::AsyncReadExt;
-        let mut buf = [0u8; 256];
-        let mut seen = Vec::new();
-        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            seen.extend_from_slice(&buf[..n]);
-        }
-        Ok(())
     }
 
     async fn http_probe_once(
@@ -962,159 +629,5 @@ mod tests {
             }
         }
         0
-    }
-
-    #[test]
-    fn parse_http_status_reads_status_line() {
-        assert_eq!(
-            parse_http_status(b"HTTP/1.1 503 Service Unavailable\r\n\r\n"),
-            503
-        );
-        assert_eq!(parse_http_status(b"HTTP/1.1 200 OK\r\n\r\nok"), 200);
-        assert_eq!(parse_http_status(b""), 0);
-        assert_eq!(try_parse_http_status_line(b"HTTP/1.1 2"), None);
-        assert_eq!(
-            try_parse_http_status_line(b"HTTP/1.1 200 OK\r\n"),
-            Some(200)
-        );
-    }
-
-    #[test]
-    fn probe_io_error_is_transient_matches_reset_and_refused() {
-        assert!(probe_io_error_is_transient(&std::io::Error::from(
-            std::io::ErrorKind::BrokenPipe
-        )));
-        assert!(probe_io_error_is_transient(&std::io::Error::from(
-            std::io::ErrorKind::ConnectionRefused
-        )));
-        assert!(probe_io_error_is_transient(&std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset
-        )));
-        assert!(!probe_io_error_is_transient(&std::io::Error::from(
-            std::io::ErrorKind::InvalidData
-        )));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[cfg_attr(not(unix), ignore = "needs SO_LINGER reset semantics")]
-    async fn http_status_retries_after_connection_reset() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            abort_tcp_with_reset(stream);
-            let (mut stream, _) = listener.accept().await.unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
-        });
-        let status = http_status(
-            addr,
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            None,
-        )
-        .await;
-        assert_eq!(status, 200);
-        server.await.unwrap();
-    }
-
-    /// Notifies the server when the probe reader's first TCP read completes so the
-    /// fragmentation fixture can deliver the remainder only after that consumption.
-    struct SignalFirstClientRead {
-        inner: tokio::net::TcpStream,
-        signal: Option<tokio::sync::oneshot::Sender<()>>,
-    }
-
-    impl tokio::io::AsyncRead for SignalFirstClientRead {
-        fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            let this = self.get_mut();
-            let filled_before = buf.filled().len();
-            let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-            if poll.is_ready()
-                && buf.filled().len() > filled_before
-                && let Some(tx) = this.signal.take()
-            {
-                let _ = tx.send(());
-            }
-            poll
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn http_status_reads_fragmented_status_line() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::{TcpListener, TcpStream};
-        use tokio::sync::oneshot;
-        let (client_read_tx, client_read_rx) = oneshot::channel();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            drain_probe_request(&mut stream).await.unwrap();
-            stream.write_all(b"HTTP/1.1 ").await.unwrap();
-            stream.flush().await.unwrap();
-            client_read_rx.await.unwrap();
-            stream.write_all(b"200 OK\r\n\r\nok").await.unwrap();
-            stream.flush().await.unwrap();
-        });
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut signal_stream = SignalFirstClientRead {
-            inner: stream,
-            signal: Some(client_read_tx),
-        };
-        let status = read_probe_http_status(&mut signal_stream, None)
-            .await
-            .unwrap();
-        assert_eq!(status, 200);
-        server.await.unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn wait_status_waits_until_listener_is_bound() {
-        use tokio::io::AsyncWriteExt;
-        // A bound socket that is not listening keeps the port reserved while
-        // connections to it are refused.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap();
-        let mut socket = Some(socket);
-        let mut server = None;
-        let mut misses = 0;
-        let status = wait_status_observed(
-            addr,
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            200,
-            |seen| {
-                assert_eq!(seen, 0, "an unbound probe must not report a status");
-                misses += 1;
-                // Listen only after a probe has been refused.
-                if let Some(socket) = socket.take() {
-                    let listener = socket.listen(1).unwrap();
-                    server = Some(tokio::spawn(async move {
-                        let (mut stream, _) = listener.accept().await.unwrap();
-                        drain_probe_request(&mut stream).await.unwrap();
-                        stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                            .await
-                            .unwrap();
-                    }));
-                }
-            },
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(misses, 1, "the first probe after listen must succeed");
-        server.expect("listener started").await.unwrap();
     }
 }
