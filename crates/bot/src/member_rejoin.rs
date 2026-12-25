@@ -3,8 +3,6 @@
 use crate::db::guild_data::{CaseLimits, GuildDataScope, GuildDataStore, MemberHistoryEntry};
 use crate::logging;
 use crate::state::BotState;
-#[cfg(test)]
-use crate::templates;
 use serenity::model::id::GuildId;
 use serenity::model::user::User;
 use std::collections::BTreeMap;
@@ -227,19 +225,6 @@ pub(crate) fn rejoin_note_vars(note: &RejoinNote) -> BTreeMap<String, String> {
             vars.insert("notice".into(), notice);
         }
     }
-    vars
-}
-
-#[cfg(test)]
-pub(crate) fn member_rejoin_vars(user: &User, note: &RejoinNote) -> BTreeMap<String, String> {
-    let display = user
-        .global_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(user.name.as_str());
-    let mut vars = templates::user_vars(user.id.get(), &user.name, display);
-    vars.extend(rejoin_note_vars(note));
     vars
 }
 
