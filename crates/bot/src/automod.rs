@@ -3376,6 +3376,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn velocity_counts_each_guild_and_author_separately() {
+        let cfg = default_automod_config();
+        let engine = AutomodEngine::new();
+        let mut m = plain("ordinary message");
+        for _ in 0..8 {
+            for (guild, author) in [(1, 42), (2, 42), (1, 50)] {
+                (m.guild_id, m.author_id) = (guild, author);
+                m.message_id += 1;
+                assert!(engine.evaluate(&cfg, &m).is_none(), "g={guild} a={author}");
+            }
+        }
+        (m.guild_id, m.author_id) = (1, 42);
+        m.message_id += 1;
+        let a = engine.evaluate(&cfg, &m).expect("ninth message");
+        assert_eq!(a.rule_id, "velocity");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn velocity_fallback_terminal_kind_and_winner_cooldown() {
         let terminal_cfg = |action: &str| {
             let mut cfg = default_automod_config();
@@ -3889,6 +3907,50 @@ mod tests {
         rules.get_mut(CUSTOM_ID).unwrap().skip_moderators = true;
         assert!(
             jmodguard::custom_rules::honeypot_role_added(&rules, &[99], 42, &[], true).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_mention_permission_deletes_without_kick_or_ban() {
+        // The guild is cached but the author's member data is not.
+        let guild = Guild::default();
+        let scope = crate::commands::author_message_scope(
+            0,
+            Some(&guild),
+            ChannelId::new(70),
+            UserId::new(99),
+            None,
+        );
+        assert_eq!(scope.mention, crate::commands::MentionPermission::Unknown);
+        let rule = live_rule(json!({ "kind": "everyone_attempt" }), "ban");
+        let cfg = single_rule_cfg(CUSTOM_ID, rule.clone(), HashMap::new());
+        let m = MsgCtx {
+            content: "@everyone",
+            everyone_mentions: 1,
+            is_moderator: scope.is_moderator,
+            can_mention_everyone: scope.mention == crate::commands::MentionPermission::Allowed,
+            mention_permission_unknown: scope.mention
+                == crate::commands::MentionPermission::Unknown,
+            ..word_message(&[])
+        };
+        let pending = AutomodEngine::new()
+            .evaluate(&cfg, &m)
+            .expect("unknown permission matches");
+        assert!(pending.mention_permission_unknown && pending.action.action == "ban");
+
+        let app = TestApp::active("mention_unknown", None).await;
+        let (stub, _) = automod_log_stub(&app).await;
+        app.upsert_and_load(CUSTOM_ID, &rule).await;
+        exec(&app, &stub, &test_user(99), &pending).await;
+        let seen = stub.finish();
+        assert!(
+            seen.contains(&"DELETE /api/v10/channels/70/messages/42".to_owned()),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|l| !l.contains("/bans/") && !l.contains("/members/")),
+            "{seen:?}"
         );
     }
 
@@ -5042,6 +5104,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.event, "message_delete");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_window_expires_by_evaluation_time() {
+        let mut cfg = default_automod_config();
+        let velocity = cfg.rules["velocity"].actions.clone();
+        let rule = cfg.rules.get_mut("mention_spam").unwrap();
+        rule.params["window_secs"] = json!(1);
+        rule.params["max_mentions_in_window"] = json!(5);
+        rule.actions = velocity;
+        let engine = AutomodEngine::new();
+        let start = AutomodInstant::now();
+        let ping = |message_id, role_mentions, received| MsgCtx {
+            message_id,
+            role_mentions,
+            received: Some(received),
+            ..plain("ping")
+        };
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let later = ping(2, 6, start + Duration::from_secs(2));
+        assert_eq!(
+            engine.evaluate(&cfg, &later).unwrap().rule_id,
+            "mention_spam"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(engine.evaluate(&cfg, &ping(1, 5, start)).is_none());
     }
 
     #[test]
