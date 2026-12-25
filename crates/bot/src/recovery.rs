@@ -128,8 +128,6 @@ pub async fn run(db: &Db, activation: &Arc<Activation>) -> Result<()> {
         if !activation.may_record() {
             return Ok(());
         }
-        #[cfg(test)]
-        activation.wait_for_recovery_read_release().await;
         let steps = match pending(db).await {
             Ok(steps) => steps,
             Err(error) => {
