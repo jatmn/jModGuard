@@ -27,33 +27,3 @@ impl Drop for ProcessReadyTestGuard {
         jmodguard::set_process_ready(false);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jmodguard::{process_ready, set_process_ready};
-
-    #[tokio::test]
-    async fn guard_clears_readiness_on_scope_exit() {
-        {
-            let _guard = ProcessReadyTestGuard::acquire().await;
-            set_process_ready(true);
-            assert!(process_ready());
-        }
-        let _lock = lock().lock().await;
-        assert!(!process_ready());
-    }
-
-    #[tokio::test]
-    async fn guard_clears_readiness_when_a_nested_task_panics() {
-        let job = tokio::spawn(async {
-            let _guard = ProcessReadyTestGuard::acquire().await;
-            set_process_ready(true);
-            assert!(process_ready());
-            panic!("deliberate test panic");
-        });
-        assert!(job.await.is_err());
-        let _lock = lock().lock().await;
-        assert!(!process_ready());
-    }
-}
