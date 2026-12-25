@@ -279,8 +279,8 @@ test("check applies its returned snapshot and reports failures without leaving e
   const view = await ready(async (url) => {
     if (url === "/api/me") return response({ is_bot_owner: true });
     if (url === "/api/updates/check") {
-      api.candidate = { ...api.candidate, source_sha: "d".repeat(40), release_id: "v2" };
-      return response(state([api]));
+      const candidate = { ...api.candidate, source_sha: "d".repeat(40), release_id: "v2" };
+      return response(state([{ ...api, candidate }]));
     }
     if (unavailable) throw new Error("offline");
     return response(state([api]));
