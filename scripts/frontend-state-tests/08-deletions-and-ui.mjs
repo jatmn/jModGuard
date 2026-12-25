@@ -171,6 +171,31 @@ test('fleet deletions never report completion or success for servers that did no
   assert.doesNotMatch(h.toast().textContent, /Request recorded/);
 });
 
+test('fleet deletion participation follows the earliest request time and preserves unknown server status', async () => {
+  const finished = [['10', 20], ['11', 10]].map(([guild, created_at_ms]) => [guild, 'complete', { created_at_ms, completed_at_ms: 30 }]);
+  let hosted = [];
+  let unavailable = [];
+  const { serve } = deletionServer(OWNER_DELETIONS,
+    () => fleetList([fleetRequest('c'.repeat(32), finished)], [['10', 1], ['11', 2], ...hosted], unavailable));
+  const h = ownerHarness(serve);
+  await nav(h, 'owner-deletions');
+  for (const [joined, participates] of [[9, true], [10, true], [11, false], [null, true]]) {
+    for (const status of ['readable', 'unreadable', 'absent from roster']) {
+      hosted = status === 'absent from roster' ? [] : [['42', joined], ['33', joined]];
+      unavailable = status === 'readable' ? [] : ['42', '33'];
+      await clickButton(contentOf(h), 'Refresh');
+      const content = contentOf(h).textContent;
+      const missing = participates && status === 'readable';
+      const unknown = status === 'absent from roster' || (participates && status === 'unreadable');
+      const context = JSON.stringify({ joined, status });
+      assert.equal(content.includes('Not recorded in'), missing, context);
+      if (missing) assert.ok(content.includes('Not recorded in 2 servers: 42, 33.'), context);
+      assert.equal(content.includes('Some servers could not be read; their status is unknown.'), unknown, context);
+      assert.equal(content.includes('Result for the requester'), !missing && !unknown, context);
+    }
+  }
+});
+
 test('a partly finished fleet request confirms only previewed servers and keeps each stop reason', async () => {
   const id = 'd'.repeat(32);
   let late = false;
@@ -352,6 +377,8 @@ const workspaceConfig = (fields = {}) => ({
   ...fields,
 });
 
+const ruleStep = (action, fields = {}) => ({ at: 1, action, duration_minutes: 0, delete_days: 0, reason: '', ...fields });
+
 const ruleValue = (fields = {}) => ({
   enabled: true,
   dry_run: false,
@@ -374,6 +401,8 @@ const ruleRecord = (rule_id, name, effective, fields = {}) => ({
   ...fields,
 });
 
+const inspector = h => h.document.querySelector('.sf-wb-inspector');
+
 test('guild log channels omit stale system mappings and block access to the system console', async () => {
   const calls = [];
   const h = harness(async (url) => {
@@ -392,6 +421,59 @@ test('guild log channels omit stale system mappings and block access to the syst
   h.app.navigate('system-log-channels');
   assert.equal(h.app.state.tab, 'analytics');
   assert.ok(!calls.includes('/api/system-log-channels'));
+});
+
+test('every reset to global asks first and follows the open server membership', async () => {
+  const resets = [];
+  const prompts = [];
+  let answer;
+  const h = harness(async (url, options) => {
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    if (['DELETE', 'PUT'].includes(options.method)) {
+      resets.push([options.method, url, JSON.parse(options.body)]);
+      return response(url.includes('/rules/') ? { config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: null } } : {});
+    }
+    return response(url.endsWith('/config') ? h.app.state.config : {});
+  }, new Map(), new Map(), message => { prompts.push(message); return answer(); });
+  h.app.state.config = workspaceConfig({
+    enrollment_id: 'mem-cc-1',
+    rules: [ruleRecord('mention_spam', 'Mention spam', ruleValue({ params: { max_mentions: 5 }, actions: [ruleStep('delete')] }),
+      { global: { enabled: true, dry_run: false }, guild_override: { enabled: false } })],
+    commands: [{ name: 'warn', effective: { enabled: true } }],
+    log_channels: [{ event: 'automod', effective: '123456789012345678' }],
+    templates: [{ event: 'member_join', effective: 'Hi', guild_override: 'Hi' }],
+    settings_override: { prefix: '!' },
+  });
+  await nav(h, 'rules');
+  const own = "This discards this server's own";
+  const ruleReset = ['Reset to global', `Reset Mention spam to the global defaults? ${own} settings for the rule.`, 'DELETE', 'rules/mention_spam', { scope: 'guild' }];
+  const page = async (tab, selector) => { await nav(h, tab); return h.document.querySelector(`#content ${selector}`); };
+  const usePrefix = [`Use the global prefix? ${own} prefix.`, 'PUT', 'settings', { prefix: null }];
+  for (const [open, label, prompt, method, path, body, typed = 'typed'] of [
+    [() => inspector(h), ...ruleReset],
+    [() => {
+      assert.equal(h.app.state.config.rules[0].guild_override, null, 'the inspector applies its own reset');
+      return h.app.editRule(h.app.state.config.rules[0]);
+    }, ...ruleReset],
+    [() => page('templates', '.template-card'), 'Reset to global', `Reset Member join to the global template? ${own} template.`, 'DELETE', 'templates/member_join', { scope: 'guild' }],
+    [() => page('settings', '.list-card'), 'Use global', ...usePrefix],
+    [() => page('settings', '.list-card'), 'Save', ...usePrefix, ''],
+  ]) {
+    const root = await open();
+    const text = root.querySelector('textarea, input[type="text"]');
+    if (text) await setControl(text, typed);
+    for (const [when, reply, sent] of [
+      ['declining', () => false, []],
+      ['a membership change while the prompt is open', () => { h.app.state.config.enrollment_id += '-next'; return true; }, []],
+      ['confirming', () => true, [[method, `/api/guilds/${h.app.state.guildId}/${path}`, body]]],
+    ]) {
+      answer = reply;
+      await clickButton(root, label);
+      assert.deepEqual([prompts.splice(0), resets.splice(0)], [[prompt], sent], `${when}: ${path}`);
+      // Only a sent reset closes or redraws the view that held the typed text.
+      assert.deepEqual([root.isConnected, text?.value], [!sent.length, text ? typed : undefined], `${when}: ${path}`);
+    }
+  }
 });
 
 // Runs `script` in the built app, with `wait` and `editSettings` in scope, and returns the value it reports.

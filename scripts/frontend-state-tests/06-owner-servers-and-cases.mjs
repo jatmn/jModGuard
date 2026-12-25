@@ -314,6 +314,45 @@ test('Case view opens the last row of a full page and renders required reads bef
   assert.doesNotMatch(text, new RegExp(`author ${CASE_AUTHOR}|channel 400`));
 });
 
+const auditRow = (id, eventType, data, extra = {}) => ({
+  id, guild_id: '987654321098765432', event_type: eventType, user_id: '42', actor_id: null,
+  data: JSON.stringify(data), created_at: '2026-01-02T00:00:00Z', ...extra,
+});
+
+async function auditDetailsView(rows, { owner = false, names = {} } = {}) {
+  const requests = [];
+  const h = harness(async (url) => {
+    const { searchParams, pathname } = parseUrl(url);
+    if (!pathname.endsWith('/events')) return response({});
+    requests.push(searchParams);
+    return response({ events: rows, names, next_cursor: null });
+  });
+  h.app.state.me.is_bot_owner = owner;
+  const rawFormatCount = h.measureJsonPrettyPrints();
+  const root = await auditLogView(h, ['member_ban', 'future_event']);
+  return { h, root, details: [...root.querySelectorAll('tbody tr')].map(r => r.querySelector('.audit-details')), requests, rawFormatCount };
+}
+
+test('Audit Log Raw is only for the owner and stays unformatted until opened', async () => {
+  const rows = [
+    auditRow(1, 'member_ban', { reason: 'Spam', source: 'webui', audit_after_ms: 5 }),
+    ...Array.from({ length: 49 }, (_, i) => auditRow(i + 2, 'future_event', { detail: 'x'.repeat(2000) })),
+  ];
+  const owner = await auditDetailsView(rows, { owner: true });
+  const disclosures = [...owner.root.querySelectorAll('details.audit-raw')];
+  const contents = () => [...owner.root.querySelectorAll('.audit-raw pre')].map(p => p.textContent);
+  assert.deepEqual([disclosures.length, disclosures.some(raw => raw.open), contents().length, owner.rawFormatCount()], [50, false, 0, 0]);
+  disclosures[0].open = true;
+  await fire(disclosures[0], 'toggle');
+  assert.deepEqual(contents(), ['{\n "reason": "Spam",\n "source": "webui",\n "audit_after_ms": 5\n}']);
+  assert.ok(owner.rawFormatCount() > 0);
+
+  const member = await auditDetailsView(rows);
+  assert.equal(member.details.length, 50);
+  assert.equal(member.root.querySelector('details.audit-raw'), null);
+  assert.doesNotMatch(member.root.querySelector('tbody').textContent, /audit_after_ms/);
+});
+
 // --- Display-read cache, revalidation, storage/memory budgets & access isolation ---
 
 test('sign-out, enrollment changes, guild denials, rate limits, and malformed reads protect cached data', async () => {
