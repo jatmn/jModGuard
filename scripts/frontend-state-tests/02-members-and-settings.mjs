@@ -48,6 +48,9 @@ async function typeValue(control, value) {
 const memberImport = panel => findNode(panel, n => n.getAttribute?.('aria-label') === 'Member import status');
 const memberImportStatus = panel => findNode(memberImport(panel), n => n.getAttribute?.('role') === 'status');
 const memberCoverage = panel => findNode(panel, n => n.id === 'member-coverage-notice');
+const importDetails = panel => memberImport(panel).querySelector('details');
+
+const phaseRows = panel => [...importDetails(panel).querySelectorAll('tbody tr')].map(row => [...row.cells].map(textOf));
 const directoryBody = panel => [...panel.querySelectorAll('tbody')].at(-1);
 
 const AS_OF = 1790000000000;
@@ -171,6 +174,27 @@ test('Members explains a coverage gap and offers Reconcile inside the notice onl
   h.app.renderTab();
   await settle();
   assert.equal(h.nodes.get('#preview-banner').className, 'preview-banner alert alert-warning');
+});
+
+test('Members keeps completed phases done while local case history finishes and shows phase counts', async () => {
+  const { panel } = await membersPage({
+    status: 'waiting', phase: 'complete', run_id: 'initial-1', progress_revision: 12, status_reason: 'finishing local case history',
+    processed: 24, member_processed: 20, ban_processed: 3, verify_processed: 1, audit_processed: 2,
+    local_history_complete: false, total_estimate: 20, total_is_estimated: false, percent: null, as_of: AS_OF,
+  });
+  assert.deepEqual(phaseRows(panel), [
+    ['Members', 'Done', '20'],
+    ['Current bans', 'Done', '3'],
+    ['Departure checks', 'Done', '1'],
+    ['Audit log entries', 'Done', '2'],
+    ['Local case history', 'Waiting', 'Not counted'],
+    ['Total', '24 records saved in this run · 20 members counted'],
+  ]);
+  assert.equal(textOf(memberImportStatus(panel)), 'WaitingInitial member import · Stage: Local case historyfinishing local case history');
+  assert.doesNotMatch(textOf(panel), /100% complete/);
+  const bar = panel.querySelector('progress');
+  assert.equal(bar.getAttribute('value'), null);
+  assert.equal(bar.getAttribute('aria-valuetext'), 'Local case history stage; records not counted');
 });
 
 test('Members dates use one time zone label across a DST change', async () => {
@@ -406,6 +430,23 @@ test('queued log-channel saves clear dirty state and survive in-app navigation',
   assert.equal(guides().length, 0);
 });
 
+for (const [label, requested, authoritative] of [
+  ['clears restore the authoritative mapping', null, '111'],
+  ['sets preserve authoritative null mappings', '222', null],
+]) test(`failed queued ${label}`, async () => {
+  const pending = queuedLogChannel('failed-job', requested);
+  const { h, row } = logPage((url, options) => {
+    assert.equal(options.method, 'POST', 'receipt reads must not use a cacheable GET');
+    if (isReceiptRead(url)) return response([{ ...pending, state: 'failed', outcome: 'invalid_channel' }]);
+    assert.match(url, /\/logchannels\/member_join$/);
+    return response({ effective: authoritative, guild_override: authoritative, global: null });
+  }, { queued: [pending] });
+  assert.equal(row().effective, requested);
+  await h.app.reconcileQueuedLogChannel(pending);
+  assert.deepEqual([row().effective, row().guild_override, row().pending_action], [authoritative, authoritative, null]);
+  assert.match(h.toast().textContent, /failed: invalid_channel/);
+});
+
 // --- Drafts across failed reads and membership changes ---
 
 test('copy confirms the selected source and section before sending both page scopes', async () => {
@@ -619,6 +660,16 @@ async function ruleEditor(rule_id, params, { effective = {}, record = {}, owner 
   const field = label => pickerLabelled(modal, label);
   return { h, modal, calls, field, type: (label, value) => typeValue(field(label), value), save: () => clickButton(modal, 'Save') };
 }
+
+test('Invite links saves typed codes and drops the old server allowlist', async () => {
+  const params = { allowlist_codes: ['Old-Code'], allowlist_guilds: ['9007199254740993'] };
+  const { calls, type, save } = await ruleEditor('invite', params);
+  await type(INVITE_CODES, ' New-Code, second-code, , ');
+  await save();
+  assert.equal(calls.length, 1);
+  assert.deepEqual([calls[0].url, calls[0].scope], [`/api/guilds/${GUILD}/rules/invite`, 'guild']);
+  assert.deepEqual(calls[0].data.params, { allowlist_codes: ['New-Code', 'second-code'] });
+});
 
 test('velocity editor keeps an unchanged legacy limit but refuses a new one above 1023', async () => {
   // The first save fails, so the server still stores the legacy limit.
