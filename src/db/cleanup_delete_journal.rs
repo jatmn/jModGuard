@@ -212,8 +212,6 @@ impl CleanupDispatchClaim {
         let (ready, armed) = tokio::sync::oneshot::channel();
         let (start, started) = tokio::sync::oneshot::channel();
         let claim = self.clone();
-        #[cfg(feature = "test-support")]
-        let probe = TEST_CLEANUP_ARM_COMMITTED.try_with(Clone::clone).ok();
         tokio::spawn(async move {
             if ready.is_closed() {
                 return;
@@ -222,11 +220,6 @@ impl CleanupDispatchClaim {
                 .transition(Some(-claim.token), claim.token, None)
                 .await;
             let armed = result.is_ok();
-            #[cfg(feature = "test-support")]
-            if armed && let Some((committed, resume)) = probe {
-                committed.notify_one();
-                resume.notified().await;
-            }
             if ready.send(result).is_ok() && armed && started.await.is_ok() {
                 return;
             }
@@ -322,7 +315,6 @@ impl CleanupDispatchClaim {
 tokio::task_local! {
     // Hold the result after the real transaction commits to simulate a lost reply.
     pub static TEST_CLEANUP_CLAIM_COMMITTED: Arc<tokio::sync::Notify>;
-    pub static TEST_CLEANUP_ARM_COMMITTED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub async fn settle_cleanup_deletes(db: &Db, keys: Vec<(String, i64)>) -> Result<()> {
