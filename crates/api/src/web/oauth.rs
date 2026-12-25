@@ -52,17 +52,12 @@ pub struct OAuthClient {
 
 type GuildFlightSender = tokio::sync::watch::Sender<GuildFlightUpdate>;
 
-#[cfg(test)]
-pub(super) const TEST_RECEIVED_MS: i64 = 1_700_000_000_000;
-
 pub(crate) struct GuildListGate {
     /// Route key → earliest instant another request for that route may start.
     cooldowns: HashMap<String, RouteCooldown>,
     /// Durable unix-millis deadlines. `Instant` values do not survive a restart.
     deadlines_ms: HashMap<String, i64>,
     generation: u64,
-    #[cfg(test)]
-    fixed_time: Option<(Instant, i64)>,
 }
 
 /// A cooldown that cannot be added to `Instant` stays until this process exits,
@@ -105,24 +100,14 @@ impl GuildListGate {
             cooldowns: HashMap::new(),
             deadlines_ms: HashMap::new(),
             generation: 0,
-            #[cfg(test)]
-            fixed_time: None,
         }
     }
 
     fn now(&self) -> Instant {
-        #[cfg(test)]
-        if let Some((now, _)) = self.fixed_time {
-            return now;
-        }
         Instant::now()
     }
 
     fn now_ms(&self) -> i64 {
-        #[cfg(test)]
-        if let Some((_, now_ms)) = self.fixed_time {
-            return now_ms;
-        }
         chrono::Utc::now().timestamp_millis()
     }
 
@@ -665,17 +650,6 @@ impl OAuthClient {
             })
     }
 
-    #[cfg(test)]
-    pub async fn my_guilds(
-        &self,
-        user_id: u64,
-        access_token: &str,
-    ) -> std::result::Result<super::GuildList, GuildListError> {
-        self.my_guilds_at(user_id, access_token, 0)
-            .await
-            .map(|(_, guilds)| guilds)
-    }
-
     /// The user's guild list. `access_epoch` is the gateway access epoch the
     /// caller read before this call: only lookups that read the same epoch
     /// share one request, so no caller keeps a result that started before a
@@ -838,18 +812,6 @@ impl OAuthClient {
         let mut gate = self.guild_list.lock();
         gate.await_body(user_key);
         (gate.now(), gate.now_ms())
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_test_time(&self, now: Instant, now_ms: i64) {
-        self.guild_list.lock().fixed_time = Some((now, now_ms));
-    }
-
-    #[cfg(test)]
-    pub(super) fn freeze_test_time(&self) -> Instant {
-        let origin = Instant::now();
-        self.set_test_time(origin, TEST_RECEIVED_MS);
-        origin
     }
 
     fn begin_flight(&self, user_key: &str) -> FlightJoin {

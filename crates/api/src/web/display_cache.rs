@@ -128,14 +128,6 @@ impl<T> DisplayCache<T> {
         entries.payload_bytes = 0;
         entries.evicted_through = None;
     }
-
-    #[cfg(test)]
-    pub(super) fn usage(&self) -> (usize, usize) {
-        let entries = self.entries.lock();
-        assert!(entries.users.len() <= self.max_users);
-        assert!(entries.payload_bytes <= self.max_payload_bytes);
-        (entries.users.len(), entries.payload_bytes)
-    }
 }
 
 impl DisplayCache<DiscordUser> {
