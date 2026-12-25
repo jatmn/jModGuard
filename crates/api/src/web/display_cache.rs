@@ -121,32 +121,12 @@ impl<T> DisplayCache<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn set_observed_at_for_test(&self, user: &u64, observed_at: Instant)
-    where
-        T: Clone,
-    {
-        let mut entries = self.entries.lock();
-        let entry = entries.users.get_mut(user).expect("seeded display cache");
-        Arc::make_mut(&mut entry.data).0 = observed_at;
-    }
-
-    #[cfg(test)]
-    pub(super) fn remove(&self, user: &u64) {
-        self.entries.lock().evict(user);
-    }
-
-    #[cfg(test)]
     pub(super) fn clear(&self) {
         let mut entries = self.entries.lock();
         entries.users.clear();
         entries.recency.clear();
         entries.payload_bytes = 0;
         entries.evicted_through = None;
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.lock().users.is_empty()
     }
 
     #[cfg(test)]

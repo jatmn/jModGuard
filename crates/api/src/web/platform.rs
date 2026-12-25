@@ -162,8 +162,6 @@ async fn member_totals(
         }
         let probe = tokio::time::timeout(STORE_PROBE.min(remaining), async {
             let (store, scope) = app.tenant.live(enrollment.clone()).await?;
-            #[cfg(test)]
-            super::enrollment_tests::before_platform_directory_totals().await;
             store.directory_totals(scope).await
         })
         .await;
