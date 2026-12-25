@@ -1593,19 +1593,12 @@ async fn recover_cleanup_reports(app: &Arc<BotState>, sink: &impl LogDelivery) {
             Ok((None, _)) => {}
             Err(error) => tracing::warn!(%error, "could not recover pending cleanup deletes"),
         }
-        #[cfg(test)]
-        let _ = TEST_RECOVERY_WAITING.try_with(|notify| notify.notify_one());
         tokio::time::sleep(DELIVERY_RETRY).await;
         after = 0;
         // Snapshot before scanning. A release can make an earlier row
         // replayable after a page has already passed its cursor.
         retry = app.cleanup_incidents.recovery.has_pending_claims();
     }
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    static TEST_RECOVERY_WAITING: Arc<tokio::sync::Notify>;
 }
 
 pub async fn run_cleanup_reports(app: Arc<BotState>, http: Arc<serenity::http::Http>) {

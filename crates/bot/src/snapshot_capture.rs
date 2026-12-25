@@ -2835,9 +2835,6 @@ fn submit_report(app: &Arc<BotState>, context: &Context, report: MessageReport) 
 }
 
 #[cfg(test)]
-pub(crate) use tests::test_delete_context_with;
-
-#[cfg(test)]
 mod tests {
     use std::future::Future;
     use std::path::{Path, PathBuf};
