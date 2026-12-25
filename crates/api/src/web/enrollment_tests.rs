@@ -1258,8 +1258,45 @@ async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
             200,
         )
         .await;
+    assert_eq!(body["config_patch"]["kind"], "settings");
+    assert_eq!(body["config_patch"]["scope"], "guild");
     assert_eq!(body["config_patch"]["settings"]["prefix"], "fresh");
+    assert_eq!(body["config_patch"]["prefix_present"], true);
+    assert_eq!(body["config_patch"]["prefix"], "fresh");
     assert_eq!(f.prefix(10).await, "fresh");
+    let body = f
+        .token_is(
+            "PUT",
+            "/api/guilds/10/settings",
+            r#"{"bot_name":"Fresh Guard"}"#,
+            token,
+            200,
+        )
+        .await;
+    assert_eq!(body["config_patch"]["bot_name_present"], true);
+    assert_eq!(
+        body["config_patch"]["nickname_reconcile"]["state"],
+        "pending"
+    );
+    assert_eq!(
+        body["config_patch"]["nickname_reconcile"]["attempt_count"],
+        0
+    );
+    assert!(body["config_patch"]["nickname_reconcile"]["last_error"].is_null());
+    let rule = crate::defaults::default_rules().remove(0);
+    let body = f
+        .token_is(
+            "PUT",
+            "/api/guilds/10/rules/mention_spam",
+            &json!({"scope":"guild","data":rule.clone()}).to_string(),
+            token,
+            200,
+        )
+        .await;
+    assert_eq!(body["config_patch"]["kind"], "rule");
+    assert_eq!(body["config_patch"]["id"], "mention_spam");
+    assert_eq!(body["config_patch"]["scope"], "guild");
+    assert_eq!(body["config_patch"]["value"], json!(rule));
 }
 
 fn action_key(label: &str) -> String {
