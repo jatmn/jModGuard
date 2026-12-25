@@ -1142,6 +1142,56 @@ fn request_text(requests: &[Vec<u8>]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
+    let f = Fixture::with_timeout(30);
+    let mut transcript = BulkTranscript::new(200);
+    for id in 1..=200 {
+        transcript.push(MessageId::new(id), None);
+    }
+    let display = vars_map(&[("channel", "<#456>"), ("details", "transcript attached")]);
+    let parts = fallback_bulk_parts("{details}", &display, &transcript);
+    assert!(parts.len() > 1);
+    let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Forbidden).await;
+    let destination = ChannelId::new(456);
+    let rest_target = crate::discord::DiscordRestTarget::GuildChannel {
+        guild: 789,
+        channel: 456,
+    };
+    let recovery = f
+        .app
+        .remembered_discord_targets
+        .capture_recovery_epoch(rest_target);
+    let fallback = deliver_bulk_text_fallback_parts(
+        &f.app,
+        &http,
+        &BulkDeliveryRequest {
+            destination,
+            rest_target,
+            template: "{details}",
+            display: &display,
+            transcript: &transcript,
+            deadline: Duration::from_secs(30),
+            started: f.app.start,
+        },
+        recovery,
+        None,
+    )
+    .await;
+    assert!(
+        fallback.terminal_error.is_none(),
+        "unexpected discord error: {:?}",
+        fallback.terminal_error
+    );
+    assert_eq!(fallback.outcome, BulkDeliveryOutcome::Delivered);
+    assert_eq!(
+        requests.lock().len(),
+        parts.len(),
+        "every text fallback part must reach Discord"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn replayed_bulk_attachment_fallback_filter_and_non_retry_modes() {
     use std::sync::atomic::Ordering;
     let core = CoreTemplate::new();

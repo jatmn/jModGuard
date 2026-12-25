@@ -3820,6 +3820,10 @@ mod tests {
         // state must not match a missing or empty cookie.
         for (uri, cookie) in [
             ("/oauth/callback?code=fake&state=attacker", None),
+            (
+                "/oauth/callback?code=fake&state=attacker",
+                Some(format!("{COOKIE_OAUTH_STATE}=deadbeef")),
+            ),
             ("/oauth/callback?code=fake&state=", None),
             (
                 "/oauth/callback?code=fake&state=",
