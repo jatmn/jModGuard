@@ -1046,11 +1046,6 @@ impl RateLimitWaits {
         cursor.insert_after(key, now);
         true
     }
-
-    #[cfg(test)]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
-        self.logged_at.keys()
-    }
 }
 
 /// Discord runtime state has no dashboard OAuth client.
@@ -1151,8 +1146,6 @@ pub struct BotState {
     gateway_ban_path_phases: Mutex<Vec<&'static str>>,
     #[cfg(test)]
     gateway_ban_wall_clock: (i64, tokio::time::Instant),
-    #[cfg(test)]
-    member_sync_rate_limit_persist_exit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl BotState {
@@ -1340,17 +1333,7 @@ impl BotState {
             gateway_ban_path_phases: Mutex::new(Vec::new()),
             #[cfg(test)]
             gateway_ban_wall_clock: (started_at_ms, tokio::time::Instant::now()),
-            #[cfg(test)]
-            member_sync_rate_limit_persist_exit_hook: Mutex::new(None),
         }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_member_sync_rate_limit_persist_exit_hook(
-        &self,
-        hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
-        *self.member_sync_rate_limit_persist_exit_hook.lock() = hook;
     }
 
     pub(crate) fn arm_member_sync_rate_limit(&self, deadline: i64) {
@@ -1425,10 +1408,6 @@ impl BotState {
     fn member_sync_rate_limit_persist_exit(&self) -> bool {
         if self.member_sync_rate_limit_should_keep_persisting() {
             return false;
-        }
-        #[cfg(test)]
-        if let Some(hook) = self.member_sync_rate_limit_persist_exit_hook.lock().clone() {
-            hook();
         }
         self.member_sync_rate_limit_persist_running
             .swap(false, Ordering::AcqRel);
@@ -2275,18 +2254,8 @@ impl BotState {
     }
 
     #[cfg(test)]
-    pub(crate) fn reset_gateway_ban_path_test_phases(&self) {
-        self.gateway_ban_path_phases.lock().clear();
-    }
-
-    #[cfg(test)]
     pub(crate) fn record_gateway_ban_path_test_phase(&self, phase: &'static str) {
         self.gateway_ban_path_phases.lock().push(phase);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gateway_ban_path_test_phases(&self) -> Vec<&'static str> {
-        self.gateway_ban_path_phases.lock().clone()
     }
 
     pub(crate) fn begin_ban_observation(&self, guild_id: u64, user_id: u64) -> bool {
