@@ -2743,9 +2743,18 @@ mod tests {
         }
     }
 
+    struct CommandTestDirectory(std::path::PathBuf);
+
+    impl Drop for CommandTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The database closes before its directory is removed: fields drop in order.
     struct CommandTestFixture {
         app: Arc<BotState>,
-        directory: std::path::PathBuf,
+        _directory: CommandTestDirectory,
     }
 
     impl CommandTestFixture {
@@ -2753,15 +2762,13 @@ mod tests {
             let directory =
                 std::env::temp_dir().join(format!("cmd_test_{:032x}", rand::random::<u128>()));
             std::fs::create_dir(&directory).unwrap();
-            let db = db::Db::open(&directory.join("core.db"), 2).unwrap();
+            let directory = CommandTestDirectory(directory);
+            let db = db::Db::open(&directory.0.join("core.db"), 2).unwrap();
             let app = BotState::new(Default::default(), db).unwrap();
-            Self { app, directory }
-        }
-    }
-
-    impl Drop for CommandTestFixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.directory);
+            Self {
+                app,
+                _directory: directory,
+            }
         }
     }
 
