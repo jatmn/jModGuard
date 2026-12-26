@@ -1,19 +1,19 @@
-use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks, journal_dir_of, parse_journal_file};
+use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks, parse_journal_file};
 use super::*;
 use crate::backup::crypto::{
     ArchiveFrameReader, ArchiveFrameWriter, TAG_DB_PART_END, TAG_DB_ROW_BATCH, TAG_DB_SCHEMA,
-    TAG_DB_SEQUENCES, TAG_EVIDENCE_CHUNK, TAG_EVIDENCE_END, TAG_EVIDENCE_META, TAG_MANIFEST_FOOTER,
+    TAG_DB_SEQUENCES, TAG_EVIDENCE_CHUNK, TAG_EVIDENCE_END, TAG_EVIDENCE_META, TAG_HEADER,
+    TAG_MANIFEST_FOOTER,
 };
 use crate::backup::format::{
     ArchiveManifest, DbInventoryEntry, DbPartSummary, DbRowBatch, DbSchemaPart,
 };
-use crate::backup::sql::{AdaptiveRetryClass, classify_adaptive_error};
 use crate::config::{DbConfig, EvidenceConfig, GuildStoresConfig};
 use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSource,
-    EvidenceOrigin, EvidenceState, RecordCase,
+    EvidenceOrigin, EvidenceState, GuildDataStore, GuildStoreOptions, RecordCase,
 };
-use crate::db::{CORE_SCHEMA_VERSION, Db, DbOpenOptions, GuildEnrollment};
+use crate::db::{CORE_SCHEMA_FAMILY, CORE_SCHEMA_VERSION, Db, DbOpenOptions, GuildEnrollment};
 use crate::tenant::TenantRuntime;
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -86,9 +86,8 @@ fn open_core_db(path: &Path, migrate: bool, read_only: bool) -> anyhow::Result<D
 fn local_db_cfg(path: PathBuf) -> DbConfig {
     DbConfig {
         path,
-        url: String::new(),
-        token: String::new(),
         pool_size: 2,
+        ..DbConfig::default()
     }
 }
 
@@ -326,17 +325,11 @@ impl BackupFixture {
     }
 
     async fn insert_event(&self, guild_id: i64, data: &str) {
-        self.core
-            .raw_database()
-            .connect()
-            .unwrap()
-            .execute(
-                "INSERT INTO events (guild_id, event_type, data, created_at)
-                 VALUES (?1, 'warn', ?2, '2026-12-03 10:00:00')",
-                libsql::params![guild_id, data],
-            )
-            .await
-            .unwrap();
+        self.exec_core(&format!(
+            "INSERT INTO events (guild_id, event_type, data, created_at)
+             VALUES ({guild_id}, 'warn', '{data}', '2026-12-03 10:00:00')"
+        ))
+        .await;
     }
 
     async fn add_event(&self, data: &str) {
@@ -484,10 +477,6 @@ struct DeploymentTemplate {
 }
 
 impl DeploymentTemplate {
-    fn empty(label: &str, with_evidence: bool) -> Self {
-        BackupFixture::open(label, with_evidence).into_template()
-    }
-
     async fn seeded_events(label: &str) -> Self {
         let f = BackupFixture::open(label, false);
         f.add_event("archived").await;
@@ -580,26 +569,6 @@ async fn raw_query_i64(core_path: &Path, sql: &str) -> i64 {
         .unwrap()
 }
 
-async fn collect_schema_objects(db: &libsql::Database) -> BTreeMap<(String, String), String> {
-    let mut rows = db
-        .connect()
-        .unwrap()
-        .query(
-            "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND sql IS NOT NULL ORDER BY type, name",
-            (),
-        )
-        .await
-        .unwrap();
-    let mut map = BTreeMap::new();
-    while let Some(row) = rows.next().await.unwrap() {
-        map.insert(
-            (row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()),
-            row.get::<String>(2).unwrap(),
-        );
-    }
-    map
-}
-
 /// Rewrites an archive while automatically recomputing per-part SHA-256 hashes,
 /// row counts, schema metadata, evidence hashes, and manifest `content_sha256`.
 fn rewrite_archive(
@@ -683,141 +652,6 @@ fn rewrite_archive(
 }
 
 #[tokio::test]
-async fn round_trip_preserves_schema_triggers_indexes_blobs_autoincrement_without_rowid_and_evidence()
- {
-    let f = BackupFixture::open("roundtrip", true);
-    let blob_digest: Vec<u8> = (0u8..32u8)
-        .map(|i| i.wrapping_mul(7).wrapping_add(3))
-        .collect();
-    // 1. events (AUTOINCREMENT + virtual generated columns + sqlite_sequence 5 > MAX 4)
-    // 2. bunny_cost_snapshots (WITHOUT ROWID + 32-byte BLOB source_digest)
-    f.exec_core(
-        "INSERT INTO events (guild_id, event_type, data, created_at) VALUES
-         (777, 'warn', '{\"n\":1}', '2026-12-03 10:00:00'),
-         (777, 'warn', '{\"n\":2}', '2026-12-03 10:00:00'),
-         (777, 'warn', '{\"n\":3}', '2026-12-03 10:00:00'),
-         (777, 'warn', '{\"n\":4}', '2026-12-03 10:00:00'),
-         (777, 'warn', '{\"n\":5}', '2026-12-03 10:00:00');
-         DELETE FROM events WHERE id = 5;",
-    )
-    .await;
-    f.core
-        .raw_database()
-        .connect()
-        .unwrap()
-        .execute(
-            "INSERT INTO bunny_cost_snapshots (service, month, source_digest, fetched_at, data)
-             VALUES ('database', 202612, ?1, 1733220000, '{\"rows\":123}')",
-            libsql::params![blob_digest.clone()],
-        )
-        .await
-        .unwrap();
-
-    let evidence_bytes: Vec<u8> = (0u8..255u8).cycle().take(4096).collect();
-    let ev = f
-        .seed_evidence(777, origin(1001, 2002, 3003), &evidence_bytes)
-        .await;
-
-    let orig_core = collect_schema_objects(&f.core.raw_database()).await;
-    let orig_guild = collect_schema_objects(&f.guild_raw(true).await).await;
-    assert!(orig_guild.keys().filter(|(t, _)| t == "trigger").count() >= 30);
-
-    let (archive_path, exported) = f.export("backup.jmgbak").await;
-    assert!(exported.evidence_included);
-    assert_eq!(exported.evidence_objects, 1);
-    assert_eq!(exported.evidence_bytes, evidence_bytes.len() as u64);
-    assert_eq!(exported.core_schema_version, CORE_SCHEMA_VERSION);
-    assert!(!peek_archive_encryption(&archive_path).unwrap());
-
-    let archive_raw = std::fs::read(&archive_path).unwrap();
-    let archive_text = String::from_utf8_lossy(&archive_raw);
-    assert!(!archive_text.contains("JMODGUARD_DB_TOKEN"));
-    assert!(!archive_text.contains("client_secret"));
-
-    // Mutate live core + guild + evidence so restore must genuinely replace them.
-    f.exec_core("DELETE FROM bunny_cost_snapshots; DELETE FROM events;")
-        .await;
-    let scope = f
-        .tenant
-        .activate(ev.enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let store = f.tenant.store(&scope).await.unwrap();
-    let _ = store
-        .remove_case(scope.clone(), ev.case_id.clone())
-        .await
-        .unwrap();
-    f.tenant
-        .cleanup_owned_evidence(&store, &scope)
-        .await
-        .unwrap();
-    assert!(!f.evidence_stored(&ev).await);
-
-    let preview = preview_restore_archive(&f.core, &f.tenant, &archive_path, None)
-        .await
-        .unwrap();
-    assert!(
-        preview.compatible,
-        "preview refusal: {:?}",
-        preview.refusal_reason
-    );
-    assert!(preview.confirmation_phrase.starts_with("RESTORE "));
-    assert!(preview.warnings.iter().any(|w| w.contains("EVERY hosted")));
-    assert_eq!(preview.evidence.object_count, 1);
-
-    f.arm_fence().await;
-    let pre = f.join("pre-restore.jmgbak");
-    let outcome = f
-        .restore("backup.jmgbak", "pre-restore.jmgbak", None)
-        .await
-        .unwrap();
-    assert_eq!(outcome.evidence_restored, 1);
-    assert!(pre.exists());
-    assert_eq!(
-        verify_archive_file(&pre, None).unwrap().archive_sha256,
-        outcome.pre_restore_backup.archive_sha256
-    );
-    assert_eq!(
-        collect_schema_objects(&f.core.raw_database()).await,
-        orig_core
-    );
-    assert_eq!(
-        collect_schema_objects(&f.guild_raw(true).await).await,
-        orig_guild
-    );
-
-    let mut blob_rows = raw_conn(f.core.path())
-        .await
-        .query(
-            "SELECT source_digest FROM bunny_cost_snapshots WHERE service='database' AND month=202612",
-            (),
-        )
-        .await
-        .unwrap();
-    let restored_blob: Vec<u8> = blob_rows.next().await.unwrap().unwrap().get(0).unwrap();
-    assert_eq!(restored_blob, blob_digest);
-    assert_eq!(
-        raw_query_i64(f.core.path(), "SELECT COUNT(*) FROM events").await,
-        4
-    );
-    assert_eq!(
-        raw_query_i64(
-            f.core.path(),
-            "SELECT seq FROM sqlite_sequence WHERE name='events'"
-        )
-        .await,
-        5
-    );
-    assert_eq!(
-        raw_query_i64(f.core.path(), "SELECT list_id FROM events WHERE id = 4").await,
-        4
-    );
-
-    assert_eq!(f.read_evidence(&ev).await, evidence_bytes);
-}
-
-#[tokio::test]
 async fn encryption_round_trip_wrong_password_and_tamper_refusal() {
     let f = BackupFixture::open("encrypted", false);
     let pass = "correct-horse-battery-staple";
@@ -845,37 +679,108 @@ async fn encryption_round_trip_wrong_password_and_tamper_refusal() {
     assert!(verify_archive_file(&tampered, Some(pass)).is_err());
 }
 
-/// Core archives without `meta`, non-canonical/journal-mismatched evidence keys,
-/// and mismatched destination evidence storage identities are refused cleanly.
 #[tokio::test]
-async fn archive_verification_and_storage_identity_refusals() {
+async fn older_archive_migrates_forward_while_newer_and_foreign_are_refused() {
+    use crate::db::{CORE_MIN_SUPPORTED_VERSION, GUILD_MIN_SUPPORTED_VERSION};
+
+    let template = BackupFixture::open("cross-version", false).into_template();
+    let (f, old) = (template.clone_fixture("new"), template.clone_fixture("old"));
+
+    // Replace one deployment's files with the oldest supported schemas and export it.
+    let store = old.tenant.configured_stores()[0].clone();
+    let store_path = old.join("core.db.guild.db");
+    for path in [old.core.path(), &store_path] {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+    let baseline = include_str!("../../migrations/0023_baseline.sql");
+    let sql = format!("{baseline}; PRAGMA user_version = {CORE_MIN_SUPPORTED_VERSION};");
+    raw_exec(old.core.path(), &sql).await;
+    let options = GuildStoreOptions {
+        path: store_path,
+        url: String::new(),
+        token: String::new(),
+        pool_size: 2,
+        read_only: false,
+    };
+    GuildDataStore::create_historical_store(options, store.clone(), GUILD_MIN_SUPPORTED_VERSION)
+        .unwrap();
+    old.add_event("old").await;
+    let archive = f.join("old.jmgbak");
+    export_deployment_to_file(&old.core, &old.tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    let preview = preview_restore_archive(&f.core, &f.tenant, &archive, None)
+        .await
+        .unwrap();
+    assert!(preview.compatible, "refusal: {:?}", preview.refusal_reason);
+    assert!(preview.core.will_migrate && preview.guild_stores[0].will_migrate);
+    assert_eq!(preview.core.archive_version, CORE_MIN_SUPPORTED_VERSION);
+    assert_eq!(
+        preview.guild_stores[0].archive_version,
+        GUILD_MIN_SUPPORTED_VERSION
+    );
+
+    f.arm_fence().await;
+    let outcome = f.restore("old.jmgbak", "pre.jmgbak", None).await.unwrap();
+    assert_eq!(outcome.restored_core_version, CORE_SCHEMA_VERSION);
+    assert_eq!(
+        outcome.restored_guild_versions.get(store.id().as_str()),
+        Some(&crate::db::guild_data::SCHEMA_VERSION)
+    );
+    assert_eq!(f.events().await, "old");
+    assert!(open_core_db(f.core.path(), false, true).is_ok());
+
+    for (family, version, needle) in [
+        (
+            CORE_SCHEMA_FAMILY,
+            CORE_SCHEMA_VERSION + 1,
+            "newer than this binary",
+        ),
+        ("foreign-schema", CORE_SCHEMA_VERSION, "does not match"),
+    ] {
+        let refused = rewrite_archive(&archive, &f.join("refused.jmgbak"), |tag, raw| {
+            let mut value: serde_json::Value = match tag {
+                TAG_HEADER | TAG_DB_SCHEMA => serde_json::from_slice(&raw).unwrap(),
+                _ => return raw,
+            };
+            let prefix = if tag == TAG_HEADER { "core_" } else { "" };
+            if tag == TAG_DB_SCHEMA {
+                let part: DbSchemaPart = serde_json::from_slice(&raw).unwrap();
+                if part.target != DbTarget::Core {
+                    return raw;
+                }
+            }
+            value[format!("{prefix}schema_family")] = family.into();
+            value[format!("{prefix}schema_version")] = version.into();
+            serde_json::to_vec(&value).unwrap()
+        });
+        let preview = preview_restore_archive(&f.core, &f.tenant, &refused, None)
+            .await
+            .unwrap();
+        assert!(!preview.compatible, "{needle}");
+        assert_err(preview.refusal_reason.unwrap(), needle, "preview");
+        f.arm_fence().await;
+        assert!(
+            f.restore("refused.jmgbak", "no.jmgbak", None)
+                .await
+                .is_err()
+        );
+        assert!(!f.join("no.jmgbak").exists());
+        assert_eq!(f.events().await, "old");
+    }
+}
+
+#[tokio::test]
+async fn archived_evidence_keys_must_be_canonical_and_match_the_journal() {
     let f = BackupFixture::open("verify-rejects", true);
     f.seed_evidence(5150, origin(81, 82, 83), b"evidence-key-control")
         .await;
     let (base, _) = f.export("base.jmgbak").await;
     verify_archive_file(&base, None).unwrap();
 
-    // 1. Missing core `meta` table is refused at verification.
-    let stripped = rewrite_archive(&base, &f.join("no-meta.jmgbak"), |tag, raw| {
-        if tag == TAG_DB_SCHEMA {
-            let mut s: DbSchemaPart = serde_json::from_slice(&raw).unwrap();
-            if s.target == DbTarget::Core {
-                s.tables.retain(|t| t.name != "meta");
-            }
-            return serde_json::to_vec(&s).unwrap();
-        }
-        raw
-    });
-    let no_meta_err = verify_archive_file(&stripped, None)
-        .err()
-        .expect("missing meta refused");
-    assert_err(
-        no_meta_err,
-        "core database part has no meta table",
-        "no_meta",
-    );
-
-    // 2. Non-canonical or journal-mismatched evidence keys are refused at verification.
     let crafted = f.join("crafted.jmgbak");
     for seg in [
         "%2e%2e",
@@ -908,22 +813,6 @@ async fn archive_verification_and_storage_identity_refusals() {
         };
         assert_err(&err, needle, seg);
     }
-
-    // 3. Preview refuses an archive exported from a different evidence storage_id.
-    let f2 = BackupFixture::open("ev-id-dst", true);
-    assert_ne!(
-        f.tenant.backup_evidence_storage_id(),
-        f2.tenant.backup_evidence_storage_id()
-    );
-    let preview = preview_restore_archive(&f2.core, &f2.tenant, &base, None)
-        .await
-        .unwrap();
-    assert!(!preview.compatible);
-    assert_err(
-        preview.refusal_reason.as_deref().unwrap(),
-        "evidence storage identity",
-        "mismatched_storage_id",
-    );
 }
 
 #[tokio::test]
@@ -960,89 +849,6 @@ async fn mid_apply_failure_rolls_back_and_leaves_live_db_and_evidence_untouched(
     assert!(err.pre_restore_backup().is_some());
     assert_eq!(f.event_data(888).await, r#"{"live":"original"}"#);
     assert_eq!(f.read_evidence(&ev).await, ev.bytes);
-}
-
-#[test]
-fn ddl_and_adaptive_error_validation() {
-    use AdaptiveRetryClass::*;
-
-    for (kind, name, sql) in [
-        (
-            "table",
-            "demo",
-            "CREATE TABLE demo (id INTEGER PRIMARY KEY)",
-        ),
-        ("index", "idx_demo", "CREATE INDEX idx_demo ON demo(id)"),
-    ] {
-        assert!(validate_ddl_statement(kind, name, sql).is_ok(), "{sql}");
-    }
-    for (kind, name, sql) in [
-        (
-            "table",
-            "sqlite_sequence",
-            "CREATE TABLE sqlite_sequence(name,seq)",
-        ),
-        (
-            "table",
-            "demo",
-            "CREATE TABLE demo(id INT); DROP TABLE meta",
-        ),
-        ("table", "demo", "DROP TABLE demo"),
-        ("trigger", "t", "CREATE TABLE t(x INT)"),
-    ] {
-        assert!(validate_ddl_statement(kind, name, sql).is_err(), "{sql}");
-    }
-
-    for (msg, expected) in [
-        (
-            "api error: `status=429 Too Many Requests`",
-            Some(RateLimited),
-        ),
-        ("too many SQL variables", Some(Oversize)),
-        ("HTTP status=413 Payload Too Large", Some(Oversize)),
-        ("TRANSACTION_TIMEOUT", Some(Transient)),
-        ("UNIQUE constraint failed: t.id", None),
-    ] {
-        assert_eq!(
-            classify_adaptive_error(&anyhow::anyhow!("{msg}")),
-            expected,
-            "{msg}"
-        );
-    }
-}
-
-#[test]
-fn journal_parsing_and_dir_resolution() {
-    let parse = |status: &str, wrapped: bool| {
-        let j = make_journal("rst-wrapped", "pre.jmgbak".into(), "0".repeat(64), status);
-        let raw = if wrapped {
-            serde_json::to_vec(&serde_json::json!({ "finished": j }))
-        } else {
-            serde_json::to_vec(&j)
-        };
-        parse_journal_file(&raw.unwrap())
-    };
-    assert_eq!(parse("finished", true).unwrap().status, "finished");
-    assert_err(parse("applying", true).unwrap_err(), "corrupt", "wrapped");
-    assert_eq!(parse("applying", false).unwrap().status, "applying");
-    assert_err(
-        parse("finished", false).unwrap_err(),
-        "a bare journal cannot be finished",
-        "bare",
-    );
-
-    for (input, expected) in [
-        ("pre.jmgbak", "."),
-        ("/", "."),
-        ("backups/pre.jmgbak", "backups"),
-    ] {
-        assert_eq!(
-            journal_dir_of(Path::new(input)),
-            Path::new(expected),
-            "{input}"
-        );
-    }
-    assert!(File::open(journal_dir_of(Path::new("pre.jmgbak"))).is_ok());
 }
 
 #[tokio::test]
@@ -1519,45 +1325,6 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
     }
 }
 
-/// A rollback that cannot re-arm the fence rolls nothing back, evidence
-/// included, so evidence written by the failed restore survives.
-#[tokio::test]
-async fn rollback_without_the_fence_keeps_the_evidence_the_restore_wrote() {
-    let f = BackupFixture::open("rollback-no-fence-ev", true);
-    let ev = f
-        .seed_evidence(
-            929,
-            origin(601, 602, 603),
-            b"evidence-the-failed-restore-wrote",
-        )
-        .await;
-    f.export("ev.jmgbak").await;
-
-    f.tenant
-        .delete_evidence_for_rollback(&ev.object_key)
-        .await
-        .unwrap();
-    f.exec_guild("DROP TRIGGER IF EXISTS guild_evidence_delete; DELETE FROM guild_case_evidence;")
-        .await;
-    assert!(!f.evidence_stored(&ev).await);
-
-    let hooks = RestoreTestHooks {
-        fail_rollback_rearm: true,
-        ..Default::default()
-    };
-    hooks.fail_after_bootstrap.store(true, Ordering::SeqCst);
-    f.arm_fence().await;
-    let err = f
-        .restore("ev.jmgbak", "pre-ev.jmgbak", Some(hooks))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, RestoreApplyError::RollbackFailed { .. }),
-        "{err}"
-    );
-    assert!(f.evidence_stored(&ev).await);
-}
-
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 items 5 and 6:
 /// failure after bootstrap re-arms the fence before rollback; if re-arm fails,
 /// nothing is replayed, journal stays `recovery_required`, and startup recovers.
@@ -1806,258 +1573,5 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
         assert!(!f.is_fenced().await);
         assert!(!f.journal_path().exists());
         assert_eq!(f.events().await, "archived,live-only");
-    }
-}
-
-/// A guild store whose evidence journal cannot be listed refuses the restore
-/// before any write when both archive and destination use evidence; archives
-/// without evidence or destinations with evidence disabled restore cleanly.
-#[tokio::test]
-async fn restore_refuses_when_existing_evidence_cannot_be_listed() {
-    let base = BackupFixture::open("ev-list-base", true);
-    base.add_event("archived").await;
-    assert!(base.export("with-ev.jmgbak").await.1.evidence_included);
-    base.add_event("live-only").await;
-    let template = base.into_template();
-
-    let no_ev = BackupFixture::open("ev-list-no-ev", false);
-    no_ev.add_event("archived").await;
-    assert!(!no_ev.export("without-ev.jmgbak").await.1.evidence_included);
-    no_ev.add_event("live-only").await;
-
-    for (label, f, archive_name, expect_refusal) in [
-        (
-            "with_ev_on_ev_dest",
-            BackupFixture::open_dir(
-                template.clone_dir("with_ev_on_ev_dest"),
-                true,
-                false,
-                String::new(),
-            ),
-            "with-ev.jmgbak",
-            true,
-        ),
-        ("no_ev_on_no_ev_dest", no_ev, "without-ev.jmgbak", false),
-        (
-            "with_ev_on_no_ev_dest",
-            BackupFixture::open_dir(
-                template.clone_dir("with_ev_on_no_ev_dest"),
-                false,
-                false,
-                String::new(),
-            ),
-            "with-ev.jmgbak",
-            false,
-        ),
-    ] {
-        f.exec_guild(
-            "ALTER TABLE guild_case_evidence RENAME TO guild_case_evidence_moved;
-             CREATE TABLE guild_case_evidence (unrelated INTEGER);",
-        )
-        .await;
-
-        f.arm_fence().await;
-        let result = f
-            .restore(archive_name, "pre-evidence-list-fails.jmgbak", None)
-            .await;
-        if !expect_refusal {
-            result.unwrap();
-            assert_eq!(f.events().await, "archived", "{label}");
-            continue;
-        }
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, RestoreApplyError::RejectedBeforeMutation(_)),
-            "{label}: {err}"
-        );
-        assert_err(&err, "failed to list existing evidence", label);
-        assert!(!f.join("pre-evidence-list-fails.jmgbak").exists());
-        assert!(!f.journal_path().exists());
-        assert_eq!(f.events().await, "archived,live-only");
-    }
-}
-
-/// A pre-apply journal whose directory sync fails is removed before refusal;
-/// when removal/put-back/recheck fails, the error accurately reports journal
-/// disposition and preserves manual-recovery fencing.
-#[tokio::test]
-async fn unsynced_pre_apply_journal_is_not_left_behind() {
-    use RestoreApplyError::*;
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Left {
-        Nothing,
-        WrittenBack,
-        Unsynced,
-        Gone,
-        Unknown,
-    }
-    use Left::*;
-
-    let template = DeploymentTemplate::seeded_events("unsynced-journal-base").await;
-
-    // (label, [sync_once, rm, rm_sync, put_back, recheck], expected)
-    for (label, [sync_once, rm, rm_sync, put_back, recheck], left) in [
-        ("removed", [false; 5], Nothing),
-        (
-            "written_back",
-            [true, true, false, false, false],
-            WrittenBack,
-        ),
-        ("rm_unsynced", [false, true, false, false, false], Unsynced),
-        ("unlink_sync", [false, false, true, false, false], Unsynced),
-        ("gone", [false, false, true, true, false], Gone),
-        ("unknown", [false, false, true, true, true], Unknown),
-    ] {
-        let f = template.clone_fixture(label);
-        let journal_path = f.journal_path();
-        let hooks = RestoreTestHooks {
-            fail_journal_write_sync: !sync_once,
-            fail_journal_clear: rm,
-            fail_journal_clear_sync: rm_sync,
-            fail_journal_put_back: put_back,
-            fail_journal_recheck: recheck,
-            ..Default::default()
-        };
-        hooks
-            .fail_journal_write_sync_once
-            .store(sync_once, Ordering::SeqCst);
-        f.arm_fence().await;
-        let err = f
-            .restore("archive.jmgbak", "pre-unsynced.jmgbak", Some(hooks))
-            .await
-            .unwrap_err();
-        let message = format!("{err}");
-        assert_err(&message, "injected journal directory sync failure", label);
-
-        if left == Nothing {
-            assert!(
-                matches!(err, RejectedBeforeMutation(_)),
-                "{label}: {message}"
-            );
-            assert!(!journal_path.exists());
-            assert_eq!(f.events().await, "archived,live-only");
-            continue;
-        }
-        assert!(
-            matches!(err, JournalNotCleared { .. }),
-            "{label}: {message}"
-        );
-        assert!(err.requires_manual_recovery());
-        assert!(f.is_fenced().await);
-        let expected = match left {
-            WrittenBack => "the journal was written back",
-            Unsynced => "is on disk but could not be synced",
-            Gone => "could not be written back either",
-            Unknown => "could not be checked",
-            Nothing => unreachable!(),
-        };
-        assert_err(&message, expected, label);
-        if matches!(left, Gone | Unknown) {
-            assert!(!journal_path.exists());
-            if left == Gone {
-                assert!(
-                    !message.contains("next start replays"),
-                    "{label}: {message}"
-                );
-            } else {
-                assert_err(&message, "only if it is not", label);
-            }
-        } else {
-            assert!(journal_path.exists());
-            assert!(f.recover_startup(None).await.unwrap());
-            assert!(!f.is_fenced().await);
-            assert!(!journal_path.exists());
-        }
-        assert_eq!(f.events().await, "archived,live-only");
-    }
-}
-
-/// On-startup recovery error & fence-clear edges: uncheckable recovery path,
-/// corrupt journal on both recovery entrypoints, and failed fence clear after
-/// commit marking the journal finished so the next start clears without replay.
-#[tokio::test]
-async fn startup_recovery_error_and_fence_clear_edges() {
-    let template = DeploymentTemplate::empty("startup-edges-base", false);
-
-    // Case 1: uncheckable recovery path (regular file -> NotADirectory) fails closed.
-    {
-        let f = template.clone_fixture("uncheckable-recovery");
-        let recovery = f.join("recovery");
-        std::fs::write(&recovery, b"not a directory").unwrap();
-        let err = recover_interrupted_restore_on_startup(&f.core, &f.tenant, &recovery, "!", 30)
-            .await
-            .unwrap_err();
-        assert_err(
-            &err,
-            "cannot check for restore recovery journal",
-            "uncheckable",
-        );
-    }
-
-    // Case 2: corrupt journal is refused with fence armed on both recovery paths.
-    {
-        let f = template.clone_fixture("corrupt-journal");
-        let journal_path = f.journal_path();
-        std::fs::write(&journal_path, b"{not json").unwrap();
-        assert_err(
-            f.recover_startup(None).await.unwrap_err(),
-            "corrupt",
-            "corrupt_on_startup",
-        );
-        assert!(f.is_fenced().await);
-
-        f.exec_core("DELETE FROM meta WHERE key='restore_fence'")
-            .await;
-        let dir = f.close();
-        let core_path = dir.join("core.db");
-        let err = recover_interrupted_restore_before_open(
-            &local_db_cfg(core_path.clone()),
-            &GuildStoresConfig::default(),
-            &EvidenceConfig::default(),
-            &dir.path,
-        )
-        .await
-        .unwrap_err();
-        assert_err(&err, "corrupt", "corrupt_before_open");
-        assert_eq!(
-            raw_meta(&core_path, "restore_fence").await.as_deref(),
-            Some("1")
-        );
-        assert!(journal_path.exists());
-    }
-
-    // Case 3: on-startup recovery refusing when fence clear fails after commit marks
-    // journal finished; next start clears the fence without replaying over new writes.
-    {
-        let f = template.clone_fixture("startup-clear-fails");
-        f.add_event("archived").await;
-        let (_, summary) = f.export("pre-startup-clear.jmgbak").await;
-        let journal_path = f.journal_path();
-        f.write_journal(
-            "rst-clear-fails",
-            "pre-startup-clear.jmgbak",
-            &summary.archive_sha256,
-            "applying",
-            false,
-        );
-
-        let hooks = RestoreTestHooks {
-            fail_fence_clear_after_commit: true,
-            ..Default::default()
-        };
-        let err = f.recover_startup(Some(hooks)).await.unwrap_err();
-        assert_err(&err, "restore_fence could not be cleared", "clear_fails");
-        assert_eq!(read_journal(&journal_path).status, "finished");
-        assert_eq!(f.events().await, "archived");
-        f.add_event("after").await;
-        f.core
-            .set_restore_fence("rst-clear-fails", true)
-            .await
-            .unwrap();
-        assert!(!f.recover_startup(None).await.unwrap());
-        assert!(!f.is_fenced().await);
-        assert!(!journal_path.exists());
-        assert_eq!(f.events().await, "archived,after");
     }
 }

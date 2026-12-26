@@ -1334,11 +1334,6 @@ impl TenantRuntime {
         Ok(handle)
     }
 
-    #[cfg(test)]
-    async fn cached_handle_count(&self) -> usize {
-        self.inner.handles.lock().await.map.len()
-    }
-
     pub fn evidence_enabled(&self) -> bool {
         !matches!(self.evidence_backend(), EvidenceBackend::Unavailable(_))
     }
@@ -1845,27 +1840,8 @@ async fn open_evidence(core: &Db, evidence: &EvidenceConfig) -> Result<EvidenceB
     }
 }
 
-#[cfg(test)]
-static EVIDENCE_RETRY_CAP_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(60_000);
-
-#[cfg(test)]
-pub fn set_evidence_retry_cap_for_test(ms: u64) {
-    EVIDENCE_RETRY_CAP_MS.store(ms.min(60_000), std::sync::atomic::Ordering::Relaxed);
-}
-
 fn evidence_retry_cap() -> std::time::Duration {
-    #[cfg(test)]
-    {
-        let ms = EVIDENCE_RETRY_CAP_MS
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .clamp(1, 60_000);
-        std::time::Duration::from_millis(ms)
-    }
-    #[cfg(not(test))]
-    {
-        std::time::Duration::from_secs(60)
-    }
+    std::time::Duration::from_secs(60)
 }
 
 #[cfg(unix)]
