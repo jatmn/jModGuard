@@ -4,6 +4,55 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.7](https://github.com/jatmn/jModGuard/compare/v0.2.6...v0.2.7) (2026-12-26)
+
+
+### Features
+
+* **api,bot:** keep names for the access pages after an API restart ([#1483](https://github.com/jatmn/jModGuard/issues/1483)) ([1ad3cc7](https://github.com/jatmn/jModGuard/commit/1ad3cc775ff0ad7bc4324acfc7708fab555e0197))
+* **api,webui:** show names for system admins, server admins and applicants ([#1481](https://github.com/jatmn/jModGuard/issues/1481)) ([eac7d86](https://github.com/jatmn/jModGuard/commit/eac7d86d27ae6809c333d3d8146ce5c5937b43a2))
+* **bot:** fill in {channel} in every automod log ([#1480](https://github.com/jatmn/jModGuard/issues/1480)) ([672ef9d](https://github.com/jatmn/jModGuard/commit/672ef9dc54730bc5f4462d1a1147e4efe854500f))
+* **webui:** align the Badwords, Known spam and Known-bad images pages with Automod Rules ([#1469](https://github.com/jatmn/jModGuard/issues/1469)) ([1c1ddaf](https://github.com/jatmn/jModGuard/commit/1c1ddaff98d8d8a95b6f295788ad35194a65ec7f))
+* **webui:** compact Cost drivers and collapse database breakdowns ([#1373](https://github.com/jatmn/jModGuard/issues/1373)) ([4026079](https://github.com/jatmn/jModGuard/commit/40260791e02aee73d8a438f9320972490fd21409))
+* **webui:** compact the server rail and collapse it on navigation when unpinned ([#1375](https://github.com/jatmn/jModGuard/issues/1375)) ([46475f8](https://github.com/jatmn/jModGuard/commit/46475f898495604d4d878fc97d71bb7c6d45cfb1))
+* **webui:** compact the server rail footer and theme switcher ([#1465](https://github.com/jatmn/jModGuard/issues/1465)) ([d0e7413](https://github.com/jatmn/jModGuard/commit/d0e7413e674acfeffad979323a118700304b30bf))
+* **webui:** compare automod rules in a readable Changes tab ([#1463](https://github.com/jatmn/jModGuard/issues/1463)) ([48ebb97](https://github.com/jatmn/jModGuard/commit/48ebb979e7b3923aa655ac5846ddf12ed147e880))
+* **webui:** give the Fleet & Access pages one shared layout ([#1475](https://github.com/jatmn/jModGuard/issues/1475)) ([642f69e](https://github.com/jatmn/jModGuard/commit/642f69e646f86ebdd7eefdc61aafd5432a99d59c))
+* **webui:** give the Records pages one shared layout ([#1474](https://github.com/jatmn/jModGuard/issues/1474)) ([c95edb7](https://github.com/jatmn/jModGuard/commit/c95edb71b0e3998d3bcf03f3b38ce470f51ff670))
+* **webui:** keep global command controls for the bot owner and restyle Commands ([#1471](https://github.com/jatmn/jModGuard/issues/1471)) ([8e67923](https://github.com/jatmn/jModGuard/commit/8e6792387ed5dde2408d9b44ef2d7c63bad6a562))
+* **webui:** keep server switching in the rail and show status in the header ([#1380](https://github.com/jatmn/jModGuard/issues/1380)) ([52a9022](https://github.com/jatmn/jModGuard/commit/52a9022b0d6323372e018da141745373afd5a2ec))
+* **webui:** keep the global template scope in an owner-only Administrator box ([#1470](https://github.com/jatmn/jModGuard/issues/1470)) ([e697f20](https://github.com/jatmn/jModGuard/commit/e697f201b526afdda03c3d13d55893471677e8df))
+* **webui:** make server analytics the default Command Center ([#1381](https://github.com/jatmn/jModGuard/issues/1381)) ([bf08b9e](https://github.com/jatmn/jModGuard/commit/bf08b9e5faaad616cdd3702d4209c35e126291f9))
+* **webui:** make Settings compact and keep global defaults for the bot owner ([#1472](https://github.com/jatmn/jModGuard/issues/1472)) ([7df22f8](https://github.com/jatmn/jModGuard/commit/7df22f80aa3395bb0c31cc9a44f5930594bb6f5a))
+* **webui:** move the global rule scope into an owner-only Administrator box ([#1466](https://github.com/jatmn/jModGuard/issues/1466)) ([8f8dabf](https://github.com/jatmn/jModGuard/commit/8f8dabfe7b5a409775d7c68ef9476079eeaadf0c))
+* **webui:** move workspace utilities into the server rail ([#1376](https://github.com/jatmn/jModGuard/issues/1376)) ([eccccac](https://github.com/jatmn/jModGuard/commit/eccccacdae4de36f4ea9a91338d0db29e906b89f))
+* **webui:** pick log channels by name and drop the scope choice they never had ([#1473](https://github.com/jatmn/jModGuard/issues/1473)) ([1f9e522](https://github.com/jatmn/jModGuard/commit/1f9e522008513a247ba248ae2e586bb8588c68c9))
+* **webui:** preview the real automod log message ([#1462](https://github.com/jatmn/jModGuard/issues/1462)) ([ee7725c](https://github.com/jatmn/jModGuard/commit/ee7725c84b7d1da6c1412c11d44bcc4379676e52))
+* **webui:** refuse automod rules with a channel in both channel lists ([#1467](https://github.com/jatmn/jModGuard/issues/1467)) ([40153bf](https://github.com/jatmn/jModGuard/commit/40153bff2d187030df43000816135f2ccb50f6aa))
+* **webui:** replace the automod strike callout with a plain rule header ([#1461](https://github.com/jatmn/jModGuard/issues/1461)) ([475550f](https://github.com/jatmn/jModGuard/commit/475550f0fe7415d0805f3d0dee06d4223f42e3d0))
+* **webui:** show automod exemptions as named rows ([#1460](https://github.com/jatmn/jModGuard/issues/1460)) ([f813385](https://github.com/jatmn/jModGuard/commit/f813385235c8f69b20dac77366732958ccfe28e1))
+* **webui:** simplify server cards and guide users through missing setup ([#1377](https://github.com/jatmn/jModGuard/issues/1377)) ([ae4b543](https://github.com/jatmn/jModGuard/commit/ae4b543e99d583067b3b467c33254b02ca5d9ac6))
+
+
+### Bug Fixes
+
+* **api:** show the server access warning only for real, current failures ([#1468](https://github.com/jatmn/jModGuard/issues/1468)) ([02c7807](https://github.com/jatmn/jModGuard/commit/02c7807e12e7b036c5d73cc0db26a32f4a9bc44d))
+* **backup:** accept only generated evidence object keys from backup archives ([#1414](https://github.com/jatmn/jModGuard/issues/1414)) ([595ef86](https://github.com/jatmn/jModGuard/commit/595ef86f3b0c1a8d08388a56880fe39c1eefe492)), closes [#1386](https://github.com/jatmn/jModGuard/issues/1386)
+* **backup:** record who armed the restore fence so an export can't clear a running restore's fence ([#1415](https://github.com/jatmn/jModGuard/issues/1415)) ([73fa22f](https://github.com/jatmn/jModGuard/commit/73fa22f92e74e5969ca8fafe4db2cfad7f7ff044)), closes [#1384](https://github.com/jatmn/jModGuard/issues/1384)
+* **bot:** recover a bot that exits during a backup export ([#1417](https://github.com/jatmn/jModGuard/issues/1417)) ([05e8152](https://github.com/jatmn/jModGuard/commit/05e8152ab4779a292b7bc6e56e67804910903a5b))
+* **db:** avoid idle manual-ban audit transactions and retries ([#1369](https://github.com/jatmn/jModGuard/issues/1369)) ([7d2318a](https://github.com/jatmn/jModGuard/commit/7d2318a204c455dca4ff780ea90b232ba11a7034))
+* **webui:** align Bot Resources freshness and CPU with status ([#1367](https://github.com/jatmn/jModGuard/issues/1367)) ([b383b1c](https://github.com/jatmn/jModGuard/commit/b383b1c8bae895901db6f9148226b7ca2af70fc8))
+* **webui:** ask before every "Reset to global" ([#1479](https://github.com/jatmn/jModGuard/issues/1479)) ([39c8e86](https://github.com/jatmn/jModGuard/commit/39c8e86900f085bda17998eaa53c740da84deaac))
+* **webui:** confirm before resetting an automod rule to global ([#1464](https://github.com/jatmn/jModGuard/issues/1464)) ([754876f](https://github.com/jatmn/jModGuard/commit/754876f1dd8ea10b648117d3434a8e8a0ea51b07))
+* **webui:** distinguish idle API history and label latency bounds ([#1371](https://github.com/jatmn/jModGuard/issues/1371)) ([aa359e9](https://github.com/jatmn/jModGuard/commit/aa359e9b16b83c028a3ef6a3ac8fca18cf95eea8))
+* **webui:** keep database breakdowns open and show allocation trends ([#1372](https://github.com/jatmn/jModGuard/issues/1372)) ([4d7aee1](https://github.com/jatmn/jModGuard/commit/4d7aee1ba276df8783e78314b63bd58b9703b39c))
+* **webui:** soften dark dividers and preserve control contrast ([#1374](https://github.com/jatmn/jModGuard/issues/1374)) ([ede9f5f](https://github.com/jatmn/jModGuard/commit/ede9f5f02bd45e266f37f1bd86933fdfc6441b9c))
+
+
+### Performance Improvements
+
+* reduce startup costs and Bot Resources history memory ([#1368](https://github.com/jatmn/jModGuard/issues/1368)) ([a91050e](https://github.com/jatmn/jModGuard/commit/a91050e8e05b41147fa53c183d472ec3cc1877e0))
+
 ## [0.2.6](https://github.com/jatmn/jModGuard/compare/v0.2.5...v0.2.6) (2026-12-18)
 
 
