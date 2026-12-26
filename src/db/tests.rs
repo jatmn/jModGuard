@@ -65,25 +65,9 @@ fn cleanup_db(path: &Path) {
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
 
-struct DbFixture {
-    db: Db,
-    path: PathBuf,
-}
-
-impl DbFixture {
-    fn new(label: &str) -> Self {
-        let (path, db) = open_tmp_db(label);
-        Self { db, path }
-    }
-
+impl TempDb {
     async fn scope(&self, guild: i64) -> ConfigurationScope {
         ConfigurationScope::Guild(enroll_guild(&self.db, guild, 100).await.unwrap().unwrap())
-    }
-}
-
-impl Drop for DbFixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
     }
 }
 
@@ -411,7 +395,7 @@ fn assert_rules_copy_ack(ack: serde_json::Value) {
 
 #[tokio::test]
 async fn restore_fence_blocks_primary_writes() {
-    let f = DbFixture::new("restore_fence");
+    let f = TempDb::new();
     exec_sql(
         &f.db,
         "INSERT INTO meta(key, value) VALUES ('restore_fence', '1')
@@ -449,7 +433,7 @@ async fn restore_fence_blocks_primary_writes() {
 
 #[tokio::test]
 async fn builtin_form_params_validate_through_rule_saves() {
-    let f = DbFixture::new("builtin_form_params");
+    let f = TempDb::new();
     let db = &f.db;
     let scope =
         ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
@@ -653,7 +637,7 @@ async fn global_copy_after_the_upgrade_keeps_velocity_in_dry_run() {
 
 #[tokio::test]
 async fn legacy_velocity_limit_survives_saves_and_everything_copy() {
-    let f = DbFixture::new("legacy_velocity_saves_copy");
+    let f = TempDb::new();
     let db = &f.db;
     enroll_guild(db, 123, 100).await.unwrap().unwrap();
     let base = rule_req(db, 0, "velocity").await;
@@ -709,7 +693,7 @@ async fn legacy_velocity_limit_survives_saves_and_everything_copy() {
 
 #[tokio::test]
 async fn legacy_velocity_limit_handles_browser_rounding_and_global_promotion() {
-    let f = DbFixture::new("legacy_velocity_rounding_promote");
+    let f = TempDb::new();
     let db = &f.db;
     enroll_guild(db, 123, 100).await.unwrap().unwrap();
     let scope =
@@ -916,7 +900,7 @@ async fn invite_description_upgrade_and_old_writer_reapplication() {
 #[tokio::test]
 async fn invite_description_old_writer_reads_are_marker_gated_without_restart() {
     use crate::defaults::{INVITE_DESCRIPTION as CURRENT, OLD_INVITE_DESCRIPTION as OLD};
-    let f = DbFixture::new("invite_old_writer_reads");
+    let f = TempDb::new();
     let db = &f.db;
     let scope = f.scope(123).await;
     let base = rule_req(db, 0, "invite").await;
@@ -1096,7 +1080,7 @@ async fn invite_description_save_guard_across_modes_and_edges() {
 #[tokio::test]
 async fn invite_description_first_override_save_and_copy_inherit_global() {
     use crate::defaults::{INVITE_DESCRIPTION as CURRENT, OLD_INVITE_DESCRIPTION as OLD};
-    let f = DbFixture::new("invite_first_override");
+    let f = TempDb::new();
     let db = &f.db;
     let guild123 = f.scope(123).await;
     let src10 = f.scope(10).await;

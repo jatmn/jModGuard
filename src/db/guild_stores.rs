@@ -537,33 +537,6 @@ fn assign_initial_placement_transaction(
     })
 }
 
-/// Remove a placement after owned live data is erased.
-pub async fn clear_erased_placement(
-    db: &Db,
-    guild: i64,
-    expected: &GuildPlacement,
-) -> Result<bool> {
-    anyhow::ensure!(
-        guild > 0 && expected.guild_id() == guild,
-        "invalid guild id"
-    );
-    let expected = expected.clone();
-    db.with_conn(move |conn| {
-        let mut tx = conn.transaction_primary_write()?;
-        let cleared = {
-            let mut unfenced = authorize_guild_write_mut(&mut tx, guild)?;
-            clear_erased_placement_conn(&mut unfenced, &expected)?
-        };
-        if cleared {
-            tx.commit()?;
-        } else {
-            tx.finish_read()?;
-        }
-        Ok(cleared)
-    })
-    .await
-}
-
 /// Caller holds an unfenced primary write transaction for `expected.guild_id()`.
 /// False proves absence.
 pub(super) fn clear_erased_placement_conn(

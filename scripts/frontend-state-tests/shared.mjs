@@ -9,15 +9,6 @@ import {
 } from '../frontend-state-harness.mjs';
 import assert from '../frontend-test-assert.mjs';
 
-export async function runMemberPoll(h, delay = 10000) {
-  const pending = [...h.timers].find(([, timer]) => timer.delay === delay);
-  assert(pending, 'expected a visible Members status poll');
-  h.timers.delete(pending[0]);
-  h.advanceTime(pending[1].delay);
-  await pending[1].fn();
-  await settle();
-}
-
 // #871: a member picker search starts once typing settles for the list search delay.
 export const memberSearchTimers = h => [...h.timers].filter(([, timer]) => timer.delay === 300);
 
@@ -86,27 +77,6 @@ export function analyticsSummary(days = 30, overrides = {}) {
 export const kpi = (panel, label) => [...panel.querySelectorAll('.an-kpi')].find((tile) => tile.querySelector('.an-kpi-label').textContent === label);
 
 export const kpiValue = (panel, label) => kpi(panel, label).querySelector('.an-kpi-value').textContent;
-
-export function assertEnforcementScale(chart) {
-  for (const row of chart.querySelectorAll('.an-row')) {
-    const bars = [...row.querySelectorAll('.an-bar')];
-    const max = row.querySelector('.an-axis-value');
-    const zero = row.querySelector('.an-axis-min');
-    if (!bars.length) {
-      assert.equal(max, null);
-      assert.equal(zero, null);
-      continue;
-    }
-    const barTop = Math.min(...bars.map(bar => Number(bar.getAttribute('y'))));
-    assert.ok(Math.abs(Number(max.getAttribute('y')) - barTop) < 0.01,
-      `${row.querySelector('.an-axis-label').textContent}: maximum aligns with the top of the tallest bar`);
-    assert.equal(zero.textContent, '0');
-    assert.equal(Number(zero.getAttribute('y')), Number(row.querySelector('.an-baseline').getAttribute('y1')),
-      'zero aligns with the baseline');
-  }
-}
-
-export const flushMembers = settle;
 
 export function memberView(h, enrollmentId = 'membership') {
   h.app.state.config = { enrollment_id: enrollmentId };
@@ -219,10 +189,6 @@ export async function casesView(h) {
 
 export const pickerLabelled = (modal, label) => findNode(modal, n => n.localName === 'label' && textOf(n) === label).control;
 
-export const pickerChips = (root, label) => [...root.querySelectorAll(`ul.picker-chips[aria-label="${label}"] .picker-chip-text`)].map(textOf);
-
-export const pickerByName = (modal, label) => findNode(modal, n => n.getAttribute?.('aria-label') === label);
-
 export async function chooseOption(select, label) {
   const option = Array.from(select.options).find(node => node.textContent === label);
   assert.ok(option, label);
@@ -249,8 +215,6 @@ export async function switcherHarness(guilds, confirm = () => true, read) {
   const railButtons = () => h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn');
   return { h, calls, railButtons };
 }
-
-export const iconUrl = guild => `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png`;
 
 export function assertAccessible(node) {
   assert.ok(node, 'feedback/recovery control exists');
@@ -337,22 +301,6 @@ export async function setCaseRoles(h, ids) {
   await fire(box, 'keydown', { key: 'Enter' });
 }
 
-// #620: visible help is one short idea per line; longer notes wait in a collapsed Good to know.
-export function visibleHelp(root) {
-  return [...root.querySelectorAll('p')]
-    .filter((p) => !p.closest('details:not([open]), [role="tooltip"], table'))
-    .map((p) => p.textContent.trim())
-    .filter(Boolean);
-}
-
-export function assertShortHelp(root, page, maxWords = 20) {
-  for (const text of visibleHelp(root)) assert.ok(text.split(/\s+/).length <= maxWords, `${page}: "${text}"`);
-  for (const notes of root.querySelectorAll('details.good-to-know')) {
-    assert.equal(notes.open, false, `${page}: Good to know starts collapsed`);
-    assert.ok(notes.querySelectorAll('li').length > 0, `${page}: Good to know has one note per line`);
-  }
-}
-
 export const directoryServer = {
   guild_id: '111111111111111111',
   enrollment_id: 'enrollment-a',
@@ -401,23 +349,6 @@ export const caseHistory = [
   { id: 'h2', sequence: '2', entry: { actor_id: CASE_MODERATOR, recorded_at_ms: 1790000200000, body: { correction: { outcome: 'failed', reason: { set: 'Phishing' }, explanation: 'Discord refused.' } } } },
   { id: 'h3', sequence: '3', entry: { actor_id: null, recorded_at_ms: 1790000300000, body: { policy: { rule_id: 'invite_spam', revision: '7', description: 'Invite links in 4 channels' } } } },
 ];
-
-export function caseFixture(overrides = {}) {
-  const calls = [];
-  const fetchImpl = async (url, options = {}) => {
-    calls.push({ url, method: options.method, body: options.body });
-    const u = new URL(url, 'https://fixture.test');
-    for (const [suffix, handler] of Object.entries(overrides)) if (u.pathname.endsWith(suffix)) return handler(u, options, calls);
-    if (u.pathname.endsWith('/server-names')) return response({ roles: [], channels: [{ id: '400', name: 'general', kind: 'text' }] });
-    if (u.pathname.endsWith('/history')) return response({ history: caseHistory, names: { [CASE_MODERATOR]: caseNames[CASE_MODERATOR] } });
-    if (u.pathname.endsWith('/evidence')) return response({ evidence: [{ id: 'e'.repeat(32), bytes: 2048, channel_id: '400', message_id: '500', attachment_id: '600' }] });
-    if (u.pathname.endsWith(`/cases/${CASE_ID}`)) return response({ id: CASE_ID, case: caseRecord(), can_delete: true, names: caseNames });
-    if (u.pathname.endsWith('/cases')) return response({ cases: [CASE_ID], can_delete: true, names: caseNames,
-      summaries: { [CASE_ID]: { action: 'ban', outcome: 'succeeded', subject_id: CASE_SUBJECT, actor_id: CASE_MODERATOR, occurred_at_ms: 1790000000000 } } });
-    return response({});
-  };
-  return { calls, fetchImpl };
-}
 
 export const readFailure = (status, error, code) => ({
   ok: false, status, headers: { get: () => null }, text: async () => JSON.stringify({ error, code }),

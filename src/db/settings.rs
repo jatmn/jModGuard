@@ -113,33 +113,6 @@ pub struct SettingsWebBundle {
     pub global_settings_override: Option<GuildSettingsOverride>,
 }
 
-pub(super) fn settings_web_bundle_conn(
-    conn: &impl SqlExecutor,
-    guild_id: i64,
-) -> Result<SettingsWebBundle> {
-    let defaults = terminal_defaults_conn(conn)?;
-    let global_override = read_settings_override_conn(conn, GLOBAL_SCOPE)?;
-    let global_settings = resolve_settings(&None, &global_override, &defaults);
-    let (settings_override, settings) = if guild_id == GLOBAL_SCOPE {
-        (global_override.clone(), global_settings.clone())
-    } else {
-        let guild_override = read_settings_override_conn(conn, guild_id)?;
-        let settings = resolve_settings(&guild_override, &global_override, &defaults);
-        (guild_override, settings)
-    };
-    Ok(SettingsWebBundle {
-        settings,
-        settings_override,
-        global_settings,
-        global_settings_override: global_override,
-    })
-}
-
-pub async fn get_settings_web_bundle(db: &Db, guild_id: i64) -> Result<SettingsWebBundle> {
-    db.with_conn(move |conn| settings_web_bundle_conn(conn, guild_id))
-        .await
-}
-
 pub async fn get_settings(db: &Db, guild_id: i64) -> Result<GuildSettings> {
     db.with_conn(move |conn| {
         let defaults = terminal_defaults_conn(conn)?;
@@ -161,40 +134,12 @@ pub async fn get_settings_primary(db: &Db, guild_id: i64) -> Result<GuildSetting
     .await
 }
 
-pub async fn get_settings_override(
-    db: &Db,
-    guild_id: i64,
-) -> Result<Option<GuildSettingsOverride>> {
-    db.with_conn(move |conn| read_settings_override_conn(conn, guild_id))
-        .await
-}
-
 /// Parent-layer effective settings for `guild_id` (global → config defaults for
 /// guilds; config terminal defaults for global scope).
 pub async fn get_parent_settings(db: &Db, guild_id: i64) -> Result<GuildSettings> {
     db.with_conn(move |conn| {
         let defaults = terminal_defaults_conn(conn)?;
         parent_settings_conn(conn, guild_id, &defaults)
-    })
-    .await
-}
-
-/// Effective settings the destination would have after a settings-section copy
-/// from `src` (without writing).
-pub async fn preview_settings_after_copy(db: &Db, src: i64, dst: i64) -> Result<GuildSettings> {
-    db.with_conn(move |conn| {
-        let defaults = terminal_defaults_conn(conn)?;
-        let dst_parent = parent_settings_conn(conn, dst, &defaults)?;
-        let src_ov = read_settings_override_conn(conn, src)?;
-        let to_write = match src_ov {
-            Some(ov) if !ov.is_empty() => {
-                // Normalize against the destination parent while preserving
-                // intentional hardcoded-default pins.
-                normalize_settings_for_write(conn, &ov, &dst_parent)?
-            }
-            _ => GuildSettingsOverride::default(),
-        };
-        Ok(to_write.merge_into(&dst_parent))
     })
     .await
 }

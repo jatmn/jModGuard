@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const MODE: &str = "exact_text";
-pub const DEFAULT_MIN_LENGTH: usize = 20;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

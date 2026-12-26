@@ -110,12 +110,6 @@ impl ReadLink {
         fetch_blocking(self.addr, &self.key)
     }
 
-    /// Blocking fetch of the API's recent minute rollups (call from
-    /// `spawn_blocking`). `None` when the API is unreachable or not ready.
-    pub fn fetch_resource_rollups_blocking(&self) -> Option<ResourceReadResponse> {
-        self.fetch_resource_rollups_after_blocking(None)
-    }
-
     /// Requests completed minutes newer than the last acknowledged write.
     /// Legacy API versions ignore the cursor and may return the full buffer.
     pub fn fetch_resource_rollups_after_blocking(

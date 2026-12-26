@@ -148,16 +148,6 @@ impl GuildSettingsOverride {
             retention_days: self.retention_days.unwrap_or(base.retention_days),
         }
     }
-
-    /// Convert a fully-populated settings blob into an all-fields override
-    /// (used when intentionally materializing every field, e.g. tests).
-    pub fn from_complete(settings: &GuildSettings) -> Self {
-        Self {
-            prefix: Some(settings.prefix.clone()),
-            bot_name: Some(settings.bot_name.clone()),
-            retention_days: Some(settings.retention_days),
-        }
-    }
 }
 
 /// Field-level settings resolution: guild override → global → default.

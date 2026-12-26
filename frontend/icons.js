@@ -87,8 +87,6 @@ export const ICON_PATHS = {
 /** @typedef {keyof typeof ICON_PATHS} IconName */
 /** @typedef {"danger" | "success" | "info" | "warning" | "analytics" | "members" | "neutral"} IconIntent */
 /** @typedef {{ icon: IconName, intent: IconIntent }} IconSpec */
-/** @type {readonly IconIntent[]} */
-export const ICON_INTENTS = ["danger", "success", "info", "warning", "analytics", "members", "neutral"];
 
 // One meaning per action, shared by every page: destructive red, restorative
 // green, edits and views blue, warnings amber, copy/cancel gray.

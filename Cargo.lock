@@ -1220,7 +1220,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
- "tower-sessions",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -1242,7 +1241,6 @@ dependencies = [
  "jmodguard",
  "jmodguard-bot",
  "jmodguard-updater",
- "libc",
  "libsql",
  "parking_lot 0.13.0",
  "percent-encoding",
@@ -1251,14 +1249,12 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "serenity",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tower 0.5.3",
  "tower-http 0.7.1",
  "tower-sessions",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1299,10 +1295,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "jmodguard",
- "jmodguard-api",
  "jmodguard-bot",
  "rand 0.10.5",
- "serde_json",
  "tokio",
 ]
 

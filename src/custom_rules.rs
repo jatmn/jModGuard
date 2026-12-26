@@ -466,16 +466,6 @@ impl WordDictionary {
     }
 }
 
-/// Whole-word match on literal or normalized text (case-insensitive).
-pub fn word_rule_matches(content: &str, words: &[String]) -> bool {
-    WordDictionary::from_words(words.iter().map(String::as_str)).is_some_and(|words| {
-        words.matches(
-            &word_tokens(&content.to_lowercase()),
-            &word_tokens(&normalize::normalize_lenient(content)),
-        )
-    })
-}
-
 pub fn everyone_attempt_matches(content: &str, mention_everyone_flag: bool) -> bool {
     if mention_everyone_flag {
         return true;

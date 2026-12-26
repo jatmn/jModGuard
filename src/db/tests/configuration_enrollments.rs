@@ -38,7 +38,7 @@ fn edit_scope(request: &ConfigurationScope, global: bool) -> ConfigurationWriteS
 async fn stale_configuration_writes_preserve_rows_and_both_version_markers() {
     for global in [false, true] {
         for rejoin in [false, true] {
-            let f = DbFixture::new("configuration_enrollment");
+            let f = TempDb::new();
             placed_before_erasure(&f.db, 10).await;
             let request = f.scope(10).await;
             let target = if global { 0 } else { 10 };
@@ -122,7 +122,7 @@ async fn stale_configuration_writes_preserve_rows_and_both_version_markers() {
 
 #[tokio::test]
 async fn current_configuration_edits_preserve_validation_noops_and_exact_badword_scope() {
-    let f = DbFixture::new("configuration_enrollment");
+    let f = TempDb::new();
     let request = f.scope(10).await;
     let other = f.scope(20).await;
     let scope = edit_scope(&request, false);

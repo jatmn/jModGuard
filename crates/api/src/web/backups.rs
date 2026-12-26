@@ -183,7 +183,6 @@ struct ManagerInner {
 pub struct BackupManager {
     root: PathBuf,
     maintenance_active: AtomicBool,
-    size_cap_override: parking_lot::Mutex<Option<u64>>,
     inner: parking_lot::Mutex<ManagerInner>,
     reconcile_lock: tokio::sync::Mutex<()>,
     job_notify: tokio::sync::Notify,
@@ -205,7 +204,6 @@ impl Default for BackupManager {
         Self {
             root,
             maintenance_active: AtomicBool::new(false),
-            size_cap_override: parking_lot::Mutex::new(None),
             inner: parking_lot::Mutex::new(ManagerInner::default()),
             reconcile_lock: tokio::sync::Mutex::new(()),
             job_notify: tokio::sync::Notify::new(),
@@ -226,12 +224,6 @@ impl BackupManager {
 
     pub fn set_maintenance_active(&self, active: bool) {
         self.maintenance_active.store(active, Ordering::Release);
-    }
-
-    fn effective_size_cap(&self, configured_stores: usize) -> u64 {
-        self.size_cap_override
-            .lock()
-            .unwrap_or_else(|| deployment_archive_size_cap(configured_stores))
     }
 
     fn register_artifact(&self, record: BackupArtifactRecord, storage: ArtifactStorage) {
@@ -722,7 +714,7 @@ pub async fn overview(
     let _actor = authorize(&app, &session, &headers).await?;
     reconcile_pending_bot_restore(&app).await;
     let stores = app.tenant.configured_stores();
-    let size_cap = app.backups.effective_size_cap(stores.len());
+    let size_cap = deployment_archive_size_cap(stores.len());
     let audit = db::list_backup_audit(&app.db, DEFAULT_BACKUP_AUDIT_LIMIT)
         .await
         .unwrap_or_default();
@@ -1327,9 +1319,7 @@ pub async fn restore_preview(
         return Err(rate_limited(retry));
     }
 
-    let size_cap = app
-        .backups
-        .effective_size_cap(app.tenant.configured_stores().len());
+    let size_cap = deployment_archive_size_cap(app.tenant.configured_stores().len());
     let preview_id = format!("prev-{:016x}", rand::random::<u64>());
     let staged_path = app.backups.root.join(format!("{preview_id}.upload"));
 

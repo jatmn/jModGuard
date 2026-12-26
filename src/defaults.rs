@@ -468,10 +468,6 @@ pub fn is_binary_overlay_behavior(behavior: &Behavior) -> bool {
     matches!(behavior, Behavior::Voice | Behavior::Softban { .. })
 }
 
-pub fn command_def_is_binary_overlay(cmd: &CommandDef) -> bool {
-    is_binary_overlay_command_name(&cmd.name) || is_binary_overlay_behavior(&cmd.behavior)
-}
-
 /// The compiled-in commands, built once per process, with ASCII-lowercased
 /// keys pointing at the first command in catalog order that owns each label.
 struct ShippedCommands {
@@ -517,13 +513,6 @@ impl ShippedCommands {
 fn shipped_command(name: &str) -> Option<&'static CommandDef> {
     let shipped = shipped_commands();
     shipped.find(&shipped.by_name, name)
-}
-
-/// Every shipped command name and alias (derived from [`default_commands`]).
-pub fn builtin_command_labels() -> Vec<String> {
-    let mut labels: Vec<String> = shipped_commands().by_label.keys().cloned().collect();
-    labels.sort();
-    labels
 }
 
 /// Canonical primary command name when `label` matches a shipped name or alias.
@@ -849,17 +838,6 @@ pub fn default_global_seed_commands() -> Vec<CommandDef> {
         .collect()
 }
 
-/// Inserts shipped binary-overlay commands, replacing any legacy stored row (including
-/// guild-persisted `voice` rows from older builds). Stored access controls are ignored.
-pub fn merge_binary_overlay_commands(commands: &mut std::collections::HashMap<String, CommandDef>) {
-    for shipped in default_commands() {
-        if !BINARY_OVERLAY_COMMAND_NAMES.contains(&shipped.name.as_str()) {
-            continue;
-        }
-        install_shipped_builtin(commands, shipped);
-    }
-}
-
 fn aliases_for(name: &str) -> Vec<String> {
     match name {
         "ban" => vec!["yeet".into(), "b".into()],
@@ -1027,10 +1005,6 @@ pub const PLAN_STEPS_ALSO_SKIPPED_TEMPLATE: &str = "Also skipped by the role hie
 /// These stay out of [`default_templates`] so startup does not insert new
 /// global template rows. Delivery falls back to this wording until an operator
 /// saves an override.
-pub fn activity_log_templates() -> Vec<(&'static str, &'static str)> {
-    activity_log_template_entries().to_vec()
-}
-
 fn activity_log_template_entries() -> &'static [(&'static str, &'static str)] {
     &[
         (

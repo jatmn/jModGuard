@@ -341,12 +341,6 @@ pub fn test_database_commit_indeterminate_error() -> anyhow::Error {
     crate::db_compat::test_database_commit_indeterminate_error()
 }
 
-/// Hidden helper for unit tests in dependent crates.
-#[doc(hidden)]
-pub fn test_database_operation_timeout_error() -> anyhow::Error {
-    crate::db_compat::database_operation_timed_out("marker save", std::time::Duration::from_secs(1))
-}
-
 /// Local SQLite can be temporarily locked while the bot is applying migrations.
 /// That is an expected API-startup race, unlike other SQLite failures.
 fn is_sqlite_startup_lock(err: &anyhow::Error) -> bool {
@@ -1215,11 +1209,6 @@ impl Db {
         )
     }
 
-    /// Current durable terminal defaults from `meta` (fresh read).
-    pub fn read_terminal_defaults(&self) -> Result<GuildSettings> {
-        self.with_conn_sync(|conn| terminal_defaults_conn(conn))
-    }
-
     pub fn open_with(opts: DbOpenOptions) -> Result<Self> {
         if !opts.read_only {
             note_writable_open();
@@ -1428,7 +1417,7 @@ impl Db {
             };
 
             // Publish readiness only after the pool exists. A retry of
-            // `open_with_until_ready` (remote first-boot) would otherwise
+            // `open_with_budget` (remote first-boot) would otherwise
             // clear this marker after a later pool-connect failure, while an
             // API that already passed the gate is serving.
             ready(bootstrap)?;
@@ -1497,68 +1486,6 @@ impl Db {
     #[cfg(debug_assertions)]
     pub(super) fn take_test_config_snapshot(&self) -> Option<(u64, String, ConfigParts)> {
         self.test_config_snapshot.lock().take()
-    }
-
-    /// Retries `open_with` for both processes: incomplete schema, a local
-    /// SQLite lock, or a remote database that is still waking.
-    ///
-    /// systemd `After=jmodguard-bot.service` only waits for the bot *process*
-    /// to exist, not for migrate to finish. Fail-fast plus `Restart=on-failure`
-    /// turns that into a crash loop. Auth failures and other non-retryable
-    /// errors still fail immediately. Exhaustion wraps the last classified
-    /// error; callers add process-specific context (API vs bot).
-    pub async fn open_with_until_ready(
-        opts: DbOpenOptions,
-        attempts: u32,
-        delay: Duration,
-    ) -> Result<Self> {
-        let attempts = attempts.max(1);
-        // `open_with` owns a synchronous libSQL compatibility boundary. Run
-        // each attempt on its own OS thread so callers can continue polling
-        // health and shutdown futures. Do not abort an in-flight open on the
-        // retry deadline: that would drop the real error (including
-        // `SchemaNotReady`) and leave a migrate worker running after the
-        // caller has given up. Shutdown still drops the oneshot receiver;
-        // process exit then abandons the OS thread.
-        let deadline = (!delay.is_zero()).then(|| Instant::now() + delay.saturating_mul(attempts));
-        let mut last = None;
-        for i in 0..attempts {
-            if deadline.is_some_and(|deadline| {
-                deadline.saturating_duration_since(Instant::now()).is_zero()
-            }) {
-                break;
-            }
-            let opened = Self::open_with_on_worker(opts.clone()).await;
-            match opened {
-                Ok(db) => return Ok(db),
-                Err(err) if is_startup_retryable(&err, !opts.url.trim().is_empty()) => {
-                    tracing::info!(
-                        kind = ?startup_retry_kind(&err, !opts.url.trim().is_empty()),
-                        "database not ready (attempt {}/{attempts}); retrying",
-                        i + 1
-                    );
-                    last = Some(err);
-                    if i + 1 < attempts {
-                        let sleep_for = deadline
-                            .map(|deadline| {
-                                deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .min(delay)
-                            })
-                            .unwrap_or(delay);
-                        if sleep_for.is_zero() {
-                            break;
-                        }
-                        tokio::time::sleep(sleep_for).await;
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            anyhow::Error::new(SchemaNotReady("database schema not ready".into()))
-        }))
-        .context("timed out retrying database open")
     }
 
     /// Retries `open_with` until `budget.budget` elapses. An attempt already

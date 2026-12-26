@@ -274,6 +274,13 @@ async fn shared_and_dedicated_stores_isolate_cases() {
     f.record_case(&owned_e, 2).await.unwrap();
 
     let (shared_l, owned_l) = (f.live(&shared_e).await, f.live(&owned_e).await);
+    let stores = f.tenant.configured_stores();
+    let policy = |live: &Live| {
+        let id = live.1.placement().store_id();
+        stores.iter().find(|s| s.id() == id).unwrap().policy()
+    };
+    assert_eq!(policy(&shared_l), StorePolicy::Shared);
+    assert_eq!(policy(&owned_l), StorePolicy::Dedicated { guild_id: 20 });
     assert_eq!((shared_l.count().await, owned_l.count().await), (1, 1));
     let shared_ids = shared_l
         .0
@@ -329,7 +336,11 @@ async fn erasure_clears_owned_data_and_advances_observation() {
 #[tokio::test]
 async fn erasure_fencing_defers_across_selection_and_core_phases() {
     // 1) Fence installed after erasure selection defers completion until retry while other guilds drain.
-    let f = Fixture::new();
+    let probe = Arc::new(db::StartupProbe::default());
+    let f = {
+        let _probe = db::enter_startup_probe(Some(probe.clone()));
+        Fixture::new()
+    };
     let e = f.enroll(10, 100).await;
     let live = f.live(&e).await;
     f.record_case(&e, 9).await;
@@ -365,6 +376,15 @@ async fn erasure_fencing_defers_across_selection_and_core_phases() {
     assert!(f.drive().await);
     assert!(!f.queued(20).await);
     f.assert_deferred(10, "selection_fenced_after_20").await;
+    let transactions = probe.transactions();
+    for _ in 0..2 {
+        f.drive().await;
+    }
+    assert_eq!(
+        probe.transactions(),
+        transactions,
+        "fenced-only polls must avoid the primary"
+    );
 
     f.unfence(10).await;
     f.assert_erased(10, "after_selection").await;

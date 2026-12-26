@@ -486,6 +486,12 @@ fn v0_2_3_upgrade_skips_applied_migrations() {
     let path = tmp_db_path("migrate_skips_applied");
     let conn = Connection::open(&path).unwrap();
     replay_released_core(&conn, V0_2_3_CORE_VERSION);
+    conn.execute_batch_bounded(
+        "INSERT INTO guild_enrollments VALUES (42,'current',100,1);
+         INSERT INTO log_channels VALUES (42,'system',222);",
+        SQL_CAP,
+    )
+    .unwrap();
     drop(conn);
     let probe = Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
@@ -505,6 +511,14 @@ fn v0_2_3_upgrade_skips_applied_migrations() {
             .unwrap(),
         CORE_SCHEMA_VERSION
     );
+    let legacy_system_log: (i64, Option<String>) = conn
+        .query_row(
+            "SELECT channel_id, enrollment_id FROM system_log_destinations WHERE guild_id=42",
+            (),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy_system_log, (222, None), "kept but not approved");
     drop(conn);
     cleanup_db(&path);
 }
