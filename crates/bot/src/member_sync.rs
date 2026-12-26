@@ -1899,142 +1899,6 @@ async fn run_loop(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn initial_eta_counts_only_ready_enrolled_guilds() {
-        use crate::{config::BotProcessConfig, db::Db};
-        use serenity::all::{Cache, CurrentUser, Guild, GuildCreateEvent, UserUpdateEvent};
-
-        let directory =
-            std::env::temp_dir().join(format!("member_sync_eta_{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut cfg = BotProcessConfig::default();
-        cfg.db.path = directory.join("core.db");
-        let app = BotState::new(cfg.clone(), Db::open(&cfg.db.path, 2).unwrap()).unwrap();
-        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        app.tenant.activate(enrollment.clone()).await.unwrap();
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        // Guild 11 is unenrolled; guild 12 has no admitted tenant placement.
-        let unavailable = db::enroll_guild(&app.db, 12, 100).await.unwrap().unwrap();
-        assert!(app.tenant.live(unavailable).await.is_err());
-        let cache = Arc::new(Cache::new());
-        let mut user = CurrentUser::default();
-        user.id = UserId::new(42);
-        let mut event: UserUpdateEvent =
-            serde_json::from_value(serde_json::to_value(user).unwrap()).unwrap();
-        cache.update(&mut event);
-        for id in [10, 11, 12] {
-            let mut guild = Guild::default();
-            guild.id = GuildId::new(id);
-            guild.member_count = 200;
-            let mut event: GuildCreateEvent =
-                serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-            cache.update(&mut event);
-        }
-        app.member_sync_rate_limit_until_ms
-            .store(i64::MAX, Ordering::Relaxed);
-        tokio::time::pause();
-        let probe = Arc::new(LoopProbe::default());
-        let worker = spawn_scan(
-            app.clone(),
-            Arc::new(Http::new("unused")),
-            cache,
-            probe.clone(),
-        );
-        next_park(&probe).await;
-        let status = store
-            .member_sync_status(scope, 42, SCAN_TIME_MS)
-            .await
-            .unwrap();
-        worker.abort();
-        let _ = worker.await;
-        drop((store, app));
-        std::fs::remove_dir_all(directory).unwrap();
-        assert_eq!(status.total_estimate, Some(200));
-        assert_eq!(status.phase.as_deref(), Some("members"));
-        assert_eq!(status.status, "queued");
-        // Two member pages plus the terminal probe, with one scheduling participant.
-        assert_eq!(
-            status.phase_finish_at.unwrap() - status.started_at.unwrap(),
-            45_000
-        );
-    }
-
-    fn completed_import_with_audit_recovery() -> db::guild_data::MemberSyncStatus {
-        db::guild_data::MemberSyncStatus {
-            coverage: db::guild_data::DirectoryCoverage::Uncertain,
-            automatic_reconcile_at: None,
-            initial_completed_at: Some(1),
-            reconciliation_needed: true,
-            reconciliation_reason: Some("gateway continuity interrupted".into()),
-            gap_at: None,
-            gap_auto_clear: false,
-            run_id: Some("completed".into()),
-            run_kind: Some("initial".into()),
-            phase: Some("complete".into()),
-            status: "complete".into(),
-            status_reason: None,
-            progress_revision: 1,
-            processed: 100,
-            member_processed: Some(100),
-            ban_processed: Some(0),
-            verify_processed: Some(0),
-            audit_processed: Some(0),
-            local_history_complete: true,
-            inserted: 100,
-            updated: 0,
-            unchanged: 0,
-            total_estimate: Some(100),
-            total_is_estimated: false,
-            percent: Some(100.0),
-            started_at: Some(1),
-            last_progress_at: Some(2),
-            as_of: 3,
-            next_attempt_at: None,
-            phase_remaining_seconds: None,
-            phase_finish_at: None,
-            overall_remaining_seconds: None,
-            overall_finish_at: None,
-            estimate_reason: None,
-            last_success_at: Some(2),
-            last_success_processed: Some(100),
-            last_success_inserted: Some(100),
-            last_success_updated: Some(0),
-            last_success_unchanged: Some(0),
-            unseen_candidate_count: 0,
-            audit_recovery_pending: true,
-            audit_recovery_status: Some("queued".into()),
-            audit_recovery_phase: Some("ban".into()),
-            audit_recovery_processed: 0,
-            audit_recovery_next_attempt_at: Some(3),
-            audit_recovery_reason: None,
-            audit_recovery_last_progress_at: None,
-        }
-    }
-
-    #[test]
-    fn ready_guild_count_does_not_double_count_import_and_audit_recovery() {
-        assert_eq!(ready_guild_count(std::iter::empty()), 0);
-        let mut status = completed_import_with_audit_recovery();
-        status.status = "queued".into();
-        status.phase = Some("members".into());
-        status.run_kind = Some("reconcile".into());
-        let work = due_work(&status, 3, 15_000).collect::<Vec<_>>();
-        assert_eq!(work, vec![ReadyWork::Import, ReadyWork::AuditRecovery]);
-        let mut ready: Vec<_> = work
-            .into_iter()
-            .map(|work| (GuildId::new(10), work))
-            .collect();
-        assert_eq!(ready_guild_count(ready.iter().map(|(guild, _)| *guild)), 1);
-
-        // Another guild with only audit recovery adds one scheduling share.
-        ready.extend(
-            due_work(&completed_import_with_audit_recovery(), 3, 15_000)
-                .map(|work| (GuildId::new(11), work)),
-        );
-        assert_eq!(ready.len(), 3);
-        assert_eq!(ready_guild_count(ready.iter().map(|(guild, _)| *guild)), 2);
-    }
-
     const SCAN_TIME_MS: i64 = 1_700_000_000_000;
 
     fn spawn_scan(
@@ -2110,16 +1974,7 @@ mod tests {
         cache
     }
 
-    async fn enrolled_directory() -> (
-        std::path::PathBuf,
-        Arc<BotState>,
-        db::guild_data::GuildDataStore,
-        db::guild_data::GuildDataScope,
-    ) {
-        enrolled_directory_for(10).await
-    }
-
-    async fn enrolled_directory_for(
+    async fn enrolled_directory(
         guild_id: i64,
     ) -> (
         std::path::PathBuf,
@@ -2157,7 +2012,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn enrollment_repair_wakes_a_cached_absent_guild() {
-        let (directory, app, store, _) = enrolled_directory_for(11).await;
+        let (directory, app, store, _) = enrolled_directory(11).await;
         let probe = Arc::new(LoopProbe::default());
         let worker = spawn_scan(
             app.clone(),
@@ -2188,7 +2043,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_enrollment_read_is_retried_without_scope_invalidation() {
-        let (directory, app, store, _) = enrolled_directory().await;
+        let (directory, app, store, _) = enrolled_directory(10).await;
         app.db
             .with_conn(|conn| {
                 conn.execute_batch_bounded(

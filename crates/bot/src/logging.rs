@@ -837,10 +837,6 @@ impl RejoinNoteDeliveries {
         true
     }
 
-    pub fn finish_attempt(&self, guild: u64, user: u64, stay_id: &str, sent: bool) {
-        self.finish_with_outcome(guild, user, stay_id, RejoinOutcome::from(sent));
-    }
-
     fn finish_with_outcome(&self, guild: u64, user: u64, stay_id: &str, outcome: RejoinOutcome) {
         if stay_id.is_empty() {
             return;
@@ -1172,19 +1168,7 @@ impl SnippetEntries {
     }
 }
 
-/// Remember an author without adding a webhook marker. Payload capture is separate.
-pub fn remember_message(
-    app: &BotState,
-    guild: u64,
-    channel: u64,
-    message: u64,
-    author: Option<u64>,
-    _text: Option<&str>,
-    _attachments: Option<&[String]>,
-) {
-    remember_message_create(app, guild, channel, message, author, false);
-}
-
+/// Remember an author. Payload capture is separate.
 pub(crate) fn remember_message_create(
     app: &BotState,
     guild: u64,

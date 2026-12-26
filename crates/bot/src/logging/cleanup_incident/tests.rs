@@ -269,6 +269,44 @@ async fn abrupt_restart_recovers_confirmed_deletes_once_as_individual_notices() 
     );
 }
 
+#[tokio::test]
+async fn a_claim_interrupted_before_its_first_request_is_recovered_with_one_notice() {
+    use db::TEST_CLEANUP_CLAIM_COMMITTED;
+
+    let f = Fixture::new().await;
+    f.enroll().await;
+    let cleanup = f.begin().await.unwrap();
+    f.rest(&cleanup, 1, 101).await;
+    drop(cleanup);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    let committed = Arc::new(tokio::sync::Notify::new());
+    // Stop the worker after its claim is saved but before it sends anything.
+    tokio::select! {
+        () = committed.notified() => {}
+        () = TEST_CLEANUP_CLAIM_COMMITTED
+            .scope(Arc::clone(&committed), flush(&f.app, &f.sink, false)) =>
+        {
+            panic!("the flush finished without saving a claim")
+        }
+    }
+    assert!(f.notices().is_empty());
+    let path = Arc::clone(&f.path);
+    drop(f);
+
+    let restarted = BotState::new(Default::default(), db::Db::open(&path.0, 2).unwrap()).unwrap();
+    restarted.activation.mark_lock_held(true);
+    let sink = Sink::default();
+    let (last, retry) = recover_cleanup_page(&restarted, &sink, 0).await.unwrap();
+    assert!(last.is_some() && !retry);
+    assert_eq!(
+        recover_cleanup_page(&restarted, &sink, 0).await.unwrap(),
+        (None, false)
+    );
+    assert_eq!(sink.0.lock().len(), 1);
+}
+
 #[derive(Default)]
 struct BlockedSink {
     received: Mutex<Vec<CreateMessage>>,

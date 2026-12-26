@@ -690,3 +690,48 @@ async fn record_step_outcome(
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::guild_data::CaseAction;
+
+    #[tokio::test]
+    async fn a_step_that_ends_after_a_rejoin_adds_no_case_to_the_new_enrollment() {
+        let path =
+            std::env::temp_dir().join(format!("plan_cases_{:032x}.db", rand::random::<u128>()));
+        let app = crate::state::BotState::new(Default::default(), db::Db::open(&path, 2).unwrap())
+            .unwrap();
+        let old = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        app.tenant.activate(old.clone()).await.unwrap();
+        db::retire_guild_enrollment(&app.db, 10, 100).await.unwrap();
+        app.tenant.drive_erasure().await.unwrap();
+        let current = db::enroll_guild(&app.db, 10, 101).await.unwrap().unwrap();
+        app.tenant.activate(current.clone()).await.unwrap();
+        // The current enrollment's case shows that the count below sees written cases.
+        for enrollment in [old, current.clone()] {
+            record_step_outcome(
+                &app,
+                UserId::new(42),
+                Some(enrollment),
+                CaseAction::Ban,
+                UserId::new(99),
+                &Ok(()),
+            )
+            .await;
+        }
+        let (store, scope) = app.tenant.live(current).await.unwrap();
+        assert_eq!(
+            store
+                .case_count(scope, crate::tenant::case_limits())
+                .await
+                .unwrap(),
+            1
+        );
+        drop((store, app));
+        crate::tenant::remove_sidecars(&path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}

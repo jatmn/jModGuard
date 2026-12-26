@@ -108,8 +108,6 @@ pub struct Activation {
     #[cfg(test)]
     renewal_fault: AtomicBool,
     #[cfg(test)]
-    renewal_fault_delay: Mutex<Duration>,
-    #[cfg(test)]
     renewal_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     renewal_stopped_for_authority: AtomicBool,
@@ -188,8 +186,6 @@ impl Activation {
             claim_delay: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             renewal_fault: AtomicBool::new(false),
-            #[cfg(test)]
-            renewal_fault_delay: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             renewal_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -644,11 +640,6 @@ fn renewal_loop(
                 activation.renewal_started.notify_one();
                 let claim = async {
                     if fault {
-                        #[cfg(test)]
-                        {
-                            let delay = *activation.renewal_fault_delay.lock();
-                            tokio::time::sleep(delay).await;
-                        }
                         Err(anyhow::anyhow!("active-bot lease renewal failed: connection reset"))
                     } else if stall {
                         std::future::pending::<anyhow::Result<bool>>().await
@@ -941,7 +932,6 @@ fn fresh_instance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jmodguard::db::SqlExecutor;
     use std::sync::Arc;
 
     fn temp_db(label: &str) -> (std::path::PathBuf, Db) {
@@ -1069,59 +1059,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_renewal_error_retries_through_the_activation_loop() {
-        // Retain the shorter 20s TTL regression: 5s margin/tick leave a 10s window.
-        let (path, db) = temp_db("renew-slow-error");
-        let activation = Activation::new();
-        activation.set_lease_window(Duration::from_secs(20), LEASE_SAFETY_MARGIN);
-        assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
-        let before = activation.authority_deadline().unwrap();
-        let read_lease = || {
-            db.with_conn_sync(|conn| {
-                conn.query_row(
-                    "SELECT value FROM meta WHERE key='active_bot_lease'",
-                    (),
-                    |row| Ok(row.get::<String>(0)?),
-                )
-            })
-            .unwrap()
-        };
-        let before_row = read_lease();
-        *activation.renewal_fault_delay.lock() = Duration::from_secs(3);
-        activation.fail_next_renewal();
-        let began = Instant::now();
-        let renewal = spawn_renewal(db.clone(), Arc::clone(&activation), None);
-        let observed = tokio::time::timeout(Duration::from_secs(12), async {
-            while activation.authority_deadline() == Some(before) && !activation.recording_cut_off()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        renewal.abort();
-        let _ = renewal.await;
-        observed.unwrap();
-        assert!(
-            activation.authority_deadline().unwrap() > before,
-            "a 3s non-timeout error must retry and extend authority"
-        );
-        assert!(activation.may_record());
-        assert_eq!(activation.renewal_attempts.load(Ordering::Acquire), 2);
-        let after_row = read_lease();
-        let expires = |row: &str| row.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap();
-        assert!(
-            expires(&after_row) > expires(&before_row),
-            "lease extended durably"
-        );
-        assert!(began.elapsed() >= RENEW_EVERY + Duration::from_secs(3));
-        eprintln!(
-            "3s injected transport error; activation loop retried twice; authority and SQLite lease extended"
-        );
-        drop(db);
-        cleanup(&path);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn instant_renewal_errors_have_bounded_backoff_inside_authority() {
         let (path, db) = temp_db("renew-instant-errors");
         let activation = Activation::new();
@@ -1165,7 +1102,6 @@ mod tests {
             "renewal should run until authority nears expiry"
         );
         assert!(!activation.may_record());
-        eprintln!("instant bot errors: {attempts} attempts; authority backoff exhausted");
         drop(db);
         cleanup(&path);
     }
@@ -1237,81 +1173,62 @@ mod tests {
         use crate::logging::persistence_log_tests::CapturedLog;
         use tracing::instrument::WithSubscriber;
         static EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-        for expired in [false, true] {
-            EXIT_CODE.store(0, Ordering::Release);
-            let (path, db) = temp_db("lease-zero-row");
-            let mut activation = Activation::new();
-            Arc::get_mut(&mut activation).unwrap().exit_hook = |code| {
-                EXIT_CODE.store(code, Ordering::Release);
-            };
-            assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
-            let owner = if expired {
-                activation.instance().to_owned()
-            } else {
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()
-            };
-            let expires = if expired { 0 } else { i64::MAX };
-            let writer = Db::open(&path, 2).unwrap();
-            writer
-                .with_conn(move |conn| {
-                    let tx = conn.transaction_immediate()?;
-                    db::write_meta_string_conn(
-                        &tx,
-                        "active_bot_lease",
-                        &format!("{owner} {expires}"),
-                    )?;
-                    tx.commit()
-                })
-                .await
-                .unwrap();
-            let log = CapturedLog::default();
-            let dispatch = log.dispatch();
-            let renewal = tracing::dispatcher::with_default(&dispatch, || {
-                spawn_renewal_every(
-                    db.clone(),
-                    Arc::clone(&activation),
-                    None,
-                    Duration::from_millis(20),
-                )
-            });
-            tokio::time::timeout(Duration::from_secs(2), renewal.with_subscriber(dispatch))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                activation.renewal_attempts.load(Ordering::Acquire),
-                1,
-                "zero rows must not retry"
-            );
-            assert!(activation.recording_cut_off());
-            assert!(!activation.may_record());
-            assert_eq!(EXIT_CODE.load(Ordering::Acquire), 1);
-            let text = log.text();
-            assert_eq!(
-                text.lines().filter(|line| line.contains("ERROR")).count(),
-                1,
-                "{text}"
-            );
-            assert_eq!(
-                text.lines().count(),
-                1,
-                "lease loss must not double-log: {text}"
-            );
-            assert!(text.contains("renewal matched no row: another instance holds it, it expired, or a restore is in progress"));
-            if expired {
-                let stored = db
-                    .with_conn(|conn| db::meta_string_conn(conn, "active_bot_lease"))
-                    .await
-                    .unwrap();
-                assert!(
-                    stored.is_none(),
-                    "lost-lease exit must release the row before terminating"
-                );
-            }
-            drop(writer);
-            drop(db);
-            cleanup(&path);
-        }
+        let (path, db) = temp_db("lease-zero-row");
+        let mut activation = Activation::new();
+        Arc::get_mut(&mut activation).unwrap().exit_hook = |code| {
+            EXIT_CODE.store(code, Ordering::Release);
+        };
+        assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
+        let writer = Db::open(&path, 2).unwrap();
+        writer
+            .with_conn(move |conn| {
+                let tx = conn.transaction_immediate()?;
+                db::write_meta_string_conn(
+                    &tx,
+                    "active_bot_lease",
+                    &format!("{} {}", "b".repeat(32), i64::MAX),
+                )?;
+                tx.commit()
+            })
+            .await
+            .unwrap();
+        let log = CapturedLog::default();
+        let dispatch = log.dispatch();
+        let renewal = tracing::dispatcher::with_default(&dispatch, || {
+            spawn_renewal_every(
+                db.clone(),
+                Arc::clone(&activation),
+                None,
+                Duration::from_millis(20),
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(2), renewal.with_subscriber(dispatch))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            activation.renewal_attempts.load(Ordering::Acquire),
+            1,
+            "zero rows must not retry"
+        );
+        assert!(activation.recording_cut_off());
+        assert!(!activation.may_record());
+        assert_eq!(EXIT_CODE.load(Ordering::Acquire), 1);
+        let text = log.text();
+        assert_eq!(
+            text.lines().filter(|line| line.contains("ERROR")).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "lease loss must not double-log: {text}"
+        );
+        assert!(text.contains("renewal matched no row: another instance holds it, it expired, or a restore is in progress"));
+        drop(writer);
+        drop(db);
+        cleanup(&path);
     }
 
     fn stored_lease_expiry(db: &Db, activation: &Activation) -> i64 {

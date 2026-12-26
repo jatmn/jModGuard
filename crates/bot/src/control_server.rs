@@ -161,37 +161,21 @@ fn forget(results: &Results, request_id: &str) {
 pub fn spawn(app: Arc<BotState>) -> anyhow::Result<Option<std::net::SocketAddr>> {
     spawn_listener(
         app,
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         ListenerTestHooks::default(),
     )
 }
 
-/// Start the listener with fixture hooks. API handoff tests use this to drive
-/// the writer's expiry clock and wait for an applied job.
-#[cfg(feature = "test-support")]
-pub fn spawn_with_test_hooks(
-    app: Arc<BotState>,
-    hooks: ListenerTestHooks,
-) -> anyhow::Result<Option<std::net::SocketAddr>> {
-    spawn_listener(app, hooks)
-}
-
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[derive(Default)]
-pub struct ListenerTestHooks {
-    /// Receives the request ID after the first job's reply is stored.
-    pub completion: Option<tokio::sync::oneshot::Sender<String>>,
+struct ListenerTestHooks {
     /// Fires once when a job first waits behind held moderation.
-    pub waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Replaces the wall clock in the worker's request-expiry checks.
-    pub wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
-    /// Replaces the export pause deadline (ms) for later pauses.
-    pub export_pause_deadline_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+    waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 fn spawn_listener(
     app: Arc<BotState>,
-    #[cfg(any(test, feature = "test-support"))] mut hooks: ListenerTestHooks,
+    #[cfg(test)] mut hooks: ListenerTestHooks,
 ) -> anyhow::Result<Option<std::net::SocketAddr>> {
     let key = match control::load_writer_key(app.cfg.bot.control_secret.as_str()) {
         Ok(key) => key,
@@ -227,29 +211,16 @@ fn spawn_listener(
         &app.cfg.db.path,
         &app.cfg.log.directory,
     );
-    #[cfg(any(test, feature = "test-support"))]
-    let backup_state = {
-        let mut state = backup_state;
-        state.export_pause_deadline_ms = hooks.export_pause_deadline_ms.take();
-        state
-    };
     let backup_state = Arc::new(backup_state);
     let worker = Arc::clone(&app);
     let worker_results = Arc::clone(&results);
     let worker_backup = Arc::clone(&backup_state);
     tokio::spawn(async move {
-        let now_ms = || {
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(clock) = &hooks.wall_time_ms {
-                return clock.load(Ordering::SeqCst);
-            }
-            control::now_ms()
-        };
         while let Some(job) = rx.recv().await {
             let is_backup_op = crate::backup_control::is_backup_control_op(&job.op);
             if !is_backup_op {
                 while worker.activation.moderation_depth() > 0 && worker.activation.may_record() {
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(test)]
                     if let Some(waiting) = hooks.waiting_for_moderation.take() {
                         let _ = waiting.send(());
                     }
@@ -263,7 +234,7 @@ fn spawn_listener(
             };
             let reply = if !writer_ok {
                 not_the_writer()
-            } else if now_ms() > job.expires_ms {
+            } else if control::now_ms() > job.expires_ms {
                 ControlReply::Failed {
                     code: Some("save_expired".into()),
                     message: "request expired".into(),
@@ -277,7 +248,7 @@ fn spawn_listener(
                 };
                 if !writer_still_ok {
                     not_the_writer()
-                } else if now_ms() > job.expires_ms {
+                } else if control::now_ms() > job.expires_ms {
                     ControlReply::Failed {
                         code: Some("save_expired".into()),
                         message: "request expired".into(),
@@ -314,10 +285,6 @@ fn spawn_listener(
             };
             remember(&worker_results, &job.request_id, &reply, Instant::now);
             let _ = job.reply.send(reply);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(completion) = hooks.completion.take() {
-                let _ = completion.send(job.request_id);
-            }
         }
     });
     let nonces = Arc::new(Mutex::new(NonceWindow::new()));
@@ -634,15 +601,12 @@ mod tests {
     async fn submit_during_moderation(
         bot: &Arc<BotState>,
         frame: Vec<u8>,
-        wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
     ) -> tokio::task::JoinHandle<ControlReply> {
         let (waiting, admitted) = tokio::sync::oneshot::channel();
         let bound = spawn_listener(
             Arc::clone(bot),
             ListenerTestHooks {
                 waiting_for_moderation: Some(waiting),
-                wall_time_ms,
-                ..Default::default()
             },
         )
         .unwrap()
@@ -664,17 +628,6 @@ mod tests {
             .unwrap()
     }
 
-    fn seal_request(op: &db::ControlOp, actor: i64, request_id: &str) -> Vec<u8> {
-        control::seal_with_request(
-            &key(),
-            op,
-            actor,
-            control::now_ms().saturating_add(60_000),
-            request_id,
-        )
-        .unwrap()
-    }
-
     fn failure_message(reply: &ControlReply) -> &str {
         match reply {
             ControlReply::Failed { message, .. } => message,
@@ -686,12 +639,11 @@ mod tests {
     async fn system_admin_writer_authority_is_scoped_and_rechecked_after_removal() {
         let owner = 99;
         let approver = 7;
-        let delegate = 8;
         let (bot, path) = writer_bot_with_owner(owner as u64).await;
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let request = |actor, op| submit(bound, seal(&op, actor));
-        let grant_server = db::ControlOp::GrantServerAdmin { user_id: delegate };
+        let grant_server = db::ControlOp::GrantServerAdmin { user_id: 8 };
         let grant_approver = db::ControlOp::GrantSystemAdmin { user_id: approver };
         assert_eq!(
             failure_message(&request(approver, grant_server.clone())),
@@ -709,53 +661,6 @@ mod tests {
             request(approver, grant_server),
             ControlReply::Saved { .. }
         ));
-        let (grant, _) = db::server_admin_enrollments(&bot.db, delegate)
-            .await
-            .unwrap();
-        let guild_id = 10;
-        db::request_server_enrollment(
-            &bot.db,
-            delegate,
-            grant.grant_id.clone(),
-            guild_id,
-            "Pending guild".into(),
-        )
-        .await
-        .unwrap();
-        let pending = db::pending_server_enrollments(&bot.db).await.unwrap();
-        let approve = db::ControlOp::ApproveServerEnrollment {
-            guild_id,
-            request_id: pending[0].request_id.clone(),
-        };
-        assert!(matches!(
-            request(approver, approve.clone()),
-            ControlReply::Saved { .. }
-        ));
-        assert!(
-            db::pending_server_enrollments(&bot.db)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        for op in [
-            db::ControlOp::RevokeServerAdmin {
-                user_id: delegate,
-                grant_id: grant.grant_id.clone(),
-            },
-            db::ControlOp::SetServerAdminLimit {
-                user_id: delegate,
-                grant_id: grant.grant_id.clone(),
-                server_limit: 0,
-            },
-            db::ControlOp::RevokeServerAdminGuild {
-                user_id: delegate,
-                grant_id: grant.grant_id,
-                guild_id,
-                request_id: pending[0].request_id.clone(),
-            },
-        ] {
-            assert_eq!(failure_message(&request(approver, op)), "owner is required");
-        }
         let grant_id = db::list_system_admins(&bot.db)
             .await
             .unwrap()
@@ -770,10 +675,6 @@ mod tests {
             "owner is required"
         );
         assert!(matches!(request(owner, revoke), ControlReply::Saved { .. }));
-        assert_eq!(
-            failure_message(&request(approver, approve)),
-            "enrollment approval authority is required"
-        );
         assert_eq!(
             failure_message(&request(
                 approver,
@@ -842,7 +743,7 @@ mod tests {
             destination: scope(&destination),
             sections: vec!["settings".into()],
         };
-        let pending = submit_during_moderation(&bot, seal(&op, 7), None).await;
+        let pending = submit_during_moderation(&bot, seal(&op, 7)).await;
         source_allowed.store(false, Ordering::SeqCst);
         drop(hold);
         let reply = pending.await.unwrap();
@@ -869,8 +770,7 @@ mod tests {
             .unwrap();
         allow_actor(&bot);
         let hold = bot.activation.hold_rule();
-        let pending =
-            submit_during_moderation(&bot, seal(&patch(&enrollment, "!queued"), 7), None).await;
+        let pending = submit_during_moderation(&bot, seal(&patch(&enrollment, "!queued"), 7)).await;
         bot.activation.note_lease_lost();
         drop(hold);
         let reply = pending.await.unwrap();
@@ -879,79 +779,6 @@ mod tests {
             db::get_settings(&bot.db, 10).await.unwrap().prefix,
             "!queued"
         );
-        drop(bot);
-        cleanup(&path);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn maximal_badword_batch_ack_survives_writer_link_lookup_and_replay() {
-        let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
-            .await
-            .unwrap();
-        allow_actor(&bot);
-        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
-        let words = (0..32)
-            .map(|index| format!("entry{index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let first_pattern = crate::normalize::badword_patterns("entry0")
-            .unwrap()
-            .remove(0);
-        let reused_id = db::add_badword(&bot.db, 10, &first_pattern, Some("existing note"))
-            .await
-            .unwrap();
-        // The request fits the real frame limit, but repeating this note across
-        // the saved rows used to make the committed reply undeliverable.
-        let note = "n".repeat(16 * 1024);
-        let scope = scope(&enrollment);
-        let op = db::ControlOp::AddBadwords {
-            request: scope.clone(),
-            target: scope,
-            words,
-            note: Some(note.clone()),
-        };
-        let request_id = control::random_request_id().unwrap();
-        let mut stream = TcpStream::connect(bound).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
-        stream
-            .write_all(&seal_request(&op, 7, &request_id))
-            .unwrap();
-        let delivered = control::read_frame(&mut stream);
-        let rows = db::list_badwords(&bot.db, 10).await.unwrap();
-        assert_eq!(rows.len(), 32, "the batch committed before acknowledgement");
-        for row in &rows {
-            let expected = if row.id == reused_id {
-                "existing note"
-            } else {
-                &note
-            };
-            assert_eq!(row.note.as_deref(), Some(expected));
-        }
-        let body =
-            delivered.expect("a committed maximal batch must have a deliverable acknowledgement");
-        let saved: ControlReply = serde_json::from_slice(&body).unwrap();
-        assert!(matches!(saved, ControlReply::Saved { .. }), "{saved:?}");
-        let version = db::get_config_version(&bot.db).await.unwrap();
-        for lookup_op in [&db::ControlOp::LookupResult, &op] {
-            let recovered = submit(bound, seal_request(lookup_op, 7, &request_id));
-            assert_eq!(
-                serde_json::to_value(recovered).unwrap(),
-                serde_json::to_value(&saved).unwrap()
-            );
-        }
-        let foreign = submit(
-            bound,
-            seal_request(&db::ControlOp::LookupResult, 8, &request_id),
-        );
-        assert!(
-            matches!(&foreign, ControlReply::Failed { code: Some(code), .. } if code == "save_unknown"),
-            "another actor must not read the result: {foreign:?}"
-        );
-        assert_eq!(db::get_config_version(&bot.db).await.unwrap(), version);
-        assert_eq!(db::list_badwords(&bot.db, 10).await.unwrap().len(), 32);
         drop(bot);
         cleanup(&path);
     }

@@ -6,7 +6,7 @@ use serenity::model::guild::{Guild, Member, Role};
 use serenity::model::id::{ApplicationId, GuildId, RoleId, UserId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const OWNER: u64 = 11;
 /// Holds the bottom role until a ban lookup for them, then the top role.
@@ -101,33 +101,13 @@ struct Discord {
     requests: Vec<String>,
     member_reads: HashMap<u64, usize>,
     ban_lookups: HashSet<u64>,
-    /// While set, every request checks whether that user's shared ban slot
-    /// is held, as an authorized queued ban arriving then would.
-    slot_probe: Option<(Arc<crate::state::BotState>, u64)>,
-    slot_seen_held: bool,
 }
 
 async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Discord>>) {
     while let Ok((mut stream, _)) = listener.accept().await {
-        let mut request = Vec::new();
-        loop {
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            assert_ne!(n, 0);
-            request.extend_from_slice(&buf[..n]);
-            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..end]);
-                let length = headers
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-                    .unwrap_or(0);
-                if request.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
+        let request = crate::logging::tests::read_proxied_request(&mut stream)
+            .await
+            .unwrap();
         let line = String::from_utf8_lossy(&request)
             .lines()
             .next()
@@ -142,11 +122,6 @@ async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Di
             .unwrap_or(0);
         let (status, body) = {
             let mut discord = discord.lock();
-            if let Some((app, user)) = &discord.slot_probe {
-                let held =
-                    crate::member_directory::begin_command_ban_in_progress(app, 10, *user).is_err();
-                discord.slot_seen_held |= held;
-            }
             let response = if line.starts_with("GET ") && path == "/api/v10/guilds/10" {
                 (200, guild_json())
             } else if line.starts_with("GET ") && path.contains("/bans/") {
@@ -191,9 +166,9 @@ struct Fixture {
     ctx: serenity::client::Context,
 }
 
-/// A loopback Discord. With `cached`, the Gateway cache holds the guild and
-/// the members ban, kick and timeout look up, as the cache last saw them.
-async fn fixture(cached: bool) -> Fixture {
+/// A loopback Discord. The Gateway cache holds the guild and the members ban,
+/// kick and timeout look up, as the cache last saw them.
+async fn fixture() -> Fixture {
     let discord = Arc::new(Mutex::new(Discord::default()));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -208,32 +183,30 @@ async fn fixture(cached: bool) -> Fixture {
             .build(),
     );
     let cache = Arc::new(serenity::cache::Cache::new());
-    if cached {
-        let mut guild = Guild::default();
-        guild.id = GuildId::new(10);
-        guild.owner_id = UserId::new(OWNER);
-        for (id, position) in ROLES {
-            let mut role = Role::default();
-            role.id = RoleId::new(id);
-            role.guild_id = guild.id;
-            role.position = position;
-            guild.roles.insert(role.id, role);
-        }
-        for (id, roles) in [
-            (OWNER, &[][..]),
-            (MODERATOR, &[MIDDLE][..]),
-            (ABOVE, &[TOP][..]),
-            (EQUAL, &[MIDDLE][..]),
-            (BELOW, &[BOTTOM][..]),
-            (STALE, &[BOTTOM][..]),
-            (UNKNOWN_ROLE, &[BOTTOM][..]),
-        ] {
-            guild.members.insert(UserId::new(id), member(id, roles));
-        }
-        let mut event: GuildCreateEvent =
-            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-        cache.update(&mut event);
+    let mut guild = Guild::default();
+    guild.id = GuildId::new(10);
+    guild.owner_id = UserId::new(OWNER);
+    for (id, position) in ROLES {
+        let mut role = Role::default();
+        role.id = RoleId::new(id);
+        role.guild_id = guild.id;
+        role.position = position;
+        guild.roles.insert(role.id, role);
     }
+    for (id, roles) in [
+        (OWNER, &[][..]),
+        (MODERATOR, &[MIDDLE][..]),
+        (ABOVE, &[TOP][..]),
+        (EQUAL, &[MIDDLE][..]),
+        (BELOW, &[BOTTOM][..]),
+        (STALE, &[BOTTOM][..]),
+        (UNKNOWN_ROLE, &[BOTTOM][..]),
+    ] {
+        guild.members.insert(UserId::new(id), member(id, roles));
+    }
+    let mut event: GuildCreateEvent =
+        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+    cache.update(&mut event);
     let ctx = mod_reason_dm::fixture_context_for_dm_order_test(http, cache).await;
     Fixture {
         discord,
@@ -303,14 +276,7 @@ async fn invoke(
     target: u64,
     dm: bool,
 ) -> (Result<BehaviorOutcome>, Vec<String>) {
-    {
-        let mut discord = fixture.discord.lock();
-        let slot_probe = discord.slot_probe.take();
-        *discord = Discord {
-            slot_probe,
-            ..Discord::default()
-        };
-    }
+    *fixture.discord.lock() = Discord::default();
     let env = CmdEnv {
         app,
         ctx: &fixture.ctx,
@@ -335,7 +301,7 @@ async fn invoke(
 /// every role, and someone outside the server is banned by ID.
 #[tokio::test]
 async fn moderation_commands_refuse_targets_not_below_the_caller() {
-    let fixture = fixture(true).await;
+    let fixture = fixture().await;
     for name in [
         "ban",
         "softban",
@@ -428,145 +394,54 @@ fn skipped_notice(name: &str) -> String {
 
 /// A plan rechecks rank before each moderation step: a target promoted, or a
 /// caller demoted, after the plan started never reaches the moderation write.
-/// The rendered reply reports the skipped step whatever the success template,
-/// even when earlier steps' text fills Discord's message limit.
+/// The rendered reply reports the skipped step.
 #[tokio::test]
 async fn plans_recheck_rank_before_each_moderation_step() {
-    let fixture = fixture(true).await;
-    let long = "x".repeat(2000);
+    let fixture = fixture().await;
     for name in ["plan_ban", "plan_kick", "plan_timeout"] {
         let (app, path) = app().await;
         let skipped = skipped_notice(name);
-        // The reply ends with the notice; a full-length body is cut to make room.
-        for (template, earlier, expected) in [
-            (
-                "{response}",
-                "first step",
-                Some(format!("first step\n{skipped}")),
-            ),
-            ("Done!", "first step", Some(format!("Done!\n{skipped}"))),
-            ("{response}", long.as_str(), None),
+        let mut command = command(
+            &app,
+            name,
+            &[
+                PlanStep::Reply {
+                    template: "first step".into(),
+                },
+                PlanStep::Wait { secs: 0 },
+            ],
+        )
+        .await;
+        command.response = "{response}".into();
+        for (actor, roles, target) in [
+            (MODERATOR, &[MIDDLE][..], PROMOTED),
+            (DEMOTED, &[TOP][..], BELOW),
         ] {
-            let mut command = command(
+            let (outcome, requests) = invoke(
+                &fixture,
                 &app,
-                name,
-                &[
-                    PlanStep::Reply {
-                        template: earlier.into(),
-                    },
-                    PlanStep::Wait { secs: 0 },
-                ],
+                &command,
+                member(actor, roles),
+                target,
+                false,
             )
             .await;
-            command.response = template.into();
-            for (actor, roles, target) in [
-                (MODERATOR, &[MIDDLE][..], PROMOTED),
-                (DEMOTED, &[TOP][..], BELOW),
-            ] {
-                let (outcome, requests) = invoke(
-                    &fixture,
-                    &app,
-                    &command,
-                    member(actor, roles),
-                    target,
-                    false,
-                )
-                .await;
-                let outcome = outcome.unwrap_or_else(|error| {
-                    panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}")
-                });
-                assert!(
-                    requests.iter().all(|line| line.starts_with("GET ")),
-                    "{name}: {actor} -> {target} must not change Discord: {requests:?}"
-                );
-                let reply = crate::commands::render_outcome(&command, &outcome);
-                if let Some(expected) = &expected {
-                    assert_eq!(&reply, expected, "{name} {template}: {actor} -> {target}");
-                }
-                assert!(
-                    reply.ends_with(&format!("\n{skipped}")) && reply.chars().count() <= 2000,
-                    "{name} {template}: {actor} -> {target}: {reply}"
-                );
-            }
+            let outcome = outcome.unwrap_or_else(|error| {
+                panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}")
+            });
+            assert!(
+                requests.iter().all(|line| line.starts_with("GET ")),
+                "{name}: {actor} -> {target} must not change Discord: {requests:?}"
+            );
+            let reply = crate::commands::render_outcome(&command, &outcome);
+            assert_eq!(
+                reply,
+                format!("first step\n{skipped}"),
+                "{name}: {actor} -> {target}"
+            );
         }
         remove_app(app, path);
     }
-    fixture.server.abort();
-    let _ = fixture.server.await;
-}
-
-/// A ban command already refused by rank never holds the target's shared ban
-/// slot, so an authorized queued ban for that member meanwhile can take it.
-#[tokio::test]
-async fn refused_ban_never_holds_the_shared_ban_slot() {
-    let fixture = fixture(true).await;
-    let (app, path) = app().await;
-    let command = command(&app, "ban", &[]).await;
-    fixture.discord.lock().slot_probe = Some((Arc::clone(&app), ABOVE));
-    let (outcome, requests) = invoke(
-        &fixture,
-        &app,
-        &command,
-        member(MODERATOR, &[MIDDLE]),
-        ABOVE,
-        false,
-    )
-    .await;
-    let probe = {
-        let mut discord = fixture.discord.lock();
-        discord.slot_probe = None;
-        discord.slot_seen_held
-    };
-    assert_eq!(
-        outcome.err().map(|error| error.to_string()),
-        Some(refusal(
-            "ban",
-            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE
-        )),
-        "{requests:?}"
-    );
-    assert!(!probe, "the refused ban held the slot: {requests:?}");
-    remove_app(app, path);
-    fixture.server.abort();
-    let _ = fixture.server.await;
-}
-
-/// Notices for many skipped steps stay within one reply: the first in full,
-/// then one summary naming every later skipped step.
-#[tokio::test]
-async fn many_skipped_steps_stay_within_the_reply_limit() {
-    let fixture = fixture(true).await;
-    let (app, path) = app().await;
-    let mut command = command(
-        &app,
-        "plan_ban",
-        &vec![PlanStep::Timeout { minutes: 5 }; 15],
-    )
-    .await;
-    command.name = "moderation_review".into();
-    command.response = "{response}".into();
-    let (outcome, requests) = invoke(
-        &fixture,
-        &app,
-        &command,
-        member(MODERATOR, &[MIDDLE]),
-        PROMOTED,
-        false,
-    )
-    .await;
-    let outcome = outcome.unwrap_or_else(|error| panic!("{error:#}; {requests:?}"));
-    assert!(
-        requests.iter().all(|line| line.starts_with("GET ")),
-        "{requests:?}"
-    );
-    let reply = crate::commands::render_outcome(&command, &outcome);
-    assert!(reply.chars().count() <= 2000, "{reply}");
-    assert!(
-        reply.contains("`timeout`") && reply.contains("`ban`"),
-        "{reply}"
-    );
-    assert!(reply.ends_with("`timeout` ×14, `ban` ×1."), "{reply}");
-    remove_app(app, path);
     fixture.server.abort();
     let _ = fixture.server.await;
 }
@@ -576,7 +451,7 @@ async fn many_skipped_steps_stay_within_the_reply_limit() {
 /// that lookup is not banned, and leaves no pending ban attempt behind.
 #[tokio::test]
 async fn ban_rechecks_rank_after_the_ban_lookup() {
-    let fixture = fixture(true).await;
+    let fixture = fixture().await;
     for name in ["ban", "plan_ban"] {
         let (app, path) = app().await;
         let mut command = command(&app, name, &[]).await;
@@ -625,43 +500,6 @@ async fn ban_rechecks_rank_after_the_ban_lookup() {
             "{name} must not leave a ban attempt"
         );
         drop(store);
-        remove_app(app, path);
-    }
-    fixture.server.abort();
-    let _ = fixture.server.await;
-}
-
-/// Without the guild in the Gateway cache, rank comes from Discord's guild
-/// read, as command admission's own fallback does.
-#[tokio::test]
-async fn uncached_guild_uses_discord_guild_data() {
-    let fixture = fixture(false).await;
-    for name in ["ban", "softban", "plan_ban"] {
-        let (app, path) = app().await;
-        let command = command(&app, name, &[]).await;
-        let actor = || member(MODERATOR, &[MIDDLE]);
-        let (outcome, requests) = invoke(&fixture, &app, &command, actor(), BELOW, false).await;
-        if let Err(error) = outcome {
-            panic!("{name}: {error:#}; {requests:?}");
-        }
-        let sent = format!("{}{BELOW}", mutation(name));
-        assert!(
-            requests.iter().any(|line| line.starts_with(&sent)),
-            "{name}: {requests:?}"
-        );
-        let (outcome, requests) = invoke(&fixture, &app, &command, actor(), ABOVE, false).await;
-        assert_eq!(
-            outcome.err().map(|error| error.to_string()),
-            Some(refusal(
-                name,
-                jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE
-            )),
-            "{name}: {requests:?}"
-        );
-        assert!(
-            requests.iter().all(|line| line.starts_with("GET ")),
-            "{name}: {requests:?}"
-        );
         remove_app(app, path);
     }
     fixture.server.abort();

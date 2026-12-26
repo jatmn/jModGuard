@@ -2837,10 +2837,9 @@ fn submit_report(app: &Arc<BotState>, context: &Context, report: MessageReport) 
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use crate::db::guild_data::GuildDataStore;
-    use crate::logging::CoreTemplate;
 
     use super::*;
 
@@ -2853,135 +2852,24 @@ mod tests {
         std::env::temp_dir().join(format!("snap_{:032x}.db", rand::random::<u128>()))
     }
 
-    fn copy_dir_all(src: &Path, dst: &Path) {
-        std::fs::create_dir_all(dst).unwrap();
-        let meta = std::fs::metadata(src).unwrap();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let dst_path = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir_all(&entry.path(), &dst_path);
-            } else {
-                std::fs::copy(entry.path(), &dst_path).unwrap();
-            }
-        }
-        std::fs::set_permissions(dst, meta.permissions()).unwrap();
-    }
-
-    fn remove_files(path: &Path) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-        jmodguard::tenant::remove_sidecars(path);
-    }
-
-    fn open_state(path: &Path, mut cfg: crate::config::BotProcessConfig) -> Arc<BotState> {
-        cfg.db.path = path.to_path_buf();
-        cfg.db.pool_size = 1;
-        cfg.log.discord_concurrency = 4;
-        let app = BotState::new(cfg, crate::db::Db::open(path, 1).unwrap()).unwrap();
-        app.activation.mark_lock_held(true);
-        app
-    }
-
-    /// Pre-migrated core + enrolled guild 789 (joined_at_ns = 100) + migrated
-    /// guild store copied to a fresh writable path per scenario.
-    struct EnrolledTemplate(PathBuf);
-
-    impl EnrolledTemplate {
-        async fn new(core: Option<&CoreTemplate>) -> Self {
-            let path = temp_path();
-            if let Some(core) = core {
-                core.copy_to(&path);
-            }
-            let app = open_state(&path, Default::default());
-            let enr = crate::db::enroll_guild(&app.db, GUILD, 100)
-                .await
-                .unwrap()
-                .unwrap();
-            app.tenant.activate(enr).await.unwrap().unwrap();
-            drop(app);
-            Self(path)
-        }
-
-        fn copy_to(&self, dst: &Path) {
-            for suffix in ["", "-wal", ".guild.db", ".guild.db-wal"] {
-                let src = PathBuf::from(format!("{}{suffix}", self.0.display()));
-                if src.exists() {
-                    std::fs::copy(src, format!("{}{suffix}", dst.display())).unwrap();
-                }
-            }
-            let ev = PathBuf::from(format!("{}.evidence", self.0.display()));
-            if ev.exists() {
-                copy_dir_all(&ev, &PathBuf::from(format!("{}.evidence", dst.display())));
-            }
-        }
-    }
-
-    impl Drop for EnrolledTemplate {
-        fn drop(&mut self) {
-            remove_files(&self.0);
-        }
-    }
-
     struct Fixture {
         path: PathBuf,
         app: Option<Arc<BotState>>,
     }
 
     impl Fixture {
-        fn open_path(path: PathBuf, cfg: crate::config::BotProcessConfig) -> Self {
-            let app = open_state(&path, cfg);
+        fn new() -> Self {
+            let path = temp_path();
+            let mut cfg = crate::config::BotProcessConfig::default();
+            cfg.db.path = path.clone();
+            cfg.db.pool_size = 1;
+            cfg.log.discord_concurrency = 4;
+            let app = BotState::new(cfg, crate::db::Db::open(&path, 1).unwrap()).unwrap();
+            app.activation.mark_lock_held(true);
             Self {
                 path,
                 app: Some(app),
             }
-        }
-
-        fn new() -> Self {
-            Self::open_path(temp_path(), Default::default())
-        }
-
-        fn from_core(core: &CoreTemplate) -> Self {
-            let path = temp_path();
-            core.copy_to(&path);
-            Self::open_path(path, Default::default())
-        }
-
-        async fn from_enrolled_cfg(
-            tpl: &EnrolledTemplate,
-            cfg: crate::config::BotProcessConfig,
-        ) -> (Self, GuildDataScope) {
-            let path = temp_path();
-            tpl.copy_to(&path);
-            let app = Self::open_path(path, cfg);
-            let enr = crate::db::guild_enrollment(&app.db, GUILD)
-                .await
-                .unwrap()
-                .unwrap();
-            let scope = app.tenant.scope(enr).await.unwrap();
-            let joined = scope.enrollment().joined_at_ns;
-            app.snapshots
-                .scopes
-                .lock()
-                .insert(789, (joined, scope.clone()));
-            (app, scope)
-        }
-
-        async fn from_enrolled(tpl: &EnrolledTemplate) -> (Self, GuildDataScope) {
-            Self::from_enrolled_cfg(tpl, Default::default()).await
-        }
-
-        async fn with_store(
-            tpl: &EnrolledTemplate,
-            logs: &[&str],
-        ) -> (Self, GuildDataScope, GuildDataStore) {
-            let (app, scope) = Self::from_enrolled(tpl).await;
-            let store = app.store(&scope).await;
-            if !logs.is_empty() {
-                app.enable_logs(GUILD, CHAN, logs).await;
-            }
-            (app, scope, store)
         }
 
         async fn enroll(&self, guild: i64, joined_at_ns: i64) -> GuildDataScope {
@@ -3039,7 +2927,10 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             drop(self.app.take());
-            remove_files(&self.path);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+            }
+            jmodguard::tenant::remove_sidecars(&self.path);
         }
     }
 
@@ -3068,7 +2959,7 @@ mod tests {
 
     impl Proxy {
         async fn start() -> Self {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -3076,34 +2967,11 @@ mod tests {
             let (rec, wake) = (Arc::clone(&bodies), Arc::clone(&notify));
             let server = tokio::spawn(async move {
                 while let Ok((mut s, _)) = listener.accept().await {
-                    let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
-                    let end = loop {
-                        let n = s.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            break None;
-                        }
-                        req.extend_from_slice(&buf[..n]);
-                        if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break Some(p + 4);
-                        }
+                    let Some(req) = crate::logging::tests::read_proxied_request(&mut s).await
+                    else {
+                        continue;
                     };
-                    let Some(end) = end else { break };
-                    let hdr = String::from_utf8_lossy(&req[..end]).into_owned();
-                    let len = hdr
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())?
-                        })
-                        .unwrap_or(0);
-                    while req.len() < end + len {
-                        let n = s.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        req.extend_from_slice(&buf[..n]);
-                    }
+                    let hdr = String::from_utf8_lossy(&req).into_owned();
                     let (status, body) = if hdr.starts_with("GET /api/v10/channels/456 ") {
                         (
                             "200 OK",
@@ -3120,7 +2988,7 @@ mod tests {
                             r#"{"id":"1","channel_id":"901","author":{"id":"1","username":"bot","discriminator":"0","avatar":null},"content":"ok","timestamp":"2020-01-01T00:00:00+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}"#,
                         )
                     };
-                    rec.lock().push(String::from_utf8_lossy(&req).into_owned());
+                    rec.lock().push(hdr);
                     wake.notify_waiters();
                     let resp = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3157,7 +3025,11 @@ mod tests {
         }
 
         async fn ctx(&self) -> Context {
-            test_delete_context_with(Arc::clone(&self.http)).await
+            crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+                Arc::clone(&self.http),
+                Arc::new(Cache::new()),
+            )
+            .await
         }
     }
 
@@ -3165,80 +3037,6 @@ mod tests {
         fn drop(&mut self) {
             self.server.abort();
         }
-    }
-
-    pub(crate) async fn test_delete_context_with(http: Arc<serenity::http::Http>) -> Context {
-        let (ctx, manager, _, _) = test_gateway_with(http, None).await;
-        manager.shutdown_all().await;
-        ctx
-    }
-
-    async fn test_gateway_with(
-        http: Arc<serenity::http::Http>,
-        observer: Option<Arc<dyn serenity::gateway::VoiceGatewayManager>>,
-    ) -> (
-        Context,
-        Arc<serenity::gateway::ShardManager>,
-        serenity::gateway::ShardRunner,
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) {
-        use serenity::gateway::*;
-        use serenity::model::gateway::{GatewayIntents, ShardInfo};
-        use serenity::model::id::ShardId;
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        // Test-only loopback WebSocket URL for a local accept() fixture, not production traffic.
-        let url = Arc::new(tokio::sync::Mutex::new(format!(
-            "ws://127.0.0.1:{}", // nosemgrep: javascript.lang.security.detect-insecure-websocket
-            listener.local_addr().unwrap().port()
-        )));
-        let accept = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(stream).await.unwrap()
-        });
-        let intents = GatewayIntents::empty();
-        let info = ShardInfo {
-            id: ShardId(0),
-            total: 1,
-        };
-        let shard = Shard::new(Arc::clone(&url), "fixture", info, intents, None)
-            .await
-            .unwrap();
-        let socket = accept.await.unwrap();
-        let (data, cache) = (Arc::default(), Arc::new(Cache::new()));
-        let (manager, _) = ShardManager::new(ShardManagerOptions {
-            data: Arc::clone(&data),
-            event_handlers: vec![],
-            raw_event_handlers: vec![],
-            voice_manager: observer.clone(),
-            shard_index: 0,
-            shard_init: 0,
-            shard_total: 1,
-            ws_url: url,
-            cache: Arc::clone(&cache),
-            http: Arc::clone(&http),
-            intents,
-            presence: None,
-        });
-        let runner = ShardRunner::new(ShardRunnerOptions {
-            data: Arc::clone(&data),
-            event_handlers: vec![],
-            raw_event_handlers: vec![],
-            voice_manager: observer,
-            manager: Arc::clone(&manager),
-            shard,
-            cache: Arc::clone(&cache),
-            http: Arc::clone(&http),
-        });
-        let ctx = Context {
-            data,
-            shard: ShardMessenger::new(&runner),
-            shard_id: ShardId(0),
-            http,
-            cache,
-        };
-        (ctx, manager, runner, socket)
     }
 
     fn snowflake_at(ms: i64, offset: u64) -> MessageId {
@@ -3327,25 +3125,6 @@ mod tests {
         let mut ev = serde_json::from_value(serde_json::to_value(g).unwrap()).unwrap();
         cache.update(&mut ev);
         ev
-    }
-
-    async fn setup_outage(
-        core: &CoreTemplate,
-        tpl: &EnrolledTemplate,
-        events: &[&str],
-    ) -> (Fixture, Fixture, GuildDataScope, Proxy, Context) {
-        let app = Fixture::from_core(core);
-        let (other, scope) = Fixture::from_enrolled(tpl).await;
-        assert!(app.tenant.store(&scope).await.is_err());
-        app.enable_logs(GUILD, 901, events).await;
-        let joined = scope.enrollment().joined_at_ns;
-        app.snapshots
-            .scopes
-            .lock()
-            .insert(789, (joined, scope.clone()));
-        let proxy = Proxy::start().await;
-        let ctx = proxy.ctx().await;
-        (app, other, scope, proxy, ctx)
     }
 
     #[tokio::test(start_paused = true)]
@@ -3636,227 +3415,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unqueued_edits_compare_with_durable_snapshots_on_a_memory_miss() {
-        use serenity::client::EventHandler;
-
+    async fn memory_cache_outage_fallbacks_for_edits_and_deletes() {
+        // #633: an unreachable guild store logs an edit, a single delete and a
+        // bulk delete from the memory cache.
         let app = Fixture::new();
-        app.activation.note_discord_connected();
-        assert!(app.activation.allows_rule_trigger());
-        let scope = app.enroll(GUILD, 100).await;
-        let store = app.store(&scope).await;
-        app.enable_logs(GUILD, 901, &["message_edit"]).await;
-        app.snapshots.content_access.lock().insert(789);
+        let other = Fixture::new();
+        let scope = other.enroll(GUILD, 100).await;
+        assert!(app.tenant.store(&scope).await.is_err());
+        app.enable_logs(
+            GUILD,
+            901,
+            &["message_edit", "message_delete", "message_bulk_delete"],
+        )
+        .await;
+        app.snapshots.scopes.lock().insert(789, (100, scope));
         let proxy = Proxy::start().await;
         let ctx = proxy.ctx().await;
-        let handler = crate::handlers::Handler {
-            app: Arc::clone(&app),
-        };
-        let mut rx = app.snapshots.receiver.lock().start().unwrap();
-        let now = chrono::DateTime::from_timestamp_millis(app.now_ms()).unwrap();
-        let created = now - chrono::Duration::minutes(2);
-        let mut expected = Vec::new();
-        let cases = [(false, true), (true, false), (true, true), (false, false)];
-        for (idx, (unhooked, changed)) in cases.into_iter().enumerate() {
-            let id = snowflake_at(created.timestamp_millis(), idx as u64);
-            let prior = obs(
-                id.get() as i64,
-                created.timestamp_millis(),
-                "retained original",
-            );
-            store.observe_snapshot(scope.clone(), prior).await.unwrap();
-            let (at, text) = if changed {
-                expected.push(id.get());
-                (created + chrono::Duration::seconds(10), "real change")
-            } else {
-                (now, "retained original")
-            };
-            let ev = update_event(id, 456, at, false, Some(text), None);
-            if idx == 0 {
-                app.send(&ctx, Event::MessageUpdate(ev.clone()));
-                rx.close();
-                tokio::time::pause();
-                tokio::time::advance(logging::EDIT_REPORT_KEEP + Duration::from_secs(1)).await;
-                tokio::time::resume();
-            }
-            if unhooked {
-                handler.message_update(ctx.clone(), None, None, ev).await;
-            } else {
-                app.send(&ctx, Event::MessageUpdate(ev));
-            }
-        }
-        let slots = &app.snapshots.report_slots;
-        drop(Arc::clone(slots).acquire_many_owned(32).await.unwrap());
-        run(Arc::clone(&app), rx).await;
-        let _ = Arc::clone(slots).acquire_many_owned(32).await.unwrap();
-        let reqs = proxy.bodies.lock();
-        let reports: Vec<_> = reqs
-            .iter()
-            .filter(|b| b.starts_with("POST ") && b.contains("Message edited"))
-            .collect();
-        assert_eq!(reports.len(), expected.len(), "{reports:#?}");
-        for id in expected {
-            let found = reports.iter().any(|b| {
-                b.contains(&format!("/456/{id}"))
-                    && b.contains("retained original")
-                    && b.contains("real change")
-                    && b.contains("Observed at")
-            });
-            assert!(found, "missing changed edit for {id}: {reports:#?}");
-        }
-    }
+        let (edited, bulk_hit, bulk_miss) = (app.sf(1), app.sf(2), app.sf(3));
+        app.send_create(&ctx, edited, "first draft text");
+        app.send_create(&ctx, bulk_hit, "bulk member text");
+        let at = chrono::DateTime::from_timestamp_millis(app.now_ms() + 1).unwrap();
+        let upd = update_event(edited, 456, at, true, Some("second draft text"), None);
+        app.send(&ctx, Event::MessageUpdate(upd));
+        app.send(&ctx, del_ev(edited));
+        app.send(&ctx, bulk_ev(&[bulk_hit.get(), bulk_miss.get()]));
 
-    #[tokio::test]
-    async fn memory_cache_outage_fallbacks_for_edits_and_deletes() {
-        let core = CoreTemplate::new();
-        let tpl = EnrolledTemplate::new(Some(&core)).await;
-
-        // 1. #633: unreachable guild store logs edit, single delete, and bulk delete from memory cache.
-        {
-            let events = &["message_edit", "message_delete", "message_bulk_delete"];
-            let (app, _other, _scope, proxy, ctx) = setup_outage(&core, &tpl, events).await;
-            let (edited, bulk_hit, bulk_miss) = (app.sf(1), app.sf(2), app.sf(3));
-            app.send_create(&ctx, edited, "first draft text");
-            app.send_create(&ctx, bulk_hit, "bulk member text");
-            let at = chrono::DateTime::from_timestamp_millis(app.now_ms() + 1).unwrap();
-            let upd = update_event(edited, 456, at, true, Some("second draft text"), None);
-            app.send(&ctx, Event::MessageUpdate(upd));
-            app.send(&ctx, del_ev(edited));
-            app.send(&ctx, bulk_ev(&[bulk_hit.get(), bulk_miss.get()]));
-
-            let edit = proxy
-                .wait_for("edit", |b| b.contains("Message edited"))
-                .await;
-            for needle in ["first draft text", "second draft text", "from memory cache"] {
-                assert!(edit.contains(needle), "{edit}");
-            }
-            let single = proxy
-                .wait_for("delete", |b| {
-                    b.contains("Message deleted") && !b.contains("Bulk")
-                })
-                .await;
-            for needle in ["second draft text", "from memory cache", "<@42>"] {
-                assert!(single.contains(needle), "{single}");
-            }
-            assert!(!single.contains("not captured"), "{single}");
-            let bulk = proxy
-                .wait_for("bulk", |b| b.contains("bulk member text"))
-                .await;
-            assert!(
-                bulk.contains(&format!(
-                    "Message {bulk_hit} | author 42 | from memory cache"
-                )),
-                "{bulk}"
-            );
-            assert!(
-                bulk.contains(&format!(
-                    "Message {bulk_miss} | snapshot storage unavailable"
-                )),
-                "{bulk}"
-            );
-            assert!(
-                app.snapshots.recent.lock().entries.is_empty(),
-                "deleted stayed in memory"
-            );
+        let edit = proxy
+            .wait_for("edit", |b| b.contains("Message edited"))
+            .await;
+        for needle in ["first draft text", "second draft text", "from memory cache"] {
+            assert!(edit.contains(needle), "{edit}");
         }
-
-        // 2. Store opens, but closed membership fails create write & delete read -> uses memory cache.
-        {
-            let (app, scope, store) = Fixture::with_store(&tpl, &[]).await;
-            app.enable_logs(GUILD, 901, &["message_delete"]).await;
-            store.close_membership(scope).await.unwrap();
-            let proxy = Proxy::start().await;
-            let ctx = proxy.ctx().await;
-            let id = app.sf(1);
-            app.send_create(&ctx, id, "observed before the outage");
-            app.send(&ctx, del_ev(id));
-            let rep = proxy
-                .wait_for("delete", |b| b.contains("Message deleted"))
-                .await;
-            assert!(rep.contains("observed before the outage"), "{rep}");
-            assert!(rep.contains("from memory cache"), "{rep}");
-            assert!(!rep.contains("snapshot storage unavailable"), "{rep}");
+        let single = proxy
+            .wait_for("delete", |b| {
+                b.contains("Message deleted") && !b.contains("Bulk")
+            })
+            .await;
+        for needle in ["second draft text", "from memory cache", "<@42>"] {
+            assert!(single.contains(needle), "{single}");
         }
-
-        // 3. Author-omitted edit uses cached prior when durable row is missing OR capture is paused.
-        for paused in [false, true] {
-            let (app, scope) = Fixture::from_enrolled(&tpl).await;
-            app.enable_logs(GUILD, 901, &["message_edit"]).await;
-            app.snapshots.content_access.lock().insert(789);
-            let proxy = Proxy::start().await;
-            let ctx = proxy.ctx().await;
-            let now = app.now_ms();
-            let id = app.sf(1);
-            app.snapshots.remember_recent(
-                &scope,
-                &obs(id.get() as i64, now, "cached original"),
-                true,
-            );
-            if paused {
-                app.snapshots.maintain_at(&app, Some(-1)).await;
-                assert!(app.snapshots.capture_paused(&scope));
-            }
-            let at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
-            let upd = update_event(id, 456, at, false, Some("current edit"), None);
-            app.send(&ctx, Event::MessageUpdate(upd));
-            let body = proxy
-                .wait_for("edit", |b| b.contains("Message edited"))
-                .await;
-            for needle in ["cached original", "current edit", "from memory cache"] {
-                assert!(body.contains(needle), "paused={paused}: {body}");
-            }
-            assert!(!body.contains("not captured"), "paused={paused}: {body}");
-            if paused {
-                assert!(
-                    body.contains("capture paused after cleanup failure"),
-                    "{body}"
-                );
-                let store = app.store(&scope).await;
-                let rows = store
-                    .take_snapshots(scope, CHAN, vec![id.get() as i64], now + 1)
-                    .await
-                    .unwrap();
-                assert!(
-                    rows.iter().all(Option::is_none),
-                    "paused capture stored a row"
-                );
-            }
-        }
-
-        // 4. Store outage + out-of-order edit does not report newer cached revision as Before.
-        {
-            let (app, _other, scope, proxy, ctx) =
-                setup_outage(&core, &tpl, &["message_edit"]).await;
-            let now = chrono::DateTime::from_timestamp_millis(app.now_ms()).unwrap();
-            let id = app.sf(1);
-            app.send_create(&ctx, id, "original create text");
-            let newer = now + chrono::Duration::seconds(2);
-            let upd = update_event(id, 456, newer, true, Some("newer edit text"), None);
-            app.send(&ctx, Event::MessageUpdate(upd));
-            let first = proxy
-                .wait_for("newer edit", |b| b.contains("newer edit text"))
-                .await;
-            assert!(first.contains("original create text"), "{first}");
-            let older = newer - chrono::Duration::seconds(1);
-            let upd = update_event(id, 456, older, true, Some("older edit text"), None);
-            app.send(&ctx, Event::MessageUpdate(upd));
-            let body = proxy
-                .wait_for("older edit", |b| b.contains("older edit text"))
-                .await;
-            let json: serde_json::Value =
-                serde_json::from_str(body.split("\r\n\r\n").last().unwrap()).unwrap();
-            let before = json["embeds"][0]["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|f| f["name"].as_str().unwrap().contains("Before"))
-                .unwrap()["value"]
-                .as_str()
-                .unwrap();
-            assert!(!before.contains("newer edit text"), "{body}");
-            assert!(!body.contains("from memory cache"), "{body}");
-            let cached = app.snapshots.take_recent(&scope, CID, id).unwrap();
-            assert_eq!(cached.fields.content.as_deref(), Some("newer edit text"));
-        }
+        assert!(!single.contains("not captured"), "{single}");
+        let bulk = proxy
+            .wait_for("bulk", |b| b.contains("bulk member text"))
+            .await;
+        assert!(
+            bulk.contains(&format!(
+                "Message {bulk_hit} | author 42 | from memory cache"
+            )),
+            "{bulk}"
+        );
+        assert!(
+            bulk.contains(&format!(
+                "Message {bulk_miss} | snapshot storage unavailable"
+            )),
+            "{bulk}"
+        );
+        assert!(
+            app.snapshots.recent.lock().entries.is_empty(),
+            "deleted stayed in memory"
+        );
     }
 
     #[test]

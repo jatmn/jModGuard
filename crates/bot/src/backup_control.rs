@@ -65,9 +65,6 @@ pub struct BotBackupState {
     // Serialize export transitions with restore admission through lease confirmation.
     pause_owner: tokio::sync::Mutex<Option<ExportPause>>,
     artifacts: Mutex<HashMap<String, StoredArtifact>>,
-    /// Replaces [`EXPORT_PAUSE_DEADLINE`] (ms) for pauses taken after a change.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) export_pause_deadline_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 struct ExportPause {
@@ -97,17 +94,7 @@ impl BotBackupState {
             active_restore: Mutex::new(None),
             pause_owner: tokio::sync::Mutex::new(None),
             artifacts: Mutex::new(HashMap::new()),
-            #[cfg(any(test, feature = "test-support"))]
-            export_pause_deadline_ms: None,
         }
-    }
-
-    fn export_pause_deadline(&self) -> Duration {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(ms) = &self.export_pause_deadline_ms {
-            return Duration::from_millis(ms.load(std::sync::atomic::Ordering::SeqCst));
-        }
-        EXPORT_PAUSE_DEADLINE
     }
 
     fn register_artifact(&self, artifact_id: String, path: PathBuf, size: u64) {
@@ -280,7 +267,7 @@ pub async fn handle_backup_control(
                 app.activation.set_backup_paused(false);
                 return Err(error);
             }
-            let deadline = tokio::time::Instant::now() + state.export_pause_deadline();
+            let deadline = tokio::time::Instant::now() + EXPORT_PAUSE_DEADLINE;
             *paused = Some(ExportPause {
                 owner: owner.clone(),
                 deadline,

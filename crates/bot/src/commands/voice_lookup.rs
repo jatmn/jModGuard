@@ -124,3 +124,63 @@ fn clip_channel_name(name: &str) -> String {
     clipped.push('…');
     clipped
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serenity::model::channel::{
+        GuildChannel, PermissionOverwrite, PermissionOverwriteType::Role as RoleOverwrite,
+    };
+    use serenity::model::guild::Role;
+    use serenity::model::id::RoleId;
+    use serenity::model::permissions::Permissions;
+
+    #[test]
+    fn hidden_voice_channel_is_not_named_without_view_permission() {
+        let (guild_id, target) = (GuildId::new(10), UserId::new(42));
+        for hidden in [false, true] {
+            let mut everyone = Role::default();
+            everyone.id = RoleId::new(10);
+            everyone.permissions = Permissions::VIEW_CHANNEL;
+            let mut channel = GuildChannel::default();
+            channel.id = ChannelId::new(100);
+            channel.guild_id = guild_id;
+            channel.name = "Secret".into();
+            if hidden {
+                channel.permission_overwrites = vec![PermissionOverwrite {
+                    kind: RoleOverwrite(everyone.id),
+                    allow: Permissions::empty(),
+                    deny: Permissions::VIEW_CHANNEL,
+                }];
+            }
+            let mut guild = Guild::default();
+            guild.id = guild_id;
+            guild.owner_id = UserId::new(99);
+            guild.roles.insert(everyone.id, everyone);
+            guild.channels.insert(channel.id, channel);
+            let state: VoiceState = serde_json::from_value(serde_json::json!({
+                "channel_id": "100", "deaf": false, "guild_id": "10", "mute": false,
+                "self_deaf": false, "self_mute": false, "self_stream": null, "self_video": false,
+                "session_id": "fixture", "suppress": false, "user_id": "42",
+            }))
+            .unwrap();
+            guild.voice_states.insert(target, state);
+            let cache = serenity::cache::Cache::new();
+            let mut event: serenity::model::event::GuildCreateEvent =
+                serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+            cache.update(&mut event);
+            let expected = if hidden {
+                VoiceLookupSnapshot::ChannelUnavailable
+            } else {
+                VoiceLookupSnapshot::InChannel {
+                    channel_id: 100,
+                    channel_name: "Secret".into(),
+                }
+            };
+            assert_eq!(
+                snapshot_cached_voice(&cache, guild_id, UserId::new(1), &[], target),
+                expected
+            );
+        }
+    }
+}

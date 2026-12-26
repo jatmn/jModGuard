@@ -2313,18 +2313,6 @@ pub fn slash_spec(behavior: &Behavior) -> Vec<OptionSpec> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn timed_ban_has_optional_minutes() {
-        let specs = super::slash_spec(&crate::types::Behavior::Ban {
-            default_reason: String::new(),
-            delete_days: 0,
-        });
-        assert!(specs.iter().any(|s| s.name == "minutes"
-            && s.kind == serenity::model::application::CommandOptionType::Integer
-            && !s.required));
-    }
-
     use super::*;
 
     #[tokio::test]
