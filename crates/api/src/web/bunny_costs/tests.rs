@@ -42,6 +42,8 @@ async fn bunny_startup_failure_is_reported_to_the_owner() {
         .oneshot(request)
         .await
         .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "application/json");
     let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
         .await
         .unwrap();

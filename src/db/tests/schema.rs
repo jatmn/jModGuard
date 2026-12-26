@@ -106,6 +106,29 @@ fn replay_released_core(conn: &Connection, version: i64) {
     apply_core_steps(conn, &MIGRATIONS[1..end]);
 }
 
+#[test]
+fn audit_log_upgrade_accepts_clock_relative_legacy_dates() {
+    let mut conn = Connection::open(":memory:").unwrap();
+    replay_released_core(&conn, 29);
+    conn.execute_batch_bounded(
+        "INSERT INTO events (id, guild_id, event_type, created_at) VALUES
+         (1, 42, 'test', '2026-01-01T00:00:00Z'),
+         (2, 42, 'test', 'NoW' || char(0) || 'legacy'),
+         (3, 42, 'test', 'SuBsEc')",
+        1024 * 1024,
+    )
+    .unwrap();
+    migrate_conn(&mut conn).unwrap();
+    let dates: String = conn
+        .query_row(
+            "SELECT group_concat(list_date) FROM (SELECT list_date FROM events ORDER BY id)",
+            (),
+            |row| Ok(row.get(0)?),
+        )
+        .unwrap();
+    assert_eq!(dates, "1767225600000,0,0");
+}
+
 fn frozen_settings_fixture(label: &str, setup: &str) -> (CoreMigrationFile, Connection) {
     let file = CoreMigrationFile::new(label);
     drop(Db::open(file.path(), 2).unwrap());
