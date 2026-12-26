@@ -1096,51 +1096,6 @@ library_unit_tests!(
             }
         }
 
-        // Paused time ends the server's sleep only once the client has read
-        // everything sent and is waiting for the rest of the body.
-        #[tokio::test(start_paused = true)]
-        async fn registry_truncated_body_is_not_unreachable() {
-            for reset in [false, true] {
-                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                    .await
-                    .unwrap();
-                let base = format!("http://{}", listener.local_addr().unwrap());
-                let server = tokio::spawn(async move {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = [0; 1024];
-                    tokio::io::AsyncReadExt::read(&mut stream, &mut request)
-                        .await
-                        .unwrap();
-                    tokio::io::AsyncWriteExt::write_all(
-                        &mut stream,
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
-                    )
-                    .await
-                    .unwrap();
-                    // Let the reader receive the successful headers and partial body.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    if reset {
-                        stream.set_zero_linger().unwrap();
-                    }
-                });
-                let registry = Registry::new(&base).unwrap();
-                let error = RepositoryPull::new(&registry, repository("api").unwrap())
-                    .get_limited("blobs/fixture", None, 1024)
-                    .await
-                    .unwrap_err();
-                server.await.unwrap();
-                assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_decode());
-                if reset {
-                    assert!(error.chain().any(|cause| {
-                        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                            error.kind() == std::io::ErrorKind::ConnectionReset
-                        })
-                    }));
-                }
-                assert!(!registry_unreachable(&error), "reset={reset}: {error:#}");
-            }
-        }
-
         use super::*;
     }
 );

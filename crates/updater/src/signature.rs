@@ -363,7 +363,6 @@ pub mod test_support {
     /// OCI manifest Cosign stores at the `.sig` tag, plus the config and payload blobs.
     pub fn sign_manifest_cosign(
         private_pem: &str,
-        _public_pem: &str,
         component: &str,
         manifest_digest: &str,
         not_after: &str,
@@ -400,24 +399,7 @@ pub mod test_support {
         )
     }
 
-    pub fn sign_manifest(
-        private_pem: &str,
-        public_pem: &str,
-        component: &str,
-        manifest_digest: &str,
-        not_after: &str,
-    ) -> Vec<u8> {
-        sign_manifest_with(
-            private_pem,
-            public_pem,
-            component,
-            manifest_digest,
-            not_after,
-            |_| {},
-        )
-    }
-
-    pub(super) fn sign_manifest_with(
+    pub fn sign_manifest_with(
         private_pem: &str,
         public_pem: &str,
         component: &str,
@@ -441,20 +423,6 @@ pub mod test_support {
             }]
         }))
         .unwrap()
-    }
-
-    /// Flip one byte of the Cosign layer annotation. The payload and key stay
-    /// those of the pinned signer; the annotation itself carries no key id.
-    pub fn tamper_cosign_annotation(manifest: &[u8]) -> Vec<u8> {
-        let mut value: serde_json::Value = serde_json::from_slice(manifest).unwrap();
-        let sig = value["layers"][0]["annotations"]["dev.cosignproject.cosign/signature"]
-            .as_str()
-            .unwrap();
-        let mut raw = STANDARD.decode(sig).unwrap();
-        raw[0] ^= 0xff;
-        value["layers"][0]["annotations"]["dev.cosignproject.cosign/signature"] =
-            json!(STANDARD.encode(raw));
-        serde_json::to_vec(&value).unwrap()
     }
 }
 
@@ -559,12 +527,13 @@ library_unit_tests!(
                 ),
                 (
                     "3.4 key_trusted",
-                    test_support::sign_manifest(
+                    test_support::sign_manifest_with(
                         &untrusted_priv,
                         &untrusted_pub,
                         "api",
                         &digest,
                         not_after_str,
+                        |_| {},
                     ),
                 ),
                 (

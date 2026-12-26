@@ -391,7 +391,7 @@ fn is_managed(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signing_fixture::{signature_not_after_far_future, signing};
+    use crate::signing_fixture::{oci_image, serve_objects};
     use axum::{
         Router,
         body::Bytes,
@@ -403,12 +403,8 @@ mod tests {
     use tokio::sync::Mutex;
     #[tokio::test]
     async fn storage_status_errors_omit_urls() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let app = Router::new().fallback(any(|| async { StatusCode::FORBIDDEN }));
-            axum::serve(listener, app).await.unwrap();
-        });
+        let app = Router::new().fallback(any(|| async { StatusCode::FORBIDDEN }));
+        let (address, server) = serve(app).await;
         let storage = Storage {
             http: http_client_builder().build().unwrap(),
             root: format!("http://{address}/PRIVATE_ZONE"),
@@ -435,16 +431,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (address, server)
-    }
-
-    async fn object(
-        State(objects): State<Arc<HashMap<String, Vec<u8>>>>,
-        uri: Uri,
-    ) -> (StatusCode, Vec<u8>) {
-        match objects.get(uri.path().rsplit('/').next().unwrap_or("")) {
-            Some(bytes) => (StatusCode::OK, bytes.clone()),
-            None => (StatusCode::NOT_FOUND, vec![]),
-        }
     }
 
     async fn webui_registry() -> (
@@ -495,62 +481,14 @@ mod tests {
                 b"shared JavaScript".to_vec(),
             ),
         ]);
-        let mut layer = Vec::new();
-        {
-            let mut tar = tar::Builder::new(&mut layer);
-            for (path, bytes) in &files {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(bytes.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, format!("webui/{path}"), bytes.as_slice())
-                    .unwrap();
-            }
-            tar.finish().unwrap();
-        }
-        let config = serde_json::to_vec(&serde_json::json!({
-            "architecture": "amd64",
-            "os": "linux",
-            "config": {"Labels": {
-                "org.opencontainers.image.revision": release.source_sha,
-                "io.jmodguard.release-id": release.release_id,
-            }},
-        }))
-        .unwrap();
-        let digest = |bytes: &[u8]| format!("sha256:{}", sha256_hex(bytes));
-        let manifest = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 2,
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": digest(&config),
-                "size": config.len(),
-            },
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar",
-                "digest": digest(&layer),
-                "size": layer.len(),
-            }],
-        }))
-        .unwrap();
-        release.digest = digest(&manifest);
+        let packaged: Vec<_> = files
+            .iter()
+            .map(|(path, bytes)| (format!("webui/{path}"), bytes.as_slice()))
+            .collect();
         let mut objects = HashMap::new();
-        objects.insert(digest(&config), config);
-        objects.insert(digest(&layer), layer);
-        objects.insert(release.digest.clone(), manifest);
-        signing().sign(
-            &mut objects,
-            "webui",
-            &release.digest,
-            &signature_not_after_far_future(),
-        );
-        let (registry_address, registry_server) = serve(
-            Router::new()
-                .fallback(any(object))
-                .with_state(Arc::new(objects)),
-        )
-        .await;
-        let registry = Registry::new(&format!("http://{registry_address}")).unwrap();
-        (registry, release, files, registry_server)
+        release.digest = oci_image(&mut objects, &release, &packaged);
+        let (registry, server) = serve_objects(objects).await;
+        (registry, release, files, server)
     }
 
     #[derive(Default)]

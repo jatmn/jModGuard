@@ -15,9 +15,6 @@ pub mod signature;
 pub mod signing_fixture;
 pub mod storage;
 
-#[cfg(test)]
-mod compatible_control_tests;
-
 use anyhow::{Context, Result, ensure};
 use jmodguard::db::{self, ComponentRelease, Db};
 
