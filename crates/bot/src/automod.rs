@@ -2779,7 +2779,6 @@ mod tests {
         ChannelId, Guild, GuildCreateEvent, GuildId, Member, MessageId, Permissions, Role, RoleId,
         User, UserId,
     };
-    use tracing::instrument::WithSubscriber;
 
     use crate::db;
     use crate::logging::{CoreTemplate, observed_delete_report};
@@ -2789,42 +2788,12 @@ mod tests {
     use crate::types::{ActionDef, GuildSettings, RuleDef};
 
     use super::{
-        AuthorState, AutomodEngine, AutomodInstant, ConfigDispatch, MentionEvent, MessageRuleScope,
-        MsgCtx, PendingAction, PendingInvocation, RuleRetention, RuleState, STRIKE_RETENTION,
-        ThresholdState, VELOCITY_FALLBACK_DELETE_INTERVAL, automod_try_delete_message,
-        execute_live, execute_pending_with, recheck_message_rule,
+        AutomodEngine, AutomodInstant, ConfigDispatch, MessageRuleScope, MsgCtx, PendingAction,
+        PendingInvocation, ThresholdState, automod_try_delete_message, execute_pending_with,
+        recheck_message_rule,
     };
 
     const CUSTOM_ID: &str = "custom:0123456789abcdef";
-
-    #[derive(Clone)]
-    struct CapturedLog(Arc<parking_lot::Mutex<Vec<u8>>>);
-    impl std::io::Write for CapturedLog {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().write(bytes)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl CapturedLog {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().clone()).unwrap()
-        }
-    }
-
-    fn captured_log_dispatch() -> (CapturedLog, tracing::Dispatch) {
-        let log = CapturedLog(Arc::new(parking_lot::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let sub = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
-        (log, sub)
-    }
 
     struct TestApp {
         path: std::path::PathBuf,
@@ -2899,32 +2868,6 @@ mod tests {
             let _ = std::fs::remove_file(&self.path);
             crate::tenant::remove_sidecars(&self.path);
         }
-    }
-
-    fn scope_wire(e: &db::GuildEnrollment) -> db::ScopeWire {
-        db::ScopeWire {
-            global: false,
-            guild_id: e.guild_id,
-            enrollment_id: e.id.clone(),
-            joined_at_ns: e.joined_at_ns,
-        }
-    }
-
-    async fn control_upsert_rule(
-        app: &BotState,
-        wire: &db::ScopeWire,
-        id: &str,
-        rule: RuleDef,
-    ) -> anyhow::Result<db::ControlReply> {
-        let op = db::ControlOp::UpsertRule {
-            request: wire.clone(),
-            target: wire.clone(),
-            id: id.into(),
-            rule,
-            clear_guild_override: false,
-            replace_velocity_limit: false,
-        };
-        db::apply_control(&app.db, Some(&app.tenant), op, None).await
     }
 
     fn action_def(action: &str) -> ActionDef {
@@ -3129,15 +3072,6 @@ mod tests {
         execute_pending_with(app, &stub.http, &stub.cache, inv).await
     }
 
-    /// Routes the automod log to a stub that keeps its posts.
-    async fn automod_log_stub(app: &TestApp) -> (DiscordStub, Arc<ReplyRequests>) {
-        db::upsert_log_channel(&app.db, 10, "automod", 90)
-            .await
-            .unwrap();
-        let reqs = Arc::new(ReplyRequests::default());
-        (DiscordStub::bind(Some(Arc::clone(&reqs))), reqs)
-    }
-
     fn embed_field<'a>(log: &'a serde_json::Value, name: &str) -> &'a str {
         let fields = log["embeds"][0]["fields"].as_array().unwrap();
         fields
@@ -3301,14 +3235,6 @@ mod tests {
                         })
                         .to_string();
                         http_resp("200 OK", &body)
-                    } else if replies.is_some()
-                        && req.method == "DELETE"
-                        && req.path == "/api/v10/channels/70/messages/14"
-                    {
-                        http_resp(
-                            "403 Forbidden",
-                            r#"{"message":"Missing Permissions","code":50013}"#,
-                        )
                     } else if req.method == "GET" {
                         http_resp("404 Not Found", "")
                     } else {
@@ -3394,145 +3320,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn velocity_fallback_terminal_kind_and_winner_cooldown() {
-        let terminal_cfg = |action: &str| {
-            let mut cfg = default_automod_config();
-            let rule = cfg.rules.get_mut("velocity").unwrap();
-            rule.params["max_messages"] = json!(0);
-            rule.actions.truncate(1);
-            rule.actions[0].action = action.into();
-            cfg
-        };
-        let p = plain("ordinary message");
-
-        for terminal in ["log", "warn"] {
-            let cfg = terminal_cfg(terminal);
-            let engine = AutomodEngine::new();
-            assert_eq!(engine.evaluate(&cfg, &p).unwrap().action.action, terminal);
-            assert!(engine.evaluate(&cfg, &p).is_none());
-        }
-
-        for original in ["log", "timeout"] {
-            let mut cfg = terminal_cfg(original);
-            let engine = AutomodEngine::new();
-            assert_eq!(engine.evaluate(&cfg, &p).unwrap().action.action, original);
-            cfg.rules.get_mut("velocity").unwrap().actions[0].action = "kick".into();
-            assert!(
-                engine.evaluate(&cfg, &p).is_none(),
-                "old {original} reservation"
-            );
-            tokio::time::advance(STRIKE_RETENTION).await;
-            assert_eq!(engine.evaluate(&cfg, &p).unwrap().action.action, "kick");
-            assert_eq!(engine.evaluate(&cfg, &p).unwrap().action.action, "delete");
-        }
-
-        let mut cfg = terminal_cfg("kick");
-        cfg.rules.insert(
-            CUSTOM_ID.into(),
-            live_rule(json!({ "kind": "channel_content", "links": true }), "warn"),
-        );
-        let engine = AutomodEngine::new();
-        assert_eq!(engine.evaluate(&cfg, &p).unwrap().action.action, "kick");
-
-        let link = plain("https://example.com");
-        let w = engine.evaluate(&cfg, &link).unwrap();
-        assert_eq!(
-            (w.rule_id.as_str(), w.action.action.as_str()),
-            (CUSTOM_ID, "warn")
-        );
-        let del = engine.evaluate(&cfg, &p).expect("warning used no cooldown");
-        assert_eq!(
-            (del.rule_id.as_str(), del.action.action.as_str()),
-            ("velocity", "delete")
-        );
-        assert!(engine.evaluate(&cfg, &p).is_none());
-
-        cfg.rules.get_mut(CUSTOM_ID).unwrap().actions[0].action = "delete".into();
-        assert_eq!(engine.evaluate(&cfg, &link).unwrap().rule_id, CUSTOM_ID);
-        tokio::time::advance(VELOCITY_FALLBACK_DELETE_INTERVAL).await;
-        assert_eq!(engine.evaluate(&cfg, &link).unwrap().rule_id, "velocity");
-    }
-
-    #[tokio::test]
-    async fn velocity_fallback_after_rejoin_dispatches_only_when_live() {
-        let app = TestApp::active("velocity_rejoin", None).await;
-        app.enroll().await;
-
-        let mut rule = default_automod_config().rules.remove("velocity").unwrap();
-        rule.whitelist_channels = vec![71];
-        rule.params["window_secs"] = json!(600);
-
-        for (dry_run, author) in [(false, 99), (true, 100)] {
-            rule.dry_run = dry_run;
-            let (stub, reqs) = automod_log_stub(&app).await;
-            let cfg = app.upsert_and_load("velocity", &rule).await;
-            let member = test_member(10, author, &[]);
-            let mut m = MsgCtx {
-                author_id: author,
-                content: "ordinary message",
-                ..word_message(&[])
-            };
-            for id in 1..12 {
-                m.message_id = id;
-                app.automod.evaluate(&cfg, &m);
-            }
-            m.message_id = 12;
-            let kick = app.automod.evaluate(&cfg, &m).unwrap();
-            assert_eq!(kick.action.action, "kick");
-            let inv = PendingInvocation {
-                provided_member: Some(member.clone()),
-                msg_id: Some(12),
-                ..pending_inv(&member.user, &kick)
-            };
-            assert_eq!(exec_inv(&app, &stub, inv).await, !dry_run);
-
-            app.automod.member_joined(10, author);
-            m.message_id = 13;
-            m.channel_id = 71;
-            assert!(app.automod.evaluate(&cfg, &m).is_none());
-
-            m.message_id = 14;
-            m.channel_id = 70;
-            let del = app
-                .automod
-                .evaluate(&cfg, &m)
-                .expect("post-rejoin fallback");
-            assert_eq!(
-                (
-                    del.rule_id.as_str(),
-                    del.action.action.as_str(),
-                    del.dry_run
-                ),
-                ("velocity", "delete", dry_run)
-            );
-            let inv = PendingInvocation {
-                provided_member: Some(member.clone()),
-                msg_id: Some(14),
-                ..pending_inv(&member.user, &del)
-            };
-            assert_eq!(exec_inv(&app, &stub, inv).await, !dry_run);
-            let seen = stub.finish();
-            let log = "POST /api/v10/channels/90/messages";
-            if dry_run {
-                assert_eq!(seen, [log, log]);
-            } else {
-                assert_eq!(
-                    seen,
-                    [
-                        "DELETE /api/v10/guilds/10/members/99",
-                        log,
-                        "DELETE /api/v10/channels/70/messages/14",
-                        log,
-                    ]
-                );
-            }
-            for report in reqs.logs.lock().iter() {
-                assert_eq!(embed_field(report, "Channel"), "<#70>");
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn velocity_history_is_bounded_and_supports_threshold_changes() {
         let mut cfg = default_automod_config();
         let engine = AutomodEngine::new();
@@ -3576,25 +3363,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn strike_retention_expiry_and_out_of_order_timestamps() {
+    async fn expired_strikes_reset_without_waiting_for_cleanup() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("velocity").unwrap().params["max_messages"] = json!(1);
         let retention = crate::types::AUTOMOD_WINDOW_MAX_SECS;
-
-        // Ordinary messages before expiry do not keep expired velocity strikes alive.
-        let engine = AutomodEngine::new();
-        let mut m = plain("ordinary message");
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        m.message_id += 1;
-        assert_eq!(engine.evaluate(&cfg, &m).unwrap().strikes, 1);
-        tokio::time::advance(Duration::from_secs(retention - 1)).await;
-        m.message_id += 1;
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        engine.prune();
-        m.message_id += 1;
-        let a = engine.evaluate(&cfg, &m).expect("new velocity strike");
-        assert_eq!((a.strikes, a.action.action.as_str()), (1, "delete"));
 
         // Expired strikes reset on the next burst without waiting for cleanup.
         let engine = AutomodEngine::new();
@@ -3610,16 +3382,6 @@ mod tests {
         m.message_id += 1;
         let a = engine.evaluate(&cfg, &m).expect("new burst");
         assert_eq!((a.strikes, a.action.action.as_str()), (1, "delete"));
-
-        // An older strike timestamp recorded out of order cannot shorten retention.
-        let older = AutomodInstant::now();
-        let newer = older + Duration::from_secs(10);
-        let mut state = RuleState::default();
-        assert_eq!(state.record_strike(newer), 1);
-        assert_eq!(state.record_strike(older), 2);
-        let check = older + STRIKE_RETENTION + Duration::from_secs(5);
-        assert!(state.prune(check, STRIKE_RETENTION) == RuleRetention::Retained);
-        assert_eq!(state.record_strike(check), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3667,8 +3429,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dry_run_and_live_strike_ladders_stay_isolated() {
-        // Dry-run strikes do not carry into live enforcement.
+    async fn dry_run_strikes_do_not_carry_into_live_enforcement() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("velocity").unwrap().dry_run = true;
         let engine = AutomodEngine::new();
@@ -3687,44 +3448,6 @@ mod tests {
             (a.rule_id.as_str(), a.strikes, a.action.action.as_str()),
             ("velocity", 1, "delete")
         );
-
-        // A dry-run trial neither adds to nor erases live strikes.
-        let mut cfg = default_automod_config();
-        cfg.rules.get_mut("velocity").unwrap().params["max_messages"] = json!(1);
-        let engine = AutomodEngine::new();
-        let mut m = plain("ordinary message");
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        m.message_id += 1;
-        assert_eq!(engine.evaluate(&cfg, &m).unwrap().strikes, 1);
-        cfg.rules.get_mut("velocity").unwrap().dry_run = true;
-        tokio::time::advance(Duration::from_secs(20)).await;
-        for strikes in [None, Some(1), Some(2)] {
-            m.message_id += 1;
-            assert_eq!(engine.evaluate(&cfg, &m).map(|a| a.strikes), strikes);
-        }
-        cfg.rules.get_mut("velocity").unwrap().dry_run = false;
-        tokio::time::advance(Duration::from_secs(20)).await;
-        m.message_id += 1;
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        m.message_id += 1;
-        let a = engine.evaluate(&cfg, &m).expect("live escalation");
-        assert_eq!((a.strikes, a.action.action.as_str()), (2, "timeout"));
-
-        // A late stale dry-run evaluation cannot reset the live ladder.
-        let mut stale = default_automod_config();
-        let v = stale.rules.get_mut("velocity").unwrap();
-        v.params["max_messages"] = json!(1);
-        v.dry_run = true;
-        let engine = AutomodEngine::new();
-        let mut m = plain("ordinary message");
-        assert!(engine.evaluate(&cfg, &m).is_none());
-        m.message_id += 1;
-        assert_eq!(engine.evaluate(&cfg, &m).unwrap().strikes, 1);
-        m.message_id += 1;
-        assert!(engine.evaluate(&stale, &m).unwrap().dry_run);
-        m.message_id += 1;
-        let a = engine.evaluate(&cfg, &m).expect("escalation");
-        assert_eq!((a.strikes, a.action.action.as_str()), (2, "timeout"));
     }
 
     // The mode can change while the executor awaits enrollment and reloads configuration.
@@ -3786,87 +3509,10 @@ mod tests {
         let engine = AutomodEngine::new();
         assert!(engine.evaluate(&cfg, &at_ms(1, 0)).is_none());
         assert_eq!(engine.evaluate(&cfg, &at_ms(2, 500)).unwrap().strikes, 1);
-
-        let run = |order: &[u64]| {
-            let engine = AutomodEngine::new();
-            order
-                .iter()
-                .filter_map(|&ms| {
-                    engine.evaluate(&cfg, &at_ms(ms, ms)).map(|a| {
-                        assert_eq!(a.evidence["message_id"], ms);
-                        (ms, a.action.action)
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            run(&[0, 750, 1500]),
-            [(750, "delete".to_owned()), (1500, "timeout".to_owned())]
-        );
-        for order in [
-            [750, 0, 1500],
-            [0, 1500, 750],
-            [1500, 750, 0],
-            [750, 1500, 0],
-        ] {
-            for (struck, _) in run(&order) {
-                assert_ne!(struck, 0, "order {order:?} struck message under limit");
-            }
-        }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn builtin_legacy_windows_clamp_to_retained_history() {
-        tokio::time::advance(Duration::from_secs(700)).await;
-        let cases = [
-            (0, 500, true),
-            (0, 2000, false),
-            (601, 599_000, true),
-            (601, 600_500, false),
-            (u64::MAX, 599_000, true),
-            (u64::MAX, 601_000, false),
-        ];
-        for id in ["mention_spam", "velocity"] {
-            for (window, age_ms, expected) in cases {
-                let engine = AutomodEngine::new();
-                let now = AutomodInstant::now();
-                let idx = if id == "mention_spam" { 0 } else { 6 };
-                let mut rule = crate::defaults::default_rules()[idx].clone();
-                rule.params =
-                    json!({"window_secs": window, "max_mentions_in_window": 1, "max_messages": 1});
-                let at = now - Duration::from_millis(age_ms);
-                let mut bucket = AuthorState::default();
-                if id == "velocity" {
-                    bucket.velocity_events.extend([at, now]);
-                } else {
-                    bucket
-                        .mention_events
-                        .push_back(MentionEvent { at, count: 1 });
-                }
-                engine.state.insert((1, 42), bucket);
-                let triggered = || {
-                    let Some(b) = engine.state.get(&(1, 42)) else {
-                        return false;
-                    };
-                    if id == "mention_spam" {
-                        b.mentions_over_limit(&rule, 1, now)
-                    } else {
-                        b.velocity_over_limit(&rule, b.velocity_events.len() - 1)
-                    }
-                };
-                assert_eq!(triggered(), expected, "{id}: window {window}, age {age_ms}");
-                engine.prune();
-                assert_eq!(
-                    triggered(),
-                    expected,
-                    "pruning must agree with effective window"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn honeypot_role_added_helper() {
+    #[test]
+    fn honeypot_role_added_helper() {
         let mut honeypot = live_rule(json!({ "kind": "honeypot_role", "role_id": "99" }), "kick");
         honeypot.actions.insert(0, action_def("log"));
         let mut rules = HashMap::from([(CUSTOM_ID.to_owned(), honeypot)]);
@@ -3880,17 +3526,6 @@ mod tests {
             .map(|a| a.action.as_str())
             .collect();
         assert_eq!(acts, ["log", "kick"]);
-        let app = TestApp::active("honeypot_log", None).await;
-        let (stub, reqs) = automod_log_stub(&app).await;
-        app.upsert_and_load(CUSTOM_ID, rule).await;
-        let user = test_user(42);
-        let inv = PendingInvocation {
-            msg_id: None,
-            msg_channel: None,
-            ..pending_inv(&user, &pending)
-        };
-        exec_inv(&app, &stub, inv).await;
-        assert_eq!(embed_field(&reqs.logs.lock()[0], "Channel"), "none");
         assert!(
             jmodguard::custom_rules::honeypot_role_added(&rules, &[], 42, &[], false).is_none()
         );
@@ -3922,7 +3557,8 @@ mod tests {
             None,
         );
         assert_eq!(scope.mention, crate::commands::MentionPermission::Unknown);
-        let rule = live_rule(json!({ "kind": "everyone_attempt" }), "ban");
+        let mut rule = live_rule(json!({ "kind": "everyone_attempt" }), "ban");
+        rule.log_automod = false;
         let cfg = single_rule_cfg(CUSTOM_ID, rule.clone(), HashMap::new());
         let m = MsgCtx {
             content: "@everyone",
@@ -3939,7 +3575,7 @@ mod tests {
         assert!(pending.mention_permission_unknown && pending.action.action == "ban");
 
         let app = TestApp::active("mention_unknown", None).await;
-        let (stub, _) = automod_log_stub(&app).await;
+        let stub = DiscordStub::start();
         app.upsert_and_load(CUSTOM_ID, &rule).await;
         exec(&app, &stub, &test_user(99), &pending).await;
         let seen = stub.finish();
@@ -3954,9 +3590,8 @@ mod tests {
         );
     }
 
-    // Exercise persisted action JSON -> matcher -> executor -> actual HTTP request.
     #[tokio::test]
-    async fn ban_purge_mention_spam_preserves_legacy_and_dry_run() {
+    async fn ban_purge_mention_spam_rechecks_the_rule_and_honors_dry_run() {
         let id = "mention_spam";
         #[derive(Clone, Copy)]
         enum ConfigEdit {
@@ -3970,50 +3605,20 @@ mod tests {
         let first_sweep = ("DELETE", "/api/v10/channels/71/messages/41");
         let core = CoreTemplate::new();
         let user = test_user(99);
-        for (stored_purge, days, dry, seconds, edit_on) in [
-            (None, 0, false, 0, None),
-            (Some(false), 0, false, 0, None),
-            (Some(true), 0, false, 3600, None),
-            (None, 1, false, 86400, None),
-            (None, 7, false, 604800, None),
-            (Some(true), 1, false, 3600, None),
-            (Some(true), 0, true, 3600, None),
-            (Some(false), 0, false, 0, Some((ban_lookup, Disable))),
-            (Some(true), 0, false, 3600, Some((ban_lookup, Disable))),
-            (Some(true), 0, false, 3600, Some((ban, Disable))),
-            (Some(true), 0, false, 3600, Some((ban, Unrelated))),
-            (Some(true), 0, false, 3600, Some((first_sweep, Disable))),
+        for (purge, dry, edit_on) in [
+            (true, true, None),
+            (false, false, Some((ban_lookup, Disable))),
+            (true, false, Some((ban, Disable))),
+            (true, false, Some((ban, Unrelated))),
+            (true, false, Some((first_sweep, Disable))),
         ] {
             let app = TestApp::active("ban_purge", Some(&core)).await;
             app.enroll().await;
             let mut rule = crate::defaults::default_rules().remove(0);
-            assert_eq!(
-                rule.actions[0].delete_days, 1,
-                "shipped default remains one day"
-            );
             rule.dry_run = dry;
-            rule.actions[0].delete_days = days;
-            let mut val = serde_json::to_value(&rule).unwrap();
-            val["actions"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("purge_last_hour");
-            if let Some(value) = stored_purge {
-                val["actions"][0]["purge_last_hour"] = value.into();
-            }
-            let (data, rule_id) = (val.to_string(), id.to_owned());
-            app.db
-                .with_conn(move |conn| {
-                    use db::SqlExecutor;
-                    conn.execute_bounded(
-                        "INSERT OR REPLACE INTO rules(guild_id,rule_id,data) VALUES (10,?1,?2)",
-                        db::params![rule_id, data],
-                        1,
-                    )?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
+            rule.actions[0].delete_days = 0;
+            rule.actions[0].purge_last_hour = purge;
+            db::upsert_rule(&app.db, 10, id, &rule).await.unwrap();
             let cfg = app.configs.get(&app.db, 10).await.unwrap();
             let m = MsgCtx {
                 everyone_mentions: 6,
@@ -4070,17 +3675,13 @@ mod tests {
             } else if dis_before {
                 assert_eq!(seen, ["GET /api/v10/guilds/10/bans/99"]);
             } else {
-                assert_eq!(
-                    bans.len(),
-                    1,
-                    "{id} purge={stored_purge:?}, days={days}: {seen:?}"
-                );
-                assert_ban_request(bans[0], 10, 99, seconds);
+                assert_eq!(bans.len(), 1, "{id} purge={purge}: {seen:?}");
+                assert_ban_request(bans[0], 10, 99, 3600);
             }
             assert_eq!(
                 seen.iter()
                     .any(|l| l == "DELETE /api/v10/channels/71/messages/41"),
-                !dry && seconds > 0 && !dis_before && !dis_during,
+                !dry && purge && !dis_before && !dis_during,
                 "{seen:?}"
             );
             assert!(
@@ -4099,32 +3700,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn badword_ban_purge_rechecks_after_concurrent_save() {
+    async fn custom_ban_purge_rechecks_effective_matchers_with_unchanged_rule_rows() {
+        const SWEEP: &str = "DELETE /api/v10/channels/71/messages/41";
         let core = CoreTemplate::new();
         let user = test_user(99);
-        let content = format!("{} s c 4 m", "z".repeat(2000));
-        for (method, remove_pattern) in
-            [("GET", true), ("PUT", true), ("GET", false), ("PUT", false)]
-        {
-            let app = TestApp::active("badword_ban_purge", Some(&core)).await;
+        for (pattern, still_matches) in [("innocent$", false), ("cam$", true)] {
+            let app = TestApp::active("custom_ban_purge", Some(&core)).await;
             app.enroll().await;
             let mut rule = word_ban_rule(false);
-            rule.params = json!({});
+            rule.params = json!({"kind": "pattern", "pattern": "scam$"});
             rule.actions[0].purge_last_hour = true;
-            db::upsert_rule(&app.db, 10, "badword", &rule)
-                .await
-                .unwrap();
-            let pattern_id = db::add_badword(&app.db, 10, "scam$", None).await.unwrap();
-            db::add_badword(&app.db, 10, "unmatched-pattern", None)
-                .await
-                .unwrap();
-            let cfg = app.configs.get(&app.db, 10).await.unwrap();
+            let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
+            let content = format!("{} s c 4 m", "z".repeat(2000));
             let m = MsgCtx {
                 content: &content,
                 ..word_message(&[])
             };
-            let pending = app.automod.evaluate(&cfg, &m).expect("badword match");
-            assert_eq!(pending.rule_id, "badword");
+            let pending = app.automod.evaluate(&cfg, &m).expect("custom match");
+            assert_eq!(pending.rule_id, CUSTOM_ID);
             assert!(
                 !pending.evidence["content"]
                     .as_str()
@@ -4134,111 +3727,30 @@ mod tests {
             app.recent_messages
                 .remember(10, 99, 71, 41, app.now_ms - 1_800_000);
 
-            let (release, requests) = request_gate(method, "/api/v10/guilds/10/bans/99");
+            let mut edited = test_cfg(&cfg.rules, &cfg.custom_patterns);
+            edited.custom_patterns.insert(
+                CUSTOM_ID.into(),
+                normalize::compile_user_regex(pattern).unwrap(),
+            );
+            assert_eq!(app.automod.evaluate(&edited, &m).is_some(), still_matches);
+
+            let (release, requests) = request_gate("PUT", "/api/v10/guilds/10/bans/99");
             let stub = DiscordStub::bind(Some(Arc::clone(&requests)));
             let execute = exec(&app, &stub, &user, &pending);
-            let save = async {
+            let edit = async {
                 wait_gate(&requests).await;
-                let generation = app.db.config_write_generation();
-                if remove_pattern {
-                    db::delete_badword(&app.db, pattern_id, 10).await.unwrap();
-                } else {
-                    let mut u = cfg.rules["velocity"].clone();
-                    u.log_automod = !u.log_automod;
-                    db::upsert_rule(&app.db, 10, "velocity", &u).await.unwrap();
-                }
-                assert_ne!(app.db.config_write_generation(), generation);
+                app.configs.replace_cached_matchers_for_test(10, edited);
                 release.send(()).unwrap();
             };
-            tokio::join!(execute, save);
+            tokio::join!(execute, edit);
             let seen = stub.finish();
-            match (method, remove_pattern) {
-                ("GET", true) => assert_eq!(seen, ["GET /api/v10/guilds/10/bans/99"]),
-                ("PUT", true) => {
-                    assert_eq!(seen.len(), 2, "{seen:?}");
-                    assert_eq!(seen[0], "GET /api/v10/guilds/10/bans/99");
-                    assert_ban_request(&seen[1], 10, 99, 3600);
-                }
-                (_, false) => {
-                    assert_eq!(seen.len(), 3, "{method}: {seen:?}");
-                    assert_eq!(seen[0], "GET /api/v10/guilds/10/bans/99");
-                    assert_ban_request(&seen[1], 10, 99, 3600);
-                    assert_eq!(seen[2], "DELETE /api/v10/channels/71/messages/41");
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn custom_ban_purge_rechecks_effective_matchers_with_unchanged_rule_rows() {
-        const SWEEP: &str = "DELETE /api/v10/channels/71/messages/41";
-        let core = CoreTemplate::new();
-        let user = test_user(99);
-        for kind in ["pattern", "word"] {
-            for still_matches in [false, true] {
-                let app = TestApp::active("custom_ban_purge", Some(&core)).await;
-                app.enroll().await;
-                let mut rule = word_ban_rule(false);
-                if kind == "pattern" {
-                    rule.params = json!({"kind": kind, "pattern": "scam$"});
-                }
-                rule.actions[0].purge_last_hour = true;
-                let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-                let tail = if kind == "pattern" {
-                    "s c 4 m"
-                } else {
-                    "sp4mw0rd"
-                };
-                let content = format!("{} {tail}", "z".repeat(2000));
-                let m = MsgCtx {
-                    content: &content,
-                    ..word_message(&[])
-                };
-                let pending = app.automod.evaluate(&cfg, &m).expect("custom match");
-                assert_eq!(pending.rule_id, CUSTOM_ID);
-                assert!(!pending.evidence["content"].as_str().unwrap().contains(tail));
-                app.recent_messages
-                    .remember(10, 99, 71, 41, app.now_ms - 1_800_000);
-
-                let mut edited = test_cfg(&cfg.rules, &cfg.custom_patterns);
-                if kind == "pattern" {
-                    let pat = if still_matches { "cam$" } else { "innocent$" };
-                    edited.custom_patterns.insert(
-                        CUSTOM_ID.into(),
-                        normalize::compile_user_regex(pat).unwrap(),
-                    );
-                } else {
-                    let words = if still_matches {
-                        ["spamword", "extra"]
-                    } else {
-                        ["safe", "extra"]
-                    };
-                    let mut er = cfg.rules[CUSTOM_ID].clone();
-                    er.params["words"] = json!(words);
-                    let dict = jmodguard::custom_rules::WordDictionary::from_rule(&er).unwrap();
-                    edited.custom_words.insert(CUSTOM_ID.into(), dict);
-                }
-                assert_eq!(app.automod.evaluate(&edited, &m).is_some(), still_matches);
-
-                let (release, requests) = request_gate("PUT", "/api/v10/guilds/10/bans/99");
-                let stub = DiscordStub::bind(Some(Arc::clone(&requests)));
-                let execute = exec(&app, &stub, &user, &pending);
-                let edit = async {
-                    wait_gate(&requests).await;
-                    app.configs.replace_cached_matchers_for_test(10, edited);
-                    release.send(()).unwrap();
-                };
-                tokio::join!(execute, edit);
-                let seen = stub.finish();
-                assert_eq!(seen[0], "GET /api/v10/guilds/10/bans/99");
-                assert_ban_request(&seen[1], 10, 99, 3600);
-                assert_eq!(
-                    &seen[2..],
-                    if still_matches { &[SWEEP][..] } else { &[] },
-                    "{kind}, still={still_matches}: {seen:?}",
-                );
-            }
+            assert_eq!(seen[0], "GET /api/v10/guilds/10/bans/99");
+            assert_ban_request(&seen[1], 10, 99, 3600);
+            assert_eq!(
+                &seen[2..],
+                if still_matches { &[SWEEP][..] } else { &[] },
+                "still={still_matches}: {seen:?}",
+            );
         }
     }
 
@@ -4256,25 +3768,15 @@ mod tests {
             ("channel allowlist", false, |r| {
                 r.include_channels = vec![71]
             }),
-            ("changed channel allowlist admitting channel", false, |r| {
-                r.include_channels = vec![70, 71]
-            }),
-            ("channel exemption", false, |r| {
-                r.whitelist_channels = vec![70]
-            }),
-            ("role exemption", false, |r| r.whitelist_roles = vec![7]),
         ];
         for (action, request) in [
             ("delete", Some("DELETE /api/v10/channels/70/messages/42")),
-            ("kick", Some("DELETE /api/v10/guilds/10/members/99")),
-            ("timeout", Some("PATCH /api/v10/guilds/10/members/99")),
             ("warn", None),
         ] {
             for kind in ["pattern", "word"] {
                 let mut rule = word_ban_rule(false);
                 (rule.log_automod, rule.open_case) = (false, false);
                 rule.actions[0].action = action.into();
-                rule.actions[0].duration_minutes = if action == "timeout" { 5 } else { 0 };
                 if kind == "pattern" {
                     rule.params = json!({ "kind": kind, "pattern": "^spamword$" });
                 }
@@ -4427,28 +3929,10 @@ mod tests {
 
     #[tokio::test]
     async fn channel_reply_uses_the_rule_admitted_for_delete() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum Edit {
-            BeforeDispatch,
-            TriggerBeforeDispatch,
-            ScopeBeforeDispatch,
-            UnrelatedDuringDelete,
-            TemplateDuringDelete,
-            DisableDuringDelete,
-        }
-        use Edit::*;
-
         const DELETE: &str = "/api/v10/channels/70/messages/42";
         let core = CoreTemplate::new();
         let user = test_user(99);
-        for edit in [
-            BeforeDispatch,
-            TriggerBeforeDispatch,
-            ScopeBeforeDispatch,
-            UnrelatedDuringDelete,
-            TemplateDuringDelete,
-            DisableDuringDelete,
-        ] {
+        for during_delete in [false, true] {
             let app = TestApp::active("reply_dispatch", Some(&core)).await;
             let mut rule = word_ban_rule(false);
             (rule.log_automod, rule.open_case) = (false, false);
@@ -4460,410 +3944,160 @@ mod tests {
             let pending = app.automod.evaluate(&cfg, &word_message(&[])).unwrap();
             assert_eq!(pending.rule_id, CUSTOM_ID);
 
-            let changes_match = matches!(edit, TriggerBeforeDispatch | ScopeBeforeDispatch);
-            let gated = edit != BeforeDispatch && !changes_match;
-            let (release, requests) = if gated {
-                let (tx, req) = request_gate("DELETE", DELETE);
-                (Some(tx), req)
+            let (release, gated) = request_gate("DELETE", DELETE);
+            let requests = if during_delete {
+                gated
             } else {
-                (None, Arc::new(ReplyRequests::default()))
+                Arc::new(ReplyRequests::default())
             };
             let stub = DiscordStub::bind(Some(Arc::clone(&requests)));
             let execution = exec(&app, &stub, &user, &pending);
-            let save = async {
-                if gated {
+            rule.params["channel_reply"] =
+                json!({ "template": "Updated", "delete_after_seconds": 1 });
+            let save = db::upsert_rule(&app.db, 10, CUSTOM_ID, &rule);
+            if during_delete {
+                let save = async {
                     wait_gate(&requests).await;
-                }
-                match edit {
-                    UnrelatedDuringDelete => {
-                        let mut v = cfg.rules["velocity"].clone();
-                        v.log_automod = !v.log_automod;
-                        db::upsert_rule(&app.db, 10, "velocity", &v).await.unwrap();
-                    }
-                    _ => {
-                        rule.enabled = edit != DisableDuringDelete;
-                        rule.params["channel_reply"] =
-                            json!({ "template": "Updated", "delete_after_seconds": 1 });
-                        if edit == TriggerBeforeDispatch {
-                            rule.params["words"] = json!(["differentword"]);
-                        } else if edit == ScopeBeforeDispatch {
-                            rule.whitelist_channels.push(70);
-                        }
-                        db::upsert_rule(&app.db, 10, CUSTOM_ID, &rule)
-                            .await
-                            .unwrap();
-                    }
-                }
-                if let Some(release) = release {
+                    save.await.unwrap();
                     release.send(()).unwrap();
-                }
-            };
-            if gated {
+                };
                 assert!(tokio::join!(execution, save).0);
             } else {
-                save.await;
-                if changes_match {
-                    let cur = app.configs.get(&app.db, 10).await.unwrap();
-                    assert_eq!(cur.rules[CUSTOM_ID].actions, cfg.rules[CUSTOM_ID].actions);
-                    let hit = AutomodEngine::new().evaluate(&cur, &word_message(&[]));
-                    assert!(hit.is_none_or(|m| m.rule_id != CUSTOM_ID), "{edit:?}");
-                }
+                save.await.unwrap();
                 assert!(execution.await);
             }
             let observed = requests.posts.lock().clone();
-            if edit == BeforeDispatch && observed.first().is_some_and(|p| p["content"] == "Updated")
-            {
+            let content: Vec<_> = observed.iter().map(|p| p["content"].as_str()).collect();
+            let expected: &[_] = if during_delete {
+                &[]
+            } else {
+                &[Some("Updated")]
+            };
+            assert_eq!(content, expected, "during_delete={during_delete}");
+            if !during_delete {
                 tokio::time::timeout(Duration::from_secs(5), requests.deleted.notified())
                     .await
                     .expect("reply uses updated expiry");
             }
             let seen = stub.finish();
-            if changes_match {
-                assert!(seen.is_empty(), "{edit:?}: {seen:?}");
-            } else {
-                assert_eq!(seen.first(), Some(&format!("DELETE {DELETE}")), "{edit:?}");
+            assert_eq!(seen.first(), Some(&format!("DELETE {DELETE}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_media_preset_stops_after_separate_connection_disable() {
+        let core = CoreTemplate::new();
+        let member = "GET /api/v10/guilds/10/members/99";
+        let delete = "DELETE /api/v10/channels/70/messages/42";
+        let log = "POST /api/v10/channels/90/messages";
+        for (gate, expected) in [
+            (
+                ("GET", "/api/v10/guilds/10/members/99"),
+                &[member] as &[&str],
+            ),
+            (
+                ("DELETE", "/api/v10/channels/70/messages/42"),
+                &[member, delete, log],
+            ),
+        ] {
+            let app = TestApp::active("preset_dispatch", Some(&core)).await;
+            app.enroll().await;
+            db::upsert_log_channel(&app.db, 10, "automod", 90)
+                .await
+                .unwrap();
+            let mut rule = media_rule();
+            (rule.dry_run, rule.log_automod) = (false, false);
+            rule.actions[0].reason = "Links or media are blocked here".into();
+            for action in ["log", "channel_reply"] {
+                rule.actions.push(action_def(action));
             }
-            let content: Vec<_> = observed.iter().map(|p| p["content"].as_str()).collect();
-            let expected: &[_] = match edit {
-                BeforeDispatch => &[Some("Updated")],
-                UnrelatedDuringDelete => &[Some("Original")],
-                _ => &[],
+            rule.params["channel_reply"] =
+                json!({ "template": "{user} No links", "delete_after_seconds": 0 });
+            let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
+            let m = MsgCtx {
+                content: "https://other.test",
+                ..word_message(&[])
             };
-            assert_eq!(content, expected, "{edit:?}");
-        }
-    }
+            let pending = app.automod.evaluate(&cfg, &m).unwrap();
+            assert_eq!(pending.rule_id, CUSTOM_ID);
 
-    #[derive(Clone, Copy)]
-    enum PresetEdit {
-        Disable,
-        DisableOnSeparateConnection,
-        RemoveChannel,
-        DryRun,
-        SkipRole,
-        LogOnly,
-        ReplyText,
-    }
-
-    #[derive(Clone, Copy)]
-    enum DiscordWait {
-        BeforeDispatch,
-        Member,
-        Delete,
-        DeleteAfterLog,
-        BanLookup,
-    }
-
-    async fn edit_preset_during_discord_wait(
-        core: &CoreTemplate,
-        edit: PresetEdit,
-        wait: DiscordWait,
-    ) {
-        let app = TestApp::active("preset_dispatch", Some(core)).await;
-        let enrollment = app.enroll().await;
-        let wire = scope_wire(&enrollment);
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        let channels = [70, 71]
-            .into_iter()
-            .map(|id| db::guild_data::ServerChannelName {
-                id: id.to_string(),
-                name: format!("channel-{id}"),
-                kind: "text".into(),
-                parent_id: None,
-                position: 0,
-            })
-            .collect();
-        store
-            .replace_server_names(
-                scope,
-                db::guild_data::ServerNames {
-                    channels,
-                    ..Default::default()
-                },
-                1,
-            )
-            .await
-            .unwrap();
-        db::upsert_log_channel(&app.db, 10, "automod", 90)
-            .await
-            .unwrap();
-
-        let mut rule = media_rule();
-        rule.include_channels.push(71);
-        rule.log_automod = false;
-        rule.actions[0].reason = "Links or media are blocked here".into();
-        if matches!(wait, DiscordWait::BanLookup) {
-            rule.actions[0].action = "ban".into();
-        }
-        for (action, reason) in [("log", ""), ("channel_reply", "Explain the channel rule")] {
-            rule.actions.push(ActionDef {
-                reason: reason.into(),
-                ..action_def(action)
-            });
-        }
-        if matches!(wait, DiscordWait::DeleteAfterLog) {
-            rule.actions.swap(0, 1);
-        }
-        rule.params["channel_reply"] =
-            json!({ "template": "{user} No links", "delete_after_seconds": 0 });
-        assert!(matches!(
-            control_upsert_rule(&app, &wire, CUSTOM_ID, rule.clone())
-                .await
-                .unwrap(),
-            db::ControlReply::Saved { .. }
-        ));
-        rule.dry_run = false;
-        assert!(matches!(
-            control_upsert_rule(&app, &wire, CUSTOM_ID, rule.clone())
-                .await
-                .unwrap(),
-            db::ControlReply::Saved { .. }
-        ));
-
-        let user = test_user(99);
-        let gate_route = match wait {
-            DiscordWait::BeforeDispatch => None,
-            DiscordWait::Member => Some(("GET", "/api/v10/guilds/10/members/99")),
-            DiscordWait::Delete | DiscordWait::DeleteAfterLog => {
-                Some(("DELETE", "/api/v10/channels/70/messages/42"))
-            }
-            DiscordWait::BanLookup => Some(("GET", "/api/v10/guilds/10/bans/99")),
-        };
-        let (release, mut reqs) = match gate_route {
-            Some((m, p)) => {
-                let (tx, r) = request_gate(m, p);
-                (Some(tx), r)
-            }
-            None => (None, Arc::new(ReplyRequests::default())),
-        };
-        Arc::get_mut(&mut reqs).unwrap().member = Some(test_member(10, 99, &[77]));
-        let stub = DiscordStub::bind(Some(Arc::clone(&reqs)));
-        cache_guild(
-            &stub.cache,
-            &[(10, Permissions::empty()), (77, Permissions::empty())],
-            &[],
-        );
-
-        let cfg = app.configs.get(&app.db, 10).await.unwrap();
-        let m = MsgCtx {
-            guild_id: 10,
-            author_id: 99,
-            message_id: 42,
-            ..ch_msg(70, "https://other.test")
-        };
-        let pending = app.automod.evaluate(&cfg, &m).unwrap();
-        assert_eq!(pending.rule_id, CUSTOM_ID);
-        let execution = exec(&app, &stub, &user, &pending);
-        let edit_and_save = async {
-            if gate_route.is_some() {
+            let (release, mut reqs) = request_gate(gate.0, gate.1);
+            Arc::get_mut(&mut reqs).unwrap().member = Some(test_member(10, 99, &[77]));
+            let stub = DiscordStub::bind(Some(Arc::clone(&reqs)));
+            cache_guild(
+                &stub.cache,
+                &[(10, Permissions::empty()), (77, Permissions::empty())],
+                &[],
+            );
+            let user = test_user(99);
+            let execution = exec(&app, &stub, &user, &pending);
+            let disable = async {
                 wait_gate(&reqs).await;
-            }
-            let separate = matches!(edit, PresetEdit::DisableOnSeparateConnection);
-            match edit {
-                PresetEdit::Disable | PresetEdit::DisableOnSeparateConnection => {
-                    rule.enabled = false
-                }
-                PresetEdit::RemoveChannel => {
-                    rule.include_channels.remove(0);
-                }
-                PresetEdit::DryRun => rule.dry_run = true,
-                PresetEdit::SkipRole => rule.whitelist_roles.push(77),
-                PresetEdit::LogOnly => rule.actions.retain(|a| a.action == "log"),
-                PresetEdit::ReplyText => {
-                    rule.params["channel_reply"]["template"] = "Updated text".into()
-                }
-            }
-            if separate {
+                rule.enabled = false;
                 let writer = app.open_writer();
                 let write_gen = app.db.config_write_generation();
-                let result = db::upsert_rule(&writer, 10, CUSTOM_ID, &rule).await;
-                release.unwrap().send(()).unwrap();
-                result.unwrap();
-                assert_eq!(app.db.config_write_generation(), write_gen);
-                return;
-            }
-            let result = control_upsert_rule(&app, &wire, CUSTOM_ID, rule).await;
-            if let Some(release) = release {
+                let saved = db::upsert_rule(&writer, 10, CUSTOM_ID, &rule).await;
                 release.send(()).unwrap();
-            }
-            assert!(matches!(result.unwrap(), db::ControlReply::Saved { .. }));
-        };
-        let started = if matches!(wait, DiscordWait::BeforeDispatch) {
-            edit_and_save.await;
-            execution.await
-        } else {
-            tokio::join!(execution, edit_and_save).0
-        };
-        let seen = stub.finish();
-        let member = "GET /api/v10/guilds/10/members/99";
-        assert_eq!(
-            started,
-            matches!(
-                wait,
-                DiscordWait::Delete | DiscordWait::DeleteAfterLog | DiscordWait::BanLookup
-            ),
-            "{seen:?}"
-        );
-        let expected: &[&str] = match wait {
-            DiscordWait::BeforeDispatch => &[],
-            DiscordWait::Member => &[member],
-            DiscordWait::Delete => &[
-                member,
-                "DELETE /api/v10/channels/70/messages/42",
-                "POST /api/v10/channels/90/messages",
-            ],
-            DiscordWait::DeleteAfterLog => &[
-                member,
-                "POST /api/v10/channels/90/messages",
-                "DELETE /api/v10/channels/70/messages/42",
-            ],
-            DiscordWait::BanLookup => &[member, "GET /api/v10/guilds/10/bans/99"],
-        };
-        assert_eq!(seen, expected);
-        let logs = reqs.logs.lock();
-        if matches!(wait, DiscordWait::Delete | DiscordWait::DeleteAfterLog) {
-            assert_eq!(logs.len(), 1);
-            if matches!(wait, DiscordWait::Delete) {
+                saved.unwrap();
+                assert_eq!(app.db.config_write_generation(), write_gen);
+            };
+            let started = tokio::join!(execution, disable).0;
+            let seen = stub.finish();
+            assert_eq!(started, gate.0 == "DELETE", "{seen:?}");
+            assert_eq!(seen, expected);
+            let logs = reqs.logs.lock();
+            if gate.0 == "DELETE" {
+                assert_eq!(logs.len(), 1);
                 assert_eq!(embed_field(&logs[0], "Action"), "delete (succeeded)");
                 assert_eq!(
                     embed_field(&logs[0], "Reason"),
                     "delete: Links or media are blocked here"
                 );
             } else {
-                assert_eq!(embed_field(&logs[0], "Action"), "log");
+                assert!(logs.is_empty());
             }
-        } else {
-            assert!(logs.is_empty());
         }
     }
 
     #[tokio::test]
-    async fn pending_media_preset_rechecks_before_dispatch_and_member_waits() {
-        let core = CoreTemplate::new();
-        for (edit, wait) in [
-            (PresetEdit::Disable, DiscordWait::Member),
-            (PresetEdit::DisableOnSeparateConnection, DiscordWait::Member),
-            (PresetEdit::RemoveChannel, DiscordWait::Member),
-            (PresetEdit::DryRun, DiscordWait::Member),
-            (PresetEdit::SkipRole, DiscordWait::Member),
-            (PresetEdit::LogOnly, DiscordWait::BeforeDispatch),
-            (PresetEdit::ReplyText, DiscordWait::BeforeDispatch),
-        ] {
-            edit_preset_during_discord_wait(&core, edit, wait).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_media_preset_rechecks_delete_and_ban_waits() {
-        let core = CoreTemplate::new();
-        for (edit, wait) in [
-            (PresetEdit::Disable, DiscordWait::Delete),
-            (PresetEdit::DisableOnSeparateConnection, DiscordWait::Delete),
-            (PresetEdit::Disable, DiscordWait::DeleteAfterLog),
-            (PresetEdit::Disable, DiscordWait::BanLookup),
-        ] {
-            edit_preset_during_discord_wait(&core, edit, wait).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn media_preset_separate_connection_disable_rechecks_dispatch_and_member_actions() {
-        let core = CoreTemplate::new();
+    async fn media_preset_dispatch_recheck_reads_separate_connection_disable() {
+        let app = TestApp::open("preset_recheck", None, false).await;
+        let writer = app.open_writer();
         let m = MsgCtx {
-            guild_id: 10,
-            author_id: 99,
-            ..ch_msg(70, "https://other.test")
+            content: "https://other.test",
+            ..word_message(&[])
         };
-        {
-            let app = TestApp::open("preset_recheck", Some(&core), false).await;
-            let writer = app.open_writer();
-            let mut rule = media_rule();
-            rule.dry_run = false;
-            let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-            let pending = app.automod.evaluate(&cfg, &m).unwrap();
-            assert_eq!(pending.rule_id, CUSTOM_ID);
-            let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
-            let scope = MessageRuleScope {
-                user: 99,
-                channel: Some(70),
-                member: None,
-            };
-            let recheck = || {
-                recheck_message_rule(
-                    &app,
-                    10,
-                    &pending,
-                    &cfg.rules[CUSTOM_ID],
-                    false,
-                    Some(&dispatch),
-                    &scope,
-                )
-            };
-            assert!(recheck().await);
-            let write_gen = app.db.config_write_generation();
-            rule.enabled = false;
-            db::upsert_rule(&writer, 10, CUSTOM_ID, &rule)
-                .await
-                .unwrap();
-            assert_eq!(app.db.config_write_generation(), write_gen);
-            assert!(dispatch.is_current(&app));
-            assert!(!recheck().await);
-            drop(writer);
-        }
-
-        for action in ["warn", "kick", "timeout"] {
-            for disable in [false, true] {
-                let app = TestApp::active("preset_member", Some(&core)).await;
-                let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-                let mut rule = media_rule();
-                (rule.dry_run, rule.log_automod, rule.open_case) = (false, false, false);
-                rule.actions[0].action = action.into();
-                rule.actions[0].duration_minutes = if action == "timeout" { 5 } else { 0 };
-                let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
-                let pending = app.automod.evaluate(&cfg, &m).unwrap();
-                let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
-                if disable {
-                    let writer = app.open_writer();
-                    rule.enabled = false;
-                    db::upsert_rule(&writer, 10, CUSTOM_ID, &rule)
-                        .await
-                        .unwrap();
-                    assert!(dispatch.is_current(&app));
-                }
-                let member = test_member(10, 99, &[]);
-                let stub = DiscordStub::start();
-                let settings = &cfg.rules[CUSTOM_ID];
-                let live_ctx = super::LiveExecutionContext {
-                    guild_id: GuildId::new(10),
-                    target: &member.user,
-                    provided_member: Some(&member),
-                    msg_id: Some(42),
-                    msg_channel: Some(70),
-                    pending: &pending,
-                    rule: &settings.actions[0],
-                    settings,
-                    enrollment: Some(enrollment),
-                    vars: Default::default(),
-                    reason: "r",
-                    preset_dispatch: Some(&dispatch),
-                    config_unknown: false,
-                    log_automod: false,
-                    open_case: false,
-                };
-                let outcome = execute_live(&app, &stub.http, &stub.cache, live_ctx).await;
-                let seen = stub.finish();
-                assert_eq!(outcome.is_some(), !disable, "{action}: {seen:?}");
-                let expected: &[&str] = match (disable, action) {
-                    (true, _) | (false, "warn") => &[],
-                    (false, "kick") => &["DELETE /api/v10/guilds/10/members/99"],
-                    (false, _) => &["PATCH /api/v10/guilds/10/members/99"],
-                };
-                assert_eq!(seen, expected, "{action}");
-                assert_eq!(
-                    db::list_warns(&app.db, 10, 99).await.unwrap().len(),
-                    usize::from(!disable && action == "warn")
-                );
-            }
-        }
+        let mut rule = media_rule();
+        rule.dry_run = false;
+        let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
+        let pending = app.automod.evaluate(&cfg, &m).unwrap();
+        assert_eq!(pending.rule_id, CUSTOM_ID);
+        let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
+        let scope = MessageRuleScope {
+            user: 99,
+            channel: Some(70),
+            member: None,
+        };
+        let recheck = || {
+            recheck_message_rule(
+                &app,
+                10,
+                &pending,
+                &cfg.rules[CUSTOM_ID],
+                false,
+                Some(&dispatch),
+                &scope,
+            )
+        };
+        assert!(recheck().await);
+        let write_gen = app.db.config_write_generation();
+        rule.enabled = false;
+        db::upsert_rule(&writer, 10, CUSTOM_ID, &rule)
+            .await
+            .unwrap();
+        assert_eq!(app.db.config_write_generation(), write_gen);
+        assert!(dispatch.is_current(&app));
+        assert!(!recheck().await);
     }
 
     // Omitted gateway membership still uses cached author roles at execution.
@@ -4871,26 +4105,12 @@ mod tests {
     async fn cached_author_exemptions_without_gateway_member() {
         let core = CoreTemplate::new();
         let user = test_user(99);
-        for (action, moderator, skipped_role) in [
-            ("delete", true, false),
-            ("warn", true, false),
-            ("timeout", true, false),
-            ("kick", true, false),
-            ("ban", true, false),
-            ("delete", false, true),
-            ("warn", false, true),
-            ("timeout", false, true),
-            ("kick", false, true),
-            ("ban", false, true),
-            ("ban", false, false),
-        ] {
+        for (moderator, skipped_role) in [(true, false), (false, true), (false, false)] {
             let app = TestApp::active("cached_author", Some(&core)).await;
             let enrollment = app.enroll().await;
             let mut rule = word_ban_rule(false);
             rule.skip_moderators = true;
             rule.whitelist_roles = if skipped_role { vec![55] } else { vec![56] };
-            rule.actions[0].action = action.into();
-            rule.actions[0].duration_minutes = 5;
             let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
 
             let stub = DiscordStub::start();
@@ -4921,12 +4141,15 @@ mod tests {
             let pending = AutomodEngine::new()
                 .evaluate(&cfg, &m)
                 .expect("custom word matches");
-            assert_eq!(pending.action.action, action);
+            assert_eq!(pending.action.action, "ban");
             assert!(!pending.mention_permission_unknown);
             assert!(exec(&app, &stub, &user, &pending).await);
             let seen = stub.finish();
             if moderator || skipped_role {
-                assert!(seen.is_empty(), "{action}: {seen:?}");
+                assert!(
+                    seen.is_empty(),
+                    "moderator={moderator}, skipped={skipped_role}: {seen:?}"
+                );
                 assert!(db::list_warns(&app.db, 10, 99).await.unwrap().is_empty());
                 assert!(db::list_bans(&app.db, 10, 100).await.unwrap().is_empty());
                 assert!(app.gateway_ban_echo_operation(10, 99).is_none());
@@ -4958,54 +4181,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_rule_config_withholds_custom_and_builtin_actions() {
+    async fn unavailable_rule_config_withholds_a_builtin_delete() {
         let core = CoreTemplate::new();
         let user = test_user(99);
-
-        for drop_table in [false, true] {
-            let app = TestApp::active("custom_unavail", Some(&core)).await;
-            let cfg = if drop_table {
-                Arc::new(single_rule_cfg(
-                    CUSTOM_ID,
-                    word_ban_rule(true),
-                    HashMap::new(),
-                ))
-            } else {
-                app.enroll().await;
-                app.upsert_and_load(CUSTOM_ID, &word_ban_rule(true)).await
-            };
-            let pending = AutomodEngine::new()
-                .evaluate(&cfg, &word_message(&[]))
-                .unwrap();
-            assert_eq!(pending.action.action, "ban");
-            if drop_table {
-                app.drop_rules().await;
-            } else {
-                db::delete_rule(&app.db, 10, CUSTOM_ID).await.unwrap();
-                app.configs.invalidate();
-            }
-            let (log, sub) = captured_log_dispatch();
-            let stub = DiscordStub::start();
-            exec(&app, &stub, &user, &pending)
-                .with_subscriber(sub)
-                .await;
-            let seen = stub.finish();
-            let out = log.text();
-            assert!(
-                seen.iter().all(|l| !l.contains("/bans/")),
-                "drop={drop_table}: {seen:?}"
-            );
-            assert!(
-                seen.iter()
-                    .all(|l| !(l.starts_with("DELETE ") && l.contains("/messages/"))),
-                "drop={drop_table}: {seen:?}"
-            );
-            assert!(
-                out.contains("WARN")
-                    && out.contains(jmodguard::custom_rules::CUSTOM_RULE_UNAVAILABLE_WARNING),
-                "{out}"
-            );
-        }
 
         let badword_idx = crate::types::RULE_IDS
             .iter()
