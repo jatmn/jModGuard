@@ -498,33 +498,6 @@ impl GuildDataStore {
         }).await
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn remove_case_index_for_test(
-        &self,
-        scope: GuildDataScope,
-        case_id: CaseId,
-    ) -> Result<()> {
-        self.check_target(&scope.placement)?;
-        let expected = self.expected.clone();
-        self.with_test_write_conn(move |conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            verify_scope(&tx, &expected, &scope, true)?;
-            tx.ensure_mutation_receipt()?;
-            tx.execute_rows(
-                "DELETE FROM guild_member_case_index WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3",
-                params![
-                    scope.guild_id(),
-                    scope.enrollment.id.as_str(),
-                    case_id.as_str()
-                ],
-                1,
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-    }
-
     pub async fn case(
         &self,
         scope: GuildDataScope,

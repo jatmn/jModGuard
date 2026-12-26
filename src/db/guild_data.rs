@@ -602,15 +602,6 @@ mod store_access {
                 .with_conn(move |conn| f(&SnapshotMaintenanceConn { conn }))
                 .await
         }
-
-        #[cfg(any(test, feature = "test-support"))]
-        pub(super) async fn with_test_write_conn<T, F>(&self, f: F) -> Result<T>
-        where
-            F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-            T: Send + 'static,
-        {
-            self.db.with_conn(f).await
-        }
     }
 }
 pub use store_access::GuildDataStore;
