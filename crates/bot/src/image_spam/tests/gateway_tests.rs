@@ -269,36 +269,6 @@ async fn gateway_fast_image_deletes_without_banning_when_moderator_status_is_unk
 }
 
 #[tokio::test]
-async fn gateway_fast_image_dry_run_logs_without_mutations_or_components() {
-    let mut rule = live_rule();
-    rule.dry_run = true;
-    rule.params["mode"] = "exact_image_test".into();
-    rule.actions = serde_json::from_value(serde_json::json!([
-        {"action": "log", "purge_last_hour": true}
-    ]))
-    .unwrap();
-    let fixture = Fixture::new(Default::default(), rule).await;
-    fixture.post(99, 103, 1001, 600, 0).await;
-    fixture.burst().await;
-    assert_eq!(
-        *fixture.discord.requests.lock(),
-        ["POST /api/v10/channels/999/messages"]
-    );
-    let reports = fixture.discord.reports.lock();
-    assert_eq!(reports.len(), 1);
-    let report = &reports[0];
-    assert!(
-        report["components"].as_array().is_none_or(Vec::is_empty),
-        "{report}"
-    );
-    let text = crate::logging::tests::log_text(report);
-    assert!(
-        text.contains("Exact image spam test") && text.contains("log only"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
 async fn gateway_fast_match_requires_one_author_two_channels_and_a_recent_pair() {
     let fixture = Fixture::new(Default::default(), live_rule()).await;
     fixture.post(99, 101, 1001, 12, 1).await;

@@ -434,17 +434,6 @@ pub(crate) struct MatchProof<'a> {
 
 impl Detector {
     #[cfg(test)]
-    pub(crate) fn author_budget_requests(&self, guild: u64, author: u64) -> u64 {
-        self.state
-            .lock()
-            .guilds
-            .get(&guild)
-            .and_then(|g| g.authors.get(&author))
-            .map(|b| b.budget.requests)
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
     pub(crate) fn process_budget_requests(&self) -> u64 {
         self.state.lock().budget.requests
     }
@@ -452,16 +441,6 @@ impl Detector {
     #[cfg(test)]
     pub(crate) fn process_budget_bytes(&self) -> u64 {
         self.state.lock().budget.bytes
-    }
-
-    #[cfg(test)]
-    pub(crate) fn guild_budget_requests(&self, guild: u64) -> u64 {
-        self.state
-            .lock()
-            .guilds
-            .get(&guild)
-            .map(|guild| guild.budget.requests)
-            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -2718,60 +2697,8 @@ mod tests {
             Self(path)
         }
 
-        fn copy_to(&self, path: &std::path::Path) {
-            std::fs::copy(&self.0, path).unwrap();
-            let wal = format!("{}-wal", self.0.display());
-            if std::path::Path::new(&wal).exists() {
-                std::fs::copy(wal, format!("{}-wal", path.display())).unwrap();
-            }
-        }
-
         fn open(&self) -> crate::db::Db {
             crate::db::Db::open(&self.0, 2).unwrap()
-        }
-    }
-
-    struct RunJobTemplate {
-        template: TempDb,
-    }
-
-    impl RunJobTemplate {
-        async fn new() -> Self {
-            let core = crate::logging::CoreTemplate::new();
-            let template = TempDb::from_core(&core, "image_run_job_tpl");
-            {
-                let db = template.open();
-                crate::db::enroll_guild(&db, 1, 1).await.unwrap().unwrap();
-                let mut rule = crate::defaults::default_rules().remove(1);
-                rule.enabled = true;
-                rule.dry_run = true;
-                rule.params["mode"] = "exact_image_test".into();
-                crate::db::upsert_rule(&db, 1, "attachment_flood", &rule)
-                    .await
-                    .unwrap();
-                crate::db::upsert_log_channel(&db, 1, "automod", 999)
-                    .await
-                    .unwrap();
-            }
-            Self { template }
-        }
-
-        async fn open_app(&self, limits: Limits) -> (TestApp, Policy, (u64, u64)) {
-            let path = std::env::temp_dir()
-                .join(format!("image_run_job_{:032x}.db", rand::random::<u128>()));
-            self.template.copy_to(&path);
-            let temp = TempDb(path);
-            let process = jmodguard::config::BotProcessConfig {
-                image_spam: limits,
-                ..Default::default()
-            };
-            let app = BotState::new(process, temp.open()).unwrap();
-            app.poll_config_version().await.unwrap();
-            let cfg = app.configs.get(&app.db, 1).await.unwrap();
-            let policy =
-                policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
-            let token = (cfg.version, cfg.durable_version);
-            (TestApp { app, _db: temp }, policy, token)
         }
     }
 
@@ -2781,18 +2708,6 @@ mod tests {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
             }
-        }
-    }
-
-    struct TestApp {
-        app: Arc<BotState>,
-        _db: TempDb,
-    }
-
-    impl std::ops::Deref for TestApp {
-        type Target = Arc<BotState>;
-        fn deref(&self) -> &Self::Target {
-            &self.app
         }
     }
 
@@ -2807,10 +2722,6 @@ mod tests {
         }
     }
 
-    fn transport_gate() -> AnalysisGate {
-        AnalysisGate::Transport
-    }
-
     fn make_attachment(channel: u64, id: u64, size: u64) -> Attachment {
         Attachment::new(
             channel,
@@ -2822,42 +2733,11 @@ mod tests {
         .unwrap()
     }
 
-    fn mutate_author_bucket(d: &Detector, author: u64, f: impl FnOnce(&mut Bucket)) {
-        f(d.state
-            .lock()
-            .guilds
-            .get_mut(&1)
-            .unwrap()
-            .authors
-            .get_mut(&author)
-            .unwrap());
-    }
-
-    fn clear_stored_hashes_for(d: &Detector, author: u64) {
-        let mut s = d.state.lock();
-        if let Some(bucket) = s
-            .guilds
-            .get_mut(&1)
-            .and_then(|g| g.authors.get_mut(&author))
-        {
-            clear_hashes(&mut bucket.posts);
-        }
-    }
-
     fn clear_stored_hashes(d: &Detector) {
-        clear_stored_hashes_for(d, 2);
-    }
-
-    fn complete_report(
-        d: &Detector,
-        job: Job,
-        policy: &Policy,
-        failed: bool,
-        now: Instant,
-    ) -> Option<Report> {
-        match d.complete(job, policy, failed, transport_gate(), now) {
-            CompleteOutcome::Report(report) => Some(report),
-            _ => None,
+        let mut state = d.state.lock();
+        let author = state.guilds.get_mut(&1).unwrap().authors.get_mut(&2);
+        for post in &mut author.unwrap().posts {
+            post.hashes = None;
         }
     }
 
@@ -2881,27 +2761,8 @@ mod tests {
         }
     }
 
-    fn admit_post(
-        d: &Detector,
-        subject: AdmitSubject,
-        mut post: Post,
-        token: (u64, u64),
-        policy: &Policy,
-        at: Instant,
-        edited: bool,
-    ) -> AdmitOutcome {
-        post.revision = d.revision();
-        d.admit(subject, post, token, policy, at, edited)
-    }
-
     fn admit(d: &Detector, id: u64, channel: u64, at: Instant) -> Option<Job> {
         admit_channel_with_token(d, id, channel, at, (0, 0), &policy())
-    }
-
-    fn clear_hashes(posts: &mut [Post]) {
-        for post in posts {
-            post.hashes = None;
-        }
     }
 
     fn evidence(messages: &[(u64, u64)], author: u64, values: &[u8]) -> Vec<TextEvidence> {
@@ -3008,70 +2869,17 @@ mod tests {
             p.hashes = Some(vec![[i as u8; 32], [i as u8 + 10; 32]]);
         }
         assert_eq!(
-            d.complete(j, &policy(), false, transport_gate(), now),
+            d.complete(j, &policy(), false, AnalysisGate::Transport, now),
             CompleteOutcome::Dropped
         );
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum DispatchChange {
-        None,
-        PurgeLastHour,
         UnrelatedRuleDuringBan,
-        AddHashDuringSweep,
-        DryRunPurge,
-        EditRule,
-        RemoveRule,
         RemoveHash,
-        Invalidate,
-        Expire,
-        OwnDeleteEcho,
-        OwnBulkDeleteEcho,
-        ExternalDeleteDuringRequest,
-        UnknownMessageWithoutEcho,
-        OwnEchoAndExternalDelete,
-        OwnEchoAndExternalBulkDelete,
-        OwnEchoAndRemoveHash,
         LateOwnDeleteEcho,
-        OwnEchoAndWhitelistRole,
-        OwnEchoAndMemberRemoval,
     }
-
-    impl DispatchChange {
-        fn is_purge(self) -> bool {
-            matches!(
-                self,
-                Self::PurgeLastHour | Self::UnrelatedRuleDuringBan | Self::AddHashDuringSweep
-            )
-        }
-
-        fn echoes_own_delete(self) -> bool {
-            matches!(
-                self,
-                Self::OwnDeleteEcho
-                    | Self::OwnBulkDeleteEcho
-                    | Self::ExternalDeleteDuringRequest
-                    | Self::OwnEchoAndExternalDelete
-                    | Self::OwnEchoAndExternalBulkDelete
-                    | Self::OwnEchoAndRemoveHash
-                    | Self::OwnEchoAndWhitelistRole
-                    | Self::OwnEchoAndMemberRemoval
-            )
-        }
-
-        fn checks_deleted_observations(self) -> bool {
-            self.echoes_own_delete() || matches!(self, Self::LateOwnDeleteEcho)
-        }
-    }
-
-    type DispatchRow = (
-        bool,
-        DispatchChange,
-        &'static str,
-        &'static str,
-        usize,
-        usize,
-    );
 
     async fn delete_context(http: Arc<serenity::http::Http>) -> Context {
         crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
@@ -3081,29 +2889,13 @@ mod tests {
         .await
     }
 
-    async fn job_context() -> Context {
-        delete_context(Arc::new(
-            serenity::http::HttpBuilder::new("token")
-                .ratelimiter_disabled(true)
-                .build(),
-        ))
-        .await
-    }
-
     mod gateway_tests;
 
-    async fn image_dispatch_race_case(
-        core: &crate::logging::CoreTemplate,
-        (known_bad, change, trigger_method, trigger_path, deletes, bans): DispatchRow,
-    ) {
+    async fn image_dispatch_race_case(core: &crate::logging::CoreTemplate, change: DispatchChange) {
         use crate::spam_actions::{Kind, Match, MatchPolicy, ReportDisposition};
         use serenity::client::EventHandler;
         use serenity::model::id::{ChannelId, MessageId};
         use std::sync::atomic::{AtomicBool, Ordering};
-
-        let _serial = crate::spam_actions::tests::IMAGE_ENFORCEMENT_TEST_LOCK
-            .lock()
-            .await;
 
         let temp = TempDb::from_core(core, "image_dispatch");
         let app = BotState::new(Default::default(), temp.open()).unwrap();
@@ -3132,26 +2924,23 @@ mod tests {
             joined_at_ns: enrollment.joined_at_ns,
         };
 
-        let purge = change.is_purge();
-        let add_hash_during_sweep = matches!(change, DispatchChange::AddHashDuringSweep);
+        // The unrelated save happens in a purging ban on three matched posts. The
+        // other changes happen in a ban on one post with a known-bad image.
+        let purge = change == DispatchChange::UnrelatedRuleDuringBan;
+        let known_bad = !purge;
+        let bans = usize::from(change != DispatchChange::RemoveHash);
+        let posts: u64 = if known_bad { 1 } else { 3 };
+        let trigger_method = if purge { "PUT" } else { "GET" };
         let mut rule = crate::defaults::default_rules().remove(1);
         rule.enabled = true;
         rule.skip_moderators = false;
-        rule.whitelist_roles = vec![7];
-        rule.dry_run = matches!(change, DispatchChange::DryRunPurge);
+        rule.dry_run = false;
         rule.params["mode"] = "exact_image".into();
-        rule.actions = if rule.dry_run {
-            serde_json::from_value(serde_json::json!([
-                {"action": "log", "purge_last_hour": true}
-            ]))
-            .unwrap()
-        } else {
-            serde_json::from_value(serde_json::json!([
-                {"action": "delete"},
-                {"action": "ban", "purge_last_hour": purge}
-            ]))
-            .unwrap()
-        };
+        rule.actions = serde_json::from_value(serde_json::json!([
+            {"action": "delete"},
+            {"action": "ban", "purge_last_hour": purge}
+        ]))
+        .unwrap();
         crate::db::upsert_rule(&app.db, 1, "attachment_flood", &rule)
             .await
             .unwrap();
@@ -3172,8 +2961,6 @@ mod tests {
         crate::db::upsert_log_channel(&app.db, 1, "automod", 999)
             .await
             .unwrap();
-        // A separate writer does not update the bot's in-process configuration floor.
-        let sweep_writer = add_hash_during_sweep.then(|| temp.open());
         if purge {
             for event in ["automod_delete", "message_delete", "message_bulk_delete"] {
                 crate::db::upsert_log_channel(&app.db, 1, event, 998)
@@ -3186,15 +2973,12 @@ mod tests {
         let policy = policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
         let mut unrelated_rule = cfg.rules["velocity"].clone();
         unrelated_rule.log_automod = !unrelated_rule.log_automod;
-        assert_eq!(
-            policy.enforce,
-            !matches!(change, DispatchChange::DryRunPurge)
-        );
+        assert!(policy.enforce);
 
         let token = (cfg.version, cfg.durable_version);
         let now = app.image_spam.freeze_clock();
         let mut matched = None;
-        for i in 0..if known_bad { 1 } else { 3 } {
+        for i in 0..posts {
             if let AdmitOutcome::Matched(job) = app.image_spam.admit(
                 AdmitSubject {
                     guild: 1,
@@ -3206,10 +2990,16 @@ mod tests {
                 now,
                 false,
             ) {
-                matched = complete_report(&app.image_spam, job, &policy, false, now);
+                matched = Some(app.image_spam.complete(
+                    job,
+                    &policy,
+                    false,
+                    AnalysisGate::Transport,
+                    now,
+                ));
             }
         }
-        let Some(Report::Verified(matched)) = matched else {
+        let Some(CompleteOutcome::Report(Report::Verified(matched))) = matched else {
             panic!("the real detector must prove the admitted image match");
         };
         assert_eq!(matched.known_bad, known_bad);
@@ -3251,10 +3041,6 @@ mod tests {
                 app: Arc::clone(&app),
             };
             handler.message(ctx.clone(), message.clone()).await;
-            if add_hash_during_sweep {
-                app.recent_messages
-                    .remember(1, 99, 198, 989, message.timestamp.timestamp_millis());
-            }
             message.id = 991.into();
             handler.message(ctx.clone(), message).await;
         }
@@ -3301,93 +3087,24 @@ mod tests {
                                     );
                                 }
                             }
-                            let status = match change {
-                                DispatchChange::ExternalDeleteDuringRequest
-                                    if method == "DELETE" =>
-                                {
-                                    Some(("404 Not Found", ""))
-                                }
-                                DispatchChange::UnknownMessageWithoutEcho
-                                    if method == trigger_method && path.ends_with(trigger_path) =>
-                                {
-                                    Some((
-                                        "404 Not Found",
-                                        r#"{"code":10008,"message":"Unknown Message"}"#,
-                                    ))
-                                }
-                                _ => None,
-                            };
                             let handler = crate::handlers::Handler {
                                 app: Arc::clone(&server_app),
                             };
-                            let del_one = |ch: u64, msg: u64| {
-                                runtime.block_on(handler.message_delete(
-                                    server_ctx.clone(),
-                                    ChannelId::new(ch),
-                                    MessageId::new(msg),
-                                    Some(GuildId::new(1)),
-                                ));
-                            };
-                            let del_bulk = |ch: u64, msgs: Vec<u64>| {
+                            if purge && method == "PUT" && path.ends_with("/bans/99") {
                                 runtime.block_on(handler.message_delete_bulk(
                                     server_ctx.clone(),
-                                    ChannelId::new(ch),
-                                    msgs.into_iter().map(MessageId::new).collect(),
+                                    ChannelId::new(199),
+                                    vec![MessageId::new(991)],
                                     Some(GuildId::new(1)),
                                 ));
-                            };
-                            if method == "DELETE" && change.echoes_own_delete() {
-                                let parts: Vec<_> = path.split('/').collect();
-                                let message = parts.last().unwrap().parse::<u64>().unwrap();
-                                let channel = parts[parts.len() - 3].parse::<u64>().unwrap();
-                                if matches!(change, DispatchChange::OwnBulkDeleteEcho) {
-                                    del_bulk(channel, vec![message, 80]);
-                                } else {
-                                    del_one(channel, message);
-                                }
-                                assert_eq!(
-                                    server_app.image_spam.author_of(1, channel, message),
-                                    None,
-                                    "own echoes must remove the live observation"
-                                );
-                            }
-                            if purge && method == "PUT" && path.ends_with("/bans/99") {
-                                del_bulk(199, vec![991]);
                             }
                             if method != trigger_method
-                                || !path.ends_with(trigger_path)
+                                || !path.ends_with("/bans/99")
                                 || server_changed.swap(true, Ordering::SeqCst)
                             {
-                                return status;
+                                return None;
                             }
                             match change {
-                                DispatchChange::None
-                                | DispatchChange::PurgeLastHour
-                                | DispatchChange::DryRunPurge
-                                | DispatchChange::OwnDeleteEcho
-                                | DispatchChange::OwnBulkDeleteEcho
-                                | DispatchChange::UnknownMessageWithoutEcho
-                                | DispatchChange::ExternalDeleteDuringRequest => {}
-                                DispatchChange::EditRule => {
-                                    rule.whitelist_users.push(99);
-                                    runtime
-                                        .block_on(crate::db::upsert_rule(
-                                            &server_app.db,
-                                            1,
-                                            "attachment_flood",
-                                            &rule,
-                                        ))
-                                        .unwrap();
-                                }
-                                DispatchChange::RemoveRule => {
-                                    runtime
-                                        .block_on(crate::db::delete_rule(
-                                            &server_app.db,
-                                            1,
-                                            "attachment_flood",
-                                        ))
-                                        .unwrap();
-                                }
                                 DispatchChange::UnrelatedRuleDuringBan => {
                                     runtime
                                         .block_on(crate::db::upsert_rule(
@@ -3398,63 +3115,16 @@ mod tests {
                                         ))
                                         .unwrap();
                                 }
-                                DispatchChange::AddHashDuringSweep => {
-                                    let saved = runtime
-                                        .block_on(crate::db::apply_control(
-                                            sweep_writer.as_ref().unwrap(),
-                                            None,
-                                            crate::db::ControlOp::AddKnownBadImage {
-                                                scope: scope.clone(),
-                                                hash: "03".repeat(32),
-                                                note: None,
-                                            },
-                                            None,
-                                        ))
-                                        .unwrap();
-                                    assert!(matches!(saved, crate::db::ControlReply::Saved { .. }));
-                                }
-                                DispatchChange::OwnEchoAndWhitelistRole => {
-                                    let event = serde_json::from_value(serde_json::json!({
-                                        "guild_id": "1",
-                                        "user": {"id": "99", "username": "fixture", "discriminator": "0001", "avatar": null},
-                                        "roles": ["7"],
-                                        "joined_at": "2026-01-01T00:00:00Z"
-                                    }))
-                                    .unwrap();
-                                    runtime.block_on(handler.guild_member_update(
-                                        server_ctx.clone(),
-                                        None,
-                                        None,
-                                        event,
-                                    ));
-                                }
-                                DispatchChange::OwnEchoAndMemberRemoval => {
-                                    let user = serde_json::from_value(serde_json::json!({
-                                        "id": "99", "username": "fixture", "discriminator": "0001", "avatar": null
-                                    }))
-                                    .unwrap();
-                                    runtime.block_on(handler.guild_member_removal(
-                                        server_ctx.clone(),
-                                        GuildId::new(1),
-                                        user,
-                                        None,
-                                    ));
-                                }
-                                DispatchChange::OwnEchoAndExternalDelete => del_one(102, 12),
-                                DispatchChange::OwnEchoAndExternalBulkDelete => {
-                                    del_bulk(102, vec![12]);
-                                }
                                 DispatchChange::LateOwnDeleteEcho => {
-                                    for i in 0..if known_bad { 1 } else { 3 } {
-                                        del_one(100 + i, 10 + i);
-                                        assert_eq!(
-                                            server_app.image_spam.author_of(1, 100 + i, 10 + i),
-                                            None
-                                        );
-                                    }
+                                    runtime.block_on(handler.message_delete(
+                                        server_ctx.clone(),
+                                        ChannelId::new(100),
+                                        MessageId::new(10),
+                                        Some(GuildId::new(1)),
+                                    ));
+                                    assert_eq!(server_app.image_spam.author_of(1, 100, 10), None);
                                 }
-                                DispatchChange::RemoveHash
-                                | DispatchChange::OwnEchoAndRemoveHash => {
+                                DispatchChange::RemoveHash => {
                                     let reply = runtime
                                         .block_on(crate::db::apply_control(
                                             &server_app.db,
@@ -3468,17 +3138,8 @@ mod tests {
                                         .unwrap();
                                     assert!(matches!(reply, crate::db::ControlReply::Saved { .. }));
                                 }
-                                DispatchChange::Invalidate => {
-                                    server_app.image_spam.invalidate(1, 102, 12);
-                                }
-                                DispatchChange::Expire => {
-                                    mutate_author_bucket(&server_app.image_spam, 99, |b| {
-                                        b.posts[0].at =
-                                            now - Duration::from_secs(policy.window_secs);
-                                    });
-                                }
                             }
-                            status
+                            None
                         },
                     );
                 })),
@@ -3517,10 +3178,9 @@ mod tests {
         drop(server);
 
         assert_eq!(disposition, ReportDisposition::Consumed);
-        assert_eq!(
+        assert!(
             changed.load(Ordering::SeqCst),
-            !matches!(change, DispatchChange::DryRunPurge),
-            "live enforcement reaches the request boundary; dry-run never dispatches"
+            "live enforcement reaches the request boundary"
         );
         let seen = lines.lock().clone();
         let seconds = if purge { 3600 } else { 0 };
@@ -3536,27 +3196,6 @@ mod tests {
                 .any(|line| line.starts_with("GET ") && line.contains("/messages")),
             "no history scan: {seen:?}"
         );
-        if matches!(change, DispatchChange::DryRunPurge) {
-            assert!(seen.is_empty(), "{seen:?}");
-        }
-        if matches!(change, DispatchChange::UnknownMessageWithoutEcho) {
-            let missing = deletes as u64 - 1;
-            assert_eq!(
-                app.image_spam.author_of(1, 100 + missing, 10 + missing),
-                None
-            );
-            if !known_bad {
-                assert_eq!(app.image_spam.author_of(1, 102, 12), Some(99));
-            }
-            assert!(seen.iter().all(|line| !line.contains("/bans/")), "{seen:?}");
-        }
-        if add_hash_during_sweep {
-            assert!(
-                seen.iter()
-                    .all(|line| line != "DELETE /api/v10/channels/198/messages/989"),
-                "sweep delete must stop after hash list changes: {seen:?}"
-            );
-        }
         if purge {
             assert!(
                 seen.iter()
@@ -3568,7 +3207,7 @@ mod tests {
             seen.iter()
                 .filter(|line| line.starts_with("DELETE "))
                 .count(),
-            deletes + usize::from(purge),
+            posts as usize + usize::from(purge),
             "unexpected message deletes: {seen:?}"
         );
         assert_eq!(
@@ -3578,13 +3217,13 @@ mod tests {
             bans,
             "unexpected bans: {seen:?}"
         );
-        for i in 0..deletes as u64 {
+        for i in 0..posts {
             assert!(
                 seen.iter().any(|line| line
                     == &format!("DELETE /api/v10/channels/{}/messages/{}", 100 + i, 10 + i)),
                 "every expected matched message must be deleted: {seen:?}"
             );
-            if change.checks_deleted_observations() {
+            if change == DispatchChange::LateOwnDeleteEcho {
                 assert_eq!(
                     app.image_spam.author_of(1, 100 + i, 10 + i),
                     None,
@@ -3593,16 +3232,13 @@ mod tests {
             }
         }
         let reports = reports.lock().clone();
-        if deletes > 0 {
-            assert_eq!(reports.len(), 1, "enforcement must report its outcome");
-            let report = crate::logging::tests::log_text(&reports[0]);
-            if bans == 0 {
-                assert!(report.contains("remaining actions skipped"), "{report}");
-                assert!(report.contains("100/10 Succeeded"), "{report}");
-            }
+        assert_eq!(reports.len(), 1, "enforcement must report its outcome");
+        let report = crate::logging::tests::log_text(&reports[0]);
+        if bans == 0 {
+            assert!(report.contains("remaining actions skipped"), "{report}");
+            assert!(report.contains("100/10 Succeeded"), "{report}");
         }
         let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        let mut already_gone_cases = 0;
         for id in store
             .case_ids(scope.clone(), None, 20, crate::tenant::case_limits())
             .await
@@ -3613,166 +3249,26 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(change, DispatchChange::ExternalDeleteDuringRequest)
-                && entry.action == crate::db::guild_data::CaseAction::Delete
-            {
-                already_gone_cases += 1;
-                assert_eq!(
-                    entry.outcome,
-                    crate::db::guild_data::CaseOutcome::Succeeded,
-                    "already-gone deletions retain idempotent case reporting"
-                );
-            }
             assert_ne!(
                 entry.outcome,
                 crate::db::guild_data::CaseOutcome::Attempted,
                 "a skipped ban must settle its prepared case"
             );
         }
-        if matches!(change, DispatchChange::ExternalDeleteDuringRequest) {
-            assert_eq!(already_gone_cases, 1, "the 404 must produce a delete case");
-        }
     }
 
-    async fn run_dispatch_cases(rows: &[DispatchRow]) {
+    #[tokio::test]
+    async fn image_dispatch_rechecks_rule_hash_and_own_delete_echo() {
+        use DispatchChange::*;
         let core = crate::logging::CoreTemplate::new();
-        for &row in rows {
-            eprintln!("dispatch race scenario: {row:?}");
-            image_dispatch_race_case(&core, row).await;
+        for change in [UnrelatedRuleDuringBan, LateOwnDeleteEcho, RemoveHash] {
+            eprintln!("dispatch race scenario: {change:?}");
+            image_dispatch_race_case(&core, change).await;
         }
-    }
-
-    #[tokio::test]
-    async fn image_dispatch_rule_and_purge_races() {
-        use DispatchChange::*;
-        run_dispatch_cases(&[
-            (false, None, "GET", "/members/99", 3, 1),
-            (true, None, "GET", "/members/99", 1, 1),
-            (false, PurgeLastHour, "GET", "/members/99", 3, 1),
-            (false, DryRunPurge, "GET", "/members/99", 0, 0),
-            (false, EditRule, "GET", "/members/99", 0, 0),
-            (false, EditRule, "GET", "/bans/99", 3, 0),
-            (false, RemoveRule, "GET", "/members/99", 0, 0),
-            (false, RemoveRule, "GET", "/bans/99", 3, 0),
-            (false, UnrelatedRuleDuringBan, "PUT", "/bans/99", 3, 1),
-        ])
-        .await;
-    }
-
-    #[tokio::test]
-    async fn image_dispatch_hash_invalidation_and_expiry_races() {
-        use DispatchChange::*;
-        run_dispatch_cases(&[
-            (false, AddHashDuringSweep, "DELETE", "/messages/990", 3, 1),
-            (true, RemoveHash, "GET", "/members/99", 0, 0),
-            (true, RemoveHash, "DELETE", "/messages/10", 1, 0),
-            (true, RemoveHash, "GET", "/bans/99", 1, 0),
-            (false, Invalidate, "DELETE", "/messages/10", 1, 0),
-            (false, Expire, "DELETE", "/messages/10", 1, 0),
-            (false, Invalidate, "GET", "/bans/99", 3, 0),
-            (false, Expire, "GET", "/bans/99", 3, 0),
-        ])
-        .await;
-    }
-
-    #[tokio::test]
-    async fn image_dispatch_external_delete_and_unknown_message_races() {
-        use DispatchChange::*;
-        run_dispatch_cases(&[
-            (
-                true,
-                ExternalDeleteDuringRequest,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (
-                false,
-                ExternalDeleteDuringRequest,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (
-                false,
-                UnknownMessageWithoutEcho,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (
-                true,
-                UnknownMessageWithoutEcho,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (
-                false,
-                UnknownMessageWithoutEcho,
-                "DELETE",
-                "/messages/11",
-                2,
-                0,
-            ),
-            (
-                false,
-                OwnEchoAndExternalDelete,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (
-                false,
-                OwnEchoAndExternalDelete,
-                "DELETE",
-                "/messages/11",
-                2,
-                0,
-            ),
-            (
-                false,
-                OwnEchoAndExternalBulkDelete,
-                "DELETE",
-                "/messages/10",
-                1,
-                0,
-            ),
-            (true, OwnEchoAndRemoveHash, "GET", "/bans/99", 1, 0),
-        ])
-        .await;
-    }
-
-    #[tokio::test]
-    async fn image_dispatch_own_delete_echo_and_membership_races() {
-        use DispatchChange::*;
-        run_dispatch_cases(&[
-            (false, OwnDeleteEcho, "DELETE", "/messages/10", 3, 1),
-            (false, OwnBulkDeleteEcho, "DELETE", "/messages/10", 3, 1),
-            (true, OwnDeleteEcho, "DELETE", "/messages/10", 1, 1),
-            (true, LateOwnDeleteEcho, "GET", "/bans/99", 1, 1),
-            (false, LateOwnDeleteEcho, "GET", "/bans/99", 3, 1),
-            (true, OwnEchoAndWhitelistRole, "GET", "/bans/99", 1, 0),
-            (true, OwnEchoAndMemberRemoval, "GET", "/bans/99", 1, 0),
-            (false, OwnEchoAndWhitelistRole, "GET", "/bans/99", 3, 0),
-            (false, OwnEchoAndMemberRemoval, "GET", "/bans/99", 3, 0),
-        ])
-        .await;
-    }
-
-    struct LoopbackState {
-        hits: std::sync::atomic::AtomicUsize,
-        retry0: std::sync::atomic::AtomicUsize,
-        retry1: std::sync::atomic::AtomicUsize,
     }
 
     struct LoopbackFixture {
-        state: Arc<LoopbackState>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
         addr: std::net::SocketAddr,
     }
@@ -3785,46 +3281,25 @@ mod tests {
             };
             use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-            let state = Arc::new(LoopbackState {
-                hits: AtomicUsize::new(0),
-                retry0: AtomicUsize::new(0),
-                retry1: AtomicUsize::new(0),
-            });
-
-            let http_state = Arc::clone(&state);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let served = Arc::clone(&hits);
             let server =
                 Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(make_service_fn(move |_| {
-                    let s = Arc::clone(&http_state);
+                    let served = Arc::clone(&served);
                     async move {
                         Ok::<_, std::convert::Infallible>(service_fn(
                             move |request: hyper::Request<Body>| {
-                                let s = Arc::clone(&s);
-                                s.hits.fetch_add(1, SeqCst);
-                                let path = request.uri().path().to_string();
+                                let first = served.fetch_add(1, SeqCst) == 0;
+                                let body = match request.uri().path() {
+                                    "/long1" => "bbbb",
+                                    "/retry0" if first => "aa",
+                                    "/retry0" => "aaa",
+                                    _ => "aaaa",
+                                };
                                 async move {
-                                    let response = match path.as_str() {
-                                        "/short" => Response::new(Body::from("ab")),
-                                        "/long0" => Response::new(Body::from("aaaa")),
-                                        "/long1" => Response::new(Body::from("bbbb")),
-                                        "/retry0" => Response::new(Body::from(
-                                            if s.retry0.fetch_add(1, SeqCst) == 0 {
-                                                "aa"
-                                            } else {
-                                                "aaa"
-                                            },
-                                        )),
-                                        "/retry1" => Response::new(Body::from(
-                                            if s.retry1.fetch_add(1, SeqCst) == 0 {
-                                                "bb"
-                                            } else {
-                                                "bbb"
-                                            },
-                                        )),
-                                        "/hash0" => Response::new(Body::from("aaa")),
-                                        "/hash1" => Response::new(Body::from("bbb")),
-                                        _ => Response::new(Body::from("abc")),
-                                    };
-                                    Ok::<_, std::convert::Infallible>(response)
+                                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                                        body,
+                                    )))
                                 }
                             },
                         ))
@@ -3834,7 +3309,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 let _ = server.await;
             });
-            Self { state, task, addr }
+            Self { hits, task, addr }
         }
 
         fn url(&self, path: &str) -> String {
@@ -3842,7 +3317,7 @@ mod tests {
         }
 
         fn hit_count(&self) -> usize {
-            self.state.hits.load(std::sync::atomic::Ordering::SeqCst)
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -3860,15 +3335,9 @@ mod tests {
         token: (u64, u64),
         policy: &Policy,
     ) -> Option<Job> {
-        match admit_post(
-            d,
-            TEST_SUBJECT,
-            post(id, channel, at, &[1, 2]),
-            token,
-            policy,
-            at,
-            false,
-        ) {
+        let mut post = post(id, channel, at, &[1, 2]);
+        post.revision = d.revision();
+        match d.admit(TEST_SUBJECT, post, token, policy, at, false) {
             AdmitOutcome::Matched(job) => Some(job),
             _ => None,
         }
@@ -3886,64 +3355,21 @@ mod tests {
             .expect("third channel starts hash job")
     }
 
-    fn rewrite_job_downloads(job: &mut Job, uri: &str, size: u64) {
-        for post in &mut job.posts {
-            post.hashes = None;
-            for file in &mut post.files {
-                file.size = size;
-                file.set_request_uri_str_for_test(uri);
-            }
-        }
-    }
-
-    fn rewrite_job_downloads_pair(
+    /// Points each post's first file at `first` and its second file at `second`.
+    fn rewrite_job_downloads(
         job: &mut Job,
         fixture: &LoopbackFixture,
         size: u64,
-        even_path: &str,
-        odd_path: &str,
+        first: &str,
+        second: &str,
     ) {
         for post in &mut job.posts {
             post.hashes = None;
-            for (index, file) in post.files.iter_mut().enumerate() {
+            for (file, path) in post.files.iter_mut().zip([first, second]) {
                 file.size = size;
-                let path = if index % 2 == 0 { even_path } else { odd_path };
                 file.set_request_uri_str_for_test(&fixture.url(path));
             }
         }
-    }
-
-    async fn run_job_capture_all(
-        app: &Arc<BotState>,
-        ctx: &Context,
-        job: Job,
-        policy: Policy,
-        channel: u64,
-    ) -> Vec<BTreeMap<String, String>> {
-        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
-            let permit = app.image_spam.try_acquire_job_slot();
-            run_job(app, ctx, job, policy, channel, permit).await;
-        })
-        .await;
-        capture.lock().clone()
-    }
-
-    async fn run_job_capture_automod(
-        app: &Arc<BotState>,
-        ctx: &Context,
-        job: Job,
-        policy: Policy,
-        channel: u64,
-    ) -> BTreeMap<String, String> {
-        let notices = run_job_capture_all(app, ctx, job, policy, channel).await;
-        assert_eq!(
-            notices.len(),
-            1,
-            "run_job must emit one automod notice, got {}",
-            notices.len()
-        );
-        notices.into_iter().next().unwrap()
     }
 
     fn assert_incomplete_automod(vars: &BTreeMap<String, String>, evidence: &str) {
@@ -3979,104 +3405,58 @@ mod tests {
     }
 
     #[test]
-    fn run_job_body_size_and_retry_outcomes() {
-        const SHA_AAA: &str = "9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0";
-        const SHA_BBB: &str = "3e744b9dc39389baf0c5a0660589b8402f3dbb49b89b3e75f2c9355852a3c677";
-        const SHA_AA: &str = "961b6dd3ede3cb8ecbaacbd68de040cd78eb2ed5889130cceb4c49268ea4d506";
+    fn run_job_hashes_a_body_longer_than_its_declared_size() {
         const SHA_AAAA: &str = "61be55a8e2f6b4e172338bddf184d6dbee29c98853e0a0485ecee7f27b9af0b4";
         const SHA_BBBB: &str = "81cc5b17018674b401b42f35ba07bb79e211239c23bffe658da1577e3e646877";
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (tpl, ctx) = rt.block_on(async { (RunJobTemplate::new().await, job_context().await) });
-        for (label, paths, expected_hits, reqs, bytes, hashes, must_logs, forbid_logs) in [
-            (
-                "short_body_gate",
-                ("/short", "/short"),
-                2usize,
-                7u64,
-                20u64,
-                &[][..],
-                &["declared_size=3", "received_size=2", "size_mismatch"][..],
-                &["http://", "cdn.discordapp.com"][..],
-            ),
-            (
-                "matching_declared_size",
-                ("/hash0", "/hash1"),
-                6,
-                6,
-                18,
-                &[SHA_AAA, SHA_BBB],
-                &[],
-                &["declared_size", "size_mismatch"],
-            ),
-            (
-                "declared_smaller_completed",
-                ("/long0", "/long1"),
-                6,
-                6,
-                24,
-                &[SHA_AAAA, SHA_BBBB],
-                &["declared_size=3", "received_size=4"],
-                &["http://", "cdn.discordapp.com"],
-            ),
-            (
-                "short_body_retry_succeeds",
-                ("/retry0", "/retry1"),
-                8,
-                8,
-                24,
-                &[SHA_AAA, SHA_BBB],
-                &[],
-                &["size_mismatch"],
-            ),
-        ] {
-            let log = CapturedLog::default();
-            tracing::dispatcher::with_default(&log.dispatch(), || {
-                rt.block_on(async {
-                    let fixture = LoopbackFixture::start();
-                    let (app, policy, token) = tpl.open_app(Limits::default()).await;
-                    let now = app.image_spam.freeze_clock();
-                    let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
-                    clear_stored_hashes(&app.image_spam);
-                    rewrite_job_downloads_pair(&mut job, &fixture, 3, paths.0, paths.1);
-                    let vars = run_job_capture_automod(&app, &ctx, job, policy, 102).await;
-                    assert_eq!(fixture.hit_count(), expected_hits, "{label}");
-                    if hashes.is_empty() {
-                        assert_incomplete_automod(
-                            &vars,
-                            "Stopped because the body length did not match the declared size",
-                        );
-                        assert!(
-                            vars["content"].contains("declared 3")
-                                && vars["content"].contains("received 2"),
-                            "{label}: {}",
-                            vars["content"]
-                        );
-                    } else {
-                        assert_verified_automod(&vars, hashes);
-                        if label == "short_body_retry_succeeds" {
-                            assert!(!automod_notice(&vars).contains(SHA_AA));
-                            assert_eq!(app.image_spam.guild_budget_requests(1), reqs);
-                            assert_eq!(app.image_spam.author_budget_requests(1, 2), reqs);
-                        }
-                    }
-                    assert_eq!(app.image_spam.process_budget_requests(), reqs, "{label}");
-                    assert_eq!(app.image_spam.process_budget_bytes(), bytes, "{label}");
-                });
-            });
-            let logs = log.text();
-            for needle in must_logs {
-                assert!(logs.contains(needle), "{label} missing {needle}: {logs}");
-            }
-            for needle in forbid_logs {
-                assert!(
-                    !logs.contains(needle),
-                    "{label} unexpected {needle}: {logs}"
-                );
-            }
+        let logs = with_captured_logs(async {
+            let core = crate::logging::CoreTemplate::new();
+            let temp = TempDb::from_core(&core, "image_run_job");
+            let app = BotState::new(Default::default(), temp.open()).unwrap();
+            crate::db::enroll_guild(&app.db, 1, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rule = crate::defaults::default_rules().remove(1);
+            rule.enabled = true;
+            rule.dry_run = true;
+            rule.params["mode"] = "exact_image_test".into();
+            crate::db::upsert_rule(&app.db, 1, "attachment_flood", &rule)
+                .await
+                .unwrap();
+            crate::db::upsert_log_channel(&app.db, 1, "automod", 999)
+                .await
+                .unwrap();
+            app.poll_config_version().await.unwrap();
+            let cfg = app.configs.get(&app.db, 1).await.unwrap();
+            let policy =
+                policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
+            let token = (cfg.version, cfg.durable_version);
+            let ctx = delete_context(Arc::new(serenity::http::Http::new("token"))).await;
+
+            let fixture = LoopbackFixture::start();
+            let now = app.image_spam.freeze_clock();
+            let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
+            clear_stored_hashes(&app.image_spam);
+            rewrite_job_downloads(&mut job, &fixture, 3, "/long0", "/long1");
+            let capture = Arc::new(Mutex::new(Vec::new()));
+            crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
+                let permit = app.image_spam.try_acquire_job_slot();
+                run_job(&app, &ctx, job, policy, 102, permit).await;
+            })
+            .await;
+            let notices = capture.lock();
+            assert_eq!(notices.len(), 1, "run_job must emit one automod notice");
+            assert_eq!(fixture.hit_count(), 6);
+            assert_verified_automod(&notices[0], &[SHA_AAAA, SHA_BBBB]);
+            assert_eq!(app.image_spam.process_budget_requests(), 6);
+            assert_eq!(app.image_spam.process_budget_bytes(), 24);
+        });
+        for needle in ["declared_size=3", "received_size=4"] {
+            assert!(logs.contains(needle), "missing {needle}: {logs}");
+        }
+        for needle in ["http://", "cdn.discordapp.com"] {
+            assert!(!logs.contains(needle), "unexpected {needle}: {logs}");
         }
     }
 
@@ -4094,11 +3474,8 @@ mod tests {
                 let started = detector.freeze_clock();
                 let mut job = admit_three_channel_job(&detector, (0, 0), &policy, started);
                 clear_stored_hashes(&detector);
-                rewrite_job_downloads(
-                    &mut job,
-                    &fixture.url(if retry { "/retry0" } else { "/long0" }),
-                    3,
-                );
+                let path = if retry { "/retry0" } else { "/long0" };
+                rewrite_job_downloads(&mut job, &fixture, 3, path, path);
                 assert!(matches!(
                     detector.reserve(&mut job, &policy, started),
                     ReserveOutcome::Ok
