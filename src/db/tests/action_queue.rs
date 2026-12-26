@@ -72,7 +72,7 @@ async fn claims_are_exclusive_and_execution_is_consumed_once() {
             .is_empty()
     );
     // A pruned request stays used, even when retention is raised afterwards.
-    let later = chrono::Utc::now().timestamp() + 8 * 86_400;
+    let later = 4_102_444_800; // 2100-01-01, long after the real finish time
     let pruned = prune_bot_action_history(&f.db, later, Limits::default());
     assert_eq!(pruned.await.unwrap(), 1);
     let longer = Limits {
