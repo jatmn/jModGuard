@@ -441,15 +441,6 @@ mod store_access {
             &self.db
         }
 
-        #[cfg(test)]
-        pub(super) fn test_db_mut(&mut self) -> &mut Db {
-            &mut self.db
-        }
-
-        pub(super) fn db_path(&self) -> &std::path::Path {
-            self.db.path()
-        }
-
         pub fn capacity_runtime_status(&self) -> crate::db::CapacityRuntimeStatus {
             self.db.capacity_runtime_status()
         }
@@ -610,15 +601,6 @@ mod store_access {
             self.db
                 .with_conn(move |conn| f(&SnapshotMaintenanceConn { conn }))
                 .await
-        }
-
-        #[cfg(any(test, feature = "test-support"))]
-        pub(super) async fn with_test_write_conn<T, F>(&self, f: F) -> Result<T>
-        where
-            F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-            T: Send + 'static,
-        {
-            self.db.with_conn(f).await
         }
     }
 }

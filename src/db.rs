@@ -1980,13 +1980,6 @@ fn note_writable_open() {
 }
 
 #[cfg(test)]
-pub(crate) fn test_mark_connection_pool_remote(db: &mut Db) {
-    Arc::get_mut(&mut db.connections)
-        .expect("connection pool must be uniquely owned in this test")
-        .remote = true;
-}
-
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) use updates::tests::{TempDb, test_observation, test_release};

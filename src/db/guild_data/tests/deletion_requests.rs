@@ -1,5 +1,4 @@
 use super::cases::data;
-use super::tenant_logs::scope;
 use super::*;
 
 const SUBJECT: i64 = 4_242_424_242;
@@ -14,13 +13,6 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
-}
-
-async fn ready() -> (Fixture, GuildDataStore, GuildDataScope) {
-    let f = Fixture::new();
-    let (reg, store) = f.shared_store().await;
-    let scope = scope(&f, &store, &reg, 10).await;
-    (f, store, scope)
 }
 
 async fn confirmed(store: &GuildDataStore, scope: &GuildDataScope, subject: i64) -> CaseId {
@@ -186,7 +178,7 @@ fn seed_directory(store: &GuildDataStore, scope: &GuildDataScope) {
 
 #[tokio::test]
 async fn erasure_redacts_cases_history_evidence_and_member_data_for_one_account() {
-    let (_f, store, scope) = ready().await;
+    let (_f, store, scope) = bound_guild_fixture().await;
     // A case filed against the requester, with their excerpt, a reason and a note.
     let about = record(
         &store,
