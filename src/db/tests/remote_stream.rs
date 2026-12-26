@@ -463,14 +463,6 @@ impl HranaFixture {
         }
     }
 
-    pub(in crate::db) async fn delayed_database(
-        path: &std::path::Path,
-        delay: Duration,
-        limit: Duration,
-    ) -> (Self, Db) {
-        Self::backed_database(path, Some(ProviderModel::new(delay, limit)), None).await
-    }
-
     /// Account for each Hrana round trip without charging host scheduling to
     /// the provider lifetime. Paired databases can share one elapsed clock.
     pub(in crate::db) async fn modeled_latency_database(
