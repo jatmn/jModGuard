@@ -526,6 +526,12 @@ async fn queued_ban_completion_keeps_a_later_unban_or_ban() {
             "{race:?}: {rows:?}"
         );
         assert!(*active || deadline.is_none(), "{race:?}: {rows:?}");
+        let next = f.next_expiry(i64::MAX).await;
+        assert_eq!(
+            next.map(|ban| (Some(ban.expires_at), Some(ban.enrollment.id))),
+            active.then(|| (*deadline, job.enrollment_id.clone())),
+            "{race:?}"
+        );
         let later: Vec<_> = other.iter().filter(|r| r.1).collect();
         assert_eq!(later.len(), usize::from(queued_active == Some(false)));
         assert!(later.iter().all(|r| r.3.is_none()), "{race:?}: {rows:?}");

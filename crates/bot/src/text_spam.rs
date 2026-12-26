@@ -1031,14 +1031,10 @@ mod tests {
         for (channel, message) in [(11, 101), (12, 102), (13, 103)] {
             f.post(99, channel, message, 0, 0).await;
         }
-        // The spawned report owns a cloned app until its HTTP work is done.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while Arc::strong_count(&f.handler.app) != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("Gateway text handling must complete");
+        // The report is the last request: enforcement awaits every other one first.
+        tokio::time::timeout(Duration::from_secs(5), f.discord.reported.notified())
+            .await
+            .expect("Gateway text handling must complete");
 
         let mut seen = f.discord.requests.lock().clone();
         seen.sort_unstable();
