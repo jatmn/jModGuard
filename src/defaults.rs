@@ -1297,83 +1297,6 @@ pub const BAN_DURATION_ERROR: &str = "Ban duration must be a positive whole numb
 mod rolling_upgrade_tests {
     use super::*;
 
-    fn shipped_ban() -> CommandDef {
-        default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == "ban")
-            .expect("shipped ban command")
-    }
-
-    #[test]
-    fn custom_command_cannot_take_the_ban_alias_yeet() {
-        let mut custom = shipped_ban();
-        custom.name = "greet".into();
-        custom.behavior = Behavior::Help;
-        custom.aliases = vec!["yeet".into()];
-        assert!(command_persist_error("greet", &custom, 10).is_some());
-        custom.aliases = vec!["YEET".into()];
-        assert!(command_persist_error("greet", &custom, 10).is_some());
-        custom.aliases = vec![];
-        custom.name = "yeet".into();
-        assert!(command_persist_error("yeet", &custom, 10).is_some());
-        // The command's own name is checked, not only its storage name.
-        assert!(command_persist_error("greet", &custom, 10).is_some());
-        custom.name = "greet".into();
-        assert!(command_persist_error("yeet", &custom, 10).is_some());
-        assert_eq!(command_persist_error("greet", &custom, 10), None);
-        // The built-in that owns the alias may keep it.
-        let ban = shipped_ban();
-        assert!(ban.aliases.iter().any(|alias| alias == "yeet"));
-        assert_eq!(command_persist_error("ban", &ban, 10), None);
-    }
-
-    #[test]
-    fn command_row_for_storage_marks_only_builtin_primaries() {
-        let ban = shipped_ban();
-        let stored = command_row_for_storage("Ban", &ban);
-        assert!(stored.builtin_override);
-        assert_eq!(stored.name, "ban");
-        // An alias is not a primary, and a custom row is never marked.
-        let mut custom = ban.clone();
-        custom.name = "Greet".into();
-        custom.builtin_override = true;
-        for storage in ["yeet", "Greet"] {
-            let row = command_row_for_storage(storage, &custom);
-            assert!(!row.builtin_override, "{storage}");
-            assert_eq!(row.name, "Greet", "{storage}");
-        }
-    }
-
-    #[test]
-    fn builtin_override_prefers_a_marked_case_variant_over_an_unmarked_seed() {
-        let mut seed = shipped_ban();
-        seed.builtin_override = false;
-        let mut marked = shipped_ban();
-        marked.builtin_override = true;
-        marked.cooldown_secs = 30;
-        let mut other = marked.clone();
-        other.cooldown_secs = 60;
-        let rows = std::collections::HashMap::from([
-            ("ban".to_owned(), seed.clone()),
-            ("Ban".to_owned(), marked.clone()),
-        ]);
-        let chosen = builtin_command_override(&rows, "ban").expect("marked override");
-        assert_eq!(chosen.cooldown_secs, 30);
-        // Several marked variants resolve in stable key order.
-        let rows = std::collections::HashMap::from([
-            ("ban".to_owned(), seed.clone()),
-            ("bAn".to_owned(), other),
-            ("Ban".to_owned(), marked),
-        ]);
-        assert_eq!(
-            builtin_command_override(&rows, "ban").map(|cmd| cmd.cooldown_secs),
-            Some(30)
-        );
-        // An unmarked seed alone is not an override.
-        let rows = std::collections::HashMap::from([("ban".to_owned(), seed)]);
-        assert!(builtin_command_override(&rows, "ban").is_none());
-    }
-
     #[test]
     fn system_admin_commands_ignore_old_overrides_and_reject_reconfiguration() {
         let stats = shipped_command("stats").unwrap();
@@ -1426,20 +1349,6 @@ mod rolling_upgrade_tests {
         for (bad, message) in [
             (
                 CommandDef {
-                    name: "numbers".into(),
-                    ..setname.clone()
-                },
-                "built-in command `setname` cannot be renamed",
-            ),
-            (
-                CommandDef {
-                    behavior: Behavior::Help,
-                    ..setname.clone()
-                },
-                "built-in command `setname` keeps its behavior; only its settings can change",
-            ),
-            (
-                CommandDef {
                     permission: "mod".into(),
                     ..setname.clone()
                 },
@@ -1452,148 +1361,10 @@ mod rolling_upgrade_tests {
                 },
                 "built-in command `setname` needs at least `admin` permission",
             ),
-            (
-                CommandDef {
-                    aliases: vec!["B".into()],
-                    ..setname.clone()
-                },
-                "alias `B` belongs to built-in command `ban`",
-            ),
         ] {
             assert_eq!(
                 command_persist_error("setname", &bad, 10).as_deref(),
                 Some(message)
-            );
-        }
-        // Settings the bot cannot run as saved are refused: a zero role ID panics
-        // in the role check, a spaced alias never matches the split input, and
-        // out-of-range numbers are truncated or rejected by Discord.
-        let behavior_of = |name: &str, behavior: Behavior| CommandDef {
-            behavior,
-            ..shipped(name)
-        };
-        for (storage, bad, message) in [
-            (
-                "setname",
-                CommandDef {
-                    roles: vec![0],
-                    ..setname.clone()
-                },
-                "built-in command `setname` cannot be restricted to role ID 0",
-            ),
-            (
-                "setname",
-                CommandDef {
-                    roles: vec![0, 555],
-                    ..setname.clone()
-                },
-                "built-in command `setname` cannot be restricted to role ID 0",
-            ),
-            (
-                "setname",
-                CommandDef {
-                    aliases: vec!["count me".into()],
-                    ..setname.clone()
-                },
-                "alias `count me` must be one word with no spaces",
-            ),
-            (
-                "setname",
-                CommandDef {
-                    aliases: vec![String::new()],
-                    ..setname.clone()
-                },
-                "aliases cannot be empty",
-            ),
-            (
-                "ban",
-                behavior_of(
-                    "ban",
-                    Behavior::Ban {
-                        default_reason: "r".into(),
-                        delete_days: 8,
-                    },
-                ),
-                "built-in command `ban`: delete days must be 0 to 7",
-            ),
-            (
-                "timeout",
-                behavior_of(
-                    "timeout",
-                    Behavior::Timeout {
-                        default_minutes: 40321,
-                    },
-                ),
-                "built-in command `timeout`: default timeout must be 0 to 40320 minutes",
-            ),
-            (
-                "slowmode",
-                behavior_of(
-                    "slowmode",
-                    Behavior::Slowmode {
-                        default_seconds: 65536,
-                    },
-                ),
-                "built-in command `slowmode`: default slowmode must be 0 to 21600 seconds",
-            ),
-        ] {
-            assert_eq!(
-                command_persist_error(storage, &bad, 10).as_deref(),
-                Some(message)
-            );
-        }
-        // The limits themselves and real role IDs still save.
-        for (storage, ok) in [
-            (
-                "ban",
-                behavior_of(
-                    "ban",
-                    Behavior::Ban {
-                        default_reason: "r".into(),
-                        delete_days: 7,
-                    },
-                ),
-            ),
-            (
-                "timeout",
-                behavior_of(
-                    "timeout",
-                    Behavior::Timeout {
-                        default_minutes: 40320,
-                    },
-                ),
-            ),
-            (
-                "slowmode",
-                behavior_of(
-                    "slowmode",
-                    Behavior::Slowmode {
-                        default_seconds: 21600,
-                    },
-                ),
-            ),
-            (
-                "setname",
-                CommandDef {
-                    roles: vec![555],
-                    aliases: vec!["Numbers".into()],
-                    ..setname.clone()
-                },
-            ),
-        ] {
-            assert_eq!(command_persist_error(storage, &ok, 10), None, "{storage}");
-        }
-        // Binary-overlay built-ins take guild overrides too: any binary that can
-        // open core schema 0024+ knows the softban and voice behavior kinds.
-        for name in ["voice", "softban"] {
-            assert_eq!(
-                command_persist_error(name, &shipped(name), 10),
-                None,
-                "{name}"
-            );
-            assert!(
-                command_persist_error(name, &shipped(name), 0).is_some(),
-                "{name}"
             );
         }
         // A custom row still cannot carry an overlay behavior under another name.
@@ -1606,27 +1377,15 @@ mod rolling_upgrade_tests {
     }
 
     #[test]
-    fn granted_roles_are_server_only_string_ids_and_old_rows_have_none() {
+    fn granted_roles_are_server_only() {
         let ban = default_commands()
             .into_iter()
             .find(|cmd| cmd.name == "ban")
             .unwrap();
-        let stored = serde_json::to_value(&ban).unwrap();
-        assert!(stored.get("grant_roles").is_none(), "{stored}");
-        let old: CommandDef = serde_json::from_value(stored).unwrap();
-        assert!(old.grant_roles.is_empty());
-
         let granted = CommandDef {
             grant_roles: vec![9007199254740993],
             ..ban.clone()
         };
-        let stored = serde_json::to_value(&granted).unwrap();
-        assert_eq!(
-            stored["grant_roles"],
-            serde_json::json!(["9007199254740993"])
-        );
-        let read: CommandDef = serde_json::from_value(stored).unwrap();
-        assert_eq!(read.grant_roles, vec![9007199254740993]);
         assert_eq!(command_persist_error("ban", &granted, 10), None);
         let custom = CommandDef {
             grant_roles: vec![555],

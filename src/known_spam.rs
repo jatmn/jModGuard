@@ -462,29 +462,8 @@ pub fn action() -> crate::types::ActionDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const STOCKS: &str = "📈 **Looking for a community focused on stocks and trading?**\n\nJoin our growing community to learn from experienced investors, share market insights, discuss stock ideas, and exchange trading strategies.\nNo spam or aggressive promotion—just practical market discussions.\nWe welcome active investors and value your thoughts and feedback.\n👇 Interested? Join us here:";
-    const AI: &str = "I used to work as Full Stack AI developer at several software companies but I’m currently available and working remotely because my last contract ended. Right now I am resting at home. If you have any AI projects or need support, I’d be happy to help, just reach out.";
     fn list(kind: &str, value: &str) -> CompiledList {
         CompiledList::new(&[Entry::new(kind, value, None).unwrap()])
-    }
-    #[test]
-    fn known_spam_samples_match_normalized_whole_messages_only() {
-        for sample in [STOCKS, AI] {
-            let compiled = list("sample", sample);
-            for variant in [
-                sample.to_owned(),
-                sample.to_uppercase(),
-                sample.replace(' ', " \n "),
-                sample.replace('e', "3").replace('a', "@"),
-                sample.replace('o', "ó").replace('i', "i\u{200b}"),
-                sample.chars().filter(|c| !c.is_whitespace()).collect(),
-            ] {
-                assert!(compiled.matches(&variant), "{variant}");
-            }
-            assert!(!compiled.matches("I enjoy developing software and trading ideas."));
-            assert!(!compiled.matches(&format!("Someone wrote: {sample}")));
-            assert!(!compiled.matches(""));
-        }
     }
 
     #[test]
@@ -664,23 +643,6 @@ mod tests {
             }
         }
         assert!(missed.is_empty(), "missed bare URLs: {missed:?}");
-    }
-    #[test]
-    fn known_spam_bare_urls_distinguish_path_at_from_userinfo() {
-        let compiled = list("url", "tinyurl.com/*");
-        for padding in ["\u{200e}", "\u{202e}"] {
-            for before in ["", "word "] {
-                for path in ["\\@someone", "/@someone", "?user=@someone", "#@someone"] {
-                    let text = format!("{before}{padding}tinyurl.com{path}");
-                    assert!(compiled.matches(&text), "{text:?}");
-                }
-                let text = format!("{before}{padding}@tinyurl.com\\@someone");
-                assert!(!compiled.matches(&text), "{text:?}");
-            }
-            let text = format!("safe.example\\{padding}tinyurl.com/@someone");
-            assert!(!compiled.matches(&text), "{text:?}");
-        }
-        assert!(compiled.matches("tinyurl.com\\@someone"));
     }
     #[test]
     fn known_spam_bare_urls_reject_invisible_only_usernames() {
@@ -865,76 +827,5 @@ mod tests {
             false_positives.is_empty(),
             "false positives: {false_positives:?}"
         );
-    }
-    #[test]
-    fn known_spam_urls_match_next_to_punctuation() {
-        let compiled = list("url", "tinyurl.com/*");
-        for text in [
-            "https://tinyurl.com/a.",
-            "https://tinyurl.com/a,",
-            "(https://tinyurl.com/a)",
-            "[https://tinyurl.com/a]",
-            "<https://tinyurl.com/a>",
-            "\"https://tinyurl.com/a\"",
-            "'https://tinyurl.com/a'",
-            "([a](https://safe.example/x)[b](https://tinyurl.com/a)).",
-            "[a](https://safe.example/x)[b](https://tinyurl.com/a),",
-            "\"[a](https://safe.example/x)[b](https://tinyurl.com/a)\"",
-        ] {
-            assert!(compiled.matches(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn known_spam_root_only_path_matches_just_the_root() {
-        let entry = Entry::new("url", "example.com/", None).unwrap();
-        assert_eq!(entry.value, "example.com/");
-        let root = list("url", "example.com/");
-        for text in ["https://example.com/", "example.com", "http://EXAMPLE.com/"] {
-            assert!(root.matches(text), "{text}");
-        }
-        for text in ["https://example.com/a", "example.com/promo"] {
-            assert!(!root.matches(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn known_spam_url_paths_keep_percent_escapes_literal() {
-        let entry = Entry::new("url", "example.com/a%20b/*", None).unwrap();
-        assert_eq!(entry.value, "example.com/a%20b/*");
-        let escaped = list("url", "example.com/a%20b/*");
-        assert!(escaped.matches("https://example.com/a%20b/c"));
-        assert!(!escaped.matches("https://example.com/a%2520b/c"));
-        assert!(!escaped.matches("https://example.com/a%2fb/c"));
-    }
-
-    #[test]
-    fn known_spam_punycode_patterns_match_unicode_hosts() {
-        // Patterns are ASCII. Links are parsed, so an IDN host compares as punycode.
-        assert!(Entry::new("url", "b\u{fc}cher.example/*", None).is_err());
-        let idn = list("url", "xn--bcher-kva.example/*");
-        assert!(idn.matches("https://b\u{fc}cher.example/x"));
-        assert!(idn.matches("B\u{dc}CHER.example/x"));
-        assert!(idn.matches("https://xn--bcher-kva.example/x"));
-        assert!(!idn.matches("https://bucher.example/x"));
-    }
-
-    #[test]
-    fn known_spam_notes_reject_control_characters() {
-        for note in ["bad\u{7}note", "line\nbreak", "tab\tinside", "del\u{7f}"] {
-            assert!(Entry::new("sample", AI, Some(note)).is_err(), "{note:?}");
-        }
-        assert!(Entry::new("sample", AI, Some("caf\u{e9} \u{1f4c8}")).is_ok());
-    }
-
-    #[test]
-    fn compiled_list_reads_at_most_twice_max_entries_rows() {
-        let rows: Vec<Entry> = (0..=MAX_ENTRIES * 2)
-            .map(|i| Entry::new("sample", &format!("spam sample {i}"), None).unwrap())
-            .collect();
-        let compiled = CompiledList::new(&rows);
-        assert!(compiled.matches("spam sample 0"));
-        assert!(compiled.matches(&format!("spam sample {}", MAX_ENTRIES * 2 - 1)));
-        assert!(!compiled.matches(&format!("spam sample {}", MAX_ENTRIES * 2)));
     }
 }

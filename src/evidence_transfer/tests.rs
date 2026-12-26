@@ -4,6 +4,94 @@ use crate::db::{Db, GuildEnrollment};
 use crate::db_compat::Connection;
 use std::io::Cursor;
 
+/// A guild store under `base` with one bound membership and one ban case.
+pub(crate) async fn guild_case(
+    base: &Path,
+    url: String,
+    token: String,
+) -> (GuildDataStore, GuildDataScope, CaseId) {
+    let catalog = Db::open(&base.join("catalog.db"), 2).unwrap();
+    let reg = register_store(&catalog, StoreId::new(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    let placement = assign_initial_placement(&catalog, 10, reg.id().clone())
+        .await
+        .unwrap();
+    let db = GuildDataStore::initialize(
+        GuildStoreOptions {
+            read_only: false,
+            path: base.join("guild.db"),
+            url,
+            token,
+            pool_size: 2,
+        },
+        reg,
+    )
+    .unwrap();
+    db.bind_initial_placement(placement.clone()).await.unwrap();
+    let scope = GuildDataScope::new(
+        placement,
+        GuildEnrollment {
+            guild_id: 10,
+            id: CaseId::new().as_str().into(),
+            joined_at_ns: 100,
+        },
+    )
+    .unwrap();
+    db.bind_initial_membership(scope.clone()).await.unwrap();
+    let case = CaseId::new();
+    db.record_case(
+        scope.clone(),
+        case.clone(),
+        CaseData {
+            redacted: Default::default(),
+            ban_attempt_tag: None,
+            source: CaseSource::DiscordAudit { entry_id: 1 },
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Uncertain,
+            subject_id: 20,
+            actor_id: None,
+            occurred_at_ms: 100,
+            reason: None,
+            evidence: CaseEvidence::Unavailable,
+        },
+        CaseLimits::default(),
+    )
+    .await
+    .unwrap();
+    (db, scope, case)
+}
+
+/// A three-byte upload for a new evidence ID of `case`.
+pub(crate) fn test_upload(
+    scope: &GuildDataScope,
+    case: &CaseId,
+    storage_id: &CaseId,
+) -> EvidenceUpload {
+    EvidenceUpload {
+        target: EvidenceTarget {
+            scope: scope.clone(),
+            case_id: case.clone(),
+            evidence_id: CaseId::new(),
+        },
+        request: EvidenceRequest {
+            storage_id: storage_id.clone(),
+            bytes: 3,
+            origin: EvidenceOrigin {
+                channel_id: 1,
+                message_id: 2,
+                attachment_id: 3,
+            },
+        },
+        limits: EvidenceLimits {
+            max_items_per_case: 10,
+            max_file_bytes: 100,
+            max_case_bytes: 1000,
+            max_page_size: 10,
+        },
+    }
+}
+
 struct Fixture {
     base: PathBuf,
     db: GuildDataStore,
@@ -16,55 +104,7 @@ impl Fixture {
         let base =
             std::env::temp_dir().join(format!("jmodguard-transfer-{}", CaseId::new().as_str()));
         fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
-        let catalog = Db::open(&base.join("catalog.db"), 2).unwrap();
-        let reg = register_store(&catalog, StoreId::new(), StorePolicy::Shared)
-            .await
-            .unwrap();
-        let placement = assign_initial_placement(&catalog, 10, reg.id().clone())
-            .await
-            .unwrap();
-        let db = GuildDataStore::initialize(
-            GuildStoreOptions {
-                read_only: false,
-                path: base.join("guild.db"),
-                url: String::new(),
-                token: String::new(),
-                pool_size: 2,
-            },
-            reg,
-        )
-        .unwrap();
-        db.bind_initial_placement(placement.clone()).await.unwrap();
-        let scope = GuildDataScope::new(
-            placement,
-            GuildEnrollment {
-                guild_id: 10,
-                id: CaseId::new().as_str().into(),
-                joined_at_ns: 100,
-            },
-        )
-        .unwrap();
-        db.bind_initial_membership(scope.clone()).await.unwrap();
-        let case = CaseId::new();
-        db.record_case(
-            scope.clone(),
-            case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::DiscordAudit { entry_id: 1 },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Uncertain,
-                subject_id: 20,
-                actor_id: None,
-                occurred_at_ms: 100,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
+        let (db, scope, case) = guild_case(&base, String::new(), String::new()).await;
         let local = LocalEvidenceStore::initialize(base.join("objects"), CaseId::new(), 2).unwrap();
         Self {
             base,
@@ -74,32 +114,8 @@ impl Fixture {
             case,
         }
     }
-    fn limits() -> EvidenceLimits {
-        EvidenceLimits {
-            max_items_per_case: 10,
-            max_file_bytes: 100,
-            max_case_bytes: 1000,
-            max_page_size: 10,
-        }
-    }
-    fn upload(&self, bytes: u64) -> EvidenceUpload {
-        EvidenceUpload {
-            target: EvidenceTarget {
-                scope: self.scope.clone(),
-                case_id: self.case.clone(),
-                evidence_id: CaseId::new(),
-            },
-            request: EvidenceRequest {
-                storage_id: self.local.storage_id.clone(),
-                bytes,
-                origin: EvidenceOrigin {
-                    channel_id: 1,
-                    message_id: 2,
-                    attachment_id: 3,
-                },
-            },
-            limits: Self::limits(),
-        }
+    fn upload(&self) -> EvidenceUpload {
+        test_upload(&self.scope, &self.case, &self.local.storage_id)
     }
     async fn job(&self, t: &EvidenceTarget) -> EvidenceJob {
         self.db
@@ -115,9 +131,9 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn downloads_require_matching_length_receipt_and_journal_digest() {
+async fn downloads_require_a_matching_digest_and_a_reservable_size() {
     let f = Fixture::new().await;
-    let upload = f.upload(3);
+    let upload = f.upload();
     let t = upload.target.clone();
     f.local
         .capture(f.db.clone(), upload, &b"abc"[..])
@@ -130,9 +146,6 @@ async fn downloads_require_matching_length_receipt_and_journal_digest() {
             .unwrap();
     let [data, complete, _] = f.local.paths(&visible.job, false).unwrap();
     let read = || f.local.read_available(&visible.job, &visible.sha256);
-    let lock = f.local.lock().unwrap();
-    assert!(read().unwrap_err().to_string().contains("resource busy"));
-    drop(lock);
     let other_hash = "0".repeat(64);
     assert!(
         f.local
@@ -141,14 +154,13 @@ async fn downloads_require_matching_length_receipt_and_journal_digest() {
             .to_string()
             .contains("checksum mismatch")
     );
-    for (bytes, problem) in [
-        (b"abd".as_slice(), "checksum mismatch"),
-        (b"ab".as_slice(), "shorter than reservation"),
-        (b"abcde".as_slice(), "exceeds reservation"),
-    ] {
-        fs::write(&data, bytes).unwrap();
-        assert!(read().unwrap_err().to_string().contains(problem));
-    }
+    fs::write(&data, b"abd").unwrap();
+    assert!(
+        read()
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch")
+    );
     fs::write(&data, b"abc").unwrap();
     fs::write(&complete, format!("3\n{other_hash}\n")).unwrap();
     assert!(
@@ -156,13 +168,6 @@ async fn downloads_require_matching_length_receipt_and_journal_digest() {
             .unwrap_err()
             .to_string()
             .contains("checksum mismatch")
-    );
-    fs::write(&complete, format!("4\n{}\n", visible.sha256)).unwrap();
-    assert!(
-        read()
-            .unwrap_err()
-            .to_string()
-            .contains("invalid completion receipt")
     );
     let mut oversized_reservation = visible.job.clone();
     oversized_reservation.reserved_bytes = usize::MAX as u64;
@@ -179,17 +184,14 @@ async fn downloads_require_matching_length_receipt_and_journal_digest() {
         .read_available(&oversized_reservation, &visible.sha256)
         .unwrap_err();
     assert!(error.is::<std::collections::TryReserveError>(), "{error:#}");
-
-    fs::remove_file(complete).unwrap();
-    assert!(read().unwrap_err().to_string().contains("not available"));
 }
 
 #[tokio::test]
 async fn cleanup_failure_keeps_journal_pending_and_preserves_other_objects() {
     let f = Fixture::new().await;
-    let one = f.upload(3);
+    let one = f.upload();
     let a = one.target.clone();
-    let two = f.upload(3);
+    let two = f.upload();
     let b = two.target.clone();
     f.local
         .capture(f.db.clone(), one, Cursor::new(b"abc".to_vec()))

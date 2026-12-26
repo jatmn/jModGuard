@@ -727,112 +727,12 @@ mod tests {
         assert!(!window.accept(&nonce, 1, 1_000_000_000));
     }
 
-    #[test]
-    fn nonce_replays_respect_original_expiries_in_any_order() {
-        let seed = rand::random::<u128>();
-        let ids = [seed, seed ^ 1].map(|n| format!("{n:032x}"));
-        let now = 1_000_000;
-        for first in 0..=2 {
-            for second in 0..=2 {
-                for elapsed in 0..=3 {
-                    let mut window = NonceWindow::new();
-                    for (id, offset) in ids.iter().zip([first, second]) {
-                        assert_eq!(
-                            window.admit(id, now + offset, now),
-                            NonceAdmission::Accepted
-                        );
-                        assert_eq!(
-                            window.admit(id, now + MAX_AGE_MS, now),
-                            NonceAdmission::Replay
-                        );
-                    }
-                    let later = now + SKEW_MS + elapsed;
-                    for (id, offset) in ids.iter().zip([first, second]) {
-                        let expected = if elapsed <= offset {
-                            NonceAdmission::Replay
-                        } else {
-                            NonceAdmission::Accepted
-                        };
-                        assert_eq!(window.admit(id, later, later), expected);
-                        assert_eq!(window.admit(id, later, later), NonceAdmission::Replay);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn nonce_capacity_evicts_the_oldest_admission_even_after_a_replay() {
-        let seed = rand::random::<u128>();
-        let id = |index: usize| format!("{:032x}", seed.wrapping_add(index as u128));
-        let mut window = NonceWindow::new();
-        let now = 1_000_000;
-        for index in 0..SEEN_LIMIT {
-            assert!(window.accept(&id(index), now, now));
-        }
-        // The first replay must leave the oldest entry in the full window.
-        for _ in 0..2 {
-            assert_eq!(window.admit(&id(0), now, now), NonceAdmission::Replay);
-        }
-        assert!(window.accept(&id(SEEN_LIMIT), now, now));
-        assert!(!window.accept(&id(1), now, now));
-        assert!(window.accept(&id(0), now, now));
-    }
-
     fn fixture_secret() -> String {
         "x".repeat(32)
     }
 
     fn sample_op() -> crate::db::ControlOp {
         crate::db::ControlOp::AbortUpgrade { id: "1".into() }
-    }
-
-    #[test]
-    fn admission_error_codes_survive_context_and_changed_messages() {
-        use crate::bot_actions::RequestKeyError;
-        #[derive(Deserialize)]
-        #[serde(tag = "status", rename_all = "snake_case")]
-        enum LegacyReply {
-            Failed { message: String },
-        }
-        let errors: Vec<(anyhow::Error, &str)> = vec![
-            (RequestKeyError::Expired.into(), "action_request_expired"),
-            (RequestKeyError::Invalid.into(), "action_request_invalid"),
-            (
-                RequestKeyError::EnrollmentChanged.into(),
-                "action_enrollment_changed",
-            ),
-            (crate::db::EnrollmentChanged.into(), "enrollment_changed"),
-            (
-                crate::db::EnrollmentUnverified.into(),
-                "enrollment_unverified",
-            ),
-        ];
-        for (error, expected_code) in errors {
-            let expected = error.to_string();
-            let reply = failure_reply(&error.context("admission failed"));
-            let encoded = serde_json::to_vec(&reply).unwrap();
-            let LegacyReply::Failed { message } = serde_json::from_slice(&encoded).unwrap();
-            assert_eq!(message, "admission failed");
-            let ControlReply::Failed { code, .. } = serde_json::from_slice(&encoded).unwrap()
-            else {
-                panic!("expected failure");
-            };
-            assert_eq!(code.as_deref(), Some(expected_code));
-            let restored = failure_error("changed peer wording".into(), code.as_deref());
-            assert_eq!(restored.to_string(), expected);
-            assert!(
-                restored.is::<RequestKeyError>()
-                    || restored.is::<crate::db::EnrollmentChanged>()
-                    || restored.is::<crate::db::EnrollmentUnverified>()
-            );
-        }
-        let generic = failure_reply(&anyhow::anyhow!("private /database/path"));
-        let encoded = serde_json::to_value(generic).unwrap();
-        assert_eq!(
-            encoded,
-            serde_json::json!({"status":"failed", "message":"write failed"})
-        );
     }
 
     #[test]

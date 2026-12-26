@@ -1988,3 +1988,5 @@ pub(crate) fn test_mark_connection_pool_remote(db: &mut Db) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use updates::tests::{TempDb, test_observation, test_release};

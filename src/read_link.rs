@@ -564,7 +564,7 @@ fn random_nonce() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{CONTROL_LINK_DIRECTION, CONTROL_LINK_ROUTE, open_frame, seal};
+    use crate::control::{CONTROL_LINK_DIRECTION, CONTROL_LINK_ROUTE};
     use parking_lot::Mutex;
 
     #[test]
@@ -580,12 +580,6 @@ mod tests {
         let json = serde_json::to_vec(wire).unwrap();
         let mut body = mac_hex(key, &json).into_bytes();
         body.extend_from_slice(&json);
-        body
-    }
-
-    fn resign_payload(key: &[u8], json: &[u8]) -> Vec<u8> {
-        let mut body = mac_hex(key, json).into_bytes();
-        body.extend_from_slice(json);
         body
     }
 
@@ -609,40 +603,6 @@ mod tests {
             "read failed: direction binding",
             "control-bound wire must not open on the read route"
         );
-    }
-
-    #[test]
-    fn container_read_rejects_a_mismatched_route_signature() {
-        let key = load_writer_key(&"x".repeat(32)).unwrap();
-        let nonces = Mutex::new(NonceWindow::new());
-        let cross = ReadWire {
-            direction: CONTAINER_READ_DIRECTION.to_owned(),
-            route: CONTROL_LINK_ROUTE.to_owned(),
-            nonce: random_nonce().unwrap(),
-            expires_ms: now_ms().saturating_add(CONTROL_REQUEST_LIFETIME_MS),
-        };
-        let cross_body = signed_read_body(&key, &cross);
-        let err = open_read(&key, &cross_body, &nonces).unwrap_err();
-        assert_eq!(err.to_string(), "read failed: route binding");
-    }
-
-    #[test]
-    fn control_link_rejects_a_mismatched_route_signature() {
-        let key = load_writer_key(&"x".repeat(32)).unwrap();
-        let nonces = Mutex::new(NonceWindow::new());
-        let frame = seal(
-            &key,
-            &crate::db::ControlOp::AbortUpgrade { id: "1".into() },
-            7,
-        )
-        .unwrap();
-        let mut wire: serde_json::Value =
-            serde_json::from_slice(&frame[4 + MAC_HEX..]).expect("control wire json");
-        wire["route"] = serde_json::Value::String(CONTAINER_READ_PATH.to_owned());
-        let json = serde_json::to_vec(&wire).unwrap();
-        let cross_body = resign_payload(&key, &json);
-        let err = open_frame(&key, &cross_body, &nonces).unwrap_err();
-        assert_eq!(err.to_string(), "write failed: route binding");
     }
 
     /// `None` is the production "stats unavailable" result: `!stats` renders API

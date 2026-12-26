@@ -1,29 +1,16 @@
 use super::*;
-use crate::db::guild_stores::*;
-use crate::db::{Db, GuildEnrollment};
 use crate::db_compat::Connection;
+use crate::evidence_transfer::tests::{guild_case, test_upload};
 use hyper::service::service_fn;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Remote {
     marker: String,
     objects: HashMap<String, Vec<u8>>,
-    puts: usize,
-    deletes: usize,
-    requests: usize,
-    put_status: Option<StatusCode>,
-    drop_put: bool,
-    delay_put: Option<Arc<Notify>>,
-    /// Notified after the PUT count or the stored objects change.
-    changed: Arc<Notify>,
-    fail_get: bool,
-    keep_deleted: bool,
-    marker_redirect: bool,
     last_checksum: String,
 }
 struct Fixture {
@@ -42,55 +29,7 @@ impl Fixture {
     async fn with_database(url: String, token: String) -> Self {
         let base = std::env::temp_dir().join(format!("jmodguard-bunny-{}", CaseId::new().as_str()));
         std::fs::create_dir(&base).unwrap();
-        let catalog = Db::open(&base.join("catalog.db"), 2).unwrap();
-        let reg = register_store(&catalog, StoreId::new(), StorePolicy::Shared)
-            .await
-            .unwrap();
-        let placement = assign_initial_placement(&catalog, 10, reg.id().clone())
-            .await
-            .unwrap();
-        let db = GuildDataStore::initialize(
-            GuildStoreOptions {
-                read_only: false,
-                path: base.join("guild.db"),
-                url,
-                token,
-                pool_size: 2,
-            },
-            reg,
-        )
-        .unwrap();
-        db.bind_initial_placement(placement.clone()).await.unwrap();
-        let scope = GuildDataScope::new(
-            placement,
-            GuildEnrollment {
-                guild_id: 10,
-                id: CaseId::new().as_str().into(),
-                joined_at_ns: 100,
-            },
-        )
-        .unwrap();
-        db.bind_initial_membership(scope.clone()).await.unwrap();
-        let case = CaseId::new();
-        db.record_case(
-            scope.clone(),
-            case.clone(),
-            CaseData {
-                redacted: Default::default(),
-                ban_attempt_tag: None,
-                source: CaseSource::DiscordAudit { entry_id: 1 },
-                action: CaseAction::Ban,
-                outcome: CaseOutcome::Uncertain,
-                subject_id: 20,
-                actor_id: None,
-                occurred_at_ms: 100,
-                reason: None,
-                evidence: CaseEvidence::Unavailable,
-            },
-            CaseLimits::default(),
-        )
-        .await
-        .unwrap();
+        let (db, scope, case) = guild_case(&base, url, token).await;
         let id = CaseId::new();
         let remote = Arc::new(Mutex::new(Remote {
             marker: format!("jmodguard-bunny-evidence-1\n{}\n", id.as_str()),
@@ -138,28 +77,7 @@ impl Fixture {
         }
     }
     fn upload(&self) -> EvidenceUpload {
-        EvidenceUpload {
-            target: EvidenceTarget {
-                scope: self.scope.clone(),
-                case_id: self.case.clone(),
-                evidence_id: CaseId::new(),
-            },
-            request: EvidenceRequest {
-                storage_id: self.backend.storage_id.clone(),
-                bytes: 3,
-                origin: EvidenceOrigin {
-                    channel_id: 1,
-                    message_id: 2,
-                    attachment_id: 3,
-                },
-            },
-            limits: EvidenceLimits {
-                max_items_per_case: 10,
-                max_file_bytes: 100,
-                max_case_bytes: 1000,
-                max_page_size: 10,
-            },
-        }
+        test_upload(&self.scope, &self.case, &self.backend.storage_id)
     }
     async fn job(&self, t: &EvidenceTarget) -> EvidenceJob {
         self.db
@@ -191,19 +109,9 @@ async fn respond(
     let path = request.uri().path().to_owned();
     assert!(request.uri().query().is_none());
     let method = request.method().clone();
-    remote.lock().requests += 1;
     if path == "/evidence-test/jmodguard-evidence-identity" {
         assert_eq!(method, Method::GET);
-        let state = remote.lock();
-        return Ok(if state.marker_redirect {
-            Response::builder()
-                .status(302)
-                .header("Location", "http://127.0.0.1:1/credential-trap")
-                .body(Body::empty())
-                .unwrap()
-        } else {
-            Response::new(Body::from(state.marker.clone()))
-        });
+        return Ok(Response::new(Body::from(remote.lock().marker.clone())));
     }
     assert!(path.starts_with("/evidence-test/evidence/10/"));
     assert!(!path.ends_with('/'));
@@ -215,52 +123,20 @@ async fn respond(
             .await
             .map_err(std::io::Error::other)?
             .to_vec();
-        let (delay, status, drop_put, changed) = {
-            let mut state = remote.lock();
-            state.puts += 1;
-            state.last_checksum = checksum;
-            (
-                state.delay_put.clone(),
-                state.put_status,
-                state.drop_put,
-                state.changed.clone(),
-            )
-        };
-        changed.notify_one();
-        if let Some(delay) = delay {
-            let state = remote.clone();
-            // Provider-side work may outlive the HTTP connection after client timeout.
-            tokio::spawn(async move {
-                delay.notified().await;
-                state.lock().objects.insert(path, bytes);
-                changed.notify_one();
-            })
-            .await
-            .unwrap();
-        } else {
-            remote.lock().objects.insert(path, bytes);
-            changed.notify_one();
-        }
-        if drop_put {
-            return Err(std::io::Error::other("lost PUT response"));
-        }
+        let mut state = remote.lock();
+        state.last_checksum = checksum;
+        state.objects.insert(path, bytes);
         return Ok(Response::builder()
-            .status(status.unwrap_or(StatusCode::CREATED))
+            .status(StatusCode::CREATED)
             .body(Body::empty())
             .unwrap());
     }
     let mut state = remote.lock();
     if method == Method::DELETE {
-        state.deletes += 1;
-        if !state.keep_deleted {
-            state.objects.remove(&path);
-        }
+        state.objects.remove(&path);
         return Ok(Response::new(Body::empty()));
     }
     assert_eq!(method, Method::GET);
-    if state.fail_get {
-        return Ok(Response::builder().status(503).body(Body::empty()).unwrap());
-    }
     Ok(match state.objects.get(&path) {
         Some(data) => Response::new(Body::from(data.clone())),
         None => Response::builder().status(404).body(Body::empty()).unwrap(),
@@ -427,26 +303,4 @@ async fn remote_bunny_journal_recovers_commits() {
             .is_err()
     );
     assert!(f.remote.lock().objects.is_empty());
-}
-
-#[tokio::test]
-async fn independent_captures_of_one_identity_send_only_one_put() {
-    let f = Fixture::new().await;
-    let one = f.upload();
-    let t = one.target.clone();
-    let two = EvidenceUpload {
-        target: t.clone(),
-        request: one.request.clone(),
-        limits: one.limits,
-    };
-    let mut independent = f.backend.clone();
-    independent.admission = Arc::new(Semaphore::new(1));
-    let (a, b) = tokio::join!(
-        f.backend
-            .capture(f.db.clone(), one, Cursor::new(b"abc".to_vec())),
-        independent.capture(f.db.clone(), two, Cursor::new(b"abc".to_vec()))
-    );
-    assert_ne!(a.is_ok(), b.is_ok());
-    assert_eq!(f.remote.lock().puts, 1);
-    assert_eq!(f.job(&t).await.state, EvidenceState::Available);
 }

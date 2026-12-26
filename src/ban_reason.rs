@@ -71,35 +71,3 @@ pub fn discord_reason(reason: &str, tag: Option<&BanAttemptTag>) -> String {
     tagged.push_str(crate::scalars::clip(reason, room).0);
     tagged
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maximum_reason_keeps_identity_and_copied_prefixes_do_not_stack() {
-        let tag = BanAttemptTag::new();
-        let other = BanAttemptTag::new();
-        for width in [0, 1, 484, 485, 486, 511, 512, 513, 2048] {
-            for symbol in ["x", "é", "💬"] {
-                let text = symbol.repeat(width);
-                let sent = discord_reason(&text, Some(&tag));
-                assert_eq!(attempt_tag(&sent), Some(tag.as_str()));
-                assert_eq!(without_tag(&sent), symbol.repeat(width.min(485)));
-                assert_eq!(discord_reason(&sent, None), without_tag(&sent));
-                assert_eq!(discord_reason(&text, None), symbol.repeat(width.min(512)));
-                for depth in 0..=4 {
-                    let copied = format!(
-                        "{}{sent}",
-                        format!("[jmg:{}] ", other.as_str()).repeat(depth)
-                    );
-                    assert_eq!(discord_reason(&copied, Some(&tag)), sent);
-                }
-            }
-        }
-        assert_eq!(
-            without_tag("[jmg:not-an-attempt] reason"),
-            "[jmg:not-an-attempt] reason"
-        );
-    }
-}

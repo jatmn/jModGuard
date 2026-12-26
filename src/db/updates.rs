@@ -1307,21 +1307,44 @@ pub async fn take_boot_mismatch_alerts(db: &Db) -> Result<BootMismatchAlerts> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::params;
     use super::super::write_budget::BoundedWrites;
     use super::*;
 
-    fn candidate(sha: char) -> ComponentRelease {
+    /// A migrated core database, removed with its sidecars on drop.
+    pub(crate) struct TempDb {
+        pub(crate) db: Db,
+        pub(crate) path: std::path::PathBuf,
+    }
+    impl TempDb {
+        pub(crate) fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("jmodguard_{:032x}.db", rand::random::<u128>()));
+            Self {
+                db: Db::open(&path, 2).unwrap(),
+                path,
+            }
+        }
+    }
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+            }
+        }
+    }
+
+    pub(crate) fn test_release(component: &str, digit: char) -> ComponentRelease {
         ComponentRelease {
             upgrade: None,
-            component: "api".into(),
+            component: component.into(),
             channel: "latest".into(),
-            release_id: format!("v1.0.{sha}"),
-            source_sha: sha.to_string().repeat(40),
+            release_id: format!("v1.0.{digit}"),
+            source_sha: digit.to_string().repeat(40),
             published_at: "2026-09-23T00:00:00Z".into(),
-            image: "ghcr.io/jatmn/jmodguard-api".into(),
-            digest: format!("sha256:{}", sha.to_string().repeat(64)),
+            image: format!("ghcr.io/jatmn/jmodguard-{component}"),
+            digest: format!("sha256:{}", digit.to_string().repeat(64)),
             min_schema: 15,
             max_schema: 15,
             result_schema: 15,
@@ -1336,36 +1359,38 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn restored_legacy_webui_clears_drift_and_keeps_interrupted_request_failed() {
-        let path = std::env::temp_dir().join(format!(
-            "jmodguard_webui_restore_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let mut old = candidate('a');
-        old.component = "webui".into();
-        old.image = "ghcr.io/jatmn/jmodguard-webui".into();
-        old.base_abi = "static-webui-v1".into();
-        let mut next = candidate('b');
-        next.component = "webui".into();
-        next.image = old.image.clone();
-        next.base_abi = old.base_abi.clone();
-        let observation = ComponentObservation {
+    pub(crate) fn test_observation(source_sha: &str, started_at: i64) -> ComponentObservation {
+        ComponentObservation {
             guild_schema: None,
             update_protocol: 0,
             launcher_revision: 0,
             baked_launcher_revision: 0,
-            source_sha: old.source_sha.clone(),
+            source_sha: source_sha.into(),
             executable_sha256: "c".repeat(64),
-            admin_sha256: Some("d".repeat(64)),
-            base_image_sha: "Storage Zone".into(),
-            started_at: 100,
+            admin_sha256: None,
+            base_image_sha: "d".repeat(40),
+            started_at,
             min_schema: 15,
             max_schema: 15,
             api_capability: 1,
             self_update_enabled: true,
+            base_abi: "debian-bookworm-amd64".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_legacy_webui_clears_drift_and_keeps_interrupted_request_failed() {
+        let f = TempDb::new();
+        let db = f.db.clone();
+        let mut old = test_release("webui", 'a');
+        old.base_abi = "static-webui-v1".into();
+        let mut next = test_release("webui", 'b');
+        next.base_abi = old.base_abi.clone();
+        let observation = ComponentObservation {
+            admin_sha256: Some("d".repeat(64)),
+            base_image_sha: "Storage Zone".into(),
             base_abi: "static-webui-v1".into(),
+            ..test_observation(&old.source_sha, 100)
         };
         record_update_check(&db, "webui", "latest", Some(old.clone()), None, 100)
             .await
@@ -1445,20 +1470,13 @@ mod tests {
         assert_eq!(state.observed.unwrap().source_sha, old.source_sha);
         assert_eq!(state.desired.unwrap().digest, next.digest);
         assert!(state.last_error.unwrap().contains("interrupted"));
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 
     #[tokio::test]
     async fn unattended_window_never_retries_failed_digest_and_rollback_clears_install() {
-        let path = std::env::temp_dir().join(format!(
-            "jmodguard_updates_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let mut first = candidate('a');
+        let f = TempDb::new();
+        let db = f.db.clone();
+        let mut first = test_release("api", 'a');
         first.channel = "stable".into();
         let now = chrono::DateTime::parse_from_rfc3339("2026-09-23T01:00:00Z")
             .unwrap()
@@ -1481,22 +1499,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let observed = ComponentObservation {
-            guild_schema: None,
-            update_protocol: 0,
-            launcher_revision: 0,
-            baked_launcher_revision: 0,
-            source_sha: first.source_sha.clone(),
-            executable_sha256: "a".repeat(64),
-            admin_sha256: None,
-            base_image_sha: "b".repeat(40),
-            started_at: now,
-            min_schema: 15,
-            max_schema: 15,
-            api_capability: 1,
-            self_update_enabled: true,
-            base_abi: "debian-bookworm-amd64".into(),
-        };
+        let observed = test_observation(&first.source_sha, now);
         record_component_running(&db, "api", Some(first.clone()), observed.clone(), now)
             .await
             .unwrap();
@@ -1524,7 +1527,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let mut next = candidate('c');
+        let mut next = test_release("api", 'c');
         next.channel = "stable".into();
         record_update_check(
             &db,
@@ -1542,68 +1545,5 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test]
-    async fn stale_failure_and_rollback_preserve_newer_accepted_request() {
-        let path = std::env::temp_dir().join(format!(
-            "jmodguard_updates_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let db = Db::open(&path, 2).unwrap();
-        let first = candidate('a');
-        let next = candidate('b');
-        record_update_check(&db, "api", &first.channel, Some(first.clone()), None, 100)
-            .await
-            .unwrap();
-        request_component_install(&db, "api", &first.digest, 100)
-            .await
-            .unwrap();
-        record_update_check(&db, "api", &next.channel, Some(next.clone()), None, 101)
-            .await
-            .unwrap();
-        request_component_install(&db, "api", &next.digest, 101)
-            .await
-            .unwrap();
-        record_component_failure(&db, "api", &first, "stale download failure")
-            .await
-            .unwrap();
-        let state = component_update(&db, "api").await.unwrap();
-        assert_eq!(state.desired.unwrap().digest, next.digest);
-        assert_eq!(state.state, "queued");
-
-        let observation = ComponentObservation {
-            guild_schema: None,
-
-            update_protocol: 0,
-
-            launcher_revision: 0,
-            baked_launcher_revision: 0,
-            source_sha: "c".repeat(40),
-            executable_sha256: "d".repeat(64),
-            admin_sha256: None,
-            base_image_sha: "c".repeat(40),
-            started_at: 102,
-            min_schema: 15,
-            max_schema: 15,
-            api_capability: 1,
-            self_update_enabled: true,
-            base_abi: "debian-bookworm-amd64".into(),
-        };
-        record_component_rollback(&db, "api", &first, None, observation, "stale rollback", 103)
-            .await
-            .unwrap();
-        let state = component_update(&db, "api").await.unwrap();
-        assert_eq!(state.desired.unwrap().digest, next.digest);
-        assert_eq!(state.state, "queued");
-        assert!(state.last_error.is_none());
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 }

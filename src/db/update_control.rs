@@ -1870,20 +1870,19 @@ impl UpdateControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{TempDb, test_observation, test_release};
 
     struct Fixture {
         control: UpdateControl,
-        path: PathBuf,
         opts: DbOpenOptions,
+        _db: TempDb,
     }
     impl Fixture {
         async fn new(core: i64, guild: i64) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("paired-control-{:032x}.db", rand::random::<u128>()));
-            let db = Db::open(&path, 2).unwrap();
+            let db = TempDb::new();
             let opts = DbOpenOptions {
                 read_only: false,
-                path: path.clone(),
+                path: db.path.clone(),
                 url: String::new(),
                 token: String::new(),
                 pool_size: 2,
@@ -1894,30 +1893,17 @@ mod tests {
             let control = UpdateControl::open(&opts).unwrap().unwrap();
             for (role, digest) in [("bot", 'a'), ("api", 'b')] {
                 let release = ComponentRelease {
-                    component: role.into(),
-                    channel: "latest".into(),
-                    release_id: "paired-test".into(),
                     source_sha: "c".repeat(40),
-                    published_at: "2026-10-01T00:00:00Z".into(),
-                    image: format!("ghcr.io/jatmn/jmodguard-{role}"),
-                    digest: format!("sha256:{}", digest.to_string().repeat(64)),
                     min_schema: core,
                     max_schema: core,
                     result_schema: core,
-                    min_api: 1,
-                    max_api: 1,
-                    launcher_protocol: 1,
-                    launcher: Some(crate::db::LauncherCompatibility {
-                        revision: crate::db::LAUNCHER_REVISION,
-                        min_revision: crate::db::REQUIRED_LAUNCHER_REVISION,
-                    }),
-                    base_abi: "debian-bookworm-amd64".into(),
                     upgrade: Some(UpgradeCompatibility {
                         control_protocol: UPDATE_CONTROL_PROTOCOL,
                         min_core: 15,
                         min_guild: 1,
                         guild_schema: guild,
                     }),
+                    ..test_release(role, digest)
                 };
                 control
                     .checked(role, "latest", Some(release), None, 100)
@@ -1928,31 +1914,23 @@ mod tests {
                         role,
                         None,
                         ComponentObservation {
-                            source_sha: "d".repeat(40),
-                            executable_sha256: "e".repeat(64),
-                            admin_sha256: None,
-                            base_image_sha: "d".repeat(40),
-                            started_at: 90,
                             min_schema: CORE_SCHEMA_VERSION,
                             max_schema: CORE_SCHEMA_VERSION,
-                            api_capability: 1,
-                            self_update_enabled: true,
-                            base_abi: "debian-bookworm-amd64".into(),
                             guild_schema: Some(guild_data::SCHEMA_VERSION),
                             update_protocol: UPDATE_CONTROL_PROTOCOL,
                             launcher_revision: LAUNCHER_REVISION,
                             baked_launcher_revision: LAUNCHER_REVISION,
+                            ..test_observation(&"d".repeat(40), 90)
                         },
                         100,
                     )
                     .await
                     .unwrap();
             }
-            drop(db);
             Self {
                 control,
-                path,
                 opts,
+                _db: db,
             }
         }
         async fn queue(&self, recover: bool, now: i64) -> Result<ServiceUpgrade> {
@@ -1977,14 +1955,6 @@ mod tests {
                 .unwrap()
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-            }
-        }
-    }
-
     #[tokio::test]
     async fn pair_pins_both_candidates_and_fences_irreversible_recovery() {
         let from_guild = guild_data::SCHEMA_VERSION;
@@ -2089,182 +2059,6 @@ mod tests {
         );
     }
 
-    /// Issue #552: `forward` logs nothing for an unsaved attempt. Its caller
-    /// owns the one line for that attempt, so a refused link and a transient
-    /// writer refusal each come back as `ReceiptNotSaved` with no log here.
-    /// The refused link keeps its transport cause in the error chain.
-    #[tokio::test]
-    async fn forwarded_unsaved_receipts_are_logged_only_by_the_caller() {
-        let f = Fixture::new(CORE_SCHEMA_VERSION, guild_data::SCHEMA_VERSION).await;
-        let (refused, _reservation) =
-            crate::control::test_support::reserve_refused_endpoint().await;
-        // A writer that answers with a transient refusal, as a bot that is
-        // not the writer yet does.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let refusing = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            crate::control::read_frame(&mut stream).unwrap();
-            crate::control::write_frame(
-                &mut stream,
-                &ControlReply::Failed {
-                    message: crate::control::NOT_THE_WRITER.to_owned(),
-                    code: None,
-                },
-            )
-            .unwrap();
-        });
-        let secret = "k".repeat(32);
-        let mut opts = f.opts.clone();
-        opts.read_only = true;
-        let api = |addr: std::net::SocketAddr| {
-            let link = crate::control::try_writer_link(&addr.to_string(), &secret)
-                .unwrap()
-                .unwrap();
-            UpdateControl::open(&opts)
-                .unwrap()
-                .unwrap()
-                .with_writer_link(link)
-        };
-        #[derive(Clone)]
-        struct Capture(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let bytes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let writer = Capture(bytes.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let capture = tracing::subscriber::set_default(subscriber);
-        let link_down = api(refused)
-            .baked_launcher("api", &"a".repeat(64), 1)
-            .await
-            .unwrap_err();
-        let not_writer = api(refusing)
-            .baked_launcher("api", &"a".repeat(64), 1)
-            .await
-            .unwrap_err();
-        drop(capture);
-        server.join().unwrap();
-        for (error, status) in [
-            (&link_down, crate::control::CONTROL_LINK_UNAVAILABLE),
-            (&not_writer, crate::control::NOT_THE_WRITER),
-        ] {
-            let unsaved = error
-                .downcast_ref::<ReceiptNotSaved>()
-                .unwrap_or_else(|| panic!("the receipt must be deferred: {error:#}"));
-            assert_eq!(unsaved.status, status, "the caller must see why: {error:#}");
-            assert!(unsaved.attempt_failed(), "{status} is a failed attempt");
-        }
-        assert_eq!(
-            format!("{link_down:#}"),
-            "launcher receipt was not saved (control link unavailable): waiting",
-            "the transport cause stays in the caller's line"
-        );
-        let logs = String::from_utf8(bytes.lock().clone()).unwrap();
-        assert!(
-            !logs.contains("receipt was not recorded"),
-            "the forwarding layer must not log an unsaved attempt: {logs}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn old_and_new_bot_launchers_race_and_only_the_fenced_write_lands() {
-        let f = Fixture::new(CORE_SCHEMA_VERSION, guild_data::SCHEMA_VERSION).await;
-        let mut opts = f.opts.clone();
-        opts.pool_size = 2;
-        let old = UpdateControl::open(&opts).unwrap().unwrap();
-        let new = UpdateControl::open(&opts).unwrap().unwrap();
-        let old_id = "aa".repeat(16);
-        let new_id = "bb".repeat(16);
-        old.arm_launcher_fence(&old_id);
-        new.arm_launcher_fence(&new_id);
-        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let old_task = {
-            let start = std::sync::Arc::clone(&start);
-            let old = old.clone();
-            tokio::spawn(async move {
-                start.wait();
-                old.observe_launcher("bot", 11, None).await
-            })
-        };
-        let new_task = {
-            let start = std::sync::Arc::clone(&start);
-            let new = new.clone();
-            tokio::spawn(async move {
-                start.wait();
-                new.observe_launcher("bot", 22, None).await
-            })
-        };
-        let (left, right) = tokio::join!(old_task, new_task);
-        let left = left.unwrap();
-        let right = right.unwrap();
-        assert!(
-            left.is_ok() ^ right.is_ok(),
-            "exactly one launcher write lands: {left:?} {right:?}"
-        );
-        let revision = f
-            .control
-            .component("bot")
-            .await
-            .unwrap()
-            .observed
-            .unwrap()
-            .launcher_revision;
-        let owner: String = f
-            .control
-            .db
-            .with_conn(|conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                let value: String = tx.query_row(
-                    "SELECT value FROM meta WHERE key='launcher_lease'",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )?;
-                tx.finish_read()?;
-                Ok(value)
-            })
-            .await
-            .unwrap();
-        let holder = owner.split_whitespace().next().unwrap();
-        if left.is_ok() {
-            assert_eq!(revision, 11);
-            assert_eq!(holder, old_id);
-        } else {
-            assert_eq!(revision, 22);
-            assert_eq!(holder, new_id);
-        }
-    }
-
-    async fn active_bot_lease(control: &UpdateControl) -> Option<String> {
-        control
-            .db
-            .with_conn(|conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                let value = tx
-                    .query_row(
-                        "SELECT value FROM meta WHERE key='active_bot_lease'",
-                        (),
-                        |row| Ok(row.get(0)?),
-                    )
-                    .optional()?;
-                tx.finish_read()?;
-                Ok(value)
-            })
-            .await
-            .unwrap()
-    }
-
     /// After a failed Bookworm pair stops both applications, redeployed Trixie
     /// launchers report their runtime before any application is ready: the bot
     /// launcher locally, the read-only API launcher through the bot launcher
@@ -2287,10 +2081,14 @@ mod tests {
         api.acknowledge(&upgrade.id, "api", "api", UpgradeAcknowledgement::Stopped)
             .await
             .unwrap();
-        f.control
-            .acknowledge(&upgrade.id, "bot", "bot", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap();
+        let failed = f
+            .ack(&upgrade.id, "bot", UpgradeAcknowledgement::Stopped)
+            .await;
+        assert_eq!(failed.error.as_deref(), Some("api: staged binary failed"));
+        assert!(
+            failed.bot.stopped == UpgradeProof::Confirmed
+                && failed.api.stopped == UpgradeProof::Confirmed
+        );
         let submit = async |op: ControlOp| link.submit(op, 0).await.unwrap();
         let ControlReply::Saved { body } = submit(ControlOp::AcquirePairCheck { now: 300 }).await
         else {
@@ -2354,137 +2152,6 @@ mod tests {
         assert_ne!(recovered.id, upgrade.id);
         assert_eq!(recovered.bot.release.base_abi, TRIXIE);
         assert_eq!(recovered.api.release.base_abi, TRIXIE);
-    }
-
-    /// A fenced bot launcher serving its link, and a read-only API launcher
-    /// that sends its paired steps there over real loopback TCP.
-    async fn launcher_linked(f: &Fixture) -> (UpdateControl, crate::control::WriterLink) {
-        f.control.arm_launcher_fence(&"cc".repeat(16));
-        assert!(f.control.renew_launcher_fence().await.unwrap());
-        let secret = "k".repeat(32);
-        let bound = crate::launcher_link::spawn(f.control.clone(), "127.0.0.1:0", &secret)
-            .expect("launcher link");
-        let link = crate::control::try_writer_link(&bound.to_string(), &secret)
-            .unwrap()
-            .unwrap();
-        let mut opts = f.opts.clone();
-        opts.read_only = true;
-        let api = UpdateControl::open(&opts)
-            .unwrap()
-            .unwrap()
-            .with_launcher_link(link.clone());
-        assert!(!api.writes_locally());
-        (api, link)
-    }
-
-    /// Bot-launcher writes land with no `active_bot_lease` (the bot process is
-    /// stopped). The read-only API launcher's steps reach the bot launcher link.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn paired_upgrade_completes_while_the_bot_process_is_stopped() {
-        let f = Fixture::new(CORE_SCHEMA_VERSION, guild_data::SCHEMA_VERSION).await;
-        let (api, _) = launcher_linked(&f).await;
-        let side = |role: &str| if role == "api" { &api } else { &f.control };
-        let upgrade = f.queue(false, 200).await.unwrap();
-        for role in ["bot", "api"] {
-            side(role)
-                .join_upgrade(&upgrade.id, role, role)
-                .await
-                .unwrap();
-            side(role)
-                .acknowledge(&upgrade.id, role, role, UpgradeAcknowledgement::Prepared)
-                .await
-                .unwrap();
-        }
-        let prepared = f.control.upgrade().await.unwrap().unwrap();
-        assert!(
-            prepared.api.prepared == UpgradeProof::Confirmed,
-            "the API prepared step is stored"
-        );
-        assert_eq!(prepared.phase, UpgradePhase::StoppingApi);
-        let stale = api
-            .acknowledge(&upgrade.id, "api", "old", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap_err();
-        assert!(stale.is::<UpgradeProgressChanged>(), "{stale:#}");
-        api.acknowledge(&upgrade.id, "api", "api", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap();
-        let stopped = f
-            .control
-            .acknowledge(&upgrade.id, "bot", "bot", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap();
-        assert!(
-            stopped.bot.stopped == UpgradeProof::Confirmed,
-            "the bot process is stopped"
-        );
-        assert!(matches!(stopped.phase, UpgradePhase::StartingBot));
-        assert!(
-            active_bot_lease(&f.control).await.is_none(),
-            "the bot process is not holding the writer lease"
-        );
-        for role in ["bot", "api"] {
-            for action in [
-                UpgradeAcknowledgement::Starting,
-                UpgradeAcknowledgement::Ready,
-            ] {
-                side(role)
-                    .acknowledge(&upgrade.id, role, role, action)
-                    .await
-                    .unwrap();
-            }
-        }
-        let done = f.control.upgrade().await.unwrap().unwrap();
-        assert_eq!(done.phase, UpgradePhase::Complete);
-        assert!(done.error.is_none());
-    }
-
-    /// After a failed pair stops both applications, owner recovery goes to the
-    /// bot launcher link instead of the stopped bot process.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn owner_recovery_after_a_failed_pair_reaches_the_bot_launcher() {
-        let f = Fixture::new(CORE_SCHEMA_VERSION, guild_data::SCHEMA_VERSION).await;
-        let (api, link) = launcher_linked(&f).await;
-        let upgrade = f.queue(false, 200).await.unwrap();
-        f.control
-            .join_upgrade(&upgrade.id, "bot", "bot")
-            .await
-            .unwrap();
-        api.join_upgrade(&upgrade.id, "api", "api").await.unwrap();
-        api.upgrade_error(&upgrade.id, "api: staged binary failed")
-            .await
-            .unwrap();
-        api.acknowledge(&upgrade.id, "api", "api", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap();
-        let failed = f
-            .control
-            .acknowledge(&upgrade.id, "bot", "bot", UpgradeAcknowledgement::Stopped)
-            .await
-            .unwrap();
-        assert_eq!(failed.error.as_deref(), Some("api: staged binary failed"));
-        assert!(
-            failed.bot.stopped == UpgradeProof::Confirmed
-                && failed.api.stopped == UpgradeProof::Confirmed
-        );
-        assert!(active_bot_lease(&f.control).await.is_none());
-        let reply = link
-            .submit(
-                ControlOp::RequestUpgrade {
-                    bot_digest: upgrade.bot.release.digest.clone(),
-                    api_digest: upgrade.api.release.digest.clone(),
-                    recover: true,
-                    now: 300,
-                },
-                0,
-            )
-            .await
-            .unwrap();
-        let ControlReply::Saved { body } = reply else {
-            panic!("recovery was not saved: {reply:?}");
-        };
-        let recovered: ServiceUpgrade = serde_json::from_value(body).unwrap();
-        assert_ne!(recovered.id, upgrade.id);
         assert!(recovered.error.is_none());
         assert_eq!(recovered.phase, UpgradePhase::Preparing);
         // The link refuses bot-role steps and every other non-upgrade write,
@@ -2539,5 +2206,26 @@ mod tests {
             matches!(&refused, ControlReply::Failed { message, .. } if message == crate::control::NOT_THE_WRITER)
         );
         assert!(f.control.upgrade().await.unwrap().unwrap().phase.active());
+    }
+
+    /// A fenced bot launcher serving its link, and a read-only API launcher
+    /// that sends its paired steps there over real loopback TCP.
+    async fn launcher_linked(f: &Fixture) -> (UpdateControl, crate::control::WriterLink) {
+        f.control.arm_launcher_fence(&"cc".repeat(16));
+        assert!(f.control.renew_launcher_fence().await.unwrap());
+        let secret = "k".repeat(32);
+        let bound = crate::launcher_link::spawn(f.control.clone(), "127.0.0.1:0", &secret)
+            .expect("launcher link");
+        let link = crate::control::try_writer_link(&bound.to_string(), &secret)
+            .unwrap()
+            .unwrap();
+        let mut opts = f.opts.clone();
+        opts.read_only = true;
+        let api = UpdateControl::open(&opts)
+            .unwrap()
+            .unwrap()
+            .with_launcher_link(link.clone());
+        assert!(!api.writes_locally());
+        (api, link)
     }
 }

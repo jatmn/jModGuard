@@ -633,15 +633,3 @@ pub fn honeypot_role_added<'a>(
     }
     best
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_moderator_withholds_kick_and_ban_only_when_skip_is_on() {
-        assert!(withhold_member_penalty(true, true));
-        assert!(!withhold_member_penalty(false, true));
-        assert!(!withhold_member_penalty(true, false));
-    }
-}

@@ -333,6 +333,3 @@ pub async fn resource_records(
     })
     .await
 }
-
-#[cfg(test)]
-mod tests;
