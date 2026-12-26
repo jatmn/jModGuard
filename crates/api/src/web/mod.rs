@@ -3528,9 +3528,10 @@ mod tests {
         seed_auth_caches(&app, 99, vec![]);
         let cookie = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
         let router = router_with_store(app, store);
-        for (origin, refused) in [
-            ("https://evil.example.test", true),
-            ("https://panel.example.test", false),
+        for (origin, expected) in [
+            ("https://evil.example.test", StatusCode::FORBIDDEN),
+            // No preview is staged, so an allowed request finds nothing.
+            ("https://panel.example.test", StatusCode::NOT_FOUND),
         ] {
             let request = Request::post("/api/owner/backups/restore/apply")
                 .header("cookie", &cookie)
@@ -3541,12 +3542,7 @@ mod tests {
                 ))
                 .unwrap();
             let status = router.clone().oneshot(request).await.unwrap().status();
-            assert_eq!(
-                status == StatusCode::FORBIDDEN,
-                refused,
-                "{origin} {status}"
-            );
-            assert_ne!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(status, expected, "{origin}");
         }
     }
 

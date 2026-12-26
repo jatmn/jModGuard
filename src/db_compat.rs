@@ -4109,7 +4109,7 @@ mod tests {
                 "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                  CREATE TABLE mutation_receipts(receipt_id TEXT PRIMARY KEY,created_at INTEGER);
                  INSERT INTO meta VALUES('restore_fence','0');",
-                1024,
+                1024 * 1024,
             )
             .unwrap();
         let mut tx = connection.transaction_primary_write().unwrap();
