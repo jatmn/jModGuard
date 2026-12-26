@@ -2211,6 +2211,20 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
+    #[test]
+    fn rate_limit_paths_hide_interaction_and_webhook_tokens() {
+        for route in [
+            "/webhooks/100/{token}/messages/@original",
+            "/interactions/200/{token}/callback",
+            "/webhooks/300/{token}?wait=true&token={token}",
+            "https://discord.com/api/v10/webhooks/100/{token}/messages/55",
+            "/guilds/1/members?limit=1000",
+        ] {
+            let path = route.replace("{token}", "aW50ZXJhY3Rpb24.secret");
+            assert_eq!(super::redact_rate_limit_path(&path), route);
+        }
+    }
+
     const AUDIT_1: i64 = 1_212_912_186_163_200_001;
     const AUDIT_2: i64 = 1_212_912_311_992_320_001;
     const T0: &str = "2024-03-01T00:00:00Z";
