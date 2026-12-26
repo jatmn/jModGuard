@@ -2671,7 +2671,7 @@ fn report_vars(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::logging::persistence_log_tests::CapturedLog;
     use crate::spam_detector::TEST_SUBJECT;
@@ -2879,6 +2879,7 @@ mod tests {
         UnrelatedRuleDuringBan,
         RemoveHash,
         LateOwnDeleteEcho,
+        UnknownMessageWithoutEcho,
     }
 
     async fn delete_context(http: Arc<serenity::http::Http>) -> Context {
@@ -2889,7 +2890,7 @@ mod tests {
         .await
     }
 
-    mod gateway_tests;
+    pub(crate) mod gateway_tests;
 
     async fn image_dispatch_race_case(core: &crate::logging::CoreTemplate, change: DispatchChange) {
         use crate::spam_actions::{Kind, Match, MatchPolicy, ReportDisposition};
@@ -2924,13 +2925,20 @@ mod tests {
             joined_at_ns: enrollment.joined_at_ns,
         };
 
-        // The unrelated save happens in a purging ban on three matched posts. The
-        // other changes happen in a ban on one post with a known-bad image.
+        // The unrelated save happens in a purging ban on three matched posts, and
+        // the first of three deletes finds its message gone. The other changes
+        // happen in a ban on one post with a known-bad image.
         let purge = change == DispatchChange::UnrelatedRuleDuringBan;
-        let known_bad = !purge;
-        let bans = usize::from(change != DispatchChange::RemoveHash);
+        let unknown = change == DispatchChange::UnknownMessageWithoutEcho;
+        let known_bad = !purge && !unknown;
+        let bans = usize::from(change != DispatchChange::RemoveHash && !unknown);
         let posts: u64 = if known_bad { 1 } else { 3 };
-        let trigger_method = if purge { "PUT" } else { "GET" };
+        let deletes = if unknown { 1 } else { posts };
+        let (trigger_method, trigger_path) = match change {
+            DispatchChange::UnrelatedRuleDuringBan => ("PUT", "/bans/99"),
+            DispatchChange::UnknownMessageWithoutEcho => ("DELETE", "/messages/10"),
+            _ => ("GET", "/bans/99"),
+        };
         let mut rule = crate::defaults::default_rules().remove(1);
         rule.enabled = true;
         rule.skip_moderators = false;
@@ -3099,12 +3107,18 @@ mod tests {
                                 ));
                             }
                             if method != trigger_method
-                                || !path.ends_with("/bans/99")
+                                || !path.ends_with(trigger_path)
                                 || server_changed.swap(true, Ordering::SeqCst)
                             {
                                 return None;
                             }
                             match change {
+                                DispatchChange::UnknownMessageWithoutEcho => {
+                                    return Some((
+                                        "404 Not Found",
+                                        r#"{"code":10008,"message":"Unknown Message"}"#,
+                                    ));
+                                }
                                 DispatchChange::UnrelatedRuleDuringBan => {
                                     runtime
                                         .block_on(crate::db::upsert_rule(
@@ -3207,7 +3221,7 @@ mod tests {
             seen.iter()
                 .filter(|line| line.starts_with("DELETE "))
                 .count(),
-            posts as usize + usize::from(purge),
+            deletes as usize + usize::from(purge),
             "unexpected message deletes: {seen:?}"
         );
         assert_eq!(
@@ -3217,7 +3231,12 @@ mod tests {
             bans,
             "unexpected bans: {seen:?}"
         );
-        for i in 0..posts {
+        if unknown {
+            assert!(seen.iter().all(|line| !line.contains("/bans/")), "{seen:?}");
+            assert_eq!(app.image_spam.author_of(1, 100, 10), None);
+            assert_eq!(app.image_spam.author_of(1, 102, 12), Some(99));
+        }
+        for i in 0..deletes {
             assert!(
                 seen.iter().any(|line| line
                     == &format!("DELETE /api/v10/channels/{}/messages/{}", 100 + i, 10 + i)),
@@ -3261,7 +3280,12 @@ mod tests {
     async fn image_dispatch_rechecks_rule_hash_and_own_delete_echo() {
         use DispatchChange::*;
         let core = crate::logging::CoreTemplate::new();
-        for change in [UnrelatedRuleDuringBan, LateOwnDeleteEcho, RemoveHash] {
+        for change in [
+            UnrelatedRuleDuringBan,
+            LateOwnDeleteEcho,
+            RemoveHash,
+            UnknownMessageWithoutEcho,
+        ] {
             eprintln!("dispatch race scenario: {change:?}");
             image_dispatch_race_case(&core, change).await;
         }

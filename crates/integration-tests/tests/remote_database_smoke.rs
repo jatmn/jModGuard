@@ -192,6 +192,17 @@ async fn bot_bootstrap_and_api_share_remote_database() {
         "lost COMMIT response must not invite a duplicate insert retry"
     );
 
+    // The fresh schema must not grow a chat or member archive on remote SQL.
+    api.with_conn(|conn| {
+        use jmodguard::db::SqlExecutor;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('messages','members','users','mutes')",
+            (), |r| Ok(r.get(0)?),
+        )?;
+        anyhow::ensure!(count == 0, "retired history tables exist");
+        Ok(())
+    }).await.unwrap();
+
     exercise_membership_storage(&bot, &api).await;
     exercise_system_log_destinations(&bot, &api).await;
     exercise_dispatch_completion(&bot).await;

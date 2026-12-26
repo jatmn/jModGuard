@@ -6,11 +6,11 @@ use serenity::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-struct DiscordStub {
+pub(crate) struct DiscordStub {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    requests: Arc<Mutex<Vec<String>>>,
-    reports: Arc<Mutex<Vec<serde_json::Value>>>,
+    pub(crate) requests: Arc<Mutex<Vec<String>>>,
+    pub(crate) reports: Arc<Mutex<Vec<serde_json::Value>>>,
     ctx: Context,
 }
 
@@ -63,14 +63,23 @@ impl Drop for DiscordStub {
     }
 }
 
-struct Fixture {
-    handler: crate::handlers::Handler,
-    discord: DiscordStub,
+pub(crate) struct Fixture {
+    pub(crate) handler: crate::handlers::Handler,
+    pub(crate) discord: DiscordStub,
     path: std::path::PathBuf,
 }
 
 impl Fixture {
     async fn new(cfg: jmodguard::config::BotProcessConfig, rule: crate::types::RuleDef) -> Self {
+        Self::with_rule(cfg, "attachment_flood", rule).await
+    }
+
+    /// Guild 1 with only this rule enabled.
+    pub(crate) async fn with_rule(
+        cfg: jmodguard::config::BotProcessConfig,
+        rule_id: &str,
+        rule: crate::types::RuleDef,
+    ) -> Self {
         let path =
             std::env::temp_dir().join(format!("image_gateway_{:032x}.db", rand::random::<u128>()));
         let app = BotState::new(cfg, crate::db::Db::open(&path, 2).unwrap()).unwrap();
@@ -96,7 +105,7 @@ impl Fixture {
             .copied()
             .zip(crate::defaults::default_rules())
         {
-            if id == "attachment_flood" {
+            if id == rule_id {
                 selected = rule.clone();
             } else {
                 selected.enabled = false;
@@ -116,13 +125,21 @@ impl Fixture {
         }
     }
 
-    async fn post(&self, author: u64, channel: u64, message: u64, age_secs: i64, image_count: u64) {
+    pub(crate) async fn post(
+        &self,
+        author: u64,
+        channel: u64,
+        message: u64,
+        age_secs: i64,
+        image_count: u64,
+    ) {
         let mut msg = Message::default();
         msg.id = MessageId::new(message);
         msg.channel_id = ChannelId::new(channel);
         msg.guild_id = Some(GuildId::new(1));
         msg.author.id = UserId::new(author);
         msg.author.name = "fixture".into();
+        msg.content = "same repeated message in each channel".into();
         msg.timestamp =
             Timestamp::from_millis(chrono::Utc::now().timestamp_millis() - age_secs * 1000)
                 .unwrap();

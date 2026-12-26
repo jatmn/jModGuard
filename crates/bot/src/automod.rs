@@ -3302,6 +3302,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn velocity_selects_no_delete_after_a_final_log_or_warn_step() {
+        for terminal in ["log", "warn"] {
+            let mut cfg = default_automod_config();
+            let rule = cfg.rules.get_mut("velocity").unwrap();
+            rule.params["max_messages"] = json!(0);
+            rule.actions = vec![action_def(terminal)];
+            let engine = AutomodEngine::new();
+            let m = plain("ordinary message");
+            assert_eq!(engine.evaluate(&cfg, &m).unwrap().action.action, terminal);
+            assert!(engine.evaluate(&cfg, &m).is_none(), "{terminal}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn velocity_counts_each_guild_and_author_separately() {
         let cfg = default_automod_config();
         let engine = AutomodEngine::new();
@@ -3700,6 +3714,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saved_badword_deleted_during_the_ban_lookup_stops_the_ban() {
+        let app = TestApp::active("badword_ban", None).await;
+        app.enroll().await;
+        let word = db::add_badword(&app.db, 10, "spamword", None)
+            .await
+            .unwrap();
+        let mut rule = word_ban_rule(false);
+        rule.params = json!({});
+        let cfg = app.upsert_and_load("badword", &rule).await;
+        let pending = app.automod.evaluate(&cfg, &word_message(&[])).unwrap();
+        assert_eq!(pending.rule_id, "badword");
+
+        let (release, requests) = request_gate("GET", "/api/v10/guilds/10/bans/99");
+        let stub = DiscordStub::bind(Some(Arc::clone(&requests)));
+        let user = test_user(99);
+        let delete_word = async {
+            wait_gate(&requests).await;
+            db::delete_badword(&app.db, word, 10).await.unwrap();
+            release.send(()).unwrap();
+        };
+        tokio::join!(exec(&app, &stub, &user, &pending), delete_word);
+        assert_eq!(stub.finish(), ["GET /api/v10/guilds/10/bans/99"]);
+    }
+
+    #[tokio::test]
     async fn custom_ban_purge_rechecks_effective_matchers_with_unchanged_rule_rows() {
         const SWEEP: &str = "DELETE /api/v10/channels/71/messages/41";
         let core = CoreTemplate::new();
@@ -4049,6 +4088,7 @@ mod tests {
             if gate.0 == "DELETE" {
                 assert_eq!(logs.len(), 1);
                 assert_eq!(embed_field(&logs[0], "Action"), "delete (succeeded)");
+                assert_eq!(embed_field(&logs[0], "Channel"), "<#70>");
                 assert_eq!(
                     embed_field(&logs[0], "Reason"),
                     "delete: Links or media are blocked here"
@@ -4061,7 +4101,8 @@ mod tests {
 
     #[tokio::test]
     async fn media_preset_dispatch_recheck_reads_separate_connection_disable() {
-        let app = TestApp::open("preset_recheck", None, false).await;
+        let app = TestApp::active("preset_recheck", None).await;
+        let enrollment = app.enroll().await;
         let writer = app.open_writer();
         let m = MsgCtx {
             content: "https://other.test",
@@ -4069,6 +4110,7 @@ mod tests {
         };
         let mut rule = media_rule();
         rule.dry_run = false;
+        rule.actions[0].action = "kick".into();
         let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
         let pending = app.automod.evaluate(&cfg, &m).unwrap();
         assert_eq!(pending.rule_id, CUSTOM_ID);
@@ -4089,7 +4131,35 @@ mod tests {
                 &scope,
             )
         };
+        let member = test_member(10, 99, &[]);
+        let kick = async |dispatch: &ConfigDispatch| {
+            let stub = DiscordStub::start();
+            let settings = &cfg.rules[CUSTOM_ID];
+            let ctx = super::LiveExecutionContext {
+                guild_id: GuildId::new(10),
+                target: &member.user,
+                provided_member: Some(&member),
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+                rule: &settings.actions[0],
+                settings,
+                enrollment: Some(enrollment.clone()),
+                vars: Default::default(),
+                reason: "r",
+                preset_dispatch: Some(dispatch),
+                config_unknown: false,
+                log_automod: false,
+                open_case: false,
+            };
+            super::execute_live(&app, &stub.http, &stub.cache, ctx).await;
+            stub.finish()
+        };
         assert!(recheck().await);
+        assert_eq!(
+            kick(&dispatch).await,
+            ["DELETE /api/v10/guilds/10/members/99"]
+        );
         let write_gen = app.db.config_write_generation();
         rule.enabled = false;
         db::upsert_rule(&writer, 10, CUSTOM_ID, &rule)
@@ -4098,6 +4168,17 @@ mod tests {
         assert_eq!(app.db.config_write_generation(), write_gen);
         assert!(dispatch.is_current(&app));
         assert!(!recheck().await);
+
+        // Admit the rule again: the recheck above already noticed the last save.
+        rule.enabled = true;
+        let cfg = app.upsert_and_load(CUSTOM_ID, &rule).await;
+        let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
+        rule.enabled = false;
+        db::upsert_rule(&writer, 10, CUSTOM_ID, &rule)
+            .await
+            .unwrap();
+        assert!(dispatch.is_current(&app));
+        assert!(kick(&dispatch).await.is_empty());
     }
 
     // Omitted gateway membership still uses cached author roles at execution.
