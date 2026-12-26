@@ -992,11 +992,6 @@ impl DbRuntime {
         tokio::time::Instant::now()
     }
 
-    #[cfg(test)]
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self._thread, &other._thread)
-    }
-
     fn drop_transaction(&self, inner: libsql::Transaction) {
         // Suppress libSQL's duplicate, unbounded rollback callback off-runtime,
         // but keep its stream alive until it can be dropped on its owner.
@@ -1966,11 +1961,6 @@ impl Connection {
 
     pub(crate) fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn runtime_same_owner(&self, other: &DbRuntime) -> bool {
-        self.runtime.same_owner(other)
     }
 
     fn refuse_writer_lock(&self) -> Result<()> {
