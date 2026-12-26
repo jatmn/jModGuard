@@ -507,7 +507,7 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
     let bytes = hyper::body::to_bytes(request.into_body()).await.unwrap();
     let input: Json = serde_json::from_slice(&bytes).unwrap();
     if path == "/v3/pipeline"
-        && statements(&input).iter().any(|sql| {
+        && let Some(begin) = statements(&input).iter().find(|sql| {
             sql.starts_with("BEGIN") && (sql.contains("DEFERRED") || sql.contains("READONLY"))
         })
     {
@@ -515,7 +515,8 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
             let mut state = state.lock();
             state.read_begins += 1;
             state.progress.notify_waiters();
-            state.stall_primary_reads
+            // The provider may send READONLY to a replica, which still answers.
+            state.stall_primary_reads && begin.contains("DEFERRED")
         };
         if stalled {
             std::future::pending::<()>().await;
