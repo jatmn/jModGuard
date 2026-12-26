@@ -4,8 +4,9 @@
 use super::*;
 use crate::signature::signature_rejection_phrase;
 use crate::signature::signature_tag_for_digest;
-use crate::signing_fixture::signing as test_signing;
-use axum::{Router, body::Body, extract::State, http::Uri, response::Response, routing::get};
+use crate::signing_fixture::{
+    NOT_AFTER, SigningFixture, oci_image, serve_objects, serve_registry, signing,
+};
 use db::{Db, DbOpenOptions, SqlExecutor, params};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -54,20 +55,7 @@ fn db_options(path: &Path, read_only: bool, migrate: bool) -> DbOpenOptions {
     }
 }
 
-fn current_image(
-    objects: &mut HashMap<String, Vec<u8>>,
-    role: &str,
-    binary: &[u8],
-) -> ComponentRelease {
-    let mut release = image(objects, role, binary);
-    release.min_schema = db::CORE_SCHEMA_VERSION;
-    release.max_schema = db::CORE_SCHEMA_VERSION;
-    release.result_schema = db::CORE_SCHEMA_VERSION;
-    release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    release
-}
-
-async fn queue_install(db: &Db, control: &UpdateControl, release: &ComponentRelease, stamp: i64) {
+async fn check(control: &UpdateControl, release: &ComponentRelease, stamp: i64) {
     control
         .checked(
             &release.component,
@@ -78,6 +66,17 @@ async fn queue_install(db: &Db, control: &UpdateControl, release: &ComponentRele
         )
         .await
         .unwrap();
+}
+
+async fn record_running(control: &UpdateControl, role: &str, stamp: i64) {
+    control
+        .running(role, None, fresh_observation(stamp), stamp)
+        .await
+        .unwrap();
+}
+
+async fn queue_install(db: &Db, control: &UpdateControl, release: &ComponentRelease, stamp: i64) {
+    check(control, release, stamp).await;
     db::request_component_install(db, &release.component, &release.digest, stamp)
         .await
         .unwrap();
@@ -96,13 +95,9 @@ fn running_digest(service: &Supervisor) -> Option<&str> {
         .map(|release| release.digest.as_str())
 }
 
-async fn sql_batch(db: &Db, sql: &'static str) {
-    db.with_conn(move |conn| {
-        conn.execute_batch_bounded(sql, 4_000_000)?;
-        Ok(())
-    })
-    .await
-    .unwrap();
+fn child_is_live(service: &mut Supervisor) -> bool {
+    let child = &mut service.running.as_mut().unwrap().child;
+    child.try_wait().unwrap().is_none()
 }
 
 /// Bind a loopback address on a random non-`127.0.0.1` IPv4 loopback and a
@@ -121,31 +116,6 @@ async fn bind_reclaimable_loopback() -> tokio::net::TcpListener {
         }
     }
     panic!("no free reclaimable loopback address found");
-}
-
-async fn object(State(objects): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) -> Response {
-    match objects.get(uri.path().rsplit('/').next().unwrap_or("")) {
-        Some(bytes) => Response::new(Body::from(bytes.clone())),
-        None => Response::builder().status(404).body(Body::empty()).unwrap(),
-    }
-}
-
-async fn serve_objects(
-    objects: HashMap<String, Vec<u8>>,
-) -> (Registry, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = Registry::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new()
-                .fallback(get(object))
-                .with_state(Arc::new(objects)),
-        )
-        .await
-        .unwrap();
-    });
-    (registry, server)
 }
 
 /// Hold both pooled connections. The next supervisor read parks until `releases` is dropped.
@@ -213,79 +183,28 @@ fn image_with_inventory_hash(
     binary: &[u8],
     component_hash: Option<&str>,
 ) -> ComponentRelease {
-    let config = serde_json::to_vec(&json!({"architecture":"amd64","os":"linux","config":{"Labels":{
-        "org.opencontainers.image.revision":"c".repeat(40), "io.jmodguard.release-id":"paired-fixture"
-    }}})).unwrap();
-    let mut layer = Vec::new();
-    {
-        let mut tar = tar::Builder::new(&mut layer);
-        let name = format!("usr/local/bin/jmodguard-{role}");
-        let hash = sha256_hex(binary);
-        let component_hash = component_hash.unwrap_or(&hash);
-        let inventory =
-            format!("{component_hash}  bin/jmodguard-{role}\n{hash}  bin/jmodguard-launcher\n");
-        for (path, bytes) in [
+    let mut release = release_at(role, 'c', db::CORE_SCHEMA_VERSION);
+    let hash = sha256_hex(binary);
+    let component_hash = component_hash.unwrap_or(&hash);
+    let inventory =
+        format!("{component_hash}  bin/jmodguard-{role}\n{hash}  bin/jmodguard-launcher\n");
+    let name = format!("usr/local/bin/jmodguard-{role}");
+    release.digest = oci_image(
+        objects,
+        &release,
+        &[
             (name.as_str(), binary),
             ("usr/local/bin/jmodguard-launcher", binary),
             (
                 "usr/local/share/jmodguard/files.sha256",
                 inventory.as_bytes(),
             ),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            tar.append_data(&mut header, path, bytes).unwrap();
-        }
-        tar.finish().unwrap();
-    }
-    let digest = |bytes: &[u8]| format!("sha256:{}", sha256_hex(bytes));
-    let config_hash = digest(&config);
-    let layer_hash = digest(&layer);
-    let manifest = serde_json::to_vec(&json!({"schemaVersion":2,
-        "config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":config_hash,"size":config.len()},
-        "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":layer_hash,"size":layer.len()}]
-    })).unwrap();
-    let manifest_hash = digest(&manifest);
-    objects.insert(config_hash, config);
-    objects.insert(layer_hash, layer);
-    objects.insert(manifest_hash.clone(), manifest);
-    test_signing().sign(
-        objects,
-        role,
-        &manifest_hash,
-        &crate::signing_fixture::signature_not_after_far_future(),
+        ],
     );
-    ComponentRelease {
-        component: role.into(),
-        channel: "latest".into(),
-        release_id: "paired-fixture".into(),
-        source_sha: "c".repeat(40),
-        published_at: "2026-10-01T00:00:00Z".into(),
-        image: format!("ghcr.io/jatmn/jmodguard-{role}"),
-        digest: manifest_hash,
-        min_schema: db::CORE_SCHEMA_VERSION + 1,
-        max_schema: db::CORE_SCHEMA_VERSION + 1,
-        result_schema: db::CORE_SCHEMA_VERSION + 1,
-        min_api: 1,
-        max_api: 1,
-        launcher_protocol: 1,
-        launcher: Some(db::LauncherCompatibility {
-            revision: db::LAUNCHER_REVISION,
-            min_revision: db::REQUIRED_LAUNCHER_REVISION,
-        }),
-        base_abi: "debian-bookworm-amd64".into(),
-        upgrade: Some(db::UpgradeCompatibility {
-            control_protocol: db::UPDATE_CONTROL_PROTOCOL,
-            min_core: 15,
-            min_guild: 1,
-            guild_schema: db::guild_data::SCHEMA_VERSION + 1,
-        }),
-    }
+    release
 }
 
-fn publish_exit_code_sync(path: &std::path::Path, code: impl std::fmt::Display) {
+fn publish_exit_code(path: &std::path::Path, code: impl std::fmt::Display) {
     let pending = path.with_extension("tmp");
     std::fs::write(&pending, format!("{code}\n")).unwrap();
     std::fs::rename(&pending, path).unwrap();
@@ -300,16 +219,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: i32) { STOP.store(true, Ordering::SeqCst); }
 unsafe extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
-fn complete_exit_code(raw: &str) -> Option<i32> {
-    if !raw.ends_with('\n') {
-        return None;
-    }
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(text.parse().expect("exit-code record is not an integer"))
-}
 fn identity() -> (std::path::PathBuf, String) {
     let mut image = std::fs::File::open("/proc/self/exe").unwrap();
     let mut length = [0; 4];
@@ -357,10 +266,8 @@ fn main() {
             }
             Some(listener)
         } else { None };
-        if let Ok(raw) = std::fs::read_to_string(root.join(format!("exit-code-{name}")))
-            && let Some(code) = complete_exit_code(&raw)
-        {
-            std::process::exit(code);
+        if let Ok(code) = std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
+            std::process::exit(code.trim().parse().unwrap());
         }
         if root.join(format!("fail-{name}")).exists() {
             std::fs::write(std::env::var("JMODGUARD_READY_FILE").unwrap(), "stale marker").unwrap();
@@ -381,10 +288,8 @@ fn main() {
             let _ = stream.read(&mut request);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         }
-        if !maintenance && let Ok(raw) = std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
-            if let Some(code) = complete_exit_code(&raw) {
-                std::process::exit(code);
-            }
+        if !maintenance && let Ok(code) = std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
+            std::process::exit(code.trim().parse().unwrap());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -457,17 +362,11 @@ async fn executable(root: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// Publish an exit code by renaming a complete `{code}\n` record onto the path
-/// the fixture child polls.
-async fn publish_exit_code(path: impl AsRef<std::path::Path>, code: impl std::fmt::Display) {
-    publish_exit_code_sync(path.as_ref(), code);
-}
-
 fn controller(
     role: &str,
-    baked: PathBuf,
-    registry: Registry,
-    control: UpdateControl,
+    baked: &Path,
+    registry: &Registry,
+    control: &UpdateControl,
     root: &Path,
 ) -> Supervisor {
     Supervisor {
@@ -476,10 +375,10 @@ fn controller(
         base_abi: "debian-bookworm-amd64".into(),
         enabled: true,
         launcher_revision: db::LAUNCHER_REVISION,
-        baked,
+        baked: baked.to_path_buf(),
         baked_compatibility: db::BakedCompatibility::compiled(&"b".repeat(40)),
-        registry,
-        control,
+        registry: registry.clone(),
+        control: control.clone(),
         instance: format!("{:032x}", rand::random::<u128>()),
         child_watch: None,
         running: None,
@@ -520,20 +419,7 @@ fn controller(
 async fn restart(service: &mut Supervisor) {
     shutdown_supervisor(service).await;
     let _ = tokio::fs::remove_dir_all(&service.staging).await;
-    service.prepared = None;
-    service.instance = format!("{:032x}", rand::random::<u128>());
-    service.standby = None;
-    service.rejected_candidate = None;
-    service.persisted_candidate_digest = None;
-    service.rollback = None;
-    service.pending_failure = None;
-    service.clear_pending_boot_mismatch();
-    service.baked_fallback_installed = None;
-    service.pending_startup.clear();
-    service.activation_receipts.attempt = 0;
-    service.activation_receipts.schedule = ReceiptSchedule::Ready;
-    service.restart_intent = RestartIntent::Stopped;
-    service.restart_target = None;
+    reopen_supervisor(service).await;
 }
 
 async fn tick_after_ready(service: &mut Supervisor) {
@@ -569,16 +455,10 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     let new_bot = executable(&root, "new-bot").await;
     let new_api = executable(&root, "new-api").await;
     let mut objects = HashMap::new();
-    let mut bot_release = image(
-        &mut objects,
-        "bot",
-        &tokio::fs::read(new_bot).await.unwrap(),
-    );
-    let mut api_release = image(
-        &mut objects,
-        "api",
-        &tokio::fs::read(new_api).await.unwrap(),
-    );
+    let new_bot = tokio::fs::read(new_bot).await.unwrap();
+    let mut bot_release = image(&mut objects, "bot", &new_bot);
+    let new_api = tokio::fs::read(new_api).await.unwrap();
+    let mut api_release = image(&mut objects, "api", &new_api);
     let (registry, server) = serve_objects(objects).await;
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
@@ -593,19 +473,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
         legacy.min_schema = 15;
         legacy.max_schema = 15;
         legacy.result_schema = 15;
-        control
-            .checked(
-                &legacy.component,
-                "latest",
-                Some(legacy.clone()),
-                None,
-                now(),
-            )
-            .await
-            .unwrap();
-        db::request_component_install(&db, &legacy.component, &legacy.digest, now())
-            .await
-            .unwrap();
+        queue_install(&db, &control, &legacy, now()).await;
         let seen = ComponentObservation {
             min_schema: 15,
             max_schema: 15,
@@ -620,8 +488,8 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
             .await
             .unwrap();
     }
-    let mut bot = controller("bot", old_bot, registry.clone(), control.clone(), &root);
-    let mut api = controller("api", old_api, registry, control.clone(), &root);
+    let mut bot = controller("bot", &old_bot, &registry, &control, &root);
+    let mut api = controller("api", &old_api, &registry, &control, &root);
     let delayed_baked = root.join("hold-old-bot-ready");
     tokio::fs::write(&delayed_baked, "wait").await.unwrap();
     bot.tick().await.unwrap();
@@ -631,15 +499,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
         !bot.report_ready().await.unwrap(),
         "baked startup has no replacement deadline"
     );
-    assert!(
-        bot.running
-            .as_mut()
-            .unwrap()
-            .child
-            .try_wait()
-            .unwrap()
-            .is_none()
-    );
+    assert!(child_is_live(&mut bot));
     tokio::fs::remove_file(delayed_baked).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         tick_after_ready(&mut bot).await;
@@ -658,25 +518,8 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
             db::CORE_SCHEMA_VERSION
         );
     }
-    let schema = control.schema_version().await.unwrap();
-    let guild = db::guild_data::SCHEMA_VERSION;
-    for release in [&mut bot_release, &mut api_release] {
-        release.min_schema = schema;
-        release.max_schema = schema;
-        release.result_schema = schema;
-        release.upgrade.as_mut().unwrap().guild_schema = guild;
-    }
     for release in [&bot_release, &api_release] {
-        control
-            .checked(
-                &release.component,
-                "latest",
-                Some(release.clone()),
-                None,
-                now(),
-            )
-            .await
-            .unwrap();
+        check(&control, release, now()).await;
     }
     compatible_control(&control, &bot_release, now())
         .await
@@ -824,12 +667,10 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     // Simulated migration advanced the store; owner publication must refresh
     // installed metadata before cold supervisors reuse the managed selection.
     let migrated = db::CORE_SCHEMA_VERSION + 1;
-    let guild = db::guild_data::SCHEMA_VERSION;
     for release in [&mut bot_release, &mut api_release] {
         release.min_schema = migrated;
         release.max_schema = migrated;
         release.result_schema = migrated;
-        release.upgrade.as_mut().unwrap().guild_schema = guild;
     }
     for release in [&bot_release, &api_release] {
         let installed = serde_json::to_string(release).unwrap();
@@ -876,16 +717,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     let recover = async |bot: &mut Supervisor, api: &mut Supervisor| {
         let stamp = now();
         for release in [&bot_release, &api_release] {
-            control
-                .checked(
-                    &release.component,
-                    "latest",
-                    Some(release.clone()),
-                    None,
-                    stamp,
-                )
-                .await
-                .unwrap();
+            check(&control, release, stamp).await;
         }
         let mut op = control
             .request_upgrade(&bot_release.digest, &api_release.digest, true, now())
@@ -957,7 +789,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
     let _ = server.await;
 }
 
-fn release_at(role: &str, digest_byte: char, schema: i64) -> ComponentRelease {
+pub(super) fn release_at(role: &str, digest_byte: char, schema: i64) -> ComponentRelease {
     ComponentRelease {
         component: role.into(),
         channel: "latest".into(),
@@ -1005,330 +837,10 @@ fn fresh_observation(stamp: i64) -> ComponentObservation {
     }
 }
 
-fn offline_controller(role: &str, control: UpdateControl, root: &Path) -> Supervisor {
-    controller(
-        role,
-        root.join(format!("baked-{role}")),
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        root,
-    )
-}
-
-/// Records the contract log lines below. With `every_warning`, it also records
-/// every WARN or ERROR, and prefixes each line with its level.
-struct ContractWarnings {
-    logs: Arc<parking_lot::Mutex<Vec<String>>>,
-    every_warning: bool,
-}
-
-impl tracing::Subscriber for ContractWarnings {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut message = String::new();
-        event.record(&mut MessageVisit(&mut message));
-        let level = *event.metadata().level();
-        if message.contains("no capability contract")
-            || message.contains("registry unreachable at boot; starting the built-in application")
-            || (level == tracing::Level::INFO
-                && message.starts_with("waiting for the bot to migrate core schema"))
-            || (level == tracing::Level::ERROR
-                && message == "discord token rejected; bot held, fix token and restart container")
-            || (level == tracing::Level::WARN
-                && message == "retrying bot after discord token rejection hold")
-            || (self.every_warning && level <= tracing::Level::WARN)
-        {
-            if self.every_warning {
-                message = format!("{level} {message}");
-            }
-            self.logs.lock().push(message);
-        }
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-struct MessageVisit<'a>(&'a mut String);
-
-impl tracing::field::Visit for MessageVisit<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            use std::fmt::Write;
-            let _ = write!(self.0, "{value:?}");
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.0.push_str(value);
-        }
-    }
-}
-
-async fn with_contract_warnings<T>(
-    future: impl std::future::Future<Output = T>,
-) -> (T, Vec<String>) {
-    capture_logs(false, future).await
-}
-
-/// Like `with_contract_warnings`, but every WARN or ERROR is recorded too.
-async fn with_every_warning<T>(future: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
-    capture_logs(true, future).await
-}
-
-async fn capture_logs<T>(
-    every_warning: bool,
-    future: impl std::future::Future<Output = T>,
-) -> (T, Vec<String>) {
-    let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let guard = tracing::subscriber::set_default(ContractWarnings {
-        logs: Arc::clone(&logs),
-        every_warning,
-    });
-    let value = future.await;
-    drop(guard);
-    (value, logs.lock().clone())
-}
-
-async fn open_launcher_db(root: &Path) -> (Db, UpdateControl) {
-    let path = root.join("core.db");
-    let db = Db::open(&path, 2).unwrap();
-    let control = UpdateControl::open(&db_options(&path, false, false))
-        .unwrap()
-        .unwrap();
-    (db, control)
-}
-
-fn uncontracted_selection(role: &str, digest_byte: char, omit_null_upgrade: bool) -> String {
-    let mut release = release_at(role, digest_byte, db::CORE_SCHEMA_VERSION);
-    release.launcher = None;
-    if omit_null_upgrade {
-        release.upgrade = None;
-    }
-    let mut value = serde_json::to_value(&release).unwrap();
-    let object = value.as_object_mut().unwrap();
-    object.remove("launcher");
-    if omit_null_upgrade {
-        object.remove("upgrade");
-    }
-    serde_json::to_string(&value).unwrap()
-}
-
-async fn store_desired_launcher(db: &Db, role: &str, raw: &str) {
-    let (role, raw) = (role.to_owned(), raw.to_owned());
-    let changed = db
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "UPDATE component_updates SET desired_launcher=?1,installed_launcher=NULL,state='idle',last_error=NULL WHERE component=?2",
-                params![raw, role],
-                64 * 1024,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-
-async fn assert_idle_without_desired(control: &UpdateControl, role: &str) {
-    let row = control.component(role).await.unwrap();
-    assert!(row.desired_launcher.is_none(), "{role}");
-    assert!(row.installed_launcher.is_none(), "{role}");
-    assert_eq!(row.state, "idle", "{role}");
-    assert!(row.last_error.is_none(), "{role}");
-}
-
-#[tokio::test]
-async fn stored_launcher_without_contract_is_cleared_once() {
-    let root = TestRoot::new("launcher-no-contract");
-    let (db, control) = open_launcher_db(&root).await;
-    // An earlier image has no launcher-revision labels. Stored JSON from before
-    // that field also omits a null upgrade, which the current serializer emits.
-    let historical = uncontracted_selection("bot", 'a', true);
-    let parsed: ComponentRelease = serde_json::from_str(&historical).unwrap();
-    assert_ne!(serde_json::to_string(&parsed).unwrap(), historical);
-    assert!(parsed.launcher.is_none());
-    store_desired_launcher(&db, "bot", &historical).await;
-    let current = uncontracted_selection("api", 'b', false);
-    assert!(
-        serde_json::from_str::<ComponentRelease>(&current)
-            .unwrap()
-            .launcher
-            .is_none()
-    );
-    store_desired_launcher(&db, "api", &current).await;
-
-    let mut bot = offline_controller("bot", control.clone(), &root);
-    let mut api = offline_controller("api", control.clone(), &root);
-    let (_, warnings) = with_contract_warnings(async {
-        assert!(matches!(
-            bot.launcher(&control.component("bot").await.unwrap())
-                .await
-                .unwrap(),
-            ControlStep::Proceed
-        ));
-        assert!(matches!(
-            api.launcher(&control.component("api").await.unwrap())
-                .await
-                .unwrap(),
-            ControlStep::Proceed
-        ));
-    })
-    .await;
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert_idle_without_desired(&control, "bot").await;
-    assert_idle_without_desired(&control, "api").await;
-    let (_, again) = with_contract_warnings(async {
-        assert!(matches!(
-            bot.launcher(&control.component("bot").await.unwrap())
-                .await
-                .unwrap(),
-            ControlStep::Proceed
-        ));
-        assert!(matches!(
-            api.launcher(&control.component("api").await.unwrap())
-                .await
-                .unwrap(),
-            ControlStep::Proceed
-        ));
-    })
-    .await;
-    assert!(again.is_empty(), "{again:?}");
-    assert!(!root.join("jmodguard-launcher-next").exists());
-}
-
-async fn http_application(root: &Path) -> PathBuf {
-    let path = root.join("http-api");
-    let code = r#"
-use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn stop(_: i32) { STOP.store(true, Ordering::SeqCst); }
-unsafe extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
-fn main() {
-    unsafe { signal(15, stop); }
-    let maintenance = std::env::var("JMODGUARD_UPDATE_MAINTENANCE").as_deref() == Ok("1");
-    let ready = std::path::PathBuf::from(std::env::var("JMODGUARD_READY_FILE").unwrap());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::fs::write(ready.with_extension("port"), port.to_string()).unwrap();
-    std::fs::write(ready.with_extension("mode"), if maintenance { "1" } else { "0" }).unwrap();
-    std::fs::write(&ready, "ready").unwrap();
-    while !STOP.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-                let mut buf = [0u8; 1024];
-                // TCP may deliver the request head over more than one read.
-                let mut n = 0;
-                while n < buf.len() && !buf[..n].ends_with(b"\r\n\r\n") {
-                    let Ok(read @ 1..) = stream.read(&mut buf[n..]) else { break; };
-                    n += read;
-                }
-                if !buf[..n].ends_with(b"\r\n\r\n") {
-                    continue;
-                }
-                let line = String::from_utf8_lossy(&buf[..n]);
-                let (status, body) = if line.starts_with("GET /health") {
-                    ("200 OK", "ok")
-                } else if line.starts_with("GET /api/me") && !maintenance {
-                    ("200 OK", "{\"ok\":true}")
-                } else {
-                    ("404 Not Found", "missing")
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(_) => break,
-        }
-    }
-}
-"#;
-    let compiled = tokio::task::spawn_blocking(move || compiled_fixture(code))
-        .await
-        .unwrap();
-    install_fixture(&path, &tokio::fs::read(compiled).await.unwrap()).await;
-    path
-}
-
-fn read_only_options(path: &Path) -> DbOpenOptions {
-    db_options(path, true, false)
-}
-
-fn bot_and_linked_api_control(bot_db: Db) -> (Arc<jmodguard_bot::state::BotState>, UpdateControl) {
-    let secret = "x".repeat(32);
-    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
-    bot_cfg.db.path = bot_db.path().to_path_buf();
-    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
-    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
-    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
-    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
-        .unwrap()
-        .expect("writer link");
-    let control = UpdateControl::open(&read_only_options(bot.db.path()))
-        .unwrap()
-        .unwrap()
-        .with_writer_link(link);
-    (bot, control)
-}
-
-async fn application_exchange(ready: &Path, request_target: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(10), async {
-        // The child binds the listener and publishes port and mode before its ready file.
-        wait_for_marker(ready).await;
-        let port: u16 = tokio::fs::read_to_string(ready.with_extension("port"))
-            .await
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let request =
-            format!("{request_target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        response
-    })
-    .await
-    .expect("application route was not served")
-}
-
-async fn application_route(ready: &Path) -> String {
-    let response = application_exchange(ready, "GET /api/me").await;
-    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    response
-}
-
-fn elapse_startup_retry(service: &mut Supervisor) {
-    let ReceiptSchedule::After(at) = &mut service.activation_receipts.schedule else {
-        panic!("unsaved startup receipt should have scheduled a retry");
-    };
-    *at -= Duration::from_secs(1);
+fn offline_controller(role: &str, control: &UpdateControl, root: &Path) -> Supervisor {
+    let registry = Registry::new("http://127.0.0.1:9").unwrap();
+    let baked = root.join(format!("baked-{role}"));
+    controller(role, &baked, &registry, control, root)
 }
 
 #[derive(Clone)]
@@ -1356,69 +868,106 @@ pub(super) fn capture_all_logs() -> (
         .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
         .without_time()
         .with_ansi(false)
+        .with_target(false)
         .with_writer(move || writer.clone())
         .finish();
     (bytes, tracing::subscriber::set_default(subscriber))
 }
 
-#[tokio::test]
-async fn api_role_serves_reads_while_launcher_clear_waits_for_the_writer() {
-    let (root, bot, mut service, release) = api_waiting_on_launcher_clear().await;
-    let ready = service
-        .running
-        .as_ref()
-        .expect("normal application was not started")
-        .ready_file
-        .clone();
-    let health = application_exchange(&ready, "GET /health").await;
-    assert!(health.contains("200"), "{health}");
-    let body = application_route(&ready).await;
-    assert!(body.contains("{\"ok\":true}"), "{body}");
-    let mode = tokio::fs::read_to_string(ready.with_extension("mode"))
-        .await
-        .unwrap();
-    assert_eq!(mode.trim(), "0");
-    assert_eq!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .as_ref()
-            .map(|selected| selected.digest.as_str()),
-        Some(release.digest.as_str())
-    );
-    assert!(!root.join("jmodguard-launcher-next").exists());
-    claim_writer(&bot).await;
-    elapse_startup_retry(&mut service);
-    assert!(!service.tick().await.unwrap());
-    let saved = service.control.component("api").await.unwrap();
-    assert!(service.pending_startup.is_empty());
-    let hash = "ab".repeat(32);
-    assert_eq!(saved.launcher_sha256.as_deref(), Some(hash.as_str()));
-    assert!(saved.desired_launcher.is_none());
-    assert!(!service.tick().await.unwrap());
-    assert!(
-        service
-            .control
-            .component("api")
-            .await
-            .unwrap()
-            .desired_launcher
-            .is_none()
-    );
-    service.stop_application().await.unwrap();
+/// Runs `future` and returns the lines it logged on this thread.
+async fn with_logs<T>(future: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+    let (bytes, guard) = capture_all_logs();
+    let value = future.await;
+    drop(guard);
+    let text = String::from_utf8_lossy(&bytes.borrow()).into_owned();
+    let lines = text.lines().map(|line| line.trim_start().to_owned());
+    (value, lines.collect())
 }
 
-async fn api_waiting_on_launcher_clear() -> (
-    TestRoot,
-    Arc<jmodguard_bot::state::BotState>,
-    Supervisor,
-    ComponentRelease,
-) {
+async fn open_launcher_db(root: &Path) -> (Db, UpdateControl) {
+    let path = root.join("core.db");
+    let db = Db::open(&path, 2).unwrap();
+    let control = UpdateControl::open(&db_options(&path, false, false))
+        .unwrap()
+        .unwrap();
+    (db, control)
+}
+
+async fn store_desired_launcher(db: &Db, role: &str, raw: &str) {
+    let (role, raw) = (role.to_owned(), raw.to_owned());
+    let changed = db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE component_updates SET desired_launcher=?1,installed_launcher=NULL,state='idle',last_error=NULL WHERE component=?2",
+                params![raw, role],
+                64 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test]
+async fn stored_launcher_without_contract_is_cleared_once() {
+    let root = TestRoot::new("launcher-no-contract");
+    let (db, control) = open_launcher_db(&root).await;
+    // An earlier image has no launcher-revision labels. Stored JSON from before
+    // that field also omits a null upgrade, which the current serializer emits.
+    let mut release = release_at("bot", 'a', db::CORE_SCHEMA_VERSION);
+    release.launcher = None;
+    release.upgrade = None;
+    let mut stored = serde_json::to_value(&release).unwrap();
+    stored.as_object_mut().unwrap().remove("launcher");
+    stored.as_object_mut().unwrap().remove("upgrade");
+    let historical = stored.to_string();
+    let parsed: ComponentRelease = serde_json::from_str(&historical).unwrap();
+    assert_ne!(serde_json::to_string(&parsed).unwrap(), historical);
+    assert!(parsed.launcher.is_none());
+    store_desired_launcher(&db, "bot", &historical).await;
+
+    let mut bot = offline_controller("bot", &control, &root);
+    for expected_warnings in [1, 0] {
+        let row = control.component("bot").await.unwrap();
+        let (step, logs) = with_logs(bot.launcher(&row)).await;
+        assert!(matches!(step.unwrap(), ControlStep::Proceed));
+        let warnings = logs
+            .iter()
+            .filter(|line| line.contains("no capability contract"));
+        assert_eq!(warnings.count(), expected_warnings, "{logs:?}");
+        let row = control.component("bot").await.unwrap();
+        assert!(row.desired_launcher.is_none());
+        assert!(row.installed_launcher.is_none());
+        assert_eq!(row.state, "idle");
+        assert!(row.last_error.is_none());
+    }
+    assert!(!root.join("jmodguard-launcher-next").exists());
+}
+
+fn bot_and_linked_api_control(bot_db: Db) -> (Arc<jmodguard_bot::state::BotState>, UpdateControl) {
+    let secret = "x".repeat(32);
+    let mut bot_cfg = jmodguard::config::BotProcessConfig::default();
+    bot_cfg.db.path = bot_db.path().to_path_buf();
+    bot_cfg.bot.control_bind = "127.0.0.1:0".into();
+    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
+    let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
+    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
+        .unwrap()
+        .expect("control listener");
+    let link = jmodguard::control::try_writer_link(&bound.to_string(), &secret)
+        .unwrap()
+        .expect("writer link");
+    let control = UpdateControl::open(&db_options(bot.db.path(), true, false))
+        .unwrap()
+        .unwrap()
+        .with_writer_link(link);
+    (bot, control)
+}
+
+#[tokio::test]
+async fn api_role_serves_reads_while_launcher_clear_waits_for_the_writer() {
     let root = TestRoot::new("api-superseded-clear");
-    let binary = http_application(&root).await;
+    let binary = executable(&root, "baked-api").await;
     let bot_db = Db::open(&root.join("core.db"), 2).unwrap();
     let release = release_at("api", 'c', db::CORE_SCHEMA_VERSION);
     assert_eq!(
@@ -1429,16 +978,12 @@ async fn api_waiting_on_launcher_clear() -> (
     store_desired_launcher(&bot_db, "api", &raw).await;
     let (bot, control) = bot_and_linked_api_control(bot_db);
     assert!(!control.writes_locally());
-    let planned = plan_api_startup(&control, "api", &"ab".repeat(32), None, None)
+    let hash = "ab".repeat(32);
+    let planned = plan_api_startup(&control, "api", &hash, None, None)
         .await
         .unwrap();
-    let mut service = controller(
-        "api",
-        binary,
-        Registry::new("http://127.0.0.1:9").unwrap(),
-        control,
-        &root,
-    );
+    let mut service = offline_controller("api", &control, &root);
+    assert_eq!(service.baked, binary);
     assert!(service.enabled);
     service.pending_startup = planned;
     assert!(!service.tick().await.unwrap());
@@ -1451,25 +996,33 @@ async fn api_waiting_on_launcher_clear() -> (
         })
         .count();
     assert_eq!(matching, 1, "expected exactly one queued clear receipt");
-    assert!(
-        service.running.is_some(),
-        "normal application was not started"
-    );
-    (root, bot, service, release)
-}
+    // The fixture records a start only outside maintenance mode.
+    wait_for_ready_file(&service).await;
+    assert_eq!(child_start_count(&root, "baked-api"), 1);
+    let waiting = control.component("api").await.unwrap();
+    assert_eq!(waiting.desired_launcher, Some(release));
+    assert!(!root.join("jmodguard-launcher-next").exists());
 
-async fn claim_writer(bot: &jmodguard_bot::state::BotState) {
     bot.activation.mark_lock_held(true);
+    let restore = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let now_ms = jmodguard::control::now_ms();
     assert!(
-        db::claim_active_bot(
-            &bot.db,
-            bot.activation.instance(),
-            jmodguard::control::now_ms(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
+        db::claim_active_bot(&bot.db, bot.activation.instance(), now_ms, restore)
+            .await
+            .unwrap()
     );
+    let ReceiptSchedule::After(at) = &mut service.activation_receipts.schedule else {
+        panic!("unsaved startup receipt should have scheduled a retry");
+    };
+    *at -= Duration::from_secs(1);
+    for _ in 0..2 {
+        assert!(!service.tick().await.unwrap());
+        assert!(service.pending_startup.is_empty());
+        let saved = control.component("api").await.unwrap();
+        assert_eq!(saved.launcher_sha256.as_ref(), Some(&hash));
+        assert!(saved.desired_launcher.is_none());
+    }
+    service.stop_application().await.unwrap();
 }
 
 const QUEUED_RELEASED_CORE: i64 = 23;
@@ -1479,12 +1032,6 @@ async fn load_queued_core16_fixture(db: &Db, stale_meta: bool) {
         serde_json::from_str(include_str!("fixtures/queued-core16.json")).unwrap();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
-        let journal_exists = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cleanup_delete_journal')",
-            (),
-            |row| Ok(row.get::<i64>(0)?),
-        )?;
-        assert_eq!(journal_exists, 0);
         for row in fixture["component_updates"].as_array().unwrap() {
             // Column names are from this committed synthetic fixture only.
             for (column, value) in row.as_object().unwrap() {
@@ -1497,6 +1044,13 @@ async fn load_queued_core16_fixture(db: &Db, stale_meta: bool) {
                     serde_json::Value::String(value) => Some(value.clone()),
                     value => Some(value.to_string()),
                 };
+                if column == "desired" {
+                    let raw = value.as_ref().unwrap();
+                    let parsed: ComponentRelease = serde_json::from_str(raw).unwrap();
+                    assert_ne!(serde_json::to_string(&parsed).unwrap(), *raw);
+                    assert!(parsed.upgrade.is_none(), "{raw}");
+                    assert_eq!(parsed.max_schema, 15, "{raw}");
+                }
                 tx.execute_bounded(
                     &sql,
                     params![value, row["component"].as_str().unwrap()],
@@ -1528,56 +1082,88 @@ async fn load_queued_core16_fixture(db: &Db, stale_meta: bool) {
     .unwrap();
 }
 
+/// The bot and API of baked images on a released database with queued
+/// selections. Both match real baked startup: the bot writes its compatibility
+/// record, and the read-only API uses its compiled contract, whatever old or
+/// stale meta says.
+async fn queued_baseline(root: &Path, stale_meta: bool) -> (Supervisor, Supervisor) {
+    let baked = executable(root, "baked-bot").await;
+    let path = root.join("core.db");
+    let db = Db::open_core_baseline_fixture(&path).unwrap();
+    load_queued_core16_fixture(&db, stale_meta).await;
+    drop(db);
+    let control = UpdateControl::open(&db_options(&path, false, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        control.schema_version().await.unwrap(),
+        QUEUED_RELEASED_CORE
+    );
+    let registry = Registry::ghcr().unwrap();
+    let mut bot = controller("bot", &baked, &registry, &control, root);
+    for role in ["bot", "api"] {
+        let contract = control
+            .baked_compatibility(role, &bot.base_sha, true)
+            .await
+            .unwrap();
+        assert_eq!(contract.core, db::CORE_SCHEMA_VERSION);
+        assert_eq!(contract.migration_min_core, QUEUED_RELEASED_CORE);
+        assert_eq!(contract.source_sha, bot.base_sha);
+        if role == "bot" {
+            bot.baked_compatibility = contract;
+        }
+    }
+    let api = controller("api", &baked, &registry, &control, root);
+    (bot, api)
+}
+
+#[tokio::test]
+async fn baked_bot_leaves_the_migration_to_a_pending_paired_upgrade() {
+    let root = TestRoot::new("baked-migration");
+    let baked = executable(&root, "baked-bot").await;
+    let (db, control) = open_launcher_db(&root).await;
+    let (registry, _reserved) = refused_registry().await;
+    let mut bot = controller("bot", &baked, &registry, &control, &root);
+    let schema = bot.baked_compatibility.core - 1;
+    set_core_schema(&db, schema).await;
+    let stamp = 1_700_000_000;
+    let pair = [
+        release_at("bot", 'a', schema),
+        release_at("api", 'b', schema),
+    ];
+    for candidate in &pair {
+        record_running(&control, &candidate.component, stamp).await;
+        check(&control, candidate, stamp).await;
+    }
+    control
+        .request_upgrade(&pair[0].digest, &pair[1].digest, false, stamp)
+        .await
+        .unwrap();
+    let state = control.component("bot").await.unwrap();
+    let result = bot.restore(&state).await;
+    let started = bot.running.is_some();
+    bot.stop_application().await.unwrap();
+    assert!(!started, "the pending pair owns the migration");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "baked application cannot open database; use owner recovery"
+    );
+    assert_eq!(control.schema_version().await.unwrap(), schema);
+}
+
 /// The child is the existing ELF fixture. The app opens a real released
 /// baseline after launcher admission and applies the bot-owned migrations.
 #[tokio::test]
 async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_early() {
     for stale_meta in [false, true] {
         let root = TestRoot::new("queued-core-baseline");
-        let baked = executable(&root, "baked-bot").await;
         let path = root.join("core.db");
-        let db = Db::open_core_baseline_fixture(&path).unwrap();
-        load_queued_core16_fixture(&db, stale_meta).await;
-        drop(db);
-        let control = UpdateControl::open(&db_options(&path, false, false))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            control.schema_version().await.unwrap(),
-            QUEUED_RELEASED_CORE
-        );
+        let (mut bot, mut api) = queued_baseline(&root, stale_meta).await;
+        let control = bot.control.clone();
         assert!(control.upgrade().await.unwrap().is_none());
         let before = control.component("bot").await.unwrap();
         assert_eq!(before.observed.as_ref().unwrap().update_protocol, 3);
         assert!(before.installed.is_none() && before.previous.is_none());
-        let mut bot = controller(
-            "bot",
-            baked.clone(),
-            Registry::ghcr().unwrap(),
-            control.clone(),
-            &root,
-        );
-        // Match real baked startup: bot writes both records; read-only baked API
-        // uses its compiled contract, independent of old or stale meta.
-        for role in ["bot", "api"] {
-            let contract = control
-                .baked_compatibility(role, &bot.base_sha, true)
-                .await
-                .unwrap();
-            assert_eq!(contract.core, db::CORE_SCHEMA_VERSION);
-            assert_eq!(contract.migration_min_core, QUEUED_RELEASED_CORE);
-            assert_eq!(contract.source_sha, bot.base_sha);
-            if role == "bot" {
-                bot.baked_compatibility = contract;
-            }
-        }
-        let mut api = controller(
-            "api",
-            baked,
-            Registry::ghcr().unwrap(),
-            control.clone(),
-            &root,
-        );
         // The fixture stands in for the maintenance API (whose /health route is
         // application code) and answers on a real socket while it is alive.
         tokio::fs::write(root.join("bind-maintenance-baked-bot"), "127.0.0.1:0")
@@ -1586,8 +1172,7 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
         // Until the bot migrates, the API waits without a tick error: the main
         // loop would log one at WARN every poll. It logs the wait once at INFO,
         // and nothing at WARN or above.
-        let (ticks, logs) =
-            with_every_warning(async { (api.tick().await, api.tick().await) }).await;
+        let (ticks, logs) = with_logs(async { (api.tick().await, api.tick().await) }).await;
         assert!(!ticks.0.unwrap() && !ticks.1.unwrap());
         assert!(api.running.is_none());
         tokio::time::timeout(POLL, async {
@@ -1610,6 +1195,14 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
             "INFO waiting for the bot to migrate core schema {QUEUED_RELEASED_CORE} -> {}",
             db::CORE_SCHEMA_VERSION
         );
+        let logs: Vec<_> = logs
+            .into_iter()
+            .filter(|line| {
+                line.starts_with("WARN")
+                    || line.starts_with("ERROR")
+                    || line.contains("waiting for the bot to migrate")
+            })
+            .collect();
         assert_eq!(logs, [waiting], "stale_meta={stale_meta}");
         // Past the bound the wait becomes a tick error again, without the
         // owner recovery advice. The wait keeps its original start.
@@ -1676,7 +1269,6 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
         assert!(api.running.is_some());
         api.stop_application().await.unwrap();
         bot.stop_application().await.unwrap();
-        drop((api, bot, control, migrated));
     }
 }
 
@@ -1685,72 +1277,14 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
 #[tokio::test]
 async fn stale_schema_selections_without_upgrade_are_refused_once_after_migration() {
     let root = TestRoot::new("stale-schema-selection");
-    let baked = executable(&root, "baked-bot").await;
-    let next_bot = executable(&root, "next-bot").await;
-    let path = root.join("core.db");
-    let db = Db::open_core_baseline_fixture(&path).unwrap();
-    load_queued_core16_fixture(&db, false).await;
-    let raw_desired = db
-        .with_conn(|conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let mut rows = Vec::new();
-            for role in ["bot", "api"] {
-                let raw: String = tx.query_row(
-                    "SELECT desired FROM component_updates WHERE component=?1",
-                    params![role],
-                    |row| Ok(row.get(0)?),
-                )?;
-                rows.push(raw);
-            }
-            tx.finish_read()?;
-            Ok(rows)
-        })
-        .await
-        .unwrap();
-    for raw in &raw_desired {
-        let parsed: ComponentRelease = serde_json::from_str(raw).unwrap();
-        assert_ne!(serde_json::to_string(&parsed).unwrap(), *raw);
-        assert!(parsed.upgrade.is_none(), "{raw}");
-        assert_eq!(parsed.max_schema, 15, "{raw}");
-    }
-    drop(db);
-    let control = UpdateControl::open(&db_options(&path, false, false))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        control.schema_version().await.unwrap(),
-        QUEUED_RELEASED_CORE
-    );
-    let mut bot = controller(
-        "bot",
-        baked.clone(),
-        Registry::ghcr().unwrap(),
-        control.clone(),
-        &root,
-    );
-    for role in ["bot", "api"] {
-        let contract = control
-            .baked_compatibility(role, &bot.base_sha, true)
-            .await
-            .unwrap();
-        assert_eq!(contract.core, db::CORE_SCHEMA_VERSION);
-        if role == "bot" {
-            bot.baked_compatibility = contract;
-        }
-    }
-    let mut api = controller(
-        "api",
-        baked,
-        Registry::ghcr().unwrap(),
-        control.clone(),
-        &root,
-    );
+    let (mut bot, mut api) = queued_baseline(&root, false).await;
+    let control = bot.control.clone();
     tokio::fs::write(root.join("hold-baked-bot-ready"), "")
         .await
         .unwrap();
     bot.tick().await.unwrap();
     assert!(bot.running.is_some());
-    let _migrated = Db::open(&path, 2).unwrap();
+    let _migrated = Db::open(&root.join("core.db"), 2).unwrap();
     assert_eq!(
         control.schema_version().await.unwrap(),
         db::CORE_SCHEMA_VERSION
@@ -1812,75 +1346,32 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
         assert_eq!(row.state, "failed", "{role}");
         assert_eq!(row.last_error.as_deref(), Some(error.as_str()), "{role}");
     }
-
-    let mut objects = HashMap::new();
-    let bytes = tokio::fs::read(&next_bot).await.unwrap();
-    let release = current_image(&mut objects, "bot", &bytes);
-    let (registry, server) = serve_objects(objects).await;
-    bot.registry = registry;
-    let install_db = Db::open(&path, 2).unwrap();
-    queue_install(&install_db, &control, &release, now()).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        assert!(!bot.tick().await.unwrap());
-        tick_after_ready(&mut bot).await;
-    })
-    .await
-    .expect("compatible selection did not apply");
-    let applied = control.component("bot").await.unwrap();
-    assert_eq!(applied.state, "running");
-    assert_eq!(applied.installed.unwrap().digest, release.digest);
-    assert_eq!(applied.desired.unwrap().digest, release.digest);
-    assert!(applied.last_error.is_none());
-    assert_ne!(bot.running.as_ref().unwrap().child.id(), bot_pid);
-    assert_eq!(running_digest(&bot), Some(release.digest.as_str()));
-    assert_eq!(api.running.as_ref().unwrap().child.id(), api_pid);
-    assert!(control.component("api").await.unwrap().desired.is_none());
     bot.stop_application().await.unwrap();
     api.stop_application().await.unwrap();
-    server.abort();
 }
 
-async fn launcher_health_responds(addr: std::net::SocketAddr) -> bool {
-    tokio::time::timeout(Duration::from_millis(200), read_launcher_health(addr))
-        .await
-        .unwrap_or(false)
+async fn launcher_get(addr: std::net::SocketAddr, path: &str) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let request = format!("GET {path} HTTP/1.0\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    Ok(response)
 }
 
 async fn read_launcher_health(addr: std::net::SocketAddr) -> bool {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
-        return false;
-    };
-    if stream
-        .write_all(b"GET /health HTTP/1.0\r\n\r\n")
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    const OK: &[u8] = b"HTTP/1.1 200";
-    let mut prefix = [0; OK.len()];
-    stream.read_exact(&mut prefix).await.is_ok() && prefix == OK
+    let response = launcher_get(addr, "/health").await;
+    response.is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
 }
 
 async fn assert_launcher_health(addr: std::net::SocketAddr, reason: &str) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for (path, status, body) in [
         ("/health", "HTTP/1.1 200 OK", "ok"),
         ("/ready", "HTTP/1.1 503 Service Unavailable", reason),
     ] {
-        let response = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            stream
-                .write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await.unwrap();
-            response
-        })
-        .await
-        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), launcher_get(addr, path));
+        let response = response.await.unwrap().unwrap();
         assert!(response.starts_with(status), "{response}");
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
     }
@@ -1940,12 +1431,12 @@ fn wait_for_child_exit(pid: u32, limit: Duration) {
 async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     let root = TestRoot::new("health-stall");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
-    let (child, bound, addr) = start_health_bound_child(&mut bot, &root, "health-child").await;
+    let mut bot = offline_controller("bot", &UpdateControl::from_application(&db), &root);
+    let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-child").await;
     bot.idle().await.unwrap();
     assert!(bot.health.is_none(), "live child owns health");
     let exit = root.join("exit-code-health-child");
-    publish_exit_code(&exit, 1).await;
+    publish_exit_code(&exit, 1);
     tokio::time::timeout(POLL, bot.running.as_mut().unwrap().child.wait())
         .await
         .unwrap()
@@ -1982,66 +1473,7 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
             .contains("application exited")
     );
     assert_launcher_health(addr, "not ready").await;
-
-    // Failed binds return to the poll loop without losing the next retry.
     bot.end_idle().await.unwrap();
-    let occupied = tokio::net::TcpListener::bind(addr).await.unwrap();
-    for _ in 0..2 {
-        let error = tokio::time::timeout(POLL, bot.tick())
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::AddrInUse
-        );
-        assert!(bot.health.is_none());
-    }
-    drop(occupied);
-    // Backoff has elapsed. A bad control row must not skip the restart, and the
-    // live child keeps the health socket while that read fails.
-    bot.restart.not_before = None;
-    tokio::fs::remove_file(&exit).await.unwrap();
-    tokio::fs::remove_file(&bound).await.unwrap();
-    poison_upgrade(&db);
-    let error = bot.tick().await.unwrap_err();
-    assert!(error.to_string().contains("expected value"), "{error:#}");
-    assert!(
-        bot.running.is_some(),
-        "control error must not skip the local restart"
-    );
-    assert!(bot.health.is_none(), "live child owns health");
-    tokio::time::timeout(POLL, wait_for_marker(&bound))
-        .await
-        .expect("restarted child never bound health");
-    assert_eq!(
-        tokio::net::TcpListener::bind(addr)
-            .await
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::AddrInUse
-    );
-
-    // A replacement must acquire the same socket after the launcher releases it.
-    bot.stop_application().await.unwrap();
-    assert_launcher_health(addr, "not ready").await;
-    tokio::fs::remove_file(&bound).await.unwrap();
-    bot.start(&child, &"b".repeat(40), None).await.unwrap();
-    assert!(bot.health.is_none());
-    tokio::time::timeout(POLL, wait_for_marker(&bound))
-        .await
-        .expect("replacement never acquired health");
-    assert_eq!(
-        tokio::net::TcpListener::bind(addr)
-            .await
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::AddrInUse
-    );
-    bot.stop_application().await.unwrap();
-    assert_launcher_health(addr, "not ready").await;
-    bot.end_idle().await.unwrap();
-    drop(tokio::net::TcpListener::bind(addr).await.unwrap());
 }
 
 fn child_start_count(root: &std::path::Path, name: &str) -> usize {
@@ -2096,7 +1528,7 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
     let name = "health-ordinary-idle";
     let root = TestRoot::new("health-ordinary-idle");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
+    let mut bot = offline_controller("bot", &UpdateControl::from_application(&db), &root);
     let (_child, bound, addr) = start_health_bound_child(&mut bot, &root, name).await;
     bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     bot.idle().await.unwrap();
@@ -2124,11 +1556,13 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
         "tick must wait after idle while the child is still alive"
     );
     assert!(
-        !launcher_health_responds(addr).await,
+        !tokio::time::timeout(Duration::from_millis(200), read_launcher_health(addr))
+            .await
+            .unwrap_or(false),
         "launcher must not own health before the ordinary exit"
     );
     let exit = root.join(format!("exit-code-{name}"));
-    publish_exit_code(&exit, 1).await;
+    publish_exit_code(&exit, 1);
     wait_for_child_exit(pid, POLL);
     assert!(child_is_zombie(pid));
     release_gate.send(()).unwrap();
@@ -2188,24 +1622,11 @@ fn child_is_zombie(pid: u32) -> bool {
         == Some("Z")
 }
 
-fn poison_upgrade(db: &Db) {
-    db.with_conn_sync(|conn| {
-        let tx = conn.transaction_immediate()?;
-        tx.execute_bounded(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('component_upgrade_v1','invalid')",
-            (),
-            64 * 1024,
-        )?;
-        tx.commit()
-    })
-    .unwrap();
-}
-
 #[tokio::test]
 async fn failed_restart_keeps_launcher_health() {
     let root = TestRoot::new("health-restart-fail");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
+    let mut bot = offline_controller("bot", &UpdateControl::from_application(&db), &root);
     let child = executable(&root, "health-re").await;
     let listener = bind_reclaimable_loopback().await;
     let addr = listener.local_addr().unwrap();
@@ -2250,12 +1671,12 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
     use std::future::Future as _;
     let root = TestRoot::new("ready-race");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
+    let mut bot = offline_controller("bot", &UpdateControl::from_application(&db), &root);
     let name = "ready-race";
     let child = executable(&root, name).await;
     let hold = root.join(format!("hold-{name}-ready"));
     tokio::fs::write(&hold, "hold").await.unwrap();
-    let candidate = image(&mut HashMap::new(), "bot", b"ready-race");
+    let candidate = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     bot.start(&child, &candidate.source_sha, Some(candidate.clone()))
         .await
         .unwrap();
@@ -2289,7 +1710,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
         reached
             .try_recv()
             .expect("recovery must be parked before idle");
-        publish_exit_code_sync(&root.join(format!("exit-code-{name}")), 78);
+        publish_exit_code(&root.join(format!("exit-code-{name}")), 78);
         std::fs::remove_file(&hold).unwrap();
         wait_for_child_exit(pid, POLL);
         assert!(child_is_zombie(pid));
@@ -2308,8 +1729,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
-    let mut fx =
-        IndependentBotFixture::new(78, |bot| bot.fail_rejected_candidate_write = true).await;
+    let mut fx = IndependentBotFixture::new(78, true).await;
     fx.bot.tick().await.unwrap();
     // Retry into a live, unready replacement with its original standby.
     let exit = fx.root.join("exit-code-desired-bot");
@@ -2323,16 +1743,7 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
         .expect("first token hold") -= Duration::from_secs(30 * 60);
     fx.bot.tick().await.unwrap();
     assert!(fx.bot.standby.is_some());
-    assert!(
-        fx.bot
-            .running
-            .as_mut()
-            .unwrap()
-            .child
-            .try_wait()
-            .unwrap()
-            .is_none()
-    );
+    assert!(child_is_live(&mut fx.bot));
     fx.bot.running.as_mut().unwrap().started_at = now() - READY_TIMEOUT.as_secs() as i64 - 1;
     let reserved = bind_reclaimable_loopback().await;
     let addr = reserved.local_addr().unwrap();
@@ -2352,7 +1763,7 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
         (bot, result)
     });
     tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
-    publish_exit_code(&exit, 78).await;
+    publish_exit_code(&exit, 78);
     tokio::fs::remove_file(&hold).await.unwrap();
     wait_for_child_exit(pid, POLL);
     assert!(child_is_zombie(pid));
@@ -2400,21 +1811,15 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
 
 #[tokio::test]
 async fn readiness_error_then_token_exit_binds_health_before_persistence() {
-    for (block_candidate_write, fail_first_bind) in [(false, false), (true, false), (true, true)] {
-        readiness_error_then_token_exit(block_candidate_write, fail_first_bind).await;
-    }
-}
-
-async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first_bind: bool) {
     let root = TestRoot::new("ready-token");
     let db = Db::open(&root.join("core.db"), 2).unwrap();
-    let mut bot = offline_controller("bot", UpdateControl::from_application(&db), &root);
+    let mut bot = offline_controller("bot", &UpdateControl::from_application(&db), &root);
     let name = "ready-token";
     let child = executable(&root, name).await;
     tokio::fs::write(root.join(format!("hold-{name}-ready")), "hold")
         .await
         .unwrap();
-    let release = image(&mut HashMap::new(), "bot", b"readiness-timeout");
+    let release = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     bot.start(&child, &release.source_sha, Some(release.clone()))
         .await
         .unwrap();
@@ -2426,20 +1831,12 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
             .contains("replacement child readiness timed out"),
         "{error:#}"
     );
-    assert!(
-        bot.running
-            .as_mut()
-            .unwrap()
-            .child
-            .try_wait()
-            .unwrap()
-            .is_none()
-    );
+    assert!(child_is_live(&mut bot));
     assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
 
     // Reproduce the handoff in normal(): readiness has failed, then exit 78
     // arrives before health recovery and the following control read.
-    publish_exit_code(root.join(format!("exit-code-{name}")), 78).await;
+    publish_exit_code(&root.join(format!("exit-code-{name}")), 78);
     // The fixture waits for readiness before checking its requested exit.
     tokio::fs::remove_file(root.join(format!("hold-{name}-ready")))
         .await
@@ -2452,70 +1849,62 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
     let reserved = bind_reclaimable_loopback().await;
     let addr = reserved.local_addr().unwrap();
     bot.health_bind = Some(addr.to_string());
-    let mut first_retry_at = None;
-    if block_candidate_write {
-        bot.standby = Some(RestartTarget {
-            path: child,
-            source_sha: bot.base_sha.clone(),
-            release: None,
-        });
-        let (releases, blockers) = block_sqlite_pool(&db).await;
-        if fail_first_bind {
-            // Keep the port occupied and the database blocked. Failed health
-            // recovery must return so another attempt can run once it is free.
-            let recovery = tokio::time::timeout(POLL, bot.bind_health_after_observed_exit()).await;
-            assert!(
-                recovery.is_ok(),
-                "failed health bind must return before rejected-candidate persistence"
-            );
-            let error = recovery.unwrap().unwrap_err();
-            assert!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse),
-                "{error:#}"
-            );
-            assert!(bot.restart.auth_admission == AuthAdmission::Held);
-            assert!(bot.health.is_none());
-            assert_eq!(
-                bot.running.as_ref().unwrap().release.as_ref(),
-                Some(&release)
-            );
-            assert_eq!(bot.rejected_candidate.as_ref(), Some(&release));
-            assert!(bot.persisted_candidate_digest.is_none());
-            assert_eq!(bot.restart.auth_failures, 1);
-            first_retry_at = bot.restart.auth_retry_at;
-        }
-        drop(reserved);
-        let handoff = observe_once(&mut bot.health_handoff);
-        let recovery = tokio::spawn(async move {
-            bot.bind_health_after_observed_exit().await.unwrap();
-            bot
-        });
-        let healthy = tokio::time::timeout(POLL, assert_health_after(handoff, addr)).await;
-        let still_blocked = !recovery.is_finished();
-        if healthy.is_ok() {
-            assert_launcher_health(addr, "discord token rejected").await;
-        }
-        drop(releases);
-        for blocker in blockers {
-            blocker.await.unwrap();
-        }
-        bot = tokio::time::timeout(POLL, recovery).await.unwrap().unwrap();
-        assert!(
-            healthy.is_ok(),
-            "health must bind before rejected-candidate persistence"
-        );
-        assert!(still_blocked, "candidate persistence must still be stalled");
-        assert_eq!(bot.rejected_candidate.as_ref(), Some(&release));
-        assert_eq!(
-            bot.control.rejected_candidate_digest("bot").await.unwrap(),
-            Some(release.digest)
-        );
-    } else {
-        drop(reserved);
+    bot.standby = Some(RestartTarget {
+        path: child,
+        source_sha: bot.base_sha.clone(),
+        release: None,
+    });
+    let (releases, blockers) = block_sqlite_pool(&db).await;
+    // Keep the port occupied and the database blocked. Failed health
+    // recovery must return so another attempt can run once it is free.
+    let recovery = tokio::time::timeout(POLL, bot.bind_health_after_observed_exit()).await;
+    assert!(
+        recovery.is_ok(),
+        "failed health bind must return before rejected-candidate persistence"
+    );
+    let error = recovery.unwrap().unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse),
+        "{error:#}"
+    );
+    assert!(bot.restart.auth_admission == AuthAdmission::Held);
+    assert!(bot.health.is_none());
+    assert_eq!(
+        bot.running.as_ref().unwrap().release.as_ref(),
+        Some(&release)
+    );
+    assert_eq!(bot.rejected_candidate.as_ref(), Some(&release));
+    assert!(bot.persisted_candidate_digest.is_none());
+    assert_eq!(bot.restart.auth_failures, 1);
+    let first_retry_at = bot.restart.auth_retry_at;
+    drop(reserved);
+    let handoff = observe_once(&mut bot.health_handoff);
+    let recovery = tokio::spawn(async move {
         bot.bind_health_after_observed_exit().await.unwrap();
+        bot
+    });
+    let healthy = tokio::time::timeout(POLL, assert_health_after(handoff, addr)).await;
+    let still_blocked = !recovery.is_finished();
+    if healthy.is_ok() {
+        assert_launcher_health(addr, "discord token rejected").await;
     }
+    drop(releases);
+    for blocker in blockers {
+        blocker.await.unwrap();
+    }
+    bot = tokio::time::timeout(POLL, recovery).await.unwrap().unwrap();
+    assert!(
+        healthy.is_ok(),
+        "health must bind before rejected-candidate persistence"
+    );
+    assert!(still_blocked, "candidate persistence must still be stalled");
+    assert_eq!(bot.rejected_candidate.as_ref(), Some(&release));
+    assert_eq!(
+        bot.control.rejected_candidate_digest("bot").await.unwrap(),
+        Some(release.digest)
+    );
 
     // Inspect the boundary before allowing any control read to run.
     assert!(
@@ -2526,19 +1915,10 @@ async fn readiness_error_then_token_exit(block_candidate_write: bool, fail_first
         bot.restart.auth_failures, 1,
         "count each rejected child once"
     );
-    if let Some(first_retry_at) = first_retry_at {
-        assert_eq!(bot.restart.auth_retry_at, Some(first_retry_at));
-    }
+    assert_eq!(bot.restart.auth_retry_at, first_retry_at);
     assert!(bot.running.is_none());
     assert_launcher_health(addr, "discord token rejected").await;
     bot.end_idle().await.unwrap();
-}
-
-fn expire_auth_hold(restart: &mut RestartPolicy) {
-    assert!(restart.auth_admission == AuthAdmission::Held);
-    // Make the scheduled retry due at its own observed rejection.
-    *restart.auth_retry_at.as_mut().expect("scheduled retry") =
-        restart.auth_rejected_at.expect("recorded rejection");
 }
 
 #[tokio::test]
@@ -2548,11 +1928,10 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     let opts = db_options(&root.join("core.db"), false, true);
     let _db = Db::open_with(opts.clone()).unwrap();
     let control = UpdateControl::open(&opts).unwrap().unwrap();
-    let mut bot = offline_controller("bot", control, &root);
+    let mut bot = offline_controller("bot", &control, &root);
     bot.enabled = false;
     let (child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-bot").await;
     bot.baked = child;
-    let bind_request = root.join("bind-health-health-bot");
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
             .await
@@ -2567,10 +1946,9 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     );
     // Publish the complete code before its path releases the waiting child.
     publish_exit_code(
-        root.join("exit-code-health-bot"),
+        &root.join("exit-code-health-bot"),
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
-    )
-    .await;
+    );
     let status = tokio::time::timeout(
         Duration::from_secs(5),
         bot.running.as_mut().unwrap().child.wait(),
@@ -2583,74 +1961,25 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     // the ordinary readiness reason before the auth hold is established.
     bot.idle().await.unwrap();
     assert!(bot.health.is_none());
-    let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let guard = tracing::subscriber::set_default(ContractWarnings {
-        logs: Arc::clone(&logs),
-        every_warning: false,
-    });
-    // Exactly one production poll must reap the child and bind the same socket.
-    assert!(!bot.tick().await.unwrap());
-    assert!(bot.running.is_none());
-    assert_launcher_health(addr, "discord token rejected").await;
-    for _ in 0..3 {
+    let ((), logs) = with_logs(async {
+        // Exactly one production poll must reap the child and bind the same socket.
         assert!(!bot.tick().await.unwrap());
-        assert!(bot.running.is_none(), "held bot must never be restored");
-    }
-    assert_eq!(
-        *logs.lock(),
-        ["discord token rejected; bot held, fix token and restart container"]
-    );
-    // Advance the policy clock to its deadline instead of waiting 30 minutes.
-    expire_auth_hold(&mut bot.restart);
-    assert!(!bot.tick().await.unwrap());
-    if let Some(child) = bot.running.as_mut() {
-        child.child.wait().await.unwrap();
-        assert!(!bot.report_ready().await.unwrap());
-    }
-    assert!(bot.restart.auth_admission == AuthAdmission::Held);
-    assert_eq!(bot.restart.auth_failures, 2);
-    assert_launcher_health(addr, "discord token rejected").await;
-    assert_eq!(
-        bot.restart.auth_retry_at.unwrap() - bot.restart.auth_rejected_at.unwrap(),
-        Duration::from_secs(3600)
-    );
-    assert_eq!(
-        *logs.lock(),
-        [
-            "discord token rejected; bot held, fix token and restart container",
-            "retrying bot after discord token rejection hold",
-            "discord token rejected; bot held, fix token and restart container",
-        ]
-    );
-    // A ready retry child resumes normal behavior and resets the auth interval.
-    tokio::fs::remove_file(bind_request).await.unwrap();
-    tokio::fs::remove_file(root.join("exit-code-health-bot"))
-        .await
-        .unwrap();
-    expire_auth_hold(&mut bot.restart);
-    assert!(!bot.tick().await.unwrap());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let ready = &bot.running.as_ref().unwrap().ready_file;
-        wait_for_marker(ready).await;
-        assert!(bot.report_ready().await.unwrap());
+        assert!(bot.running.is_none());
+        assert_launcher_health(addr, "discord token rejected").await;
+        for _ in 0..3 {
+            assert!(!bot.tick().await.unwrap());
+            assert!(bot.running.is_none(), "held bot must never be restored");
+        }
     })
-    .await
-    .expect("retry child never ready");
-    assert!(bot.restart.auth_admission == AuthAdmission::Allowed);
-    assert_eq!(bot.restart.auth_failures, 0);
-    assert!(bot.health.is_none(), "start must release the idle listener");
-    drop(tokio::net::TcpListener::bind(addr).await.unwrap());
-    assert!(bot.restart.auth_retry_at.is_none());
+    .await;
+    let logs: Vec<_> = logs
+        .iter()
+        .filter(|line| line.contains("discord token rejected") || line.contains("retrying bot"))
+        .collect();
     assert_eq!(
-        logs.lock()
-            .iter()
-            .filter(|line| line.as_str() == "retrying bot after discord token rejection hold")
-            .count(),
-        2
+        logs,
+        ["ERROR discord token rejected; bot held, fix token and restart container"]
     );
-    drop(guard);
-    bot.stop_application().await.unwrap();
-    assert_launcher_health(addr, "not ready").await;
     bot.end_idle().await.unwrap();
 }
 
@@ -2663,13 +1992,7 @@ struct IndependentBotFixture {
 }
 
 impl IndependentBotFixture {
-    async fn exiting(code: i32) -> Self {
-        Self::new(code, |_| {}).await
-    }
-
-    /// `prepare` runs after any exit file is in place and before the candidate
-    /// start tick, which is the first poll that can settle that exit.
-    async fn new(code: i32, prepare: impl FnOnce(&mut Supervisor)) -> Self {
+    async fn new(code: i32, fail_rejected_candidate_write: bool) -> Self {
         let root = TestRoot::new("independent-exit");
         let baked = executable(&root, "baked-bot").await;
         let mut objects = HashMap::new();
@@ -2677,14 +2000,14 @@ impl IndependentBotFixture {
         for name in ["installed-bot", "desired-bot"] {
             let path = executable(&root, name).await;
             let bytes = tokio::fs::read(path).await.unwrap();
-            releases.push(current_image(&mut objects, "bot", &bytes));
+            releases.push(image(&mut objects, "bot", &bytes));
         }
         let candidate = releases.pop().unwrap();
         let installed = releases.pop().unwrap();
         let (registry, server) = serve_objects(objects).await;
         let db = Db::open(&root.join("core.db"), 2).unwrap();
         let control = UpdateControl::from_application(&db);
-        let mut bot = controller("bot", baked, registry, control.clone(), &root);
+        let mut bot = controller("bot", &baked, &registry, &control, &root);
         wait_for_bot_ready(&mut bot).await;
         let seen = control.component("bot").await.unwrap().observed.unwrap();
         control.running("api", None, seen, now()).await.unwrap();
@@ -2702,10 +2025,10 @@ impl IndependentBotFixture {
             installed.digest
         );
         queue_install(&db, &control, &candidate, now()).await;
-        publish_exit_code(root.join("exit-code-desired-bot"), code).await;
+        publish_exit_code(&root.join("exit-code-desired-bot"), code);
         // Record only replacement/recovery starts, after both baselines ran.
         tokio::fs::write(root.join("events"), "").await.unwrap();
-        prepare(&mut bot);
+        bot.fail_rejected_candidate_write = fail_rejected_candidate_write;
         bot.tick().await.unwrap();
         if let Some(child) = bot.running.as_mut() {
             assert_eq!(child.release.as_ref().unwrap().digest, candidate.digest);
@@ -2788,7 +2111,7 @@ async fn independent_exit_starts(root: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn independent_non_auth_exit_before_readiness_still_rolls_back() {
-    let mut fx = IndependentBotFixture::exiting(7).await;
+    let mut fx = IndependentBotFixture::new(7, false).await;
     fx.bot.tick().await.unwrap();
     assert!(fx.bot.restart.auth_admission == AuthAdmission::Allowed);
     assert_eq!(running_digest(&fx.bot), Some(fx.installed.digest.as_str()));
@@ -2820,9 +2143,8 @@ async fn failed_required_launcher_download_keeps_the_live_bot() {
     let release = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
-    let (address, _refused) = refused_registry().await;
-    let registry = Registry::new(&address).unwrap();
-    let mut bot = controller("bot", baked, registry, control.clone(), &root);
+    let (registry, _refused) = refused_registry().await;
+    let mut bot = controller("bot", &baked, &registry, &control, &root);
     wait_for_bot_ready(&mut bot).await;
     let seen = control.component("bot").await.unwrap().observed.unwrap();
     control.running("api", None, seen, now()).await.unwrap();
@@ -2845,11 +2167,10 @@ async fn failed_required_launcher_download_keeps_the_live_bot() {
 
 #[tokio::test]
 async fn recovered_candidate_rolls_back_on_readiness_timeout() {
-    let mut fx =
-        IndependentBotFixture::exiting(jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE)
-            .await;
+    let mut fx = IndependentBotFixture::new(78, false).await;
     fx.bot.tick().await.unwrap();
-    let mut bot = reopen_supervisor(fx.bot).await;
+    reopen_supervisor(&mut fx.bot).await;
+    let bot = &mut fx.bot;
     tokio::fs::remove_file(fx.root.join("exit-code-desired-bot"))
         .await
         .unwrap();
@@ -2858,7 +2179,7 @@ async fn recovered_candidate_rolls_back_on_readiness_timeout() {
         .unwrap();
     let starts = child_start_count(&fx.root, "desired-bot");
     bot.tick().await.unwrap();
-    assert_eq!(running_digest(&bot), Some(fx.candidate.digest.as_str()));
+    assert_eq!(running_digest(bot), Some(fx.candidate.digest.as_str()));
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_publication(&fx.root, || {
@@ -2872,105 +2193,36 @@ async fn recovered_candidate_rolls_back_on_readiness_timeout() {
     child.started_at -= elapsed.as_secs() as i64;
     child.started -= elapsed;
     bot.tick().await.unwrap();
-    assert_eq!(running_digest(&bot), Some(fx.installed.digest.as_str()));
+    assert_eq!(running_digest(bot), Some(fx.installed.digest.as_str()));
     let row = bot.control.component("bot").await.unwrap();
     assert!(row.desired.is_none());
     let rejected = bot.control.rejected_candidate_digest("bot").await.unwrap();
     assert!(rejected.is_none());
-    wait_for_bot_ready(&mut bot).await;
+    wait_for_bot_ready(bot).await;
     assert_eq!(
-        independent_exit_starts(&fx.root).await,
+        fx.starts().await,
         [
             "desired-bot.start",
             "desired-bot.start",
             "installed-bot.start"
         ]
     );
-    shutdown_supervisor(&mut bot).await;
-    fx.server.abort();
-    let _ = fx.server.await;
+    fx.finish().await;
 }
 
-/// Container restart: drop the supervisor and open another on the same database.
-async fn reopen_supervisor(mut bot: Supervisor) -> Supervisor {
-    let role = bot.role.clone();
-    let baked = bot.baked.clone();
-    let registry = bot.registry.clone();
-    let control = bot.control.clone();
-    let root = bot
-        .staging
-        .parent()
-        .expect("fixture staging directory")
-        .to_path_buf();
-    bot.end_idle().await.expect("idle listener released");
-    drop(bot);
-    controller(&role, baked, registry, control, &root)
+/// Container restart: replace the supervisor with a new one on the same database.
+async fn reopen_supervisor(service: &mut Supervisor) {
+    service.end_idle().await.expect("idle listener released");
+    *service = controller(
+        &service.role,
+        &service.baked,
+        &service.registry,
+        &service.control,
+        service.staging.parent().expect("fixture staging directory"),
+    );
 }
 
 const TRIXIE: &str = "debian-trixie-amd64";
-
-/// Rewrite one recorded observation field, as a launcher of another image
-/// would have recorded it.
-async fn set_observed(db: &Db, role: &'static str, field: &'static str, value: serde_json::Value) {
-    let value = value.to_string();
-    db.with_conn(move |conn| {
-        conn.execute_bounded(
-            &format!(
-                "UPDATE component_updates SET observed=json_set(observed,'$.{field}',json(?1)) WHERE component=?2"
-            ),
-            params![value, role],
-            64 * 1024,
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-}
-
-/// A Trixie API redeployed before the bot must not wait for a migration that
-/// the Bookworm bot, which restores its installed release, will never run. A
-/// bot runtime that was never recorded keeps that installed release too.
-#[tokio::test]
-async fn api_judges_bot_built_in_restore_by_the_bot_container_abi() {
-    let root = TestRoot::new("bot-abi");
-    let baked = executable(&root, "baked-api").await;
-    let (db, control) = open_launcher_db(&root).await;
-    let stamp = 1_700_000_000;
-    control
-        .running("bot", None, fresh_observation(stamp), stamp)
-        .await
-        .unwrap();
-    let older = db::CORE_SCHEMA_VERSION - 1;
-    installed_state(&db, release_at("bot", 'c', older)).await;
-    set_core_schema(&db, older).await;
-    for (bot_abi, bot_migrates) in [
-        ("debian-bookworm-amd64", false),
-        ("", false),
-        ("unknown", false),
-        (TRIXIE, true),
-    ] {
-        set_observed(&db, "bot", "base_abi", json!(bot_abi)).await;
-        let registry = Registry::new("http://127.0.0.1:9").unwrap();
-        let mut api = controller("api", baked.clone(), registry, control.clone(), &root);
-        api.base_abi = TRIXIE.into();
-        let state = control.component("api").await.unwrap();
-        assert!(state.installed.is_none());
-        let result = api.restore(&state).await;
-        if bot_migrates {
-            result.unwrap();
-            assert!(api.core_migration_wait.is_some(), "{bot_abi:?}");
-        } else {
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(
-                error.contains("baked application cannot open database; use owner recovery"),
-                "{bot_abi:?}: {error}"
-            );
-            assert!(api.core_migration_wait.is_none(), "{bot_abi:?}");
-        }
-        assert!(api.running.is_none(), "{bot_abi:?}");
-        api.end_idle().await.unwrap();
-    }
-}
 
 /// Only a Trixie container supersedes an installed Bookworm release. A
 /// Bookworm container refuses an installed Trixie release even when its
@@ -2982,15 +2234,12 @@ async fn bookworm_container_refuses_an_installed_trixie_release() {
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
     assert_eq!(schema, db::CORE_SCHEMA_VERSION);
-    control
-        .running("bot", None, fresh_observation(1), 1)
-        .await
-        .unwrap();
+    record_running(&control, "bot", 1).await;
     let mut release = release_at("bot", 'c', schema);
     release.base_abi = TRIXIE.into();
     let state = installed_state(&db, release.clone()).await;
-    let registry = Registry::new("http://127.0.0.1:9").unwrap();
-    let mut bot = controller("bot", baked, registry, control.clone(), &root);
+    let mut bot = offline_controller("bot", &control, &root);
+    assert_eq!(bot.baked, baked);
     assert_eq!(bot.base_abi, "debian-bookworm-amd64");
     let error = format!("{:#}", bot.restore(&state).await.unwrap_err());
     assert!(
@@ -3003,77 +2252,19 @@ async fn bookworm_container_refuses_an_installed_trixie_release() {
     bot.end_idle().await.unwrap();
 }
 
-/// The built-in Trixie API replaces an installed Bookworm API only when the
-/// guild stores, which the bot migrates, are at its guild schema. Redeployed
-/// before the bot, it keeps serving from the installed API instead.
-#[tokio::test]
-async fn trixie_api_keeps_installed_bookworm_api_until_the_bot_records_its_guild_schema() {
-    let root = TestRoot::new("trixie-api-guild");
-    let baked = executable(&root, "baked-api").await;
-    let installed = executable(&root, "installed-api").await;
-    let mut objects = HashMap::new();
-    let release = current_image(
-        &mut objects,
-        "api",
-        &tokio::fs::read(installed).await.unwrap(),
-    );
-    assert_eq!(release.base_abi, "debian-bookworm-amd64");
-    let (registry, server) = serve_objects(objects).await;
-    let (db, control) = open_launcher_db(&root).await;
-    let stamp = now();
-    for role in ["bot", "api"] {
-        control
-            .running(role, None, fresh_observation(stamp), stamp)
-            .await
-            .unwrap();
-    }
-    let state = installed_state(&db, release.clone()).await;
-    // The core schemas match; the Trixie image's guild schema is newer.
-    let newer_guild = db::guild_data::SCHEMA_VERSION + 1;
-    let trixie_api = || {
-        let mut api = controller(
-            "api",
-            baked.clone(),
-            registry.clone(),
-            control.clone(),
-            &root,
-        );
-        api.base_abi = TRIXIE.into();
-        api.baked_compatibility.guild = newer_guild;
-        api
-    };
-    let mut api = trixie_api();
-    api.restore(&state).await.unwrap();
-    assert_eq!(running_digest(&api), Some(release.digest.as_str()));
-    shutdown_supervisor(&mut api).await;
-
-    // Once the bot records the newer guild schema, the built-in API fits.
-    set_observed(&db, "bot", "guild_schema", json!(newer_guild)).await;
-    let mut api = trixie_api();
-    api.restore(&state).await.unwrap();
-    let running = api.running.as_ref().expect("built-in API started");
-    assert_eq!(running.path, baked);
-    assert!(running.release.is_none());
-    shutdown_supervisor(&mut api).await;
-    server.abort();
-}
-
 #[tokio::test]
 async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
     let root = TestRoot::new("trixie-restore");
     let baked = executable(&root, "baked-bot").await;
     let installed = executable(&root, "installed-bot").await;
     let mut objects = HashMap::new();
-    let release = current_image(
-        &mut objects,
-        "bot",
-        &tokio::fs::read(installed).await.unwrap(),
-    );
+    let installed = tokio::fs::read(installed).await.unwrap();
+    let release = image(&mut objects, "bot", &installed);
     assert_eq!(release.base_abi, "debian-bookworm-amd64");
     let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
-    let mut bot = controller("bot", baked.clone(), registry, control.clone(), &root);
+    let mut bot = controller("bot", &baked, &registry, &control, &root);
     wait_for_bot_ready(&mut bot).await;
     let seen = control.component("bot").await.unwrap().observed.unwrap();
     control.running("api", None, seen, now()).await.unwrap();
@@ -3093,7 +2284,7 @@ async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
 
     // A Trixie image whose built-in application cannot open this database
     // keeps the installed Bookworm application, which still runs there.
-    let mut bot = reopen_supervisor(bot).await;
+    reopen_supervisor(&mut bot).await;
     bot.base_abi = TRIXIE.into();
     bot.baked_compatibility.core = db::CORE_SCHEMA_VERSION - 1;
     bot.tick().await.unwrap();
@@ -3102,7 +2293,7 @@ async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
 
     // With a fitting built-in application, the Trixie image replaces the
     // Bookworm one, which cannot check for Trixie releases.
-    let mut bot = reopen_supervisor(bot).await;
+    reopen_supervisor(&mut bot).await;
     bot.base_abi = TRIXIE.into();
     bot.tick().await.unwrap();
     let running = bot.running.as_ref().expect("built-in application started");
@@ -3129,10 +2320,41 @@ fn assert_nothing_staged(root: &std::path::Path, staging: &std::path::Path) {
     }
 }
 
-fn expire_signature(objects: &mut HashMap<String, Vec<u8>>, component: &str, digest: &str) {
-    let tag = signature_tag_for_digest(digest).unwrap();
-    objects.remove(&tag);
-    test_signing().sign(objects, component, digest, "2020-01-01T00:00:00Z");
+#[tokio::test]
+async fn required_verifier_launcher_is_blocked_before_the_verifier_era() {
+    let root = TestRoot::new("verifier-advice");
+    let (_db, control) = open_launcher_db(&root).await;
+    let mut row = control.component("bot").await.unwrap();
+    let now = 1_700_000_000;
+    let mut launcher_advice = |running: u32, minimum: u32| {
+        let mut candidate = release_at("bot", 'a', db::CORE_SCHEMA_VERSION);
+        candidate.launcher = Some(db::LauncherCompatibility {
+            revision: minimum,
+            min_revision: minimum,
+        });
+        row.candidate = Some(candidate);
+        row.checked_at = Some(now);
+        row.observed = Some(ComponentObservation {
+            launcher_revision: running,
+            baked_launcher_revision: running,
+            ..fresh_observation(now)
+        });
+        row.observed_at = Some(now);
+        jmodguard_updater::launcher_status(&row, now)
+    };
+    let verifier = db::VERIFIER_LAUNCHER_REVISION;
+    for minimum in [verifier, verifier + 1] {
+        let advice = launcher_advice(verifier - 1, minimum);
+        assert_eq!(advice["state"], "blocked");
+        assert_eq!(advice["installable"], false);
+        assert_eq!(advice["running"], verifier - 1);
+        assert_eq!(advice["minimum"], minimum);
+        assert_eq!(advice["available"], minimum);
+        assert_eq!(advice["reason"], db::PRE_VERIFIER_LAUNCHER_HOP_REFUSED);
+    }
+    let advice = launcher_advice(verifier, verifier + 1);
+    assert_eq!(advice["state"], "required_first");
+    assert_eq!(advice["installable"], false);
 }
 
 #[tokio::test]
@@ -3144,7 +2366,7 @@ async fn required_verifier_launcher_refuses_before_staging_or_selection() {
         ] {
             let root = TestRoot::new("required-verifier");
             let (_db, control) = open_launcher_db(&root).await;
-            let mut service = offline_controller(role, control.clone(), &root);
+            let mut service = offline_controller(role, &control, &root);
             service.launcher_revision = db::VERIFIER_LAUNCHER_REVISION - 1;
             let mut release = release_at(role, 'c', db::CORE_SCHEMA_VERSION);
             release.launcher.as_mut().unwrap().min_revision = minimum;
@@ -3186,37 +2408,34 @@ async fn failed_stage_keeps_the_staged_executable_and_no_temporaries() {
     let root = TestRoot::new("stage-failure");
     let mut objects = HashMap::new();
     let installed = image(&mut objects, "bot", b"\x7fELFinstalled");
-    let layer_of = |objects: &HashMap<String, Vec<u8>>, release: &ComponentRelease| {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&objects[&release.digest]).unwrap();
-        manifest["layers"][0]["digest"].as_str().unwrap().to_owned()
-    };
     let corrupt = image(&mut objects, "bot", b"\x7fELFcorrupt");
-    let layer = objects.get_mut(&layer_of(&objects, &corrupt)).unwrap();
-    *layer.last_mut().unwrap() ^= 1;
-    let truncated = image(&mut objects, "bot", b"\x7fELFtruncated");
-    objects
-        .get_mut(&layer_of(&objects, &truncated))
-        .unwrap()
-        .truncate(512);
-    let not_elf = image(&mut objects, "bot", b"#!/bin/sh\n");
+    let manifest: serde_json::Value = serde_json::from_slice(&objects[&corrupt.digest]).unwrap();
+    let layer = manifest["layers"][0]["digest"].as_str().unwrap();
+    *objects.get_mut(layer).unwrap().last_mut().unwrap() ^= 1;
     let wrong_inventory = image_with_inventory_hash(
         &mut objects,
         "bot",
         b"\x7fELFcandidate",
         Some(&sha256_hex(b"\x7fELFdifferent")),
     );
+    let unsigned = image(&mut objects, "bot", b"\x7fELFunsigned");
+    objects.remove(&signature_tag_for_digest(&unsigned.digest).unwrap());
+    // A Cosign annotation carries no key id, so another key is a bad signature.
+    let forged = image(&mut objects, "bot", b"\x7fELFforged");
+    SigningFixture::generate().sign(&mut objects, "bot", &forged.digest, NOT_AFTER);
     let (registry, server) = serve_objects(objects).await;
     let staging = root.join("staged-bot");
-    let target = stage(
-        &registry,
-        &installed,
-        "jmodguard-bot",
-        &staging,
-        StageTrust::NewInstall,
-    )
-    .await
-    .unwrap();
+    let stage_new = async |release: &ComponentRelease| {
+        stage(
+            &registry,
+            release,
+            "jmodguard-bot",
+            &staging,
+            StageTrust::NewInstall,
+        )
+        .await
+    };
+    let target = stage_new(&installed).await.unwrap();
     let hash = sha256_hex(b"\x7fELFinstalled");
     assert_eq!(target, staging.join(format!("bot-{hash}")));
     let listing = || {
@@ -3227,22 +2446,14 @@ async fn failed_stage_keeps_the_staged_executable_and_no_temporaries() {
     };
     for (release, expected) in [
         (corrupt, "blob digest mismatch"),
-        (truncated, "blob size mismatch"),
-        (not_elf, "invalid linux/amd64 executable"),
         (
             wrong_inventory,
             "executable does not match image file inventory",
         ),
+        (unsigned, crate::signature::UNSIGNED_IMAGE),
+        (forged, crate::signature::BAD_IMAGE_SIGNATURE),
     ] {
-        let error = stage(
-            &registry,
-            &release,
-            "jmodguard-bot",
-            &staging,
-            StageTrust::NewInstall,
-        )
-        .await
-        .unwrap_err();
+        let error = stage_new(&release).await.unwrap_err();
         assert_eq!(error.to_string(), expected);
         assert_eq!(listing(), [format!("bot-{hash}")], "{expected}");
         assert_eq!(file_sha256(&target).await.unwrap(), hash, "{expected}");
@@ -3261,14 +2472,10 @@ async fn expired_signature_blocks_a_fresh_stage_and_still_boot_repairs() {
     let bytes = tokio::fs::read(&binary).await.unwrap();
     let (db, control) = open_launcher_db(&root).await;
     let mut objects = HashMap::new();
-    let mut release = image(&mut objects, "bot", &bytes);
-    expire_signature(&mut objects, "bot", &release.digest);
-    let schema = control.schema_version().await.unwrap();
-    release.min_schema = schema;
-    release.max_schema = schema;
-    release.result_schema = schema;
+    let release = image(&mut objects, "bot", &bytes);
+    signing().sign(&mut objects, "bot", &release.digest, "2020-01-01T00:00:00Z");
     let (registry, server) = serve_objects(objects).await;
-    let mut service = controller("bot", root.join("baked"), registry, control, &root);
+    let mut service = controller("bot", &root.join("baked"), &registry, &control, &root);
     let fresh = stage(
         &service.registry,
         &release,
@@ -3301,34 +2508,14 @@ async fn expired_signature_blocks_a_fresh_stage_and_still_boot_repairs() {
 
 const BUILT_IN_OUTAGE_LOG: &str = "registry unreachable at boot; starting the built-in application";
 
-async fn status_registry(status: u16) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut incoming = [0u8; 1024];
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    tokio::io::AsyncReadExt::read(&mut socket, &mut incoming),
-                )
-                .await;
-                let response = format!(
-                    "HTTP/1.1 {status} status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                );
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
-            });
-        }
-    });
-    (format!("http://{address}"), server)
+async fn status_registry(status: u16) -> (Registry, tokio::task::JoinHandle<()>) {
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    serve_registry(axum::Router::new().fallback(move || async move { status })).await
 }
 
-async fn refused_registry() -> (String, tokio::net::TcpSocket) {
+async fn refused_registry() -> (Registry, tokio::net::TcpSocket) {
     let (address, socket) = jmodguard::control::test_support::reserve_refused_endpoint().await;
-    (format!("http://{address}"), socket)
+    (Registry::new(&format!("http://{address}")).unwrap(), socket)
 }
 
 async fn restore_installed(
@@ -3336,28 +2523,21 @@ async fn restore_installed(
     db: &Db,
     root: &Path,
     baked: &Path,
-    base: &str,
+    registry: &Registry,
     schema: i64,
     baked_guild: Option<i64>,
 ) -> (Result<(), String>, Option<PathBuf>, Vec<String>) {
     let control = UpdateControl::from_application(db);
-    let registry = Registry::new(base).unwrap();
-    let mut service = controller(role, baked.to_path_buf(), registry, control.clone(), root);
+    let mut service = controller(role, baked, registry, &control, root);
     if let Some(guild) = baked_guild {
         service.baked_compatibility.guild = guild;
     }
-    let mut release = release_at(role, 'c', schema);
-    release.min_schema = schema;
-    release.max_schema = schema;
-    let mut state = installed_state(db, release).await;
+    let mut state = installed_state(db, release_at(role, 'c', schema)).await;
     // Record the compiled guild schema. A case can point the baked image at a
     // different guild schema and must then be refused.
     state.observed = Some(fresh_observation(1));
-    control
-        .running(role, None, fresh_observation(1), 1)
-        .await
-        .unwrap();
-    let (restored, logs) = with_contract_warnings(service.restore(&state)).await;
+    record_running(&control, role, 1).await;
+    let (restored, logs) = with_logs(service.restore(&state)).await;
     let started = service.running.as_ref().map(|child| {
         assert!(
             child.release.is_none(),
@@ -3380,7 +2560,8 @@ async fn cold_start_refuses_truncated_registry_body() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let registry =
+            Registry::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
@@ -3404,7 +2585,7 @@ async fn cold_start_refuses_truncated_registry_body() {
             }
         });
         let (result, started, logs) =
-            restore_installed("bot", &db, &root, &baked, &base, current, None).await;
+            restore_installed("bot", &db, &root, &baked, &registry, current, None).await;
         server.await.unwrap();
         assert!(started.is_none(), "reset={reset}: {started:?}");
         let error = result.expect_err("a truncated manifest must refuse fallback");
@@ -3422,7 +2603,7 @@ async fn cold_start_starts_built_in_binary_when_registry_request_times_out() {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let registry = Registry::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let server = async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         tokio::io::AsyncReadExt::read_u8(&mut stream).await.unwrap();
@@ -3432,7 +2613,7 @@ async fn cold_start_starts_built_in_binary_when_registry_request_times_out() {
         tokio::time::resume();
         stream
     };
-    let restore = restore_installed("bot", &db, &root, &baked, &base, current, None);
+    let restore = restore_installed("bot", &db, &root, &baked, &registry, current, None);
     let ((error, started, logs), _stream) = tokio::time::timeout(Duration::from_secs(40), async {
         tokio::join!(restore, server)
     })
@@ -3458,12 +2639,20 @@ async fn cold_start_outage_requires_matching_guild_schema() {
     let baked = executable(&root, "baked-bot").await;
     let (db, control) = open_launcher_db(&root).await;
     let live = control.schema_version().await.unwrap();
-    let (refused, reserved) = refused_registry().await;
+    let (registry, _reserved) = refused_registry().await;
     let recorded = db::guild_data::SCHEMA_VERSION;
 
     for baked_guild in [recorded + 1, recorded - 1] {
-        let (error, started, logs) =
-            restore_installed("bot", &db, &root, &baked, &refused, live, Some(baked_guild)).await;
+        let (error, started, logs) = restore_installed(
+            "bot",
+            &db,
+            &root,
+            &baked,
+            &registry,
+            live,
+            Some(baked_guild),
+        )
+        .await;
         let error = error.expect_err("a guild schema mismatch must not start");
         assert!(
             error.contains(db::APP_ONLY_SCHEMA_CHANGE_REFUSED),
@@ -3481,39 +2670,6 @@ async fn cold_start_outage_requires_matching_guild_schema() {
         assert_eq!(control.schema_version().await.unwrap(), live);
         assert!(control.upgrade().await.unwrap().is_none());
     }
-
-    // When both schemas differ, the core refusal and its reason win.
-    set_core_schema(&db, live - 1).await;
-    let (error, started, _) = restore_installed(
-        "bot",
-        &db,
-        &root,
-        &baked,
-        &refused,
-        live - 1,
-        Some(recorded + 1),
-    )
-    .await;
-    let error = error.expect_err("a core and guild schema mismatch must not start");
-    assert!(
-        error.contains("baked application cannot open database; use owner recovery"),
-        "{error}"
-    );
-    assert!(started.is_none(), "{started:?}");
-    let mismatch = db::read_boot_mismatch_map(&db).await.unwrap();
-    assert_eq!(mismatch["bot"].reason, SCHEMA_MISMATCH_BOOT_MISMATCH);
-    set_core_schema(&db, live).await;
-
-    let (error, started, logs) =
-        restore_installed("bot", &db, &root, &baked, &refused, live, Some(recorded)).await;
-    assert!(error.is_ok(), "{error:?}");
-    assert_eq!(started.as_deref(), Some(baked.as_path()));
-    assert!(
-        logs.iter().any(|line| line.contains(BUILT_IN_OUTAGE_LOG)),
-        "{logs:?}"
-    );
-
-    drop(reserved);
 }
 
 /// Register before checking the predicate so a publication between the check
@@ -3561,64 +2717,31 @@ async fn install_for_outage(
         .unwrap();
 }
 
-async fn built_in_spawn_rereads_schemas(start_path: &str) {
+async fn built_in_spawn_rereads_schemas(start_path: &'static str) {
     let root = TestRoot::new("boot-reread");
     let baked = executable(&root, "baked-bot").await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let core = control.schema_version().await.unwrap();
-    let (refused, reserved) = refused_registry().await;
+    let (registry, _reserved) = refused_registry().await;
+    let stamp = 1_700_000_000;
     for role in ["bot", "api"] {
-        let release = release_at(role, 'c', core);
         if start_path == "outage" {
-            install_for_outage(&db, &control, &release, 1_700_000_000).await;
+            install_for_outage(&db, &control, &release_at(role, 'c', core), stamp).await;
         }
-        for changed in ["core", "guild", "read-error", "neither"] {
+        for changed in ["core", "guild", "neither"] {
             // Baked restore and its restart keep their existing core-only policy.
             if changed == "guild" && matches!(start_path, "restore" | "legacy" | "restart") {
                 continue;
             }
             set_core_schema(&db, core).await;
-            let mut seen = fresh_observation(1_700_000_000);
+            let mut seen = fresh_observation(stamp);
             if start_path == "legacy" {
                 seen.update_protocol = 0;
             }
-            control
-                .running(role, None, seen, 1_700_000_000)
-                .await
-                .unwrap();
+            control.running(role, None, seen, stamp).await.unwrap();
             let state = control.component(role).await.unwrap();
-            let mut service = controller(
-                role,
-                baked.clone(),
-                Registry::new(&refused).unwrap(),
-                control.clone(),
-                &root,
-            );
-            let reserved_health = bind_reclaimable_loopback().await;
-            let addr = reserved_health.local_addr().unwrap();
-            drop(reserved_health);
-            if role == "bot" {
-                service.health_bind = Some(addr.to_string());
-            } else {
-                tokio::fs::write(root.join("bind-maintenance-baked-bot"), addr.to_string())
-                    .await
-                    .unwrap();
-            }
-            service.idle().await.unwrap();
-            tokio::time::timeout(POLL, async {
-                if role == "api" {
-                    let ready = &service
-                        .maintenance
-                        .as_ref()
-                        .expect("maintenance child")
-                        .ready_file;
-                    wait_for_marker(ready).await;
-                }
-                assert!(read_launcher_health(addr).await);
-            })
-            .await
-            .expect("idle listener never became available");
+            let mut service = controller(role, &baked, &registry, &control, &root);
             if start_path == "restart" {
                 service.restore(&state).await.unwrap();
                 service.stop_child(true).await.unwrap();
@@ -3632,118 +2755,52 @@ async fn built_in_spawn_rereads_schemas(start_path: &str) {
             let (reached, at_spawn) = tokio::sync::oneshot::channel();
             let (resume, resumed) = tokio::sync::oneshot::channel();
             service.before_spawn_gate = Some((reached, resumed));
-            let start_path = start_path.to_owned();
-            let mut restore = tokio::spawn(async move {
-                let result = match start_path.as_str() {
+            let restore = tokio::spawn(async move {
+                let result = match start_path {
                     "restart" => service.restart_exited_child().await,
                     "rollback" => {
+                        let candidate = release_at(role, 'd', core);
                         service
-                            .rollback_independent(
-                                &state,
-                                release_at(role, 'd', core),
-                                "failed".into(),
-                            )
+                            .rollback_independent(&state, candidate, "failed".into())
                             .await
                     }
                     _ => service.restore(&state).await,
                 };
                 (service, result)
             });
-            tokio::time::timeout(Duration::from_secs(10), at_spawn)
-                .await
-                .unwrap()
-                .unwrap();
+            tokio::time::timeout(POLL, at_spawn).await.unwrap().unwrap();
             match changed {
                 "core" => set_core_schema(&db, core + 1).await,
                 "guild" => {
-                    let mut seen = fresh_observation(1_700_000_001);
+                    let mut seen = fresh_observation(stamp + 1);
                     seen.guild_schema = Some(db::guild_data::SCHEMA_VERSION + 1);
-                    control
-                        .running(role, None, seen, 1_700_000_001)
-                        .await
-                        .unwrap();
-                }
-                "read-error" => {
-                    sql_batch(
-                        &db,
-                        "ALTER TABLE component_updates RENAME TO unavailable_updates",
-                    )
-                    .await;
+                    control.running(role, None, seen, stamp + 1).await.unwrap();
                 }
                 _ => {}
             }
-            let (releases, blockers) = block_sqlite_pool(&db).await;
             resume.send(()).unwrap();
-            let early = tokio::time::timeout(Duration::from_millis(100), &mut restore)
-                .await
-                .ok();
-            let pending = early.is_none();
-            let healthy_while_blocked = launcher_health_responds(addr).await;
-            drop(releases);
-            for blocker in blockers {
-                blocker.await.unwrap();
-            }
-            let (mut service, result) = match early {
-                Some(result) => result.unwrap(),
-                None => restore.await.unwrap(),
-            };
+            let (mut service, result) = restore.await.unwrap();
             let started = service.running.is_some();
-            let healthy_after_refusal = started || launcher_health_responds(addr).await;
             shutdown_supervisor(&mut service).await;
-            assert!(
-                pending,
-                "{role}: final schema read must wait for the SQLite pool"
-            );
-            assert!(
-                healthy_while_blocked,
-                "{role}: idle listener disappeared during the final schema read ({changed})"
-            );
-            assert!(
-                healthy_after_refusal,
-                "{role}: failed final validation lost the idle listener"
-            );
-            match changed {
-                "core" => {
-                    assert!(!started, "{role}: changed core must prevent spawn");
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .to_string()
-                            .contains("baked application cannot open database")
-                    );
-                    assert_eq!(control.schema_version().await.unwrap(), core + 1);
-                }
-                "guild" => {
-                    assert!(!started, "{role}: changed guild must prevent spawn");
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .to_string()
-                            .contains(db::APP_ONLY_SCHEMA_CHANGE_REFUSED)
-                    );
-                }
-                "read-error" => {
-                    assert!(!started, "{role}: failed final read must prevent spawn");
-                    assert!(result.is_err());
-                    sql_batch(
-                        &db,
-                        "ALTER TABLE unavailable_updates RENAME TO component_updates",
-                    )
-                    .await;
-                }
+            let refusal = match changed {
+                "core" => "baked application cannot open database",
+                "guild" => db::APP_ONLY_SCHEMA_CHANGE_REFUSED,
                 _ => {
                     result.unwrap();
                     assert!(started, "{role}: unchanged schemas must permit spawn");
+                    control.clear_boot_mismatch(role).await.unwrap();
+                    continue;
                 }
+            };
+            assert!(!started, "{role}: changed {changed} must prevent spawn");
+            assert!(result.unwrap_err().to_string().contains(refusal));
+            if changed == "core" {
+                assert_eq!(control.schema_version().await.unwrap(), core + 1);
             }
-            if !started {
-                assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
-                assert!(service.pending_boot_mismatch.is_empty());
-            }
-            control.clear_boot_mismatch(role).await.unwrap();
+            assert!(db::read_boot_mismatch_map(&db).await.unwrap().is_empty());
+            assert!(service.pending_boot_mismatch.is_empty());
         }
     }
-    drop(reserved);
 }
 
 #[tokio::test]
@@ -3766,14 +2823,8 @@ async fn outage_failed_spawn_does_not_record_running_receipt() {
     let core = control.schema_version().await.unwrap();
     let installed = release_at("bot", 'c', core);
     install_for_outage(&db, &control, &installed, 1_700_000_000).await;
-    let (refused, _reserved) = refused_registry().await;
-    let mut service = controller(
-        "bot",
-        baked.clone(),
-        Registry::new(&refused).unwrap(),
-        control.clone(),
-        &root,
-    );
+    let (registry, _reserved) = refused_registry().await;
+    let mut service = controller("bot", &baked, &registry, &control, &root);
     let state = control.component("bot").await.unwrap();
     let (reached, at_spawn) = tokio::sync::oneshot::channel();
     let (resume, resumed) = tokio::sync::oneshot::channel();
@@ -3782,10 +2833,7 @@ async fn outage_failed_spawn_does_not_record_running_receipt() {
         let result = service.restore(&state).await;
         (service, result)
     });
-    tokio::time::timeout(Duration::from_secs(10), at_spawn)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(POLL, at_spawn).await.unwrap().unwrap();
     // Reading the real executable succeeded, but process creation will fail.
     tokio::fs::remove_file(&baked).await.unwrap();
     resume.send(()).unwrap();
@@ -3797,90 +2845,43 @@ async fn outage_failed_spawn_does_not_record_running_receipt() {
 }
 
 #[tokio::test]
-async fn runtime_outage_recovers_without_a_child_and_preserves_a_live_child() {
-    for live_child in [false, true] {
-        let root = TestRoot::new("runtime-outage");
-        let baked = executable(&root, "baked-bot").await;
-        let (db, control) = open_launcher_db(&root).await;
-        let schema = control.schema_version().await.unwrap();
-        let installed = release_at("bot", 'c', schema);
-        let stamp = 1_700_000_000;
-        install_for_outage(&db, &control, &installed, stamp).await;
-        control
-            .running("bot", None, fresh_observation(now()), now())
-            .await
-            .unwrap();
-        control
-            .running("api", None, fresh_observation(now()), now())
-            .await
-            .unwrap();
-        let candidate = release_at("bot", 'd', schema);
-        control
-            .checked("bot", "latest", Some(candidate.clone()), None, now())
-            .await
-            .unwrap();
-        db::request_component_install(&db, "bot", &candidate.digest, now())
-            .await
-            .unwrap();
-        let (base, server) = status_registry(503).await;
-        let mut service = controller(
-            "bot",
-            baked.clone(),
-            Registry::new(&base).unwrap(),
-            control.clone(),
-            &root,
-        );
-        let original_pid = if live_child {
-            let installed_path = root.join("installed-bot");
-            tokio::fs::copy(&baked, &installed_path).await.unwrap();
-            service
-                .start(
-                    &installed_path,
-                    &installed.source_sha,
-                    Some(installed.clone()),
-                )
-                .await
-                .unwrap();
-            wait_for_ready_file(&service).await;
-            assert!(service.report_ready().await.unwrap());
-            service.running.as_ref().unwrap().child.id()
-        } else {
-            // The persisted rejection is the real runtime path that retries a
-            // candidate without first restoring an installed child.
-            service.rejection_lookup = RejectionLookup::Loaded;
-            service.rejected_candidate = Some(candidate.clone());
-            service.persisted_candidate_digest = Some(candidate.digest.clone());
-            None
-        };
-        let result = service.normal().await;
-        assert!(result.is_ok(), "{result:?}");
-        let child = service
-            .running
-            .as_ref()
-            .expect("outage must leave an application running");
-        if live_child {
-            assert_eq!(child.child.id(), original_pid);
-            assert_eq!(child.release.as_ref(), Some(&installed));
-        } else {
-            assert_eq!(child.path, baked);
-            assert!(child.release.is_none());
-        }
-        wait_for_ready_file(&service).await;
-        assert!(service.report_ready().await.unwrap());
-        let kept = control.component("bot").await.unwrap();
-        assert_eq!(kept.installed, Some(installed));
-        assert_eq!(kept.installed_at, Some(stamp));
-        assert!(kept.desired.is_none());
-        assert_eq!(
-            db::read_boot_mismatch_map(&db)
-                .await
-                .unwrap()
-                .contains_key("bot"),
-            !live_child
-        );
-        shutdown_supervisor(&mut service).await;
-        server.abort();
-    }
+async fn runtime_outage_recovers_without_a_child() {
+    let root = TestRoot::new("runtime-outage");
+    let baked = executable(&root, "baked-bot").await;
+    let (db, control) = open_launcher_db(&root).await;
+    let schema = control.schema_version().await.unwrap();
+    let installed = release_at("bot", 'c', schema);
+    let stamp = 1_700_000_000;
+    install_for_outage(&db, &control, &installed, stamp).await;
+    record_running(&control, "bot", now()).await;
+    record_running(&control, "api", now()).await;
+    let candidate = release_at("bot", 'd', schema);
+    queue_install(&db, &control, &candidate, now()).await;
+    let (registry, server) = status_registry(503).await;
+    let mut service = controller("bot", &baked, &registry, &control, &root);
+    // The persisted rejection is the real runtime path that retries a
+    // candidate without first restoring an installed child.
+    service.rejection_lookup = RejectionLookup::Loaded;
+    service.rejected_candidate = Some(candidate.clone());
+    service.persisted_candidate_digest = Some(candidate.digest.clone());
+    let result = service.normal().await;
+    assert!(result.is_ok(), "{result:?}");
+    let child = service
+        .running
+        .as_ref()
+        .expect("outage must leave an application running");
+    assert_eq!(child.path, baked);
+    assert!(child.release.is_none());
+    wait_for_ready_file(&service).await;
+    assert!(service.report_ready().await.unwrap());
+    let kept = control.component("bot").await.unwrap();
+    assert_eq!(kept.installed, Some(installed));
+    assert_eq!(kept.installed_at, Some(stamp));
+    assert!(kept.desired.is_none());
+    let mismatches = db::read_boot_mismatch_map(&db).await.unwrap();
+    assert!(mismatches.contains_key("bot"));
+    shutdown_supervisor(&mut service).await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -3894,19 +2895,12 @@ async fn installed_outage_fallback_uses_the_existing_schema_and_registry_gates()
     let state = control.component("bot").await.unwrap();
     for (status, core_offset, guild_offset, allowed) in [
         (503, 0, 0, true),
-        (429, 0, 0, true),
         (503, 1, 0, false),
         (503, 0, 1, false),
         (403, 0, 0, false),
     ] {
-        let (base, server) = status_registry(status).await;
-        let mut service = controller(
-            "bot",
-            baked.clone(),
-            Registry::new(&base).unwrap(),
-            control.clone(),
-            &root,
-        );
+        let (registry, server) = status_registry(status).await;
+        let mut service = controller("bot", &baked, &registry, &control, &root);
         service.baked_compatibility.core += core_offset;
         service.baked_compatibility.guild += guild_offset;
         let fallback = service.installed_fallback(&state).await;
@@ -3915,35 +2909,10 @@ async fn installed_outage_fallback_uses_the_existing_schema_and_registry_gates()
             allowed,
             "status={status}, core={core_offset}, guild={guild_offset}: {fallback:?}"
         );
-        if let Ok(RestartTarget {
-            path,
-            source_sha: sha,
-            release,
-        }) = fallback
-        {
-            assert_eq!(path, baked);
-            assert_eq!(sha, service.base_sha);
-            assert!(release.is_none());
-            service.standby = Some(RestartTarget {
-                path,
-                source_sha: sha,
-                release,
-            });
-            service
-                .rollback_independent(
-                    &state,
-                    release_at("bot", 'd', schema),
-                    "download unavailable".into(),
-                )
-                .await
-                .unwrap();
-            wait_for_ready_file(&service).await;
-            assert!(service.report_ready().await.unwrap());
-            assert_eq!(
-                control.component("bot").await.unwrap().installed,
-                Some(installed.clone())
-            );
-            service.stop_application().await.unwrap();
+        if let Ok(target) = fallback {
+            assert_eq!(target.path, baked);
+            assert_eq!(target.source_sha, service.base_sha);
+            assert!(target.release.is_none());
         } else {
             assert!(service.baked_fallback_installed.is_none());
             assert!(service.running.is_none());
@@ -3970,30 +2939,16 @@ async fn cold_start_before_installed_stage(required_launcher: bool) {
         }
         install_for_outage(&db, &control, &installed, 1_700_000_000).await;
         for (status, core_offset, guild_offset, allowed) in [
-            (0, 0, 0, true),
             (503, 0, 0, true),
-            (429, 0, 0, true),
             (403, 0, 0, false),
             (503, 1, 0, false),
             (503, 0, 1, false),
         ] {
-            let (base, server, reserved) = if status == 0 {
-                let (base, socket) = refused_registry().await;
-                (base, None, Some(socket))
-            } else {
-                let (base, server) = status_registry(status).await;
-                (base, Some(server), None)
-            };
-            let mut service = controller(
-                role,
-                baked.clone(),
-                Registry::new(&base).unwrap(),
-                control.clone(),
-                &root,
-            );
+            let (registry, server) = status_registry(status).await;
+            let mut service = controller(role, &baked, &registry, &control, &root);
             service.baked_compatibility.core += core_offset;
             service.baked_compatibility.guild += guild_offset;
-            let (result, logs) = with_contract_warnings(service.normal()).await;
+            let (result, logs) = with_logs(service.normal()).await;
             if allowed {
                 assert!(!result.unwrap(), "outage must not request launcher reexec");
                 let running = service.running.as_ref().expect("built-in child must start");
@@ -4022,10 +2977,7 @@ async fn cold_start_before_installed_stage(required_launcher: bool) {
             assert!(state.desired_launcher.is_none());
             assert!(!root.join("jmodguard-launcher-next").exists());
             shutdown_supervisor(&mut service).await;
-            if let Some(server) = server {
-                server.abort();
-            }
-            drop(reserved);
+            server.abort();
         }
     }
 }

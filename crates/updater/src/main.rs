@@ -902,11 +902,8 @@ struct Supervisor {
     health_handoff: Option<tokio::sync::oneshot::Sender<()>>,
     /// Test-only handoff after a readiness error, before exit recovery.
     #[cfg(test)]
-    readiness_error_gate: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
-    /// Test-only stall after the opening hold check and before `idle` in tick/recovery.
+    readiness_error_gate: Option<TestGate>,
+    /// Test-only stall after the opening hold check and before `idle` in recovery.
     #[cfg(test)]
     before_idle_gate: Option<TestGate>,
     /// Test-only stall after `idle` and before the pre-control hold check.
@@ -914,10 +911,7 @@ struct Supervisor {
     after_idle_gate: Option<TestGate>,
     /// Test-only handoff immediately before the final spawn checks.
     #[cfg(test)]
-    before_spawn_gate: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    before_spawn_gate: Option<TestGate>,
     staging: PathBuf,
     prepared: Option<PreparedApplication>,
     standby: Option<RestartTarget>,
@@ -3098,13 +3092,6 @@ impl Supervisor {
         self.disarm_child_health_watch().await;
         // Hold before control reads, restore, update selection or rollback.
         let held = self.hold_rejected_token().await?;
-        // Exit 78 can land after the check above. The test parks here so that
-        // ordering is observable; production falls through with no wait.
-        #[cfg(test)]
-        if let Some((entered, gate)) = self.before_idle_gate.take() {
-            let _ = entered.send(());
-            let _ = gate.await;
-        }
         if (held
             && !self
                 .restart
@@ -3936,10 +3923,9 @@ mod tests {
             !control.renew_launcher_fence().await.unwrap(),
             "existing lost-fence result is false"
         );
-        eprintln!("expired launcher did not steal live foreign fence; lost-fence result false");
     }
 
-    use super::controller_tests::TestRoot;
+    use super::controller_tests::{TestRoot, release_at};
     use super::*;
     use db::{Db, SqlExecutor};
 
@@ -3964,30 +3950,12 @@ mod tests {
                 .to_owned()
         };
         let candidate = ComponentRelease {
-            upgrade: Some(db::UpgradeCompatibility {
-                control_protocol: db::UPDATE_CONTROL_PROTOCOL,
-                min_core: 15,
-                min_guild: 1,
-                guild_schema: db::guild_data::SCHEMA_VERSION,
-            }),
-            component: "api".into(),
-            channel: "latest".into(),
-            release_id: "test".into(),
-            source_sha: "a".repeat(40),
             published_at: label("published-at"),
-            image: "ghcr.io/jatmn/jmodguard-api".into(),
-            digest: format!("sha256:{}", "a".repeat(64)),
             min_schema: label("min-schema").parse().unwrap(),
             max_schema: label("max-schema").parse().unwrap(),
             result_schema: label("result-schema").parse().unwrap(),
-            min_api: 1,
-            max_api: 1,
-            launcher_protocol: 1,
-            launcher: Some(db::LauncherCompatibility {
-                revision: db::LAUNCHER_REVISION,
-                min_revision: db::REQUIRED_LAUNCHER_REVISION,
-            }),
             base_abi: label("base-abi"),
+            ..release_at("api", 'a', 0)
         };
         let dir = TestRoot::new("jmodguard-schema");
         let db = Db::open(&dir.join("core.db"), 2).unwrap();
@@ -4018,13 +3986,18 @@ mod tests {
         compatible(&db, &candidate, 100).await.unwrap();
         let mut guild_upgrade = candidate.clone();
         guild_upgrade.upgrade.as_mut().unwrap().guild_schema += 1;
-        assert_eq!(
-            compatible(&db, &guild_upgrade, 100)
-                .await
-                .unwrap_err()
-                .to_string(),
-            db::APP_ONLY_SCHEMA_CHANGE_REFUSED
-        );
+        let mut core_upgrade = candidate.clone();
+        core_upgrade.max_schema += 1;
+        core_upgrade.result_schema += 1;
+        for upgrade in [guild_upgrade, core_upgrade] {
+            assert_eq!(
+                compatible(&db, &upgrade, 100)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                db::APP_ONLY_SCHEMA_CHANGE_REFUSED
+            );
+        }
 
         // Preserve the refusal of a counterpart or rollback binary from before
         // the migration, even when the candidate matches the current database.
