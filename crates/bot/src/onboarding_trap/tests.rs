@@ -900,3 +900,25 @@ async fn selected_role_removals_run_before_the_kick_and_cleanup() {
         )
         .await;
 }
+
+#[tokio::test]
+async fn fresh_permissions_exempt_staff_and_the_guild_owner() {
+    // Moderator, administrator, member of an all-staff server, guild owner.
+    for (id, added, everyone, kicked) in [
+        (MEMBER, &[TRAP_ROLE][..], Permissions::empty(), true),
+        (31, &[TRAP_ROLE, 21], Permissions::empty(), false),
+        (32, &[TRAP_ROLE, 22], Permissions::empty(), false),
+        (33, &[TRAP_ROLE], Permissions::KICK_MEMBERS, false),
+        (34, &[TRAP_ROLE], Permissions::empty(), false),
+    ] {
+        let joined_at = Timestamp::now();
+        gateway_case(
+            member(id, &[TRAP_ROLE], joined_at),
+            member(id, added, joined_at),
+            guild(everyone),
+            "update",
+            kicked,
+        )
+        .await;
+    }
+}
