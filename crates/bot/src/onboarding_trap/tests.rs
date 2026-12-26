@@ -12,6 +12,7 @@ const TRAP_ROLE: u64 = 20;
 const NEW_TRAP_ROLE: u64 = 23;
 const MEMBER: u64 = 30;
 const REMOVAL_ROLES: [u64; 4] = [25, 24, 26, 27];
+const DRY_RUN_ACTION: &str = "[DRY RUN] would attempt to remove selected roles, then would kick";
 const BOT_ROLE: u64 = 40;
 const BOT_KICK_ROLE: u64 = 41;
 const EXEMPT_ROLE: u64 = 29;
@@ -157,7 +158,7 @@ async fn gateway_case(
     rule.dry_run = event_kind == "dry run";
     rule.params =
         serde_json::json!({ "role_id": TRAP_ROLE.to_string(), "join_window_minutes": 30 });
-    if remove_roles {
+    if remove_roles || rule.dry_run {
         rule.params["remove_role_ids"] = serde_json::json!(REMOVAL_ROLES.map(|id| id.to_string()));
         rule.params["cleanup_window_minutes"] = serde_json::json!(5);
         let now_ms = now().timestamp_millis();
@@ -445,7 +446,7 @@ async fn gateway_case(
         } else if rule.dry_run {
             assert_eq!(effects.len(), 1, "{effects:?}");
             assert!(effects[0].1.ends_with("/channels/71/messages"));
-            assert!(effects[0].2.contains("[DRY RUN] would kick"), "{effects:?}");
+            assert!(effects[0].2.contains(DRY_RUN_ACTION), "{effects:?}");
         } else {
             assert!(effects.is_empty(), "{event_kind}: {effects:?}");
         }
@@ -491,11 +492,11 @@ async fn selected_role_removals_run_before_the_kick_and_cleanup() {
     }
 }
 
-/// A dry run logs once, also when Discord repeats the event. It sends no
-/// DELETE and records no case.
+/// A dry run logs once, also when Discord repeats the event. It removes no
+/// role, deletes no message and records no case.
 #[tokio::test]
 async fn dry_run_only_logs_and_ignores_replays() {
-    trapped_member_case("dry run", 10, &[TRAP_ROLE], false).await;
+    trapped_member_case("dry run", 10, &[TRAP_ROLE, 24], false).await;
 }
 
 #[tokio::test]

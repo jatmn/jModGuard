@@ -11,6 +11,8 @@ pub(crate) struct DiscordStub {
     thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) requests: Arc<Mutex<Vec<String>>>,
     pub(crate) reports: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// Notified once a report is in `reports`.
+    pub(crate) reported: Arc<tokio::sync::Notify>,
     ctx: Context,
 }
 
@@ -28,9 +30,11 @@ impl DiscordStub {
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let reports = Arc::new(Mutex::new(Vec::new()));
+        let reported = Arc::new(tokio::sync::Notify::new());
         let server_stop = Arc::clone(&stop);
         let server_requests = Arc::clone(&requests);
         let server_reports = Arc::clone(&reports);
+        let server_reported = Arc::clone(&reported);
         let thread = std::thread::spawn(move || {
             crate::spam_actions::tests::serve_discord_stub(
                 listener,
@@ -41,6 +45,7 @@ impl DiscordStub {
                         server_reports
                             .lock()
                             .push(serde_json::from_str(body).unwrap());
+                        server_reported.notify_one();
                     }
                     None
                 },
@@ -51,6 +56,7 @@ impl DiscordStub {
             thread: Some(thread),
             requests,
             reports,
+            reported,
             ctx,
         }
     }
@@ -64,7 +70,7 @@ impl Drop for DiscordStub {
 }
 
 pub(crate) struct Fixture {
-    pub(crate) handler: crate::handlers::Handler,
+    handler: crate::handlers::Handler,
     pub(crate) discord: DiscordStub,
     path: std::path::PathBuf,
 }

@@ -253,7 +253,7 @@ async fn async_main() -> Result<()> {
     }
 
     // Liveness must accept before database retry. Platform probes hit this
-    // port while `open_with_until_ready` waits on a waking database or a
+    // port while `open_with_budget` waits on a waking database or a
     // local SQLite lock.
     if let Some(bind) = cfg.health_bind() {
         let listener = jmodguard_bot::health::bind(&bind).await?;

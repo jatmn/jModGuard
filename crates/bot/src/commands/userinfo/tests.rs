@@ -417,3 +417,46 @@ fn private_thread_ids_in_case_reasons_are_redacted_for_other_callers() {
         assert_eq!(line.contains("101"), visible, "{line}");
     }
 }
+
+/// A channel that is hidden from only this caller is neither named nor
+/// identified in the voice line of their `!userinfo` reply.
+#[test]
+fn a_voice_channel_hidden_from_the_caller_is_not_reported() {
+    use serenity::model::channel::{GuildChannel, PermissionOverwrite, PermissionOverwriteType};
+    let (guild_id, target) = (GuildId::new(GUILD), UserId::new(42));
+    let mut guild = Guild::default();
+    guild.id = guild_id;
+    guild.owner_id = UserId::new(99);
+    let mut everyone = Role::default();
+    everyone.id = RoleId::new(GUILD);
+    everyone.permissions = Permissions::VIEW_CHANNEL;
+    guild.roles.insert(everyone.id, everyone);
+    let mut channel = GuildChannel::default();
+    channel.id = ChannelId::new(100);
+    channel.guild_id = guild_id;
+    channel.name = "Secret".into();
+    channel.permission_overwrites = vec![PermissionOverwrite {
+        kind: PermissionOverwriteType::Member(UserId::new(ACTOR)),
+        allow: Permissions::empty(),
+        deny: Permissions::VIEW_CHANNEL,
+    }];
+    guild.channels.insert(channel.id, channel);
+    let state = serde_json::from_value(serde_json::json!({
+        "channel_id": "100", "deaf": false, "guild_id": "10", "mute": false,
+        "self_deaf": false, "self_mute": false, "self_stream": null, "self_video": false,
+        "session_id": "fixture", "suppress": false, "user_id": "42",
+    }))
+    .unwrap();
+    guild.voice_states.insert(target, state);
+    let cache = Cache::new();
+    let mut event: GuildCreateEvent =
+        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+    cache.update(&mut event);
+    for (actor, visible) in [(ACTOR, false), (8, true)] {
+        let actor = UserId::new(actor);
+        let snapshot = super::capture_member_snapshot(guild_id, target, actor, &[], &cache);
+        let voice = super::format_voice(&snapshot.voice);
+        assert_eq!(voice.contains("Secret"), visible, "{voice}");
+        assert_eq!(voice.contains("100"), visible, "{voice}");
+    }
+}
