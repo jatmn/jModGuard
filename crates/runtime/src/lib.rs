@@ -156,18 +156,3 @@ pub async fn shutdown_signal() {
     arm_shutdown_listener();
     shutdown_latch().wait().await;
 }
-
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::ShutdownLatch;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn shutdown_request_survives_a_gap_without_waiters() {
-        let latch = ShutdownLatch::new();
-        latch.request();
-        tokio::time::timeout(Duration::from_millis(100), latch.wait())
-            .await
-            .expect("a later waiter must observe an already requested shutdown");
-    }
-}

@@ -1292,12 +1292,7 @@ mod tests {
                 );
                 axum::serve(listener, app).await.unwrap();
             });
-            let client = test_oauth(
-                http_client_builder().build().unwrap(),
-                None,
-                Some(format!("http://{address}/token")),
-                None,
-            );
+            let client = test_oauth(format!("http://{address}/token"));
             let result = client.exchange_code("PRIVATE_CODE").await;
             server.abort();
             let _ = server.await;
@@ -1309,24 +1304,19 @@ mod tests {
         }
     }
 
-    fn test_oauth(
-        http: reqwest::Client,
-        guilds_endpoint: Option<String>,
-        token_endpoint: Option<String>,
-        me_endpoint: Option<String>,
-    ) -> OAuthClient {
+    fn test_oauth(token_endpoint: String) -> OAuthClient {
         OAuthClient {
             client_id: String::new(),
             client_secret: String::new(),
             redirect_uri: String::new(),
-            http,
+            http: http_client_builder().build().unwrap(),
             guild_list: std::sync::Arc::new(parking_lot::Mutex::new(GuildListGate::new())),
             guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
             retry_db: parking_lot::Mutex::new(None),
             writer: parking_lot::Mutex::new(None),
-            guilds_endpoint,
-            token_endpoint,
-            me_endpoint,
+            guilds_endpoint: None,
+            token_endpoint: Some(token_endpoint),
+            me_endpoint: None,
             member_endpoint: None,
         }
     }

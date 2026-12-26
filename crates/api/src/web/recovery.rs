@@ -479,11 +479,32 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
+    const ORIGIN: &str = "https://api.example.test";
+
     async fn cookie(store: &MemoryStore, uid: u64) -> String {
         let session = Session::new(None, Arc::new(store.clone()), None);
         session.insert(SESSION_USER, uid).await.unwrap();
         session.save().await.unwrap();
         format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap())
+    }
+
+    async fn send(
+        router: &Router,
+        (method, uri): (&str, &str),
+        cookie: &str,
+        origin: Option<&str>,
+        input: &str,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", cookie)
+            .header("content-type", "application/json");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let request = request.body(Body::from(input.to_owned())).unwrap();
+        router.clone().oneshot(request).await.unwrap()
     }
 
     async fn request(
@@ -493,20 +514,7 @@ mod tests {
         cookie: &str,
         input: &str,
     ) -> (StatusCode, Value) {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(route)
-                    .header("cookie", cookie)
-                    .header("origin", "https://api.example.test")
-                    .header("content-type", "application/json")
-                    .body(Body::from(input.to_owned()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = send(router, (method, route), cookie, Some(ORIGIN), input).await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 65_536)
             .await
@@ -661,20 +669,8 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
         ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/service-upgrade")
-                        .header("cookie", session)
-                        .header("origin", origin)
-                        .header("content-type", "application/json")
-                        .body(Body::from(input.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let route = ("POST", "/api/service-upgrade");
+            let response = send(&router, route, session, Some(origin), &input.to_string()).await;
             assert_eq!(response.status(), expected);
             assert_uncacheable_headers(response.headers());
             assert!(control.upgrade().await.unwrap().is_none());
@@ -744,20 +740,9 @@ mod tests {
         for confirmed in [false, true] {
             let mut input = input.clone();
             input["confirmed"] = json!(confirmed);
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/service-upgrade")
-                        .header("cookie", &owner_cookie)
-                        .header("origin", "https://api.example.test")
-                        .header("content-type", "application/json")
-                        .body(Body::from(input.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let route = ("POST", "/api/service-upgrade");
+            let input = input.to_string();
+            let response = send(&router, route, &owner_cookie, Some(ORIGIN), &input).await;
             let expected = if confirmed {
                 StatusCode::OK
             } else {
@@ -795,32 +780,13 @@ mod tests {
         })
         .await
         .unwrap();
-        let cancel = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/service-upgrade/cancel")
-                    .header("cookie", &owner_cookie)
-                    .header("origin", "https://api.example.test")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"id": upgrade_id}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let route = ("POST", "/api/service-upgrade/cancel");
+        let input = json!({"id": upgrade_id}).to_string();
+        let cancel = send(&router, route, &owner_cookie, Some(ORIGIN), &input).await;
         assert_eq!(cancel.status(), StatusCode::CONFLICT);
         // The HTML and OAuth return both use the existing public /api* proxy.
-        let page = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/service-upgrade/recovery")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let route = ("GET", "/api/service-upgrade/recovery");
+        let page = send(&router, route, "", None, "").await;
         assert_eq!(page.status(), StatusCode::OK);
         assert!(
             page.headers()
@@ -832,29 +798,13 @@ mod tests {
         );
         // Maintenance serves no application/guild routes, but shares OAuth's
         // CSRF cookies and redirect allowlist rather than an alternate secret.
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/api/guilds")
-                        .body(Body::empty())
-                        .unwrap()
-                )
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
+        let guilds = send(&router, ("GET", "/api/guilds"), "", None, "").await;
+        assert_eq!(guilds.status(), StatusCode::NOT_FOUND);
+        let route = (
+            "GET",
+            "/login?return_to=%2Fapi%2Fservice-upgrade%2Frecovery",
         );
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/login?return_to=%2Fapi%2Fservice-upgrade%2Frecovery")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = send(&router, route, "", None, "").await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert!(
             response

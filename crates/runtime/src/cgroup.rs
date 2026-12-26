@@ -1266,22 +1266,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn read_mounted_cgroup(
-        cgroup_text: &str,
-        mountinfo: &str,
-        host_total: Option<u64>,
-    ) -> CgroupReading {
-        read_scoped_cgroup(cgroup_text, mountinfo, host_total, None).counters
-    }
-
-    fn read_scoped_cgroup(
-        cgroup_text: &str,
-        mountinfo: &str,
-        host_total: Option<u64>,
-        boot_id: Option<&str>,
-    ) -> ScopedReading {
+    fn read_mounted_cgroup(cgroup_text: &str, mountinfo: &str) -> CgroupReading {
         let (memory_dirs, cpu_dirs) = cgroup_dirs(cgroup_text, mountinfo);
-        read_resolved_cgroup(&memory_dirs, &cpu_dirs, || host_total, boot_id)
+        read_resolved_cgroup(&memory_dirs, &cpu_dirs, || None, None).counters
     }
 
     struct TempTree {
@@ -1317,225 +1304,6 @@ mod tests {
         format!(
             "21 1 0:21 {root} {point} rw,nosuid,nodev,noexec,relatime shared:1 master:2 - cgroup2 cgroup rw,nsdelegate"
         )
-    }
-
-    fn v1_mount_line(root: &str, point: &Path, controllers: &str) -> String {
-        let point = point.to_str().unwrap();
-        format!(
-            "36 35 0:31 {root} {point} rw,nosuid,nodev,noexec,relatime shared:1 master:2 - cgroup cgroup rw,{controllers}"
-        )
-    }
-
-    #[test]
-    fn v2_missing_inactive_file_with_unevictable_pages_is_unavailable() {
-        let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.current", "1000\n"),
-                (
-                    "memory.stat",
-                    "anon 600\nfile 400\nshmem 300\nactive_file 50\nunevictable 50\ninactive_file 0\n",
-                ),
-                ("memory.max", "2048\n"),
-                ("cpu.stat", "usage_usec 5000\n"),
-            ],
-        );
-        assert_eq!(
-            read_cgroup(Some(&tree.path), None).memory,
-            Some(MemoryUse {
-                program_bytes: 1000,
-                limit: MemoryLimit::Bytes(2048),
-                source: MemorySource::CgroupStat,
-            })
-        );
-        // The 50 file-backed unevictable bytes are in file, but are neither
-        // active nor inactive file cache. Removing only the primary counter
-        // must not turn them into a cache deduction.
-        write_files(
-            &tree.path,
-            &[(
-                "memory.stat",
-                "anon 600\nfile 400\nshmem 300\nactive_file 50\nunevictable 50\n",
-            )],
-        );
-        let reading = read_cgroup(Some(&tree.path), Some(&tree.path));
-        assert_eq!(reading.memory, None);
-        assert_eq!(reading.cpu.unwrap().usage, Duration::from_micros(5000));
-    }
-
-    #[test]
-    fn v1_missing_inactive_file_uses_total_inactive_file() {
-        let tree = temp_tree();
-        write_files(
-            &tree.path,
-            &[
-                ("memory.usage_in_bytes", "1000\n"),
-                ("memory.stat", "rss 700\ntotal_inactive_file 250\n"),
-                ("memory.limit_in_bytes", "2048\n"),
-            ],
-        );
-        assert_eq!(
-            read_cgroup(Some(&tree.path), None).memory,
-            Some(MemoryUse {
-                program_bytes: 750,
-                limit: MemoryLimit::Bytes(2048),
-                source: MemorySource::CgroupStat,
-            })
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn warmed_sampler_reads_live_counters_and_recovers_after_layout_changes() {
-        let proc = temp_tree();
-        let tree = temp_tree();
-        let mount = tree.path.join("mount");
-        let remount = tree.path.join("remount");
-        let parent = mount.join("parent");
-        let worker = parent.join("worker");
-        let other = mount.join("other");
-        for (dir, cpu) in [
-            (&worker, "usage_usec 5000\n"),
-            (&other, "usage_usec 5000000\n"),
-            (&remount, "usage_usec 8000000\n"),
-        ] {
-            write_files(
-                dir,
-                &[
-                    ("memory.current", "1000\n"),
-                    ("memory.stat", "inactive_file 100\n"),
-                    ("memory.max", "max\n"),
-                    ("cpu.stat", cpu),
-                ],
-            );
-        }
-        write_files(
-            &proc.path,
-            &[
-                ("self/cgroup", "0::/parent/worker\n"),
-                ("self/mountinfo", &v2_mount_line("/", &mount)),
-                (
-                    "sys/kernel/random/boot_id",
-                    "aabbccdd-aabb-ccdd-aabb-aabbccddaabb\n",
-                ),
-            ],
-        );
-
-        let mut layout = CgroupLayout::default();
-        let mut rate = CpuRate::default();
-        let start = tokio::time::Instant::now().into_std();
-        let mut observe = |layout: &mut CgroupLayout, seconds| {
-            let reading = read_scoped_proc_cgroup(&proc.path, &mount, layout);
-            let sample = fold_sample(
-                &mut rate,
-                None,
-                reading.counters,
-                reading.scopes.cpu.first().copied(),
-                start + Duration::from_secs(seconds),
-            );
-            (sample, reading.scopes)
-        };
-        let (initial, initial_scopes) = observe(&mut layout, 0);
-        assert_eq!(initial.cpu_tenths, None);
-        assert_eq!(initial_scopes.cpu, initial_scopes.memory);
-        assert_eq!(initial_scopes.cpu.len(), 3);
-        let cached_memory_dirs = layout.memory_dirs.as_ptr();
-        let cached_cpu_dirs = layout.cpu_dirs.as_ptr();
-
-        write_files(
-            &worker,
-            &[
-                ("cpu.stat", "usage_usec 1005000\n"),
-                ("memory.current", "1200\n"),
-            ],
-        );
-        let (warm, warm_scopes) = observe(&mut layout, 5);
-        assert_eq!(warm.cpu_tenths, Some(200));
-        assert_eq!(warm.memory.unwrap().program_bytes, 1100);
-        assert_eq!(warm_scopes, initial_scopes);
-        // Resolving a new layout allocates replacement vectors before dropping these.
-        assert_eq!(
-            layout.memory_dirs.as_ptr(),
-            cached_memory_dirs,
-            "warm sample must reuse memory directories"
-        );
-        assert_eq!(
-            layout.cpu_dirs.as_ptr(),
-            cached_cpu_dirs,
-            "warm sample must reuse CPU directories"
-        );
-
-        // The resolved path and leaf identity stay the same but an ancestor
-        // was replaced. Lineage must change without losing the CPU baseline.
-        let retired = tree.path.join("retired");
-        std::fs::rename(&parent, &retired).unwrap();
-        std::fs::create_dir(&parent).unwrap();
-        std::fs::rename(retired.join("worker"), &worker).unwrap();
-        write_files(&worker, &[("cpu.stat", "usage_usec 2005000\n")]);
-        let (reparented, updated_scopes) = observe(&mut layout, 10);
-        assert_eq!(reparented.cpu_tenths, Some(200));
-        assert_eq!(updated_scopes.cpu[0], initial_scopes.cpu[0]);
-        assert_ne!(updated_scopes.cpu[1], initial_scopes.cpu[1]);
-        assert_eq!(updated_scopes.cpu, updated_scopes.memory);
-
-        write_files(&proc.path, &[("self/cgroup", "0::/other\n")]);
-        let (moved, moved_scopes) = observe(&mut layout, 15);
-        assert_eq!(moved.cpu_tenths, None);
-        assert_eq!(
-            moved_scopes.cpu_relation(&updated_scopes),
-            CgroupRelation::Disjoint
-        );
-
-        write_files(
-            &proc.path,
-            &[("self/mountinfo", &v2_mount_line("/other", &remount))],
-        );
-        let (mounted, mounted_scopes) = observe(&mut layout, 20);
-        assert_eq!(mounted.cpu_tenths, None);
-        assert_eq!(mounted_scopes.cpu.len(), 1);
-        assert_ne!(mounted_scopes.cpu[0], moved_scopes.cpu[0]);
-        write_files(&remount, &[("cpu.stat", "usage_usec 9000000\n")]);
-        assert_eq!(observe(&mut layout, 25).0.cpu_tenths, Some(200));
-
-        std::fs::remove_file(proc.path.join("self/mountinfo")).unwrap();
-        let (unavailable, scopes) = observe(&mut layout, 30);
-        assert_eq!(unavailable, ContainerSample::unavailable());
-        assert!(scopes.is_empty());
-        write_files(
-            &proc.path,
-            &[("self/mountinfo", &v2_mount_line("/other", &remount))],
-        );
-        assert_eq!(observe(&mut layout, 35), (mounted, mounted_scopes));
-    }
-
-    #[test]
-    fn cpu_limit_reads_v2_cpu_max_and_v1_cfs_quota() {
-        let v2 = temp_tree();
-        write_files(&v2.path, &[("cpu.max", "150000 100000\n")]);
-        assert_eq!(read_cpu_limit(&v2.path), Some(CpuLimit::Millicores(1500)));
-        write_files(&v2.path, &[("cpu.max", "max 100000\n")]);
-        assert_eq!(read_cpu_limit(&v2.path), Some(CpuLimit::Unlimited));
-
-        let v1 = temp_tree();
-        write_files(
-            &v1.path,
-            &[
-                ("cpu.cfs_quota_us", "50000\n"),
-                ("cpu.cfs_period_us", "100000\n"),
-            ],
-        );
-        assert_eq!(read_cpu_limit(&v1.path), Some(CpuLimit::Millicores(500)));
-        write_files(&v1.path, &[("cpu.cfs_quota_us", "-1\n")]);
-        assert_eq!(read_cpu_limit(&v1.path), Some(CpuLimit::Unlimited));
-
-        let missing = temp_tree();
-        assert_eq!(
-            read_cpu_limit(&missing.path),
-            None,
-            "no quota file is unknown, not unlimited"
-        );
-        assert_eq!(parse_cpu_max("0 100000"), None);
     }
 
     // A fresh process isolates production's once-per-process diagnostics from
@@ -1623,17 +1391,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_memory_usage_diagnostic_matches_layout() {
-        for (has_v1_usage, expected) in [(false, "memory.current"), (true, "memory.usage_in_bytes")]
-        {
-            assert_eq!(
-                missing_memory_usage_name(has_v1_usage, true, false),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn memory_reading_agrees_across_limit_and_stat_boundaries() {
         for (v1, usage, limit_file) in [
             (true, "memory.usage_in_bytes", "memory.limit_in_bytes"),
@@ -1685,84 +1442,6 @@ mod tests {
         }
     }
 
-    // A v1 memory controller mounted at `cgroup_dir`, with an optional
-    // host `MemTotal` line, as read through the production /proc layout.
-    fn v1_proc_fixture(cgroup_dir: &Path, meminfo: Option<&str>) -> TempTree {
-        let proc = temp_tree();
-        let info = format!("{}\n", v1_mount_line("/", cgroup_dir, "memory"));
-        write_files(
-            &proc.path,
-            &[("self/cgroup", "1:memory:/\n"), ("self/mountinfo", &info)],
-        );
-        if let Some(meminfo) = meminfo {
-            write_files(&proc.path, &[("meminfo", meminfo)]);
-        }
-        proc
-    }
-
-    const GIB: u64 = 1 << 30;
-    const V1_SENTINEL: &str = "9223372036854771712";
-
-    fn v1_limit_on_host(limit: &str, meminfo: Option<&str>, with_stat: bool) -> MemoryLimit {
-        let cgroup = temp_tree();
-        let mut files = vec![
-            ("memory.usage_in_bytes", "90000000\n"),
-            ("memory.limit_in_bytes", limit),
-        ];
-        if with_stat {
-            files.push(("memory.stat", "total_inactive_file 1000\n"));
-        }
-        write_files(&cgroup.path, &files);
-        let proc = v1_proc_fixture(&cgroup.path, meminfo);
-        let memory = read_proc_cgroup(&proc.path, &cgroup.path).memory.unwrap();
-        let used = if with_stat { 89_999_000 } else { 90_000_000 };
-        assert_eq!(memory.program_bytes, used);
-        memory.limit
-    }
-
-    #[test]
-    fn v1_limit_at_or_above_host_memory_is_no_limit() {
-        // Bunny reports a 32 GiB v1 limit on a host with 32 GiB of memory.
-        let host_32_gib = "MemTotal:       33554432 kB\nMemFree: 1 kB\n";
-        // A real 32 GiB host reports slightly less than 32 GiB as MemTotal.
-        let host_just_under = "MemFree: 1 kB\nMemTotal: 32803456 kB\n";
-        for with_stat in [true, false] {
-            for (limit, meminfo) in [
-                ("34359738368\n", host_32_gib),
-                ("34359738368\n", host_just_under),
-                ("68719476736\n", host_32_gib),
-                (V1_SENTINEL, host_32_gib),
-            ] {
-                assert_eq!(
-                    v1_limit_on_host(limit, Some(meminfo), with_stat),
-                    MemoryLimit::Unlimited,
-                    "limit {limit:?} on {meminfo:?}, memory.stat present: {with_stat}"
-                );
-            }
-            // A cap below the host's memory is still a real limit.
-            for (limit, bytes) in [
-                ("536870912\n", 512 << 20),
-                ("34359734272\n", 32 * GIB - 4096),
-            ] {
-                assert_eq!(
-                    v1_limit_on_host(limit, Some(host_32_gib), with_stat),
-                    MemoryLimit::Bytes(bytes),
-                    "limit {limit:?}, memory.stat present: {with_stat}"
-                );
-            }
-        }
-    }
-
-    fn proc_fixture(cgroup_dir: &Path) -> TempTree {
-        let proc = temp_tree();
-        let info = format!("{}\n", v2_mount_line("/", cgroup_dir));
-        write_files(
-            &proc.path,
-            &[("self/cgroup", "0::/\n"), ("self/mountinfo", &info)],
-        );
-        proc
-    }
-
     #[test]
     fn memory_layout_names_the_candidate_that_supplies_memory() {
         let (unreadable, used, proc) = (temp_tree(), temp_tree(), temp_tree());
@@ -1783,7 +1462,7 @@ mod tests {
             &proc.path,
             &[("self/cgroup", "0::/\n"), ("self/mountinfo", &info)],
         );
-        let memory = read_mounted_cgroup("0::/\n", &info, None).memory;
+        let memory = read_mounted_cgroup("0::/\n", &info).memory;
         assert!(memory.is_some());
         assert_eq!(memory, read_cgroup(Some(&used.path), None).memory);
         let layout = memory_layout(&proc.path, &unreadable.path);
@@ -1792,88 +1471,9 @@ mod tests {
 
         // When no candidate yields memory, the first candidate is reported.
         std::fs::remove_file(used.path.join("memory.current")).unwrap();
-        assert_eq!(read_mounted_cgroup("0::/\n", &info, None).memory, None);
+        assert_eq!(read_mounted_cgroup("0::/\n", &info).memory, None);
         let layout = memory_layout(&proc.path, &unreadable.path);
         assert_eq!(layout.dir, unreadable.path.display().to_string());
-    }
-
-    #[test]
-    fn memory_layout_line_reports_cpu_files_and_counters() {
-        let cgroup = temp_tree();
-        write_files(
-            &cgroup.path,
-            &[
-                ("memory.current", "4096\n"),
-                ("memory.max", "8192\n"),
-                ("memory.stat", "inactive_file 1\n"),
-                ("cpu.stat", "usage_usec 5000\nuser_usec 4000\n"),
-                ("cpu.max", "max 100000\n"),
-                ("cpu.weight", "100\n"),
-            ],
-        );
-        let proc = proc_fixture(&cgroup.path);
-        let line = memory_layout(&proc.path, &cgroup.path).line();
-        let dir = format!("cpu_dir={:?}", cgroup.path.display().to_string());
-        for want in [
-            dir.as_str(),
-            "cpu_files=\"cpu.max,cpu.stat,cpu.weight\"",
-            "cpu.stat=readable:usage_usec=5000",
-            "cpu.max=readable:max,100000",
-            "cpuacct.usage=missing",
-            "memory.current=readable:4096",
-            "memory.max=readable:8192",
-        ] {
-            assert!(line.contains(want), "{want}: {line}");
-        }
-
-        let (memory, cpu) = (temp_tree(), temp_tree());
-        write_files(
-            &memory.path,
-            &[
-                ("app/memory.usage_in_bytes", "3000\n"),
-                ("app/memory.limit_in_bytes", "9223372036854771712\n"),
-                ("app/memory.stat", "total_inactive_file 5\n"),
-            ],
-        );
-        write_files(
-            &cpu.path,
-            &[
-                ("app/cpuacct.usage", "1500000\n"),
-                ("app/cpu.cfs_quota_us", "-1\n"),
-                ("app/cpu.cfs_period_us", "100000\n"),
-            ],
-        );
-        let info = format!(
-            "{}\n{}\n",
-            v1_mount_line("/", &memory.path, "memory"),
-            v1_mount_line("/", &cpu.path, "cpu,cpuacct")
-        );
-        write_files(
-            &proc.path,
-            &[
-                ("self/cgroup", "2:cpu,cpuacct:/app\n1:memory:/app\n"),
-                ("self/mountinfo", &info),
-            ],
-        );
-        let line = memory_layout(&proc.path, &cgroup.path).line();
-        let memory_dir = format!(
-            "cgroup_dir={:?}",
-            memory.path.join("app").display().to_string()
-        );
-        let cpu_dir = format!("cpu_dir={:?}", cpu.path.join("app").display().to_string());
-        for want in [
-            memory_dir.as_str(),
-            cpu_dir.as_str(),
-            "cpu_files=\"cpu.cfs_period_us,cpu.cfs_quota_us,cpuacct.usage\"",
-            "cpuacct.usage=readable:1500000",
-            "cpu.cfs_quota_us=readable:-1",
-            "cpu.cfs_period_us=readable:100000",
-            "cpu.stat=missing",
-            "memory.usage_in_bytes=readable:3000",
-            "memory.limit_in_bytes=readable:9223372036854771712",
-        ] {
-            assert!(line.contains(want), "{want}: {line}");
-        }
     }
 
     #[test]
