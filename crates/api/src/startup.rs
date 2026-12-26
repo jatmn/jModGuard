@@ -287,23 +287,9 @@ mod tests {
             })
             .await
         });
-        assert_eq!(
-            wait_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
-            200
-        );
-        assert_eq!(
-            probe_status_strict(addr, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 503).await,
-            503
-        );
-        assert_eq!(
-            probe_status_strict(
-                addr,
-                "GET /api/guilds HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-                503
-            )
-            .await,
-            503
-        );
+        assert_eq!(wait_status(addr, "/health", 200).await, 200);
+        assert_eq!(probe_status_strict(addr, "/ready", 503).await, 503);
+        assert_eq!(probe_status_strict(addr, "/api/guilds", 503).await, 503);
         assert!(
             !opened.is_finished(),
             "startup must not exit on an older schema"
@@ -319,7 +305,7 @@ mod tests {
             "startup callback must publish readiness after the schema upgrade"
         );
         assert_eq!(
-            wait_status(addr, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
+            wait_status(addr, "/ready", 200).await,
             200,
             "the API becomes ready after the schema is upgraded"
         );
@@ -396,22 +382,10 @@ mod tests {
                 .await
                 .map_err(|error| anyhow::anyhow!(error))
         });
-        assert_eq!(
-            wait_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
-            200
-        );
-        assert_eq!(
-            probe_status_strict(addr, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 503).await,
-            503
-        );
-        assert_eq!(
-            probe_status_strict(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
-            200
-        );
-        assert_eq!(
-            probe_status_strict(addr, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 503).await,
-            503
-        );
+        assert_eq!(wait_status(addr, "/health", 200).await, 200);
+        assert_eq!(probe_status_strict(addr, "/ready", 503).await, 503);
+        assert_eq!(probe_status_strict(addr, "/health", 200).await, 200);
+        assert_eq!(probe_status_strict(addr, "/ready", 503).await, 503);
         assert!(
             !serving.is_finished(),
             "startup must wait while the guild store is on the previous schema"
@@ -427,25 +401,17 @@ mod tests {
             "startup callback must publish readiness after the guild store migration"
         );
         assert_eq!(
-            wait_status(addr, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
+            wait_status(addr, "/ready", 200).await,
             200,
             "the API becomes ready after the bot migrates the guild store"
         );
-        let app_route = wait_status_not(
-            addr,
-            "GET /api/guilds HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            &[0, 503],
-        )
-        .await;
+        let app_route = wait_status_not(addr, "/api/guilds", &[0, 503]).await;
         assert_ne!(
             app_route, 503,
             "an application route must leave the startup page"
         );
         assert_ne!(app_route, 0);
-        assert_eq!(
-            wait_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 200).await,
-            200
-        );
+        assert_eq!(wait_status(addr, "/health", 200).await, 200);
         assert!(
             !serving.is_finished(),
             "the API keeps serving after it is ready"
@@ -455,11 +421,11 @@ mod tests {
         cleanup(&path);
     }
 
-    async fn wait_status(addr: std::net::SocketAddr, request: &str, want: u16) -> u16 {
+    async fn wait_status(addr: std::net::SocketAddr, path: &str, want: u16) -> u16 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
         while tokio::time::Instant::now() < deadline {
-            seen = http_status(addr, request, Some(deadline)).await;
+            seen = http_status(addr, path).await;
             if seen == want {
                 return seen;
             }
@@ -479,11 +445,11 @@ mod tests {
         false
     }
 
-    async fn wait_status_not(addr: std::net::SocketAddr, request: &str, avoid: &[u16]) -> u16 {
+    async fn wait_status_not(addr: std::net::SocketAddr, path: &str, avoid: &[u16]) -> u16 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
         while tokio::time::Instant::now() < deadline {
-            seen = http_status(addr, request, Some(deadline)).await;
+            seen = http_status(addr, path).await;
             if seen != 0 && !avoid.contains(&seen) {
                 return seen;
             }
@@ -494,11 +460,11 @@ mod tests {
 
     /// Retries only transient probe failures (`0`). Any other status is returned
     /// immediately so a brief wrong readiness code cannot be masked by polling.
-    async fn probe_status_strict(addr: std::net::SocketAddr, request: &str, want: u16) -> u16 {
+    async fn probe_status_strict(addr: std::net::SocketAddr, path: &str, want: u16) -> u16 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
         while tokio::time::Instant::now() < deadline {
-            seen = http_status(addr, request, Some(deadline)).await;
+            seen = http_status(addr, path).await;
             match seen {
                 0 => tokio::time::sleep(Duration::from_millis(50)).await,
                 status if status == want => return status,
@@ -508,106 +474,15 @@ mod tests {
         seen
     }
 
-    fn probe_request_with_close(request: &str) -> String {
-        if request.contains("Connection:") {
-            return request.to_owned();
-        }
-        request.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n")
-    }
-
-    fn try_parse_http_status_line(response: &[u8]) -> Option<u16> {
-        let end = response.windows(2).position(|window| window == b"\r\n")?;
-        let text = String::from_utf8_lossy(&response[..end]);
-        text.split_whitespace().nth(1).unwrap_or("0").parse().ok()
-    }
-
-    fn probe_io_error_is_transient(error: &std::io::Error) -> bool {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::TimedOut
-        )
-    }
-
-    async fn read_probe_http_status<S: tokio::io::AsyncRead + Unpin>(
-        stream: &mut S,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<u16, std::io::Error> {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 256];
-        loop {
-            if let Some(status) = try_parse_http_status_line(&buf) {
-                return Ok(status);
-            }
-            let read_deadline =
-                deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(2));
-            if tokio::time::Instant::now() >= read_deadline {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-            }
-            let n = tokio::time::timeout_at(read_deadline, stream.read(&mut chunk))
-                .await
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-            if n == 0 {
-                return Ok(try_parse_http_status_line(&buf).unwrap_or(0));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > 8192 {
-                return Ok(0);
-            }
-        }
-    }
-
-    async fn http_probe_once(
-        addr: std::net::SocketAddr,
-        request: &str,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<u16, std::io::Error> {
-        use tokio::io::AsyncWriteExt;
-        let work = async {
-            let mut stream = tokio::net::TcpStream::connect(addr).await?;
-            stream.write_all(request.as_bytes()).await?;
-            read_probe_http_status(&mut stream, deadline).await
-        };
-        match deadline {
-            Some(end) => tokio::time::timeout_at(end, work)
-                .await
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?,
-            None => work.await,
-        }
-    }
-
-    async fn http_status(
-        addr: std::net::SocketAddr,
-        request: &str,
-        deadline: Option<tokio::time::Instant>,
-    ) -> u16 {
-        let request = probe_request_with_close(request);
-        // Under parallel test load the health accept loop can reset a just-opened
-        // connection (BrokenPipe/ConnectionReset) or refuse while saturated.
-        for attempt in 1..=3 {
-            if matches!(deadline, Some(end) if tokio::time::Instant::now() >= end) {
-                return 0;
-            }
-            let result = http_probe_once(addr, &request, deadline).await;
-            match result {
-                Ok(status) => {
-                    if status != 0 {
-                        return status;
-                    }
-                    if attempt < 3 {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-                Err(error) if attempt < 3 && probe_io_error_is_transient(&error) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(_) => return 0,
-            }
-        }
-        0
+    /// Status of one fresh connection, or 0 when the listener dropped it.
+    async fn http_status(addr: std::net::SocketAddr, path: &str) -> u16 {
+        jmodguard_updater::http_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .map_or(0, |response| response.status().as_u16())
     }
 }

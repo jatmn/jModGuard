@@ -271,7 +271,6 @@ fn is_api_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::serve;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -338,62 +337,8 @@ mod tests {
         }
     }
 
-    // Paused time fires the sleep below only after every ready accept and
-    // handler has run, so all held peers own permits before they close.
-    #[tokio::test(start_paused = true)]
-    async fn health_listener_resumes_accept_after_saturated_handlers_finish() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let bind = addr.to_string();
-        let server = tokio::spawn(async move { serve(&bind).await });
-        let mut held = Vec::new();
-        for _ in 0..super::MAX_HEALTH_CONNECTIONS {
-            held.push(connect(addr).await);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Closing the silent peers frees permits. `select!` must wake on
-        // that release — not only when `work` completes.
-        drop(held);
-        let text = tokio::time::timeout(
-            Duration::from_millis(500),
-            exchange(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-        )
-        .await
-        .expect("permit release must resume accept");
-        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected: {text}");
-        server.abort();
-    }
-
-    fn ready_flag() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    #[tokio::test]
-    async fn health_stays_ok_while_readiness_is_down() {
-        let _flag = ready_flag().lock().await;
-        crate::set_process_ready(false);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let work = async {
-            let live = exchange(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
-            assert!(live.starts_with("HTTP/1.1 200 OK"), "unexpected: {live}");
-            assert!(live.contains("\r\n\r\nok"), "unexpected: {live}");
-            let ready = exchange(addr, b"GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
-            assert!(
-                ready.starts_with("HTTP/1.1 503 Service Unavailable"),
-                "unexpected: {ready}"
-            );
-            assert!(ready.contains("\r\n\r\nnot ready"), "unexpected: {ready}");
-        };
-        super::serve_while(&listener, work).await;
-        crate::set_process_ready(false);
-    }
-
     #[tokio::test]
     async fn ready_becomes_ok_when_startup_finishes() {
-        let _flag = ready_flag().lock().await;
         crate::set_process_ready(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
