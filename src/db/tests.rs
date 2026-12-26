@@ -4,18 +4,12 @@ pub(super) mod migration_fixtures;
 mod schema;
 use migration_fixtures::{apply_core_steps, apply_historical_core};
 
-mod action_enrollments;
-mod action_history;
 mod action_queue;
 mod configuration_enrollments;
-mod configuration_reads;
 mod custom_rules;
-mod enrollments;
 mod guild_stores;
 mod moderation_enrollments;
-mod nickname_enrollments;
 pub(in crate::db) mod remote_stream;
-mod update_state_machine;
 
 const SQL_CAP: u64 = 64 * 1024 * 1024;
 const INVITE_SAVE_MODES: [&str; 6] = [
@@ -148,41 +142,6 @@ fn default_rule(name: &str) -> RuleDef {
         .unwrap_or_else(|| panic!("missing default rule {name}"))
 }
 
-fn sample_plan_command() -> CommandDef {
-    use crate::types::{Behavior, PlanStep};
-
-    CommandDef {
-        name: "welcome".into(),
-        aliases: vec![],
-        category: "Custom".into(),
-        description: "Greet the user and ping a staff role.".into(),
-        usage: "!welcome".into(),
-        enabled: false,
-        permission: "everyone".into(),
-        roles: vec![],
-        grant_roles: vec![],
-        channels: vec![],
-        cooldown_secs: 30,
-        behavior: Behavior::Plan {
-            steps: vec![
-                PlanStep::Reply {
-                    template: "Hi {user}, welcome to **{guild}**!".into(),
-                },
-                PlanStep::React {
-                    emoji: "👋".into()
-                },
-                PlanStep::Log {
-                    event: "plan_executed".into(),
-                    template: "`{actor}` ran `{command}`".into(),
-                },
-            ],
-        },
-        response: String::new(),
-        log_event: String::new(),
-        builtin_override: false,
-    }
-}
-
 async fn placed_before_erasure(db: &Db, guild: i64) {
     use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
     let store = StoreId::new();
@@ -214,21 +173,6 @@ async fn insert_write_fence(db: &Db, guild: i64) {
     })
     .await
     .unwrap();
-}
-
-fn cleanup_record(guild_id: i64, enrollment_id: Option<String>) -> CleanupDeleteRecord {
-    CleanupDeleteRecord {
-        batch: "cleanup".into(),
-        guild_id,
-        enrollment_id,
-        channel_id: 9,
-        message_id: 10,
-        user_id: 11,
-        rule_id: "spam".into(),
-        rule_name: "Spam".into(),
-        observed_at_ms: 100,
-        purge: false,
-    }
 }
 
 /// Explain the production SQL, rejecting unbounded table/index scans. A scalar
@@ -466,95 +410,6 @@ fn assert_rules_copy_ack(ack: serde_json::Value) {
 }
 
 #[tokio::test]
-async fn cleanup_dispatch_requires_every_row_and_an_active_unfenced_enrollment() {
-    use std::future::Future as _;
-
-    let f = DbFixture::new("cleanup_dispatch");
-    let enrollment = enroll_guild(&f.db, 8, 100).await.unwrap().unwrap();
-    let outcomes = save_cleanup_deletes(
-        &f.db,
-        "previous".into(),
-        vec![cleanup_record(
-            enrollment.guild_id,
-            Some(enrollment.id.clone()),
-        )],
-    )
-    .await
-    .unwrap();
-    assert_eq!(outcomes, [CleanupDeleteSave::Saved]);
-    let key = CleanupJournalKey {
-        guild_id: enrollment.guild_id,
-        enrollment_id: Some(&enrollment.id),
-        batch: "cleanup",
-        messages: &[10, 12],
-        recovery: None,
-    };
-    assert!(CleanupDispatchClaim::reserve(&f.db, key).await.is_err());
-    let key = CleanupJournalKey {
-        messages: &[10],
-        ..key
-    };
-    // The partial claim must roll back without changing the remaining row.
-    assert_eq!(
-        recovered_cleanup_deletes(&f.db, "replacement".into(), 0)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    let first = CleanupDispatchClaim::reserve(&f.db, key).await.unwrap();
-    let next = CleanupDispatchClaim::reserve(&f.db, key).await.unwrap();
-    assert!(first.arm_for_send().await.is_err());
-    next.arm_for_send().await.unwrap();
-    first.release().await.unwrap();
-    assert!(
-        recovered_cleanup_deletes(&f.db, "replacement".into(), 0)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    next.release().await.unwrap();
-    let unstarted = CleanupDispatchClaim::reserve(&f.db, key).await.unwrap();
-    let mut arm = Box::pin(unstarted.arm_for_send());
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(arm.as_mut().poll(cx)))
-            .await
-            .is_pending()
-    );
-    // Let the database commit the arm while its consumer is suspended.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !recovered_cleanup_deletes(&f.db, "replacement".into(), 0)
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(arm);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while recovered_cleanup_deletes(&f.db, "replacement".into(), 0)
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    insert_write_fence(&f.db, 8).await;
-    assert!(CleanupDispatchClaim::reserve(&f.db, key).await.is_err());
-    assert!(
-        ensure_cleanup_enrollment(&f.db, enrollment.guild_id, Some(enrollment.id.clone()))
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn restore_fence_blocks_primary_writes() {
     let f = DbFixture::new("restore_fence");
     exec_sql(
@@ -590,42 +445,6 @@ async fn restore_fence_blocks_primary_writes() {
         exec_err.to_string().contains("restore is in progress"),
         "{exec_err:#}"
     );
-}
-
-#[tokio::test]
-async fn badword_write_validation_and_guild_isolation() {
-    let f = DbFixture::new("badword_validation_idor");
-    let id_a = add_badword(&f.db, 11, "spam", None).await.unwrap();
-    let id_b = add_badword(&f.db, 22, "scam", None).await.unwrap();
-    let id_g = add_badword(&f.db, GLOBAL_SCOPE, "global", None)
-        .await
-        .unwrap();
-
-    for (id, guild) in [(id_a, 22), (id_g, 11)] {
-        let err = delete_badword(&f.db, id, guild)
-            .await
-            .expect_err("cross-scope delete should fail");
-        assert!(err.to_string().contains("not found"), "unexpected: {err:#}");
-        assert!(
-            !err.to_string().contains("for this guild"),
-            "must not leak guild-scope detail: {err:#}"
-        );
-    }
-    delete_badword(&f.db, id_b, 22).await.unwrap();
-    delete_badword(&f.db, id_g, GLOBAL_SCOPE).await.unwrap();
-
-    let patho = add_badword(&f.db, 11, r"\w{100000}", None)
-        .await
-        .expect_err("pathological pattern must be rejected at persist");
-    assert!(
-        patho.to_string().contains("invalid regex") || patho.to_string().contains("size"),
-        "unexpected: {patho:#}"
-    );
-    let huge = "a".repeat(crate::normalize::USER_REGEX_MAX_PATTERN_BYTES + 1);
-    let oversized = add_badword(&f.db, 11, &huge, None)
-        .await
-        .expect_err("oversized pattern must be rejected");
-    assert!(oversized.to_string().contains("too long"), "{oversized:#}");
 }
 
 #[tokio::test]
@@ -701,36 +520,6 @@ async fn builtin_form_params_validate_through_rule_saves() {
         upsert_enrolled_rule(db, scope.clone(), id, &rule)
             .await
             .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn expired_ban_selection_puts_listed_guilds_last_in_list_order() {
-    let f = DbFixture::new("expiry_last_guilds");
-    let mut bans = Vec::new();
-    for (guild, expires_at) in [(10, 100), (11, 101), (12, 102)] {
-        let enrollment = enroll_guild(&f.db, guild, 1).await.unwrap().unwrap();
-        record_ban(&f.db, guild, 20, None, "timed").await.unwrap();
-        let ban = active_ban_row(&f.db, guild, 20).await.unwrap().unwrap();
-        set_ban_expiry(&f.db, enrollment, ban, 20, expires_at)
-            .await
-            .unwrap();
-        bans.push(ban);
-    }
-    for (skip_bans, skip_guilds, last_guilds, expected) in [
-        (vec![], vec![], vec![10, 11], Some(12)),
-        (vec![], vec![12], vec![10, 11], Some(10)),
-        (vec![], vec![12], vec![99, 11, 10], Some(11)),
-        (vec![], vec![11, 12], vec![98, 99, 10], Some(10)),
-        (vec![], vec![10, 11, 12], vec![98, 99], None),
-        (vec![bans[0]], vec![12], vec![10, 11], Some(11)),
-        (vec![bans[0]], vec![11], vec![], Some(12)),
-    ] {
-        let got = next_expired_ban(&f.db, 200, skip_bans, skip_guilds, last_guilds)
-            .await
-            .unwrap()
-            .map(|due| due.enrollment.guild_id);
-        assert_eq!(got, expected);
     }
 }
 

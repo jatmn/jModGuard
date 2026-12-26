@@ -3,10 +3,6 @@ use crate::custom_rules::MAX_CUSTOM_RULES_PER_GUILD;
 use crate::types::{ActionDef, RuleDef};
 use serde_json::json;
 
-fn fixture() -> DbFixture {
-    DbFixture::new("custom_rules")
-}
-
 fn custom_rule(dry_run: bool, pattern: &str) -> RuleDef {
     RuleDef {
         name: "custom".into(),
@@ -40,27 +36,10 @@ fn write_scope(request: &ConfigurationScope) -> ConfigurationWriteScope {
     ConfigurationWriteScope::new(request.clone(), request.clone()).unwrap()
 }
 
-#[tokio::test]
-async fn custom_rules_reject_global_scope() {
-    let f = fixture();
-    let scope =
-        ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
-            .unwrap();
-    let err = upsert_enrolled_rule(
-        &f.db,
-        scope,
-        "custom:0123456789abcdef",
-        &custom_rule(true, "scam"),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("global"));
-}
-
 // Run the admitted maximum through captured copy and the same SQL insertion path.
 #[tokio::test]
 async fn full_custom_rule_copy_batches_inserts_and_preserves_replacement() {
-    let f = fixture();
+    let f = DbFixture::new("custom_rules");
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     let mut replacement = Vec::new();

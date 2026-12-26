@@ -1380,36 +1380,8 @@ struct CapacityLimits {
     reclaim: u64,
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_DEFAULT_CAPACITY_LIMITS: std::cell::Cell<Option<CapacityLimits>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_test_default_capacity_limits<T>(
-    growth: u64,
-    reclaim: u64,
-    f: impl FnOnce() -> T,
-) -> T {
-    assert!(growth > 0 && growth < reclaim);
-    struct Reset(Option<CapacityLimits>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_DEFAULT_CAPACITY_LIMITS.with(|slot| slot.set(self.0));
-        }
-    }
-    let previous = TEST_DEFAULT_CAPACITY_LIMITS
-        .with(|slot| slot.replace(Some(CapacityLimits { growth, reclaim })));
-    let _reset = Reset(previous);
-    f()
-}
-
 impl Default for CapacityLimits {
     fn default() -> Self {
-        #[cfg(test)]
-        if let Some(limits) = TEST_DEFAULT_CAPACITY_LIMITS.with(|slot| slot.get()) {
-            return limits;
-        }
         Self {
             growth: crate::capacity::GROWTH_STOP_BYTES,
             reclaim: crate::capacity::RECLAIM_STOP_BYTES,
