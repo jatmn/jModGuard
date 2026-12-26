@@ -888,7 +888,27 @@ mod tests {
     use crate::state::BotState;
     use crate::{db, tenant};
 
-    use super::{BAN_MARKER_SAVE_DEADLINE, MarkerSave, begin_ban_attempt, reserve_ban_marker};
+    use super::{
+        BAN_MARKER_SAVE_DEADLINE, BanContinuation, DiscordBanView, MarkerSave, ban_continuation,
+        begin_ban_attempt, reserve_ban_marker,
+    };
+
+    #[test]
+    fn lease_loss_stops_a_ban_and_a_successor_does_not_send_it_again() {
+        assert_eq!(
+            ban_continuation(false, MarkerSave::MaybeLate, DiscordBanView::Absent, false),
+            BanContinuation::Stop
+        );
+        assert_eq!(
+            ban_continuation(
+                true,
+                MarkerSave::Saved,
+                DiscordBanView::Present { reason: None },
+                false
+            ),
+            BanContinuation::RecordOnly { reason: None }
+        );
+    }
 
     const GUILD: i64 = 10;
     const USER: i64 = 91;

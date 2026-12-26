@@ -1419,16 +1419,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_interrupts_the_renewal_backoff() {
+        let (path, db) = temp_db("renew-backoff-shutdown");
+        let activation = Activation::new();
+        assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
+        activation.fail_next_renewal();
+        tokio::time::pause();
+        let renewal = spawn_renewal_every(
+            db.clone(),
+            Arc::clone(&activation),
+            None,
+            Duration::from_millis(20),
+        );
+        // The first attempt fails at once, so the loop is in its 250ms backoff.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(activation.renewal_attempts.load(Ordering::Acquire), 1);
+        activation.begin_shutdown();
+        tokio::time::timeout(Duration::from_millis(100), renewal)
+            .await
+            .expect("shutdown must not wait out the backoff")
+            .unwrap();
+        assert_eq!(activation.renewal_attempts.load(Ordering::Acquire), 1);
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
     async fn cas_reply_after_authority_deadline_is_lost_without_extension() {
         use crate::logging::persistence_log_tests::CapturedLog;
         static EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        static EXIT_DB: Mutex<Option<Db>> = Mutex::new(None);
         // Uniform 1/5 clock scale: TTL 4s, margin 1s, tick 1s.
         // Release a real SQLite writer once CAS starts. Delay delivery of its
         // successful reply until the caller's horizon has passed.
         let (path, db) = temp_db("cas-late");
         let writer_db = Db::open(&path, 2).unwrap();
+        *EXIT_DB.lock() = Some(db.clone());
         let mut activation = Activation::new();
         Arc::get_mut(&mut activation).unwrap().exit_hook = |code| {
+            let db = EXIT_DB.lock().take().expect("one fatal exit");
+            assert!(
+                db.with_conn_sync(|conn| db::meta_string_conn(conn, "active_bot_lease"))
+                    .unwrap()
+                    .is_none(),
+                "the lease row must be released before the exit"
+            );
             EXIT.store(code, Ordering::Release);
         };
         activation.set_lease_window(Duration::from_secs(4), Duration::from_secs(1));
@@ -1501,12 +1536,6 @@ mod tests {
         assert_eq!(
             text.lines().filter(|line| line.contains("ERROR")).count(),
             1
-        );
-        assert!(
-            db.with_conn_sync(|conn| db::meta_string_conn(conn, "active_bot_lease"))
-                .unwrap()
-                .is_none(),
-            "lost-lease exit must release the activation row"
         );
         drop(db);
         cleanup(&path);

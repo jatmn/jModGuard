@@ -841,6 +841,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn every_ready_shard_needs_its_own_connected_runner() {
+        use serenity::gateway::ConnectionStage::Connected;
+        let one = std::collections::HashMap::from([(0, Connected)]);
+        assert!(gateway_covered(&one, &[0]));
+        assert!(!gateway_covered(&one, &[0, 1]));
+    }
+
     #[tokio::test]
     async fn startup_401_and_initial_or_ready_gateway_4004_exit_or_idle_after_shutdown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
