@@ -356,7 +356,6 @@ pub(crate) struct AutomodDeleteMarks {
     unmarked_overflow_warned: bool,
     mark_expiry_heap: BinaryHeap<Reverse<(Instant, MarkKey)>>,
     gateway_retained_expiry_heap: BinaryHeap<Reverse<(i64, MessageTarget)>>,
-    wall_clock: WallClock,
 }
 
 fn snapshot_still_valid(row: &MessageSnapshot, now_ms: i64) -> bool {
@@ -377,15 +376,6 @@ pub(crate) fn settlement_retained_at(
     wall: i64,
 ) -> Option<MessageSnapshot> {
     row.filter(|snapshot| snapshot_still_valid(snapshot, wall))
-}
-
-#[derive(Default)]
-struct WallClock;
-
-impl WallClock {
-    fn now_ms(&self) -> i64 {
-        now_ms()
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -462,10 +452,7 @@ impl AutomodDeleteMarks {
         gateway: &MessageGatewayState,
         entry_retained: Option<MessageSnapshot>,
     ) -> Option<MessageSnapshot> {
-        settlement_retained_at(
-            gateway.retained.clone().or(entry_retained),
-            self.wall_clock.now_ms(),
-        )
+        settlement_retained_at(gateway.retained.clone().or(entry_retained), now_ms())
     }
 
     fn compact_order_if_needed(&mut self) {
@@ -738,7 +725,7 @@ impl AutomodDeleteMarks {
             gateway.receipt = GatewayReceipt::Observed;
         }
         if let Some(row) = retained {
-            self.store_gateway_retained(target, row, self.wall_clock.now_ms());
+            self.store_gateway_retained(target, row, now_ms());
         }
         Some(GatewayDeleteObservation::PendingAutomod)
     }
@@ -782,9 +769,10 @@ impl AutomodDeleteMarks {
         let rule_id = rule_id.to_owned();
         let rule_name = rule_name.to_owned();
         let reason = reason.to_owned();
-        let retained = self.gateway.get(&target).and_then(|state| {
-            settlement_retained_at(state.retained.clone(), self.wall_clock.now_ms())
-        });
+        let retained = self
+            .gateway
+            .get(&target)
+            .and_then(|state| settlement_retained_at(state.retained.clone(), now_ms()));
         let owner = self
             .gateway
             .get(&target)
@@ -885,9 +873,10 @@ impl AutomodDeleteMarks {
             });
         }
         let observed = row.receipt.is_observed();
-        let retained = self.gateway.get(&target).and_then(|state| {
-            settlement_retained_at(state.retained.clone(), self.wall_clock.now_ms())
-        });
+        let retained = self
+            .gateway
+            .get(&target)
+            .and_then(|state| settlement_retained_at(state.retained.clone(), now_ms()));
         let still_pending = self.unmarked.get_mut(&target).is_some_and(|row| {
             row.claim_attempt(attempt.0);
             row.pending()
@@ -1029,7 +1018,7 @@ impl AutomodDeleteMarks {
         }
         self.expire_bulk_logs(now);
         self.expire_unmarked(now);
-        self.clear_expired_retained(self.wall_clock.now_ms());
+        self.clear_expired_retained(now_ms());
         while let Some(Reverse((heap_expires, key))) = self.mark_expiry_heap.peek().copied() {
             if heap_expires > now {
                 break;
@@ -1197,7 +1186,7 @@ impl AutomodDeleteMarks {
             gateway.receipt = GatewayReceipt::Observed;
         }
         if let Some(row) = retained {
-            self.store_gateway_retained(target, row, self.wall_clock.now_ms());
+            self.store_gateway_retained(target, row, now_ms());
         }
         GatewayDeleteObservation::PendingAutomod
     }
@@ -1474,10 +1463,7 @@ impl AutomodDeleteMarks {
                     } else if matches!(state.plain, DeferredPlainReport::Requested) {
                         replay.push(DeferredBulkReplay {
                             message: *message,
-                            retained: settlement_retained_at(
-                                state.deferred_retained,
-                                self.wall_clock.now_ms(),
-                            ),
+                            retained: settlement_retained_at(state.deferred_retained, now_ms()),
                             automod: None,
                         });
                     }
@@ -1508,7 +1494,7 @@ impl AutomodDeleteMarks {
         }
         if state.delivery == BulkSendState::InFlight {
             state.plain = DeferredPlainReport::Requested;
-            state.deferred_retained = settlement_retained_at(retained, self.wall_clock.now_ms());
+            state.deferred_retained = settlement_retained_at(retained, now_ms());
             return BulkPlainReplay::Deferred;
         }
         BulkPlainReplay::Emit
@@ -1563,18 +1549,17 @@ impl AutomodDeleteMarks {
         now: Instant,
     ) -> Option<MessageSnapshot> {
         self.prune(now);
-        let clock = &self.wall_clock;
         let target = Self::message_target(guild, channel, message);
         if let Some(row) = self
             .gateway
             .get_mut(&target)
-            .and_then(|state| settlement_retained_at(state.retained.take(), clock.now_ms()))
+            .and_then(|state| settlement_retained_at(state.retained.take(), now_ms()))
         {
             return Some(row);
         }
         for key in self.mark_keys_for_message(guild, channel, message) {
             if let Some(entry) = self.entries.get_mut(&key)
-                && let Some(row) = settlement_retained_at(entry.retained.take(), clock.now_ms())
+                && let Some(row) = settlement_retained_at(entry.retained.take(), now_ms())
             {
                 return Some(row);
             }

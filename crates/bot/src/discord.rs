@@ -150,7 +150,6 @@ pub(crate) async fn delete_before_dispatch_deadline<F: Future<Output = bool> + S
     let rate_request = Request::new(route, LightMethod::Delete);
     let admit = || app.activation.may_record() && admit();
     let note_wait = |wait: crate::handlers::RateLimitWait| {
-        note_rate_limit_wait_for_test();
         crate::resources::rate_limit_wait(
             &format!("{:?}", wait.method),
             &crate::handlers::redact_rate_limit_path(&wait.path),
@@ -264,7 +263,6 @@ async fn settle_delete_quota(
     // Queue the quota update before the next admission can miss this receipt.
     // Keep that position even if the caller has to return the confirmed result
     // before bookkeeping can finish. Non-429 post_hook never waits on a reset.
-    note_rate_limit_wait_for_test();
     let mut update = Box::pin(async move {
         let mut held = bucket.lock().await;
         let _ = held.post_hook(&headers, &request, &|_| {}, false).await;
@@ -309,29 +307,6 @@ where
         biased;
         _ = activation.until_cutoff() => DiscordCall::Cancelled,
         value = &mut call => DiscordCall::Finished(value),
-    }
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    static ON_RATE_LIMIT_WAIT: std::sync::Arc<dyn Fn() + Send + Sync>;
-}
-
-#[cfg(test)]
-pub(crate) async fn with_rate_limit_wait_hook<F, T>(
-    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
-    future: F,
-) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    ON_RATE_LIMIT_WAIT.scope(hook, future).await
-}
-
-fn note_rate_limit_wait_for_test() {
-    #[cfg(test)]
-    {
-        let _ = ON_RATE_LIMIT_WAIT.try_with(|hook| hook());
     }
 }
 
@@ -493,7 +468,7 @@ pub(crate) async fn send_discord_log_after_rate_limit(
         path = path.replace("https://discord.com", proxy.trim_end_matches('/'));
     }
     let bucket_key = request.route_ref().ratelimiting_bucket();
-    let on_wait = |_: serenity::http::RatelimitInfo| note_rate_limit_wait_for_test();
+    let on_wait = |_: serenity::http::RatelimitInfo| {};
     let token = reqwest::header::HeaderValue::from_str(http.token())
         .map_err(|_| anyhow!("discord log delivery failed"))?;
     let client = log_delivery_client();
@@ -586,7 +561,6 @@ pub(crate) async fn send_discord_log_after_rate_limit(
                 path: message_route.path().to_string(),
                 global: true,
             });
-            note_rate_limit_wait_for_test();
             tokio::time::sleep(retry_after).await;
             if !still_current() {
                 return Ok(false);

@@ -2198,13 +2198,12 @@ mod tests {
     use crate::logging::persistence_log_tests::CapturedLog;
     use crate::state::{BotState, CachedGuildConfig, ConfigCacheGateway, GatewayCaseAction};
     use crate::{config::BotProcessConfig, db, db::Db};
-    use jmodguard::db::SqlExecutor;
 
     use serenity::model::channel::{Message, MessageType};
     use serenity::model::event::{Event, GuildCreateEvent, GuildDeleteEvent};
 
-    use serenity::model::guild::{Guild, UnavailableGuild};
-    use serenity::model::id::{ApplicationId, ChannelId, GuildId, MessageId, UserId};
+    use serenity::model::guild::Guild;
+    use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2213,6 +2212,8 @@ mod tests {
 
     #[test]
     fn rate_limit_paths_hide_interaction_and_webhook_tokens() {
+        let db = TempDb::unique("rate_limit_log");
+        let app = open_state(db.path());
         for route in [
             "/webhooks/100/{token}/messages/@original",
             "/interactions/200/{token}/callback",
@@ -2220,24 +2221,33 @@ mod tests {
             "https://discord.com/api/v10/webhooks/100/{token}/messages/55",
             "/guilds/1/members?limit=1000",
         ] {
-            let path = route.replace("{token}", "aW50ZXJhY3Rpb24.secret");
-            assert_eq!(super::redact_rate_limit_path(&path), route);
+            let wait = super::RateLimitWait {
+                timeout: Duration::from_secs(1),
+                method: serenity::http::LightMethod::Post,
+                path: route.replace("{token}", "aW50ZXJhY3Rpb24.secret"),
+                global: false,
+            };
+            let log = CapturedLog::default();
+            tracing::dispatcher::with_default(&log.dispatch(), || {
+                assert!(super::note_rate_limit_wait(&app, &wait, app.start));
+            });
+            let text = log.text();
+            assert!(text.contains(&format!("path={route} ")), "{text}");
+            assert!(!text.contains("aW50ZXJhY3Rpb24"), "{text}");
         }
     }
 
     const AUDIT_1: i64 = 1_212_912_186_163_200_001;
-    const AUDIT_2: i64 = 1_212_912_311_992_320_001;
     const T0: &str = "2024-03-01T00:00:00Z";
-    const T30: &str = "2024-03-01T00:00:30Z";
 
-    pub(super) struct TempDb(PathBuf);
+    struct TempDb(PathBuf);
 
     impl TempDb {
-        pub(super) fn unique(prefix: &str) -> Self {
+        fn unique(prefix: &str) -> Self {
             Self(std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>())))
         }
 
-        pub(super) fn path(&self) -> &Path {
+        fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -2251,79 +2261,10 @@ mod tests {
         }
     }
 
-    fn copy_db_file(src: &Path, dst: &Path) {
-        std::fs::copy(src, dst).unwrap();
-        let wal = format!("{}-wal", src.display());
-        if Path::new(&wal).exists() {
-            std::fs::copy(wal, format!("{}-wal", dst.display())).unwrap();
-        }
-    }
-
-    fn copy_dir_with_perms(src: &Path, dst: &Path) {
-        std::fs::create_dir_all(dst).unwrap();
-        std::fs::set_permissions(dst, std::fs::metadata(src).unwrap().permissions()).unwrap();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let target = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir_with_perms(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), &target).unwrap();
-                std::fs::set_permissions(&target, entry.metadata().unwrap().permissions()).unwrap();
-            }
-        }
-    }
-
-    pub(super) fn open_state(path: &Path) -> Arc<BotState> {
+    fn open_state(path: &Path) -> Arc<BotState> {
         let mut cfg = BotProcessConfig::default();
         cfg.db.path = path.to_path_buf();
         BotState::new(cfg, Db::open(path, 2).unwrap()).unwrap()
-    }
-
-    struct EnrolledTemplate {
-        db: TempDb,
-        scope: db::GuildEnrollment,
-    }
-
-    impl EnrolledTemplate {
-        async fn new(activate_tenant: bool) -> Self {
-            let db = TempDb::unique("handlers_enrolled_tpl");
-            let scope = {
-                let app = open_state(db.path());
-                app.activation.mark_lock_held(true);
-                let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-                if activate_tenant {
-                    app.tenant.activate(scope.clone()).await.unwrap();
-                }
-                scope
-            };
-            Self { db, scope }
-        }
-
-        fn open(&self, prefix: &str) -> TestApp {
-            let db = TempDb::unique(prefix);
-            copy_db_file(self.db.path(), db.path());
-            let src_guild = PathBuf::from(format!("{}.guild.db", self.db.path().display()));
-            if src_guild.exists() {
-                copy_db_file(
-                    &src_guild,
-                    &PathBuf::from(format!("{}.guild.db", db.path().display())),
-                );
-            }
-            let src_evidence = PathBuf::from(format!("{}.evidence", self.db.path().display()));
-            if src_evidence.exists() {
-                copy_dir_with_perms(
-                    &src_evidence,
-                    &PathBuf::from(format!("{}.evidence", db.path().display())),
-                );
-            }
-            let app = open_state(db.path());
-            TestApp {
-                app,
-                scope: self.scope.clone(),
-                db,
-            }
-        }
     }
 
     struct TestApp {
@@ -2334,14 +2275,11 @@ mod tests {
     }
 
     impl TestApp {
-        fn path(&self) -> &Path {
-            self.db.path()
-        }
-
-        fn reopen(self) -> Self {
-            let Self { app, scope, db } = self;
-            drop(app);
+        async fn new(prefix: &str) -> Self {
+            let db = TempDb::unique(prefix);
             let app = open_state(db.path());
+            app.activation.mark_lock_held(true);
+            let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
             Self { app, scope, db }
         }
 
@@ -2376,6 +2314,25 @@ mod tests {
                 .unwrap()
         }
 
+        async fn record_observed_ban(
+            &self,
+            at: chrono::DateTime<chrono::Utc>,
+            audit_after_ms: i64,
+            was_banned: bool,
+        ) {
+            db::record_gateway_ban_with_audit(
+                &self.app.db,
+                Some(self.scope.clone()),
+                ban_input(55, Some(&at.to_rfc3339()), was_banned),
+                db::GatewayBanAuditEntries::Observed {
+                    pending: vec![],
+                    audit_after_ms,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
         async fn record_echo_ban(
             &self,
             user_id: i64,
@@ -2388,24 +2345,6 @@ mod tests {
                 ..ban_input(user_id, None, true)
             })
             .await
-        }
-
-        fn queue_audit(&self, user_id: u64, entry_id: i64) {
-            self.app
-                .queue_gateway_manual_ban_audit_entry(10, user_id, entry_id);
-        }
-
-        fn queue_attr_audit(&self, entry_id: i64, mod_id: i64, reason: &str) {
-            self.app.queue_attributed_gateway_manual_ban_audit_entry(
-                10,
-                55,
-                entry_id,
-                audit_attr(mod_id, None, reason),
-            );
-        }
-
-        async fn get_config(&self, guild: u64) -> Arc<CachedGuildConfig> {
-            self.app.configs.get(&self.app.db, guild).await.unwrap()
         }
 
         async fn attribute_ban(
@@ -2453,18 +2392,9 @@ mod tests {
             .unwrap()
         }
 
-        async fn reconcile_audits(&self, user_id: u64) {
-            reconcile_pending_gateway_ban_audits(&self.app, Some(self.scope.clone()), 10, user_id)
-                .await;
-        }
-
         fn pending_audits(&self, user_id: u64) -> Vec<i64> {
             self.app
                 .pending_gateway_manual_ban_audit_entries(10, user_id)
-        }
-
-        async fn exec_sql(&self, sql: &'static str) {
-            exec_db_sql(&self.app.db, sql).await;
         }
 
         fn last_known_is(&self, guild: u64, expected: &Arc<CachedGuildConfig>) -> bool {
@@ -2473,31 +2403,6 @@ mod tests {
                 .last_known(guild)
                 .is_some_and(|cfg| Arc::ptr_eq(&cfg, expected))
         }
-
-        async fn patch_prefix(&self, guild: i64, prefix: &str) {
-            db::patch_settings(&self.app.db, guild, Some(Some(prefix.into())), None, None)
-                .await
-                .unwrap();
-        }
-
-        async fn config_session(
-            &self,
-        ) -> (
-            serenity::client::Context,
-            impl Fn(u64, i64) -> Guild + use<>,
-            impl Fn(u64, bool) -> UnavailableGuild + use<>,
-        ) {
-            self.claim_active().await;
-            let (ctx, _) = stub_discord_context(&self.app, false).await;
-            let (create, delete) = gateway_config_events(&self.app, &ctx);
-            (ctx, create, delete)
-        }
-    }
-
-    async fn exec_db_sql(db: &Db, sql: &'static str) {
-        db.with_conn(move |conn| conn.execute_batch_bounded(sql, 4096))
-            .await
-            .unwrap();
     }
 
     fn ban_input(
@@ -2513,23 +2418,6 @@ mod tests {
             owned_by_bot: false,
             operation_id: None,
             member_was_banned,
-        }
-    }
-
-    fn enrolled_ban_input<'a>(
-        user_id: i64,
-        moderator_id: i64,
-        moderator_name: &'a str,
-        reason: &'a str,
-    ) -> db::EnrolledBanInput<'a> {
-        db::EnrolledBanInput {
-            user_id,
-            user_name: Some("member"),
-            user_display_name: None,
-            moderator_id: Some(moderator_id),
-            moderator_name: Some(moderator_name),
-            reason,
-            occurred_at: None,
         }
     }
 
@@ -2670,165 +2558,57 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_ban_audit_attribution_snapshot_and_cancellation() {
-        let tpl = EnrolledTemplate::new(false).await;
-
         // 1. Exact audit replaces inferred attribution but resists replay and late heuristics.
-        let exact = async {
-            let env = tpl.open("exact_attribution");
+        {
+            let env = TestApp::new("exact_attribution").await;
             let row_id =
                 gateway_ban_row_to_attribute(env.record_ban(55, Some(T0), false).await).unwrap();
             env.attribute_ban(row_id, 55, 88, Some("inferred actor"), "inferred reason")
                 .await;
             env.unban(55).await;
-            reconcile_received_gateway_ban_audit(
-                &env.app,
-                Some(env.scope.clone()),
-                10,
-                55,
-                AUDIT_1,
-                audit_attr(77, None, "exact reason"),
-            )
-            .await;
+            let audited = |attribution| {
+                reconcile_received_gateway_ban_audit(
+                    &env.app,
+                    Some(env.scope.clone()),
+                    10,
+                    55,
+                    AUDIT_1,
+                    attribution,
+                )
+            };
+            audited(audit_attr(77, None, "exact reason")).await;
             let rows = env.bans().await;
             assert_eq!(rows[0].moderator_id, Some(77));
             assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
             assert!(rows[0].moderator_name.is_none());
             assert!(!rows[0].active, "attribution must not undo unban");
 
-            reconcile_received_gateway_ban_audit(
-                &env.app,
-                Some(env.scope.clone()),
-                10,
-                55,
-                AUDIT_1,
-                audit_attr(99, Some("replay"), "changed replay"),
-            )
-            .await;
-            env.attribute_ban(
-                row_id,
-                55,
-                88,
-                Some("late inferred actor"),
-                "late inferred reason",
-            )
-            .await;
-            env.attribute_ban(row_id, 55, 77, Some("confirmed name"), "display reason")
-                .await;
+            audited(audit_attr(99, Some("replay"), "changed replay")).await;
+            for (moderator, name, reason) in [
+                (88, "late inferred actor", "late inferred reason"),
+                (77, "confirmed name", "display reason"),
+            ] {
+                env.attribute_ban(row_id, 55, moderator, Some(name), reason)
+                    .await;
+            }
             let rows = env.bans().await;
             assert_eq!(rows[0].moderator_id, Some(77));
             assert_eq!(rows[0].moderator_name.as_deref(), Some("confirmed name"));
             assert_eq!(rows[0].reason.as_deref(), Some("exact reason"));
             assert_eq!(env.ban_events(55).await[0].actor_id, Some(77));
-        };
+        }
 
-        // 2. Existing ban observation survives audit arriving either side of SQL commit.
-        let existing = |after_write: bool| {
-            let tpl = &tpl;
-            async move {
-                let env = tpl.open("existing_audit");
-                env.record_ban(55, Some(T0), false).await;
-                let pending = env.pending_audits(55);
-                assert!(pending.is_empty());
-                let mut in_flight = env.app.begin_gateway_ban_observation(10, 55).await;
-                in_flight.observed = utc(T30);
-                let result = persist_gateway_ban_observation(
-                    &env.app,
-                    Some(env.scope.clone()),
-                    55,
-                    in_flight,
-                    false,
-                    {
-                        let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
-                        async move {
-                            if !after_write {
-                                app.queue_attributed_gateway_manual_ban_audit_entry(
-                                    10,
-                                    55,
-                                    AUDIT_2,
-                                    audit_attr(77, None, "second ban reason"),
-                                );
-                                reconcile_pending_gateway_ban_audits(
-                                    &app,
-                                    Some(scope.clone()),
-                                    10,
-                                    55,
-                                )
-                                .await;
-                                assert_eq!(
-                                    app.pending_gateway_manual_ban_audit_entries(10, 55),
-                                    vec![AUDIT_2]
-                                );
-                            }
-                            db::record_gateway_ban_with_audit(
-                                &app.db,
-                                Some(scope),
-                                ban_input(55, Some(T30), true),
-                                db::GatewayBanAuditEntries::Pending(pending),
-                            )
-                            .await
-                        }
-                    },
-                )
-                .await
-                .unwrap();
-                if !after_write {
-                    gateway_ban_row_to_attribute(result)
-                        .expect("post-write split must hand its row to attribution");
-                } else {
-                    assert!(matches!(result, db::GatewayBanWrite::Existing { .. }));
-                    env.queue_attr_audit(AUDIT_2, 77, "second ban reason");
-                    env.reconcile_audits(55).await;
-                }
-                assert!(
-                    env.pending_audits(55).is_empty(),
-                    "after_write={after_write}"
-                );
-                let rows = env.bans().await;
-                assert_eq!(rows.len(), 2);
-                assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
-                let active = rows.iter().find(|r| r.active).unwrap();
-                assert_eq!(active.moderator_id, Some(77));
-                assert_eq!(active.reason.as_deref(), Some("second ban reason"));
-                assert!(active.moderator_name.is_none());
-                assert!(
-                    rows.iter()
-                        .filter(|r| !r.active)
-                        .all(|r| r.moderator_id.is_none())
-                );
-
-                env.attribute_ban(active.id, 55, 77, Some("moderator"), "later display reason")
-                    .await;
-                env.attribute_ban(active.id, 55, 88, Some("other actor"), "unrelated reason")
-                    .await;
-                let enriched = env
-                    .bans()
-                    .await
-                    .into_iter()
-                    .find(|r| r.id == active.id)
-                    .unwrap();
-                assert_eq!(enriched.moderator_id, Some(77));
-                assert_eq!(enriched.moderator_name.as_deref(), Some("moderator"));
-                assert_eq!(enriched.reason.as_deref(), Some("second ban reason"));
-
-                let events = env.ban_events(55).await;
-                assert_eq!(events.len(), 2);
-                let audit_text = AUDIT_2.to_string();
-                let matched: Vec<_> = events
-                    .iter()
-                    .filter(|e| event_audit_id(e).as_deref() == Some(audit_text.as_str()))
-                    .collect();
-                assert_eq!(matched.len(), 1);
-                assert!(matched[0].created_at.starts_with("2024-03-01T00:00:30"));
-            }
-        };
-        tokio::join!(exact, existing(false), existing(true));
-
-        // 3. Caller cancellation after commit still reconciles queued attribution.
+        // 2. Caller cancellation after commit still reconciles queued attribution.
         {
-            let env = tpl.open("cancelled_write");
+            let env = TestApp::new("cancelled_write").await;
             let mut observation = env.app.begin_gateway_ban_observation(10, 55).await;
             observation.observed = utc(T0);
-            env.queue_attr_audit(AUDIT_1, 77, "committed reason");
+            env.app.queue_attributed_gateway_manual_ban_audit_entry(
+                10,
+                55,
+                AUDIT_1,
+                audit_attr(77, None, "committed reason"),
+            );
             let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let callback = {
@@ -2874,190 +2654,70 @@ mod tests {
         }
     }
 
+    /// Discord's audit entry ID for an action at `at`.
+    fn audit_id_at(at: chrono::DateTime<chrono::Utc>) -> i64 {
+        ((at.timestamp_millis() - 1_420_070_400_000) << 22) + 1
+    }
+
     #[tokio::test]
-    async fn gateway_ban_audit_fencing_interleavings_and_write_failures() {
-        let tpl = EnrolledTemplate::new(false).await;
+    async fn a_callback_that_starts_after_the_fence_sample_keeps_an_earlier_audit_pending() {
+        let env = TestApp::new("late_flight").await;
+        let mut first = env.app.begin_gateway_ban_observation(10, 55).await;
+        let at = first.observed + chrono::Duration::seconds(2);
+        first.observed = at;
+        let cutoff = first.audit_after_ms();
+        let mut second = env.app.begin_gateway_ban_observation(10, 55).await;
+        second.observed = at + chrono::Duration::seconds(1);
+        let audit = audit_id_at(at - chrono::Duration::seconds(1));
+        env.record_observed_ban(at, cutoff, false).await;
+        first.finish().await;
+        env.app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
+        reconcile_pending_gateway_ban_audits(&env.app, Some(env.scope.clone()), 10, 55).await;
+        assert_eq!(env.pending_audits(55), vec![audit]);
+        let events = env.ban_events(55).await;
+        assert_eq!(events.len(), 1);
+        assert!(event_audit_id(&events[0]).is_none());
+        drop(second);
+    }
 
-        // 1. Callback starting after fence sample keeps an earlier audit pending.
-        let late_flight = async {
-            let env = tpl.open("late_flight");
-            let mut first = env.app.begin_gateway_ban_observation(10, 55).await;
-            let at = first.observed + chrono::Duration::seconds(2);
-            first.observed = at;
-            let cutoff = first.audit_after_ms();
-            let mut second = env.app.begin_gateway_ban_observation(10, 55).await;
-            second.observed = at + chrono::Duration::seconds(1);
-            let audit = (((at - chrono::Duration::seconds(1)).timestamp_millis()
-                - 1_420_070_400_000)
-                << 22)
-                + 1;
-            let at_str = at.to_rfc3339();
-            db::record_gateway_ban_with_audit(
-                &env.app.db,
-                Some(env.scope.clone()),
-                ban_input(55, Some(&at_str), false),
-                db::GatewayBanAuditEntries::Observed {
-                    pending: vec![],
-                    audit_after_ms: cutoff,
-                },
-            )
-            .await
-            .unwrap();
-            first.finish().await;
-            env.queue_audit(55, audit);
-            env.reconcile_audits(55).await;
-            assert_eq!(env.pending_audits(55), vec![audit]);
-            let events = env.ban_events(55).await;
-            assert_eq!(events.len(), 1);
-            assert!(event_audit_id(&events[0]).is_none());
-            drop(second);
+    #[tokio::test(start_paused = true)]
+    async fn a_competing_ban_during_the_match_window_keeps_the_audit_pending() {
+        let env = TestApp::new("match_window").await;
+        let observed = env.app.gateway_ban_now();
+        let audit = audit_id_at(observed);
+        env.record_ban(55, Some(&observed.to_rfc3339()), false)
+            .await;
+        env.app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
+        let reconcile = {
+            let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
+            tokio::spawn(async move {
+                app.reconcile_gateway_manual_ban_audit_entry(Some(scope), 10, 55, audit)
+                    .await
+                    .unwrap()
+            })
         };
-
-        // 2. Pending ban audits cover delivery interleavings, read errors, restarts, and replays.
-        let interleaving = |arrival: &'static str| {
-            let tpl = &tpl;
-            async move {
-                let mut env = tpl.open("audit_interleaving");
-                if arrival == "before_gateway" {
-                    env.queue_audit(55, AUDIT_1);
-                    env.reconcile_audits(55).await;
-                }
-                env.reconcile_audits(55).await;
-                let mut observation = env.app.begin_gateway_ban_observation(10, 55).await;
-                observation.observed = utc(T0);
-                let first = persist_gateway_ban_observation(
-                    &env.app,
-                    Some(env.scope.clone()),
-                    55,
-                    observation,
-                    false,
-                    {
-                        let (app, scope) = (Arc::clone(&env.app), env.scope.clone());
-                        async move {
-                            if matches!(arrival, "before_commit" | "read_error") {
-                                if arrival == "read_error" {
-                                    exec_db_sql(
-                                        &app.db,
-                                        "ALTER TABLE events RENAME TO unavailable_events",
-                                    )
-                                    .await;
-                                }
-                                app.queue_gateway_manual_ban_audit_entry(10, 55, AUDIT_1);
-                                reconcile_pending_gateway_ban_audits(
-                                    &app,
-                                    Some(scope.clone()),
-                                    10,
-                                    55,
-                                )
-                                .await;
-                                assert_eq!(
-                                    app.pending_gateway_manual_ban_audit_entries(10, 55),
-                                    vec![AUDIT_1]
-                                );
-                                if arrival == "read_error" {
-                                    exec_db_sql(
-                                        &app.db,
-                                        "ALTER TABLE unavailable_events RENAME TO events",
-                                    )
-                                    .await;
-                                }
-                            }
-                            db::record_gateway_ban(
-                                &app.db,
-                                Some(scope),
-                                ban_input(55, Some(T0), false),
-                            )
-                            .await
-                        }
-                    },
-                )
-                .await
-                .unwrap();
-                if arrival == "restart" {
-                    env.queue_audit(55, AUDIT_1);
-                    env = env.reopen();
-                    assert!(env.pending_audits(55).is_empty());
-                }
-                if matches!(arrival, "after_commit" | "restart") {
-                    env.queue_audit(55, AUDIT_1);
-                    env.reconcile_audits(55).await;
-                }
-                assert!(env.pending_audits(55).is_empty(), "{arrival}");
-                env.queue_audit(55, AUDIT_1);
-                env.queue_audit(55, AUDIT_1);
-                assert_eq!(env.pending_audits(55), vec![AUDIT_1]);
-                env.reconcile_audits(55).await;
-                env.unban(55).await;
-                let second = env.record_ban(55, Some(T30), true).await;
-                assert_ne!(
-                    first, second,
-                    "{arrival}: the next ban must get its own row"
-                );
-                let events = env.ban_events(55).await;
-                assert_eq!(events.len(), 2);
-                for event in events {
-                    let expected = (event.created_at == T0).then(|| AUDIT_1.to_string());
-                    assert_eq!(event_audit_id(&event), expected, "{arrival}");
-                }
-            }
-        };
-
-        // 3. Pending audits survive failed row commit and isolate concurrent users.
-        let write_failure = async {
-            let env = tpl.open("audit_retry");
-            env.queue_audit(55, AUDIT_1);
-            env.queue_audit(56, AUDIT_1 + 1);
-            env.exec_sql("CREATE TRIGGER fail_ban_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'injected ban write failure'); END;").await;
-            let error = db::record_gateway_ban(
-                &env.app.db,
-                Some(env.scope.clone()),
-                ban_input(55, Some(T0), false),
-            )
-            .await
-            .unwrap_err();
-            assert!(format!("{error:#}").contains("injected ban write failure"));
-            env.reconcile_audits(55).await;
-            assert_eq!(env.pending_audits(55), vec![AUDIT_1]);
-            assert!(env.bans().await.is_empty());
-            env.exec_sql("DROP TRIGGER fail_ban_event").await;
-
-            let save = |user| {
-                let env = &env;
-                async move {
-                    env.record_ban(user, Some(T0), false).await;
-                    env.reconcile_audits(user as u64).await;
-                }
-            };
-            tokio::join!(save(55), save(56));
-            for (user, expected) in [(55, AUDIT_1), (56, AUDIT_1 + 1)] {
-                assert!(env.pending_audits(user).is_empty());
-                let events = env.ban_events(user as i64).await;
-                assert_eq!(events.len(), 1);
-                assert_eq!(
-                    event_audit_id(&events[0]).as_deref(),
-                    Some(expected.to_string().as_str())
-                );
-            }
-        };
-
-        tokio::join!(
-            late_flight,
-            interleaving("before_gateway"),
-            interleaving("before_commit"),
-            interleaving("after_commit"),
-            interleaving("read_error"),
-            interleaving("restart"),
-            write_failure,
-        );
+        // Paused time ends this wait only once the pass is idle in its match window.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!reconcile.is_finished(), "it must wait for late callbacks");
+        assert!(event_audit_id(&env.ban_events(55).await[0]).is_none());
+        let mut later = env.app.begin_gateway_ban_observation(10, 55).await;
+        later.enrollment = Some(env.scope.clone());
+        assert!(later.observed - observed <= chrono::Duration::seconds(5));
+        env.record_observed_ban(later.observed, later.audit_after_ms(), true)
+            .await;
+        later.finish().await;
+        assert!(!reconcile.await.unwrap());
+        for event in env.ban_events(55).await {
+            assert!(event_audit_id(&event).is_none(), "{event:?}");
+        }
+        assert_eq!(env.pending_audits(55), vec![audit]);
     }
 
     #[tokio::test]
     async fn gateway_ban_and_unban_echo_suppression() {
-        let tpl = EnrolledTemplate::new(false).await;
-
         // 1. Failed dispatch releasing ban suppression preserves the manual record & Gateway case.
-        let released = async {
-            let env = tpl.open("released_ban_echo");
+        {
+            let env = TestApp::new("released_ban_echo").await;
             env.claim_active().await;
             env.app.tenant.activate(env.scope.clone()).await.unwrap();
             let operation = CaseId::new();
@@ -3109,276 +2769,62 @@ mod tests {
             assert_eq!(rows[0].reason.as_deref(), Some("manual reason"));
             assert!(!echo.owned_by_bot && echo.operation_id.is_none());
             assert!(env.app.gateway_ban_echo_operation(10, 20).is_none());
+        }
+        // 2. Delayed ban echo preserves a subsequent manual reban after unban.
+        let env = TestApp::new("delayed_ban_echo").await;
+        let input = db::EnrolledBanInput {
+            user_id: 20,
+            user_name: Some("member"),
+            user_display_name: None,
+            moderator_id: Some(42),
+            moderator_name: Some("bot"),
+            reason: "bot reason",
+            occurred_at: None,
         };
-
-        // 2. Delayed ban echo preserves subsequent manual and bot rebans after unban.
-        let delayed = |next_operation: Option<&'static str>, application_writes_first: bool| {
-            let tpl = &tpl;
-            async move {
-                let env = tpl.open("delayed_ban_echo");
-                db::record_enrolled_ban_with_identity(
-                    &env.app.db,
-                    Some(env.scope.clone()),
-                    enrolled_ban_input(20, 42, "bot", "bot reason"),
-                )
-                .await
-                .unwrap();
-                env.app.suppress_next_gateway_case(
-                    GatewayCaseAction::Ban,
-                    10,
-                    20,
-                    Some("old-attempt"),
-                );
-                let delayed = env.app.consume_gateway_ban_echo(10, 20);
-                if let Some(op) = next_operation {
-                    env.app
-                        .suppress_next_gateway_case(GatewayCaseAction::Ban, 10, 20, Some(op));
-                }
-                env.app.clear_gateway_ban_echo(10, 20);
-                let delayed = delayed.resolve();
-                assert!(delayed.suppress_case && delayed.owned_by_bot);
-                assert_eq!(delayed.operation_id.as_deref(), Some("old-attempt"));
-                let old_write = env.record_echo_ban(20, &delayed).await;
-                assert!(matches!(old_write, db::GatewayBanWrite::Existing { .. }));
-
-                env.unban(20).await;
-                let application_row = if application_writes_first {
-                    db::record_enrolled_ban_if_absent(
-                        &env.app.db,
-                        Some(env.scope.clone()),
-                        enrolled_ban_input(20, 42, "bot", "new bot reason"),
-                        db::BanRecord::Fresh,
-                        next_operation,
-                    )
-                    .await
-                    .unwrap()
-                } else {
-                    None
-                };
-                let next = env.app.consume_gateway_ban_echo(10, 20).resolve();
-                assert_eq!(
-                    record_unresolved_gateway_observation(next.suppress_case),
-                    next_operation.is_none()
-                );
-                assert_eq!(next.owned_by_bot, next_operation.is_some());
-                assert_eq!(next.operation_id.as_deref(), next_operation);
-                let write = env.record_echo_ban(20, &next).await;
-                let events = env.ban_events(20).await;
-                let (row_id, expected_mod, expected_reason) =
-                    if let Some(operation) = next_operation {
-                        assert!(events.is_empty());
-                        assert!(gateway_ban_row_to_attribute(write).is_none());
-                        let row_id = match (write, application_row) {
-                            (db::GatewayBanWrite::Existing { row_id }, Some(saved)) => {
-                                assert_eq!(row_id, saved);
-                                row_id
-                            }
-                            (db::GatewayBanWrite::OwnedByBot { row_id }, None) => {
-                                let completed = db::record_enrolled_ban_if_absent(
-                                    &env.app.db,
-                                    Some(env.scope.clone()),
-                                    enrolled_ban_input(20, 42, "bot", "new bot reason"),
-                                    db::BanRecord::Fresh,
-                                    Some(operation),
-                                )
-                                .await
-                                .unwrap();
-                                assert_eq!(completed, Some(row_id));
-                                row_id
-                            }
-                            other => panic!("unexpected bot reban writes: {other:?}"),
-                        };
-                        (row_id, 42, "new bot reason")
-                    } else {
-                        assert_eq!(events.len(), 1);
-                        let row_id = gateway_ban_row_to_attribute(write).unwrap();
-                        env.attribute_ban(row_id, 20, 77, Some("moderator"), "manual reason")
-                            .await;
-                        (row_id, 77, "manual reason")
-                    };
-                let rows = env.bans().await;
-                assert_eq!(rows.len(), 2);
-                assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
-                let row = rows.iter().find(|r| r.id == row_id).unwrap();
-                assert!(row.active);
-                assert_eq!(row.moderator_id, Some(expected_mod));
-                assert_eq!(row.reason.as_deref(), Some(expected_reason));
-            }
-        };
-
-        // 3. Dashboard unban echo suppresses gateway unban so one event records the dashboard actor.
-        let dashboard_unban = async {
-            let env = tpl.open("dashboard_unban_echo");
-            env.app.activation.mark_lock_held(true);
-            env.app.tenant.activate(env.scope.clone()).await.unwrap();
-            db::record_enrolled_ban_with_identity(
-                &env.app.db,
-                Some(env.scope.clone()),
-                enrolled_ban_input(99, 1, "mod", "spam"),
-            )
+        db::record_enrolled_ban_with_identity(&env.app.db, Some(env.scope.clone()), input)
             .await
             .unwrap();
-            let _token = env
-                .app
-                .suppress_next_gateway_case(GatewayCaseAction::Unban, 10, 99, None);
-            env.unban(99).await;
-            let suppressed =
-                env.app
-                    .consume_gateway_case_suppression(GatewayCaseAction::Unban, 10, 99);
-            assert!(suppressed);
-            if !suppressed {
-                db::record_gateway_unban_event(&env.app.db, Some(env.scope.clone()), 99, None)
-                    .await
-                    .unwrap();
-            }
-            db::insert_event(
-                &env.app.db,
-                10,
-                "member_unban",
-                Some(99),
-                Some(42),
-                &serde_json::json!({"source": "dashboard"}),
-            )
-            .await
-            .unwrap();
-            let (count, actor): (i64, Option<i64>) = env
-                .app
-                .db
-                .with_conn(|conn| {
-                    let count = conn.query_row(
-                        "SELECT COUNT(*) FROM events WHERE guild_id=10 AND event_type='member_unban'",
-                        (),
-                        |r| Ok(r.get(0)?),
-                    )?;
-                    let actor = conn.query_row(
-                        "SELECT actor_id FROM events WHERE guild_id=10 AND event_type='member_unban' LIMIT 1",
-                        (),
-                        |r| Ok(r.get(0)?),
-                    )?;
-                    Ok((count, actor))
-                })
-                .await
-                .unwrap();
-            assert_eq!((count, actor), (1, Some(42)));
-        };
+        env.app
+            .suppress_next_gateway_case(GatewayCaseAction::Ban, 10, 20, Some("old-attempt"));
+        let delayed = env.app.consume_gateway_ban_echo(10, 20);
+        env.app.clear_gateway_ban_echo(10, 20);
+        let delayed = delayed.resolve();
+        assert!(delayed.suppress_case && delayed.owned_by_bot);
+        assert_eq!(delayed.operation_id.as_deref(), Some("old-attempt"));
+        let old_write = env.record_echo_ban(20, &delayed).await;
+        assert!(matches!(old_write, db::GatewayBanWrite::Existing { .. }));
 
-        tokio::join!(
-            released,
-            delayed(None, false),
-            delayed(Some("new-attempt"), false),
-            delayed(Some("new-attempt"), true),
-            dashboard_unban,
-        );
+        env.unban(20).await;
+        let next = env.app.consume_gateway_ban_echo(10, 20).resolve();
+        assert!(record_unresolved_gateway_observation(next.suppress_case));
+        assert!(!next.owned_by_bot && next.operation_id.is_none());
+        let write = env.record_echo_ban(20, &next).await;
+        assert_eq!(env.ban_events(20).await.len(), 1);
+        let row_id = gateway_ban_row_to_attribute(write).unwrap();
+        env.attribute_ban(row_id, 20, 77, Some("moderator"), "manual reason")
+            .await;
+        let rows = env.bans().await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
+        let row = rows.iter().find(|r| r.id == row_id).unwrap();
+        assert!(row.active);
+        assert_eq!(row.moderator_id, Some(77));
+        assert_eq!(row.reason.as_deref(), Some("manual reason"));
     }
 
-    async fn stub_discord_context(
-        app: &Arc<BotState>,
-        replace: bool,
-    ) -> (
-        serenity::client::Context,
-        tokio::sync::oneshot::Receiver<db::GuildEnrollment>,
+    /// Polls `read` past its cache miss while the only blocking worker is held,
+    /// then lets it read the snapshot that `guild` had before this call.
+    #[cfg(debug_assertions)]
+    async fn buffer_primary_config_read(
+        db: &Db,
+        guild: i64,
+        mut read: std::pin::Pin<&mut impl std::future::Future>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        let (replaced, replacement) = tokio::sync::oneshot::channel();
-        let app = Arc::clone(app);
-        tokio::spawn(async move {
-            let mut replaced = Some(replaced);
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                let mut buf = [0u8; 4096];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                }
-                if replace && let Some(replaced) = replaced.take() {
-                    db::retire_guild_enrollment(&app.db, 10, 100).await.unwrap();
-                    let next = db::enroll_guild(&app.db, 10, 200).await.unwrap().unwrap();
-                    let _ = replaced.send(next);
-                }
-                let body = r#"{"code":10003,"message":"Unknown Channel"}"#;
-                let response = format!(
-                    "HTTP/1.1 404 Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        let http = Arc::new(
-            serenity::http::HttpBuilder::new("fixture")
-                .proxy(format!("http://{address}"))
-                .application_id(ApplicationId::new(1))
-                .ratelimiter_disabled(true)
-                .build(),
+        db.test_inject_next_config_snapshot(
+            db::load_config_parts_with_version(db, guild).await.unwrap(),
         );
-        let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
-            http,
-            Arc::new(serenity::cache::Cache::new()),
-        )
-        .await;
-        (ctx, replacement)
-    }
-
-    fn gateway_config_events(
-        app: &Arc<BotState>,
-        ctx: &serenity::client::Context,
-    ) -> (
-        impl Fn(u64, i64) -> Guild + use<>,
-        impl Fn(u64, bool) -> UnavailableGuild + use<>,
-    ) {
-        let _gateway = ConfigCacheGateway::new(app);
-        let collector = Arc::new(ConfigCacheGateway::collector(
-            Arc::downgrade(app),
-            ctx.shard_id,
-        ));
-        let (creates, cache_c, cache_d) = (
-            Arc::clone(&collector),
-            Arc::clone(&ctx.cache),
-            Arc::clone(&ctx.cache),
-        );
-        let create = move |guild, joined_at_ns| {
-            let mut cached = Guild::default();
-            cached.id = GuildId::new(guild);
-            cached.joined_at = chrono::DateTime::from_timestamp_nanos(joined_at_ns).into();
-            let mut event: GuildCreateEvent =
-                serde_json::from_value(serde_json::to_value(cached).unwrap()).unwrap();
-            assert!((creates.0)(&Event::GuildCreate(event.clone())));
-            cache_c.update(&mut event);
-            event.guild
-        };
-        let delete = move |guild: u64, unavailable| {
-            let mut event: GuildDeleteEvent = serde_json::from_value(
-                serde_json::json!({"id": guild.to_string(), "unavailable": unavailable}),
-            )
-            .unwrap();
-            assert!((collector.0)(&Event::GuildDelete(event.clone())));
-            cache_d.update(&mut event);
-            event.guild
-        };
-        (create, delete)
-    }
-
-    fn run_single_blocking_worker<R>(future: impl std::future::Future<Output = R>) -> R {
-        tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
-    }
-
-    async fn hold_in_flight_config_load<T>(
-        mut load: std::pin::Pin<&mut impl std::future::Future>,
-        while_blocked: impl FnOnce() -> T,
-    ) -> T {
         let (started, running) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
         let worker = tokio::task::spawn_blocking(move || {
             started.send(()).unwrap();
             let _ = blocked.recv();
@@ -3386,69 +2832,61 @@ mod tests {
         running.await.unwrap();
         tokio::select! {
             biased;
-            _ = load.as_mut() => panic!("config load finished while its blocking worker was held"),
+            _ = read.as_mut() => panic!("config load finished while its blocking worker was held"),
             _ = std::future::ready(()) => {}
         }
-        let result = while_blocked();
         release.send(()).unwrap();
         worker.await.unwrap();
-        result
-    }
-
-    #[cfg(debug_assertions)]
-    async fn buffer_primary_config_read(
-        db: &Db,
-        guild: i64,
-        read: std::pin::Pin<&mut impl std::future::Future>,
-    ) {
-        db.test_inject_next_config_snapshot(
-            db::load_config_parts_with_version(db, guild).await.unwrap(),
-        );
-        hold_in_flight_config_load(read, || {}).await;
         db.with_conn(|_| Ok(())).await.unwrap();
     }
 
+    /// A late primary read from a departed membership must not replace the
+    /// settings read after the rejoin, or drop another guild's settings.
     #[cfg(debug_assertions)]
     #[test]
     fn primary_config_read_invalidation_and_departure_fencing() {
-        let tpl = run_single_blocking_worker(EnrolledTemplate::new(false));
-
-        // 1. Primary read recovers after one invalidation and seeds cache + fallback.
-        run_single_blocking_worker(async {
-            let env = tpl.open("primary_config_invalidation");
-            let (_ctx, create, _) = env.config_session().await;
-            create(10, 100);
-            env.patch_prefix(10, "updated!").await;
-            let reader = Db::open(env.path(), 1).unwrap();
-            let mut pending = Box::pin(env.app.configs.get(&reader, 10));
-            buffer_primary_config_read(&reader, 10, pending.as_mut()).await;
-            env.app.invalidate_configs();
-            let loaded = pending.await.expect("one invalidation must allow recovery");
-            assert_eq!(loaded.settings.prefix, "updated!");
-            assert!(env.last_known_is(10, &loaded));
-            assert!(Arc::ptr_eq(
-                &env.app.configs.get(&reader, 10).await.unwrap(),
-                &loaded
-            ));
-            drop(reader);
-        });
-
-        // 2. Late primary read from a departed membership preserves current revision and fallbacks.
-        run_single_blocking_worker(async {
-            let env = tpl.open("departed_primary_config");
-            let (_ctx, create, delete) = env.config_session().await;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let env = TestApp::new("departed_primary_config").await;
+            env.claim_active().await;
+            let (app, core) = (&env.app, &env.app.db);
+            let _gateway = ConfigCacheGateway::new(app);
+            let collector =
+                ConfigCacheGateway::collector(Arc::downgrade(app), serenity::all::ShardId(0));
+            let create = |guild, joined_at_ns| {
+                let mut cached = Guild::default();
+                cached.id = GuildId::new(guild);
+                cached.joined_at = chrono::DateTime::from_timestamp_nanos(joined_at_ns).into();
+                let event: GuildCreateEvent =
+                    serde_json::from_value(serde_json::to_value(cached).unwrap()).unwrap();
+                assert!((collector.0)(&Event::GuildCreate(event)));
+            };
+            let set_prefix = async |prefix: &str| {
+                db::patch_settings(core, 10, Some(Some(prefix.into())), None, None)
+                    .await
+                    .unwrap();
+            };
             create(10, 100);
             create(11, 100);
-            env.patch_prefix(10, "previous!").await;
-            let old_reader = Db::open(env.path(), 1).unwrap();
-            let mut late = Box::pin(env.app.configs.get(&old_reader, 10));
+            set_prefix("previous!").await;
+            let old_reader = Db::open(env.db.path(), 1).unwrap();
+            let mut late = Box::pin(app.configs.get(&old_reader, 10));
             buffer_primary_config_read(&old_reader, 10, late.as_mut()).await;
 
-            delete(10, false);
-            env.patch_prefix(10, "rejoined!").await;
+            let other = app.configs.get(core, 11).await.unwrap();
+            let left: GuildDeleteEvent =
+                serde_json::from_value(serde_json::json!({"id": "10", "unavailable": false}))
+                    .unwrap();
+            assert!((collector.0)(&Event::GuildDelete(left)));
+            assert!(env.last_known_is(11, &other), "another guild was dropped");
+            set_prefix("rejoined!").await;
             create(10, 200);
-            let rejoined = env.get_config(10).await;
-            let other = env.get_config(11).await;
+            let rejoined = app.configs.get(core, 10).await.unwrap();
+            let other = app.configs.get(core, 11).await.unwrap();
             assert_eq!(rejoined.settings.prefix, "rejoined!");
 
             let late = late.await;

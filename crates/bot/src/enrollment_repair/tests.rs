@@ -96,15 +96,3 @@ async fn rest_repair_cannot_resurrect_retired_membership_but_recovers_new_join()
 
 // Shared with the local HTTP regression in commands: inspect the production
 // scheduler state and make its time deadline eligible without sleeping.
-pub(crate) fn assert_auth_stopped_after_deadline(repair: &mut EnrollmentRepair) {
-    assert!(
-        repair.retry.is_stopped(),
-        "401 must stop, not merely back off"
-    );
-    assert!(
-        !repair
-            .retry
-            .due(Instant::now() + Duration::from_secs(24 * 3600))
-    );
-    repair.next = Instant::now() - Duration::from_secs(1);
-}

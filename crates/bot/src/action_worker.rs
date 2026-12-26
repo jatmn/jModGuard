@@ -1151,16 +1151,6 @@ pub async fn drain(db: &Db, discord: &impl DiscordActions, limits: &WorkerLimits
     drain_inner(db, None, None, discord, limits, None).await
 }
 
-/// Production drain with tenant-case recording for attempted remote actions.
-pub async fn drain_with_tenant(
-    db: &Db,
-    tenant: &crate::tenant::TenantRuntime,
-    discord: &impl DiscordActions,
-    limits: &WorkerLimits,
-) -> Result<()> {
-    drain_inner(db, Some(tenant), None, discord, limits, None).await
-}
-
 /// Bot scheduler entry point: records tenant cases and correlates gateway echoes.
 pub async fn drain_with_state(
     app: &crate::state::BotState,
@@ -1289,8 +1279,6 @@ async fn expire_advised_bans(
         if app.is_some_and(|app| !app.activation.may_record()) {
             break;
         }
-        #[cfg(test)]
-        tests::EXPIRY_SELECTIONS.with(|count| count.set(count.get() + 1));
         let Some(due) = db::next_expired_ban(
             db,
             now,

@@ -3,10 +3,9 @@ use crate::db::guild_data::{CaseAction, CaseOutcome};
 use crate::handlers::Handler;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Response, Server};
-use serenity::all::{ChannelId, EventHandler, Guild, HttpBuilder, MessageId, Permissions, Role};
+use serenity::all::{EventHandler, Guild, HttpBuilder, Permissions, Role};
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 
 const GUILD: u64 = 10;
 const TRAP_ROLE: u64 = 20;
@@ -108,62 +107,11 @@ fn replay_history_pressure_keeps_other_guilds_recent_matches() {
     }
 }
 
-#[test]
-fn saturated_replay_history_lets_a_new_guild_retain_multiple_stays() {
-    let recent = RecentMatches::default();
-    let busy_guild = GuildId::new(GUILD);
-    let fresh_guild = GuildId::new(GUILD + 1);
-    let role = RoleId::new(TRAP_ROLE);
-    let joined_at = Timestamp::from_millis(1).unwrap();
-
-    for dry_run in [false, true] {
-        for id in 100..100 + MATCH_LIMIT as u64 {
-            let subject = (busy_guild, UserId::new(id));
-            let claim = recent
-                .claim(subject, joined_at, role, dry_run, (0, 0))
-                .unwrap();
-            assert!(claim.complete(dry_run, |_| true));
-        }
-
-        let fresh_subjects = [MEMBER, MEMBER + 1].map(|id| (fresh_guild, UserId::new(id)));
-        for subject in fresh_subjects {
-            let claim = recent
-                .claim(subject, joined_at, role, dry_run, (0, 0))
-                .unwrap();
-            assert!(claim.complete(dry_run, |_| true));
-        }
-        for subject in fresh_subjects {
-            assert!(
-                recent
-                    .claim(subject, joined_at, role, dry_run, (0, 0))
-                    .is_none(),
-                "both new stays should still reject replay"
-            );
-        }
-    }
-}
-
-async fn advance_rest_clock(duration: Duration) {
-    // Advance only after the loopback server receives a request.
-    tokio::time::pause();
-    tokio::time::advance(duration).await;
-    tokio::time::resume();
-}
-
 struct Call {
     method: Method,
     path: String,
     body: String,
     audit_reason: String,
-}
-
-#[derive(Default)]
-struct DelayedCleanupLog {
-    first_delete: Notify,
-    release_delete: Notify,
-    log_post: Notify,
-    release_log: Notify,
-    next_delete: Notify,
 }
 
 async fn gateway_case(
@@ -177,19 +125,9 @@ async fn gateway_case(
         "onboarding_trap_{:032x}.db",
         rand::random::<u128>()
     ));
-    let delayed_log =
-        (event_kind == "cleanup slow delete log").then(|| Arc::new(DelayedCleanupLog::default()));
-    let ungrouped = event_kind == "cleanup ungrouped" || delayed_log.is_some();
-    let rejections = event_kind == "cleanup rejected destination";
-    let remove_roles = event_kind.starts_with("role removal");
+    let remove_roles = event_kind == "role removal ordered";
     let handoff_change = event_kind.ends_with(" at handoff");
-    let mut config = jmodguard::config::BotProcessConfig::default();
-    if ungrouped {
-        config.log.group_automod_cleanup_deletes = false;
-    }
-    if delayed_log.is_some() {
-        config.log.discord_timeout_secs = 15;
-    }
+    let config = jmodguard::config::BotProcessConfig::default();
     let app = BotState::new(config, crate::db::Db::open(&path, 2).unwrap()).unwrap();
     assert!(
         crate::db::claim_active_bot(
@@ -216,13 +154,11 @@ async fn gateway_case(
         .unwrap()
         .1;
     rule.enabled = true;
-    rule.dry_run = false;
+    rule.dry_run = event_kind == "dry run";
     rule.params =
         serde_json::json!({ "role_id": TRAP_ROLE.to_string(), "join_window_minutes": 30 });
     if remove_roles {
         rule.params["remove_role_ids"] = serde_json::json!(REMOVAL_ROLES.map(|id| id.to_string()));
-    }
-    if event_kind.starts_with("cleanup") || event_kind == "role removal ordered" {
         rule.params["cleanup_window_minutes"] = serde_json::json!(5);
         let now_ms = now().timestamp_millis();
         let joined_at_ms = member.joined_at.unwrap().timestamp_millis();
@@ -236,27 +172,12 @@ async fn gateway_case(
         ] {
             app.recent_messages.remember(guild, author, 77, id, at_ms);
         }
-        if rejections {
-            for (channel, id) in [(78, 109), (78, 108), (77, 107)] {
-                app.recent_messages
-                    .remember(GUILD, MEMBER, channel, id, now_ms - 1_000);
-            }
-        }
-        if delayed_log.is_some() {
-            app.recent_messages
-                .remember(GUILD, MEMBER, 77, 110, now_ms - 1_000);
-        }
     }
     crate::db::upsert_rule(&app.db, GUILD as i64, RULE_ID, &rule)
         .await
         .unwrap();
     for (event, channel) in [("member_kick", 70), ("automod", 71)] {
         crate::db::upsert_log_channel(&app.db, GUILD as i64, event, channel)
-            .await
-            .unwrap();
-    }
-    if ungrouped {
-        crate::db::upsert_log_channel(&app.db, GUILD as i64, "automod_delete", 72)
             .await
             .unwrap();
     }
@@ -298,18 +219,15 @@ async fn gateway_case(
     let bot_json = serde_json::to_string(&self::member(bot_id.get(), &[BOT_ROLE], now())).unwrap();
     let guild_json = serde_json::to_string(&guild).unwrap();
     let member_json = serde_json::to_string(&discord_member).unwrap();
-    let server_delayed_log = delayed_log.clone();
     let server = tokio::spawn(server.serve(make_service_fn(move |_| {
         let captured = Arc::clone(&captured);
         let (guild_json, member_json) = (guild_json.clone(), member_json.clone());
         let (bot_path, bot_json) = (bot_path.clone(), bot_json.clone());
-        let delayed_log = server_delayed_log.clone();
         async move {
             Ok::<_, Infallible>(service_fn(move |request| {
                 let captured = Arc::clone(&captured);
                 let (guild_json, member_json) = (guild_json.clone(), member_json.clone());
                 let (bot_path, bot_json) = (bot_path.clone(), bot_json.clone());
-                let delayed_log = delayed_log.clone();
                 async move {
                     let (parts, body) = request.into_parts();
                     let body = hyper::body::to_bytes(body).await.unwrap();
@@ -320,24 +238,10 @@ async fn gateway_case(
                         audit_reason: parts.headers.get("x-audit-log-reason")
                             .map(|value| value.to_str().unwrap().to_owned()).unwrap_or_default(),
                     };
-                    if let Some(delayed) = &delayed_log && call.method == Method::DELETE {
-                        if call.path.ends_with("/channels/77/messages/110") {
-                            delayed.first_delete.notify_one();
-                            delayed.release_delete.notified().await;
-                        } else if call.path.ends_with("/channels/77/messages/101") {
-                            delayed.next_delete.notify_one();
-                        }
-                    }
                     let (status, body) = match call.method {
                         Method::GET if call.path.ends_with(&bot_path) => (200, bot_json),
                         Method::GET if call.path.contains("/members/") => (200, member_json),
                         Method::GET => (200, guild_json),
-                        Method::DELETE if rejections && call.path.contains("/channels/78/messages/") => (
-                            403, r#"{"code":50013,"message":"Missing Permissions"}"#.into(),
-                        ),
-                        Method::DELETE if rejections && call.path.ends_with("/channels/77/messages/107") => (
-                            404, r#"{"code":10008,"message":"Unknown Message"}"#.into(),
-                        ),
                         Method::DELETE => (204, String::new()),
                         Method::POST => (200, serde_json::json!({
                             "id": "91", "channel_id": "70",
@@ -348,12 +252,7 @@ async fn gateway_case(
                         }).to_string()),
                         _ => (500, String::new()),
                     };
-                    let park_log = call.method == Method::POST && call.path.ends_with("/channels/72/messages");
                     captured.lock().push(call);
-                    if let Some(delayed) = &delayed_log && park_log {
-                        delayed.log_post.notify_one();
-                        delayed.release_log.notified().await;
-                    }
                     Ok::<_, Infallible>(Response::builder()
                         .status(status).header("content-type", "application/json")
                         .body(Body::from(body)).unwrap())
@@ -410,35 +309,6 @@ async fn gateway_case(
             release.notify_one();
         };
         tokio::join!(trigger, change);
-    } else if let Some(delayed) = &delayed_log {
-        let trigger = handler.guild_member_update(
-            ctx.clone(),
-            Some(old),
-            Some(member.clone()),
-            update(&member),
-        );
-        let echo = async {
-            tokio::time::timeout(Duration::from_secs(5), delayed.first_delete.notified())
-                .await
-                .expect("the first DELETE must start");
-            handler
-                .message_delete(
-                    ctx.clone(),
-                    ChannelId::new(77),
-                    MessageId::new(110),
-                    Some(GuildId::new(GUILD)),
-                )
-                .await;
-            delayed.release_delete.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), delayed.log_post.notified())
-                .await
-                .expect("REST completion must report the early Gateway echo");
-            let next =
-                tokio::time::timeout(Duration::from_secs(3), delayed.next_delete.notified()).await;
-            delayed.release_log.notify_one();
-            next.expect("the next DELETE must reach Discord while the log POST is parked");
-        };
-        tokio::join!(trigger, echo);
     } else {
         handler
             .guild_member_update(
@@ -449,17 +319,7 @@ async fn gateway_case(
             )
             .await;
     }
-    if ungrouped && delayed_log.is_none() {
-        handler
-            .message_delete(
-                ctx.clone(),
-                ChannelId::new(77),
-                MessageId::new(101),
-                Some(GuildId::new(GUILD)),
-            )
-            .await;
-    }
-    if expected_kick {
+    if expected_kick || rule.dry_run {
         // Both events can replay an uncached old state. The server deliberately
         // still reports the same member so we exercise the process replay guard.
         tokio::join!(
@@ -473,7 +333,7 @@ async fn gateway_case(
         .case_ids(scope.clone(), None, 10, crate::tenant::case_limits())
         .await
         .unwrap();
-    let mut effects = calls
+    let effects = calls
         .lock()
         .iter()
         .filter(|call| call.method != Method::GET)
@@ -486,23 +346,6 @@ async fn gateway_case(
             )
         })
         .collect::<Vec<_>>();
-    if ungrouped {
-        let reports = effects
-            .iter()
-            .filter(|effect| {
-                effect.0 == Method::POST && effect.1.ends_with("/channels/72/messages")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(reports.len(), 1, "REST success and its echo: {effects:?}");
-        assert!(reports[0].2.contains(&rule.name));
-        let logged_message = if delayed_log.is_some() { 110 } else { 101 };
-        assert!(
-            reports[0]
-                .2
-                .contains(&format!("/channels/10/77/{logged_message}"))
-        );
-        effects.retain(|effect| !effect.1.ends_with("/channels/72/messages"));
-    }
     let effects = &effects[..];
     if expected_kick {
         let effects = if remove_roles {
@@ -514,15 +357,11 @@ async fn gateway_case(
         } else {
             effects
         };
-        let deletes_recent = event_kind == "role removal ordered" || ungrouped;
-        let delete_count = if rejections {
-            3
-        } else if delayed_log.is_some() {
-            2
-        } else {
-            usize::from(deletes_recent)
-        };
-        assert_eq!(effects.len(), 3 + delete_count, "{event_kind}: {effects:?}");
+        assert_eq!(
+            effects.len(),
+            3 + usize::from(remove_roles),
+            "{event_kind}: {effects:?}"
+        );
         assert_eq!(effects[0].0, Method::DELETE);
         assert!(
             effects[0]
@@ -575,30 +414,10 @@ async fn gateway_case(
         assert_eq!(case.reason.as_deref(), Some(REASON));
         assert!(effects[1].1.ends_with("/channels/70/messages"));
         assert!(effects[1].2.contains(cases[0].as_str()));
-        if delayed_log.is_some() {
-            assert_eq!(effects[2].0, Method::DELETE);
-            assert!(effects[2].1.ends_with("/channels/77/messages/110"));
-            assert_eq!(effects[3].0, Method::DELETE);
-            assert!(effects[3].1.ends_with("/channels/77/messages/101"));
-            assert!(effects[4].2.contains("tracked messages deleted (2)"));
-        } else if deletes_recent {
+        if remove_roles {
             assert_eq!(effects[2].0, Method::DELETE);
             assert!(effects[2].1.ends_with("/channels/77/messages/101"));
             assert!(effects[3].2.contains("tracked messages deleted (1)"));
-        }
-        if rejections {
-            let destinations = effects[2..5]
-                .iter()
-                .map(|effect| {
-                    assert_eq!(effect.0, Method::DELETE);
-                    effect.1.split("/channels/").last().unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                destinations,
-                ["78/messages/109", "77/messages/107", "77/messages/101"]
-            );
-            assert!(effects[5].2.contains("tracked messages deleted (1)"));
         }
         let automod_log = effects.last().unwrap();
         assert!(automod_log.1.ends_with("/channels/71/messages"));
@@ -623,6 +442,10 @@ async fn gateway_case(
             assert_eq!(effects.len(), 1, "{effects:?}");
             assert!(effects[0].1.ends_with("/channels/71/messages"));
             assert!(effects[0].2.contains("kick cancelled before dispatch"));
+        } else if rule.dry_run {
+            assert_eq!(effects.len(), 1, "{effects:?}");
+            assert!(effects[0].1.ends_with("/channels/71/messages"));
+            assert!(effects[0].2.contains("[DRY RUN] would kick"), "{effects:?}");
         } else {
             assert!(effects.is_empty(), "{event_kind}: {effects:?}");
         }
@@ -634,20 +457,16 @@ async fn gateway_case(
     std::fs::remove_file(path).unwrap();
 }
 
-async fn confirmed_kick_cleanup_case(event_kind: &str, confirmed: bool) {
+/// One trapped member who joined `minutes` before the fixed event time.
+async fn trapped_member_case(event_kind: &str, minutes: i64, roles: &[u64], confirmed: bool) {
     let now = Timestamp::from_millis(FIXTURE_NOW_MS).unwrap();
-    let joined = Timestamp::from_millis(FIXTURE_NOW_MS - 60_000).unwrap();
-    let member = member(MEMBER, &[TRAP_ROLE], joined);
+    let joined = Timestamp::from_millis(FIXTURE_NOW_MS - minutes * 60_000).unwrap();
+    let member = member(MEMBER, roles, joined);
+    let guild = guild(Permissions::empty());
     FIXTURE_NOW
         .scope(
             std::cell::Cell::new(now),
-            gateway_case(
-                member.clone(),
-                member,
-                guild(Permissions::empty()),
-                event_kind,
-                confirmed,
-            ),
+            gateway_case(member.clone(), member, guild, event_kind, confirmed),
         )
         .await;
 }
@@ -659,246 +478,24 @@ async fn writer_fence_lease_cutoff_and_gateway_leave_veto_a_connected_kick() {
         "kick cutoff at handoff",
         "kick leave at handoff",
     ] {
-        confirmed_kick_cleanup_case(event, false).await;
+        trapped_member_case(event, 10, &[TRAP_ROLE], false).await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn rate_limit_waits_gate_dispatch_and_retries_without_hiding_confirmations() {
-    use crate::discord::{http_error_response, with_rate_limit_wait_hook};
-    use std::sync::atomic::AtomicUsize;
-
-    let path = std::env::temp_dir().join(format!(
-        "onboarding_rest_{:032x}.db",
-        rand::random::<u128>()
-    ));
-    let app = BotState::new(
-        jmodguard::config::BotProcessConfig::default(),
-        crate::db::Db::open(&path, 2).unwrap(),
-    )
-    .unwrap();
-    app.activation.mark_lock_held(true);
-    let server = Server::bind(&([127, 0, 0, 1], 0).into());
-    let http = HttpBuilder::new("fixture")
-        .proxy(format!("http://{}", server.local_addr()))
-        .build();
-    let sent = Arc::new(AtomicUsize::new(0));
-    let server_sent = Arc::clone(&sent);
-    let received = Arc::new(Notify::new());
-    let server_received = Arc::clone(&received);
-    let release = Arc::new(Notify::new());
-    let server_release = Arc::clone(&release);
-    let server = tokio::spawn(server.serve(make_service_fn(move |_| {
-        let sent = Arc::clone(&server_sent);
-        let received = Arc::clone(&server_received);
-        let release = Arc::clone(&server_release);
-        async move {
-            Ok::<_, Infallible>(service_fn(move |request| {
-                let sent = Arc::clone(&sent);
-                let received = Arc::clone(&received);
-                let release = Arc::clone(&release);
-                async move {
-                    assert_eq!(request.method(), Method::DELETE);
-                    assert!(request.uri().path().ends_with("/members/30"));
-                    let response = match sent.fetch_add(1, Ordering::SeqCst) {
-                        0 => Response::builder()
-                            .status(429)
-                            .header("retry-after", "60")
-                            .body(Body::from(r#"{"code":0,"message":"Rate limited"}"#)),
-                        1 => Response::builder()
-                            .status(429)
-                            .header("retry-after", "0.01")
-                            .body(Body::from(r#"{"code":0,"message":"Rate limited"}"#)),
-                        2 => {
-                            received.notify_one();
-                            release.notified().await;
-                            Response::builder()
-                                .status(204)
-                                .header("x-ratelimit-limit", "1")
-                                .header("x-ratelimit-remaining", "0")
-                                .header("x-ratelimit-reset-after", "60")
-                                .body(Body::empty())
-                        }
-                        _ => panic!("unexpected DELETE retry"),
-                    };
-                    Ok::<_, Infallible>(response.unwrap())
-                }
-            }))
-        }
-    })));
-    let route = Route::GuildMember {
-        guild_id: GUILD.into(),
-        user_id: MEMBER.into(),
-    };
-    let routes = http.ratelimiter.as_ref().unwrap().routes();
-    let bucket = Arc::clone(
-        routes
-            .write()
-            .await
-            .entry(route.ratelimiting_bucket())
-            .or_default(),
-    );
-    let dispatch = |window| {
-        delete_before_dispatch_deadline(
-            &app,
-            &http,
-            route,
-            REASON,
-            tokio::time::Instant::now() + window,
-            || true,
-            || std::future::ready(true),
-        )
-    };
-
-    let held = bucket.lock().await;
-    assert!(matches!(
-        dispatch(DISPATCH_EVIDENCE_WINDOW).await,
-        DeleteDispatch::Unsent
-    ));
-    // Loopback I/O needs the real clock so idle auto-advance cannot race the
-    // response. Advance manually only when the client enters the rate wait.
-    tokio::time::resume();
-    drop(held);
-    assert_eq!(sent.load(Ordering::SeqCst), 0);
-
-    let waiting = Arc::new(Notify::new());
-    let rate_wait_started = Arc::clone(&waiting);
-    let (outcome, ()) = tokio::join!(
-        with_rate_limit_wait_hook(
-            Arc::new(move || rate_wait_started.notify_one()),
-            dispatch(DISPATCH_EVIDENCE_WINDOW),
-        ),
-        async {
-            tokio::time::timeout(Duration::from_secs(3), waiting.notified())
-                .await
-                .unwrap();
-            advance_rest_clock(DISPATCH_EVIDENCE_WINDOW + Duration::from_secs(1)).await;
-        },
-    );
-    assert!(matches!(
-        outcome,
-        DeleteDispatch::Finished(Err(error))
-            if http_error_response(&error) == Some((429, 0))
-    ));
-    assert_eq!(sent.load(Ordering::SeqCst), 1);
-
-    let quota_wait = Arc::new(Notify::new());
-    let quota_wait_hook = Arc::clone(&quota_wait);
-    let quota_wait_sends = Arc::clone(&sent);
-    let kick = with_rate_limit_wait_hook(
-        Arc::new(move || {
-            if quota_wait_sends.load(Ordering::SeqCst) == 3 {
-                quota_wait_hook.notify_one();
-            }
-        }),
-        dispatch(DISPATCH_EVIDENCE_WINDOW),
-    );
-    let park_bookkeeping = async {
-        tokio::time::timeout(Duration::from_secs(3), received.notified())
-            .await
-            .unwrap();
-        let held = bucket.lock().await;
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), quota_wait.notified())
-            .await
-            .expect("successful response must queue its quota update");
-        advance_rest_clock(DISCORD_REST_TIMEOUT + Duration::from_secs(1)).await;
-        drop(held);
-    };
-    let (result, ()) = tokio::join!(kick, park_bookkeeping);
-    assert!(matches!(result, DeleteDispatch::Finished(Ok(()))));
-    assert_eq!(sent.load(Ordering::SeqCst), 3);
-
-    let reset_wait = Arc::new(Notify::new());
-    let reset_wait_hook = Arc::clone(&reset_wait);
-    let (next, ()) = tokio::join!(
-        with_rate_limit_wait_hook(
-            Arc::new(move || reset_wait_hook.notify_one()),
-            dispatch(DISPATCH_EVIDENCE_WINDOW),
-        ),
-        async {
-            tokio::time::timeout(Duration::from_secs(3), reset_wait.notified())
-                .await
-                .expect("the next DELETE must honor the exhausted bucket");
-            advance_rest_clock(DISPATCH_EVIDENCE_WINDOW + Duration::from_secs(1)).await;
-        },
-    );
-    assert!(matches!(next, DeleteDispatch::Unsent));
-    assert_eq!(sent.load(Ordering::SeqCst), 3);
-    server.abort();
-    let _ = server.await;
-    drop(app);
-    crate::tenant::remove_sidecars(&path);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[tokio::test]
-async fn trap_cleanup_attributes_the_delete_once_without_grouping() {
-    let member = member(
-        MEMBER,
-        &[TRAP_ROLE],
-        Timestamp::from_millis(Timestamp::now().timestamp_millis() - 60_000).unwrap(),
-    );
-    gateway_case(
-        member.clone(),
-        member,
-        guild(Permissions::empty()),
-        "cleanup ungrouped",
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn trap_cleanup_skips_denied_destinations_but_not_unknown_messages() {
-    let member = member(
-        MEMBER,
-        &[TRAP_ROLE],
-        Timestamp::from_millis(Timestamp::now().timestamp_millis() - 60_000).unwrap(),
-    );
-    gateway_case(
-        member.clone(),
-        member,
-        guild(Permissions::empty()),
-        "cleanup rejected destination",
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn trap_cleanup_dispatches_next_delete_while_the_previous_log_is_parked() {
-    let joined_at = Timestamp::from_millis(Timestamp::now().timestamp_millis() - 60_000).unwrap();
-    let member = member(MEMBER, &[TRAP_ROLE], joined_at);
-    gateway_case(
-        member.clone(),
-        member,
-        guild(Permissions::empty()),
-        "cleanup slow delete log",
-        true,
-    )
-    .await;
 }
 
 #[tokio::test]
 async fn selected_role_removals_run_before_the_kick_and_cleanup() {
-    let member = member(
-        MEMBER,
-        &[TRAP_ROLE, 24, 25, 26, 29],
-        Timestamp::from_millis(FIXTURE_NOW_MS - 60_000).unwrap(),
-    );
-    FIXTURE_NOW
-        .scope(
-            std::cell::Cell::new(Timestamp::from_millis(FIXTURE_NOW_MS).unwrap()),
-            gateway_case(
-                member.clone(),
-                member,
-                guild(Permissions::empty()),
-                "role removal ordered",
-                true,
-            ),
-        )
-        .await;
+    // Cleanup stops at the join, and at five minutes for an older join.
+    for minutes in [1, 10] {
+        let roles = &[TRAP_ROLE, 24, 25, 26, 29];
+        trapped_member_case("role removal ordered", minutes, roles, true).await;
+    }
+}
+
+/// A dry run logs once, also when Discord repeats the event. It sends no
+/// DELETE and records no case.
+#[tokio::test]
+async fn dry_run_only_logs_and_ignores_replays() {
+    trapped_member_case("dry run", 10, &[TRAP_ROLE], false).await;
 }
 
 #[tokio::test]

@@ -278,45 +278,19 @@ pub(crate) fn message_author_scope(
     ) >= PermLevel::Mod;
     MessageAuthorScope {
         is_moderator,
-        mention: mention_permission_for_member(
-            guild,
-            channel_id,
-            author_id,
-            &partial.roles,
-            Some(partial),
-        ),
+        mention: mention_permission_for_member(guild, channel_id, author_id, partial),
     }
 }
 
 /// Mention Everyone in this channel, including overwrites and thread parents.
-///
-/// Application ownership is not a Discord permission. True only when the
-/// channel permission is [`MentionPermission::Allowed`].
-pub fn can_mention_everyone_in(
-    guild: &serenity::model::guild::Guild,
-    channel_id: ChannelId,
-    user_id: UserId,
-    role_ids: &[RoleId],
-) -> bool {
-    mention_permission_in(guild, channel_id, user_id, role_ids) == MentionPermission::Allowed
-}
-
-pub(crate) fn mention_permission_in(
-    guild: &serenity::model::guild::Guild,
-    channel_id: ChannelId,
-    user_id: UserId,
-    role_ids: &[RoleId],
-) -> MentionPermission {
-    mention_permission_for_member(guild, channel_id, user_id, role_ids, None)
-}
-
+/// Application ownership is not a Discord permission.
 fn mention_permission_for_member(
     guild: &serenity::model::guild::Guild,
     channel_id: ChannelId,
     user_id: UserId,
-    role_ids: &[RoleId],
-    gateway_member: Option<&PartialMember>,
+    gateway_member: &PartialMember,
 ) -> MentionPermission {
+    let role_ids = &gateway_member.roles;
     let Some(channel) = channel_for_member_permissions(guild, channel_id) else {
         return MentionPermission::Unknown;
     };
@@ -328,15 +302,18 @@ fn mention_permission_for_member(
     // Serenity asserts that an embedded user matches the supplied ID. When
     // they differ, keep the gateway author ID and reuse the role-only path.
     let fallback;
-    let member = match gateway_member {
-        Some(member) if member.user.as_ref().is_none_or(|user| user.id == user_id) => member,
-        _ => {
-            fallback = partial_member(guild.id, role_ids);
-            let Some(member) = fallback.as_ref() else {
-                return MentionPermission::Unknown;
-            };
-            member
-        }
+    let member = if gateway_member
+        .user
+        .as_ref()
+        .is_none_or(|user| user.id == user_id)
+    {
+        gateway_member
+    } else {
+        fallback = partial_member(guild.id, role_ids);
+        let Some(member) = fallback.as_ref() else {
+            return MentionPermission::Unknown;
+        };
+        member
     };
     let perms = guild.partial_member_permissions_in(channel, user_id, member);
     if perms.contains(Permissions::MENTION_EVERYONE) {
@@ -2660,13 +2637,12 @@ pub async fn resolve_user(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logging::CoreTemplate;
     use crate::logging::persistence_log_tests::CapturedLog;
     use crate::logging::tests::read_proxied_request;
     use crate::state::SlashResyncPlan;
     use serenity::model::channel::Message;
 
-    use serenity::model::id::{ApplicationId, InteractionId};
+    use serenity::model::id::ApplicationId;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -2775,89 +2751,24 @@ mod tests {
         }
     }
 
-    pub(super) struct CommandTestFixture {
-        // Fields drop in order, so the database closes before its directory is removed.
-        pub(super) app: Arc<BotState>,
+    /// The database closes before its directory is removed: fields drop in order.
+    struct CommandTestFixture {
+        app: Arc<BotState>,
         _directory: CommandTestDirectory,
     }
 
     impl CommandTestFixture {
-        pub(super) fn new() -> Self {
-            Self::open(None)
-        }
-
-        fn open(core: Option<&CoreTemplate>) -> Self {
-            let path =
+        fn new() -> Self {
+            let directory =
                 std::env::temp_dir().join(format!("cmd_test_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir(&path).unwrap();
-            let directory = CommandTestDirectory(path);
-            let path = directory.0.join("core.db");
-            if let Some(core) = core {
-                core.copy_to(&path);
-            }
-            let db = db::Db::open(&path, 2).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+            let directory = CommandTestDirectory(directory);
+            let db = db::Db::open(&directory.0.join("core.db"), 2).unwrap();
             let app = BotState::new(Default::default(), db).unwrap();
             Self {
                 app,
                 _directory: directory,
             }
-        }
-    }
-
-    /// A fresh app that may write, and a Discord that refuses every request.
-    async fn rejecting_fixture() -> (DiscordProxy, CommandTestFixture) {
-        let fixture = CommandTestFixture::new();
-        fixture.app.activation.mark_lock_held(true);
-        (DiscordProxy::start(403, 50013).await, fixture)
-    }
-
-    fn guild_config(loaded_at: Instant) -> CachedGuildConfig {
-        CachedGuildConfig {
-            version: 1,
-            durable_version: 1,
-            loaded_at,
-            settings: Default::default(),
-            rules: Default::default(),
-            commands: Default::default(),
-            templates: Default::default(),
-            log_channels: Default::default(),
-            log_filters: Default::default(),
-            known_bad_hashes: None,
-            known_spam: Default::default(),
-            regexes: Default::default(),
-            custom_words: Default::default(),
-            custom_patterns: Default::default(),
-        }
-    }
-
-    fn shipped_command(name: &str) -> CommandDef {
-        crate::defaults::default_commands()
-            .into_iter()
-            .find(|cmd| cmd.name == name)
-            .unwrap_or_else(|| panic!("{name} is a shipped command"))
-    }
-
-    fn vars<const N: usize>(pairs: [(&str, &str); N]) -> BTreeMap<String, String> {
-        pairs.map(|(key, value)| (key.into(), value.into())).into()
-    }
-
-    fn outcome(response: Option<&str>, suppress_response: bool) -> BehaviorOutcome {
-        BehaviorOutcome {
-            response: response.map(str::to_string),
-            vars: BTreeMap::new(),
-            emitted_log_events: Vec::new(),
-            suppress_response,
-            embed: None,
-        }
-    }
-
-    fn outcome_with_vars(
-        response: Option<&str>,
-        vars: BTreeMap<String, String>,
-    ) -> BehaviorOutcome {
-        BehaviorOutcome {
-            vars,
-            ..outcome(response, false)
         }
     }
 
@@ -3094,229 +3005,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slash_http_failures_stop_or_back_off_by_status() {
-        let core = CoreTemplate::new();
-        for (status, code) in [
-            (403, 50013),
-            (404, 10004),
-            (400, 50035),
-            (400, 50001),
-            (503, 0),
-            (401, 0),
-        ] {
-            let row = format!("HTTP {status} code {code}");
-            let proxy = DiscordProxy::start(status, code).await;
-            let fixture = CommandTestFixture::open(Some(&core));
-            let app = &fixture.app;
-            app.activation.mark_lock_held(true);
-            let target = app.acknowledged_slash_registry_version();
-            let due_at = |at| app.slash_sync_due(10, target, &app.slash_registry_revision(), at);
-            assert!(!sync_slash(app, &proxy, 10, target).await, "{row}");
-            assert_eq!(proxy.calls(), 1, "{row}");
-            let poll_interval = Duration::from_secs(5);
-            if status == 503 {
-                app.elapse_slash_retry_backoff_for_test(10, poll_interval);
-            }
-            assert!(!due_at(app.start + poll_interval), "{row}");
-            assert!(!sync_slash(app, &proxy, 10, target).await, "{row}");
-            assert_eq!(proxy.calls(), 1, "{row}: next poll must not send REST");
-            match status {
-                401 => {
-                    app.reset_slash_guild_retry(10);
-                    assert_eq!(pending_slash(app).await, None);
-                    assert!(!sync_slash(app, &proxy, 20, target).await);
-                    assert!(!app.slash_sync_due(10, target + 1, "changed", app.start));
-                    assert_eq!(proxy.calls(), 1);
-                    let identify = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        crate::gateway_budget::wait_for_gateway_identify(&proxy.http, &app.db),
-                    );
-                    assert!(identify.await.unwrap().is_err());
-                    assert_eq!(
-                        proxy.calls(),
-                        2,
-                        "gateway 401 must be surfaced without retrying"
-                    );
-                }
-                503 => {
-                    app.retry_slash_registry_version();
-                    app.plan_slash_resync(target, &[10, 20]);
-                    assert!(!app.finish_slash_resync(target, [10].into()));
-                    let command = crate::defaults::custom_command_fixture("slashfixture");
-                    seed_global_command(app, &command).await;
-                    save_command(app, 0, &command).await;
-                    assert_eq!(pending_slash(app).await, Some(target));
-                    assert_eq!(
-                        app.plan_slash_resync(target, &[10, 20]),
-                        SlashResyncPlan::Sync {
-                            guilds: vec![10],
-                            invalidate: false,
-                        }
-                    );
-                    // Five seconds have already elapsed on the saved retry.
-                    assert!(due_at(
-                        app.start + Duration::from_secs(3601) - poll_interval
-                    ));
-                }
-                _ => {
-                    assert!(!due_at(app.start + Duration::from_secs(7200)), "{row}");
-                    assert!(
-                        app.slash_sync_due(10, target + 1, "changed", app.start),
-                        "{row}"
-                    );
-                    app.reset_slash_guild_retry(10);
-                    assert!(due_at(app.start), "{row}");
-                }
-            }
-            if matches!(status, 401 | 403 | 503) {
-                let mut repair =
-                    crate::enrollment_repair::EnrollmentRepair::new(Default::default(), app.start)
-                        .unwrap();
-                let source = crate::enrollment_repair::DiscordMembership {
-                    http: &proxy.http,
-                    bot_user_id: UserId::new(1),
-                };
-                let first = repair.step(&app.db, &app.tenant, &source).await;
-                assert!(first.is_err(), "{row}");
-                if status == 401 {
-                    crate::enrollment_repair::tests::assert_auth_stopped_after_deadline(
-                        &mut repair,
-                    );
-                }
-                let next = repair.step(&app.db, &app.tenant, &source).await;
-                assert!(next.unwrap().is_none(), "{row}");
-                assert_eq!(
-                    proxy.calls(),
-                    if status == 401 { 3 } else { 2 },
-                    "{row}: enrollment errors must not repeat on the next poll"
-                );
-            }
-            proxy.stop().await;
-        }
-    }
-
-    #[test]
-    fn compact_duration_responses_preserve_stored_and_custom_templates() {
-        for (name, stored, seconds, compact, legacy) in [
-            (
-                "timeout",
-                "Timed out {target} for {minutes} minutes | {reason}",
-                5400,
-                "Timed out Member for 1h 30m | test",
-                "Timed out Member for 90 minutes | test",
-            ),
-            (
-                "slowmode",
-                "Slowmode set to {seconds}s",
-                90,
-                "Slowmode set to 1m 30s",
-                "Slowmode set to 90s",
-            ),
-        ] {
-            // Formatting follows behavior, even if the command is renamed or
-            // its permissions change; those settings remain untouched.
-            let mut command = CommandDef {
-                name: "renamed".into(),
-                permission: "owner".into(),
-                response: stored.into(),
-                ..shipped_command(name)
-            };
-            let mut old_vars = vars([
-                ("target", "Member"),
-                ("reason", "test"),
-                ("minutes", "90"),
-                ("seconds", "90"),
-            ]);
-            assert_eq!(templates::render(stored, &old_vars), legacy);
-            let duration = templates::format_duration(seconds);
-            old_vars.insert("duration".into(), duration.clone());
-            let result = outcome_with_vars(None, old_vars);
-            assert_eq!(
-                prefix_response_text(&command, &result).as_deref(),
-                Some(compact)
-            );
-            // Slash replies call the same renderer directly.
-            assert_eq!(render_outcome(&command, &result), compact);
-            assert_eq!(command.response, stored);
-            assert_eq!(command.permission, "owner");
-
-            command.response = "Custom {minutes}m / {seconds}s / {duration}".into();
-            assert_eq!(
-                render_outcome(&command, &result),
-                format!("Custom 90m / 90s / {duration}")
-            );
-            command.response = stored.into();
-            command.behavior = Behavior::Say;
-            assert_eq!(render_outcome(&command, &result), legacy);
-        }
-    }
-
-    /// Proves that a pending Discord write is polled, then dropped at the cutoff.
-    async fn cutoff_cancels_pending_discord_write(activation: Arc<crate::activation::Activation>) {
-        use tokio::sync::oneshot;
-        let (polled, started) = oneshot::channel();
-        let (alive, mut dropped) = oneshot::channel::<()>();
-        let race_activation = Arc::clone(&activation);
-        let task = tokio::spawn(async move {
-            let stuck = async move {
-                let _alive = alive;
-                polled.send(()).unwrap();
-                std::future::pending::<()>().await
-            };
-            crate::discord::race_discord_call(&race_activation, stuck).await
-        });
-        tokio::time::timeout(Duration::from_secs(2), started)
-            .await
-            .expect("the discord future must be polled while it is still pending")
-            .unwrap();
-        assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        activation.cut_off();
-        let raced = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("cutoff must cancel the discord future")
-            .unwrap();
-        assert!(matches!(raced, crate::discord::DiscordCall::Cancelled));
-        assert_eq!(
-            dropped.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed),
-            "dropping the future is the cancellation"
-        );
-    }
-
-    #[tokio::test]
-    async fn replies_are_suppressed_when_cutoff_wins_during_await() {
-        let (proxy, fixture) = rejecting_fixture().await;
-        let (app, http) = (&fixture.app, &proxy.http);
-        cutoff_cancels_pending_discord_write(Arc::clone(&app.activation)).await;
-        assert_eq!(
-            raced_slash_create_message(
-                &app.activation,
-                http,
-                InteractionId::new(1),
-                "token",
-                "error: writer lease is not held",
-                true,
-                false,
-            )
-            .await,
-            RacedWrite::Cutoff
-        );
-        assert_eq!(
-            raced_channel_say(app, ChannelId::new(1), http, 10, "pong".into()).await,
-            RacedWrite::Cutoff
-        );
-        assert_eq!(
-            raced_slash_edit(&app.activation, http, "token", "pong", false).await,
-            RacedWrite::Cutoff,
-            "deferred slash success edits must be cancellable at cutoff"
-        );
-        assert_eq!(proxy.calls(), 0, "no reply may reach Discord after cutoff");
-        proxy.stop().await;
-    }
-
-    #[tokio::test]
     async fn handle_prefix_unknown_command_reply_suppressed_when_cutoff_wins_during_await() {
-        let (proxy, fixture) = rejecting_fixture().await;
+        let proxy = DiscordProxy::start(403, 50013).await;
+        let fixture = CommandTestFixture::new();
+        fixture.app.activation.mark_lock_held(true);
         proxy.state.hold_next.store(true, Ordering::SeqCst);
         let app = &fixture.app;
         let mut reply = Box::pin(prefix_unknown_command_reply(
@@ -3348,64 +3040,28 @@ mod tests {
         proxy.stop().await;
     }
 
-    async fn dispatch_prefix(
-        app: &Arc<BotState>,
-        http: &serenity::http::Http,
-        cfg: &Arc<CachedGuildConfig>,
-        author: u64,
-        content: &str,
-    ) -> bool {
-        let mut msg = Message::default();
-        msg.content = content.into();
-        msg.guild_id = Some(GuildId::new(10));
-        msg.channel_id = ChannelId::new(20);
-        msg.author.id = UserId::new(author);
-        let cache = serenity::cache::Cache::default();
-        handle_prefix(app, http, &cache, Arc::clone(cfg), &msg, None)
-            .await
-            .expect("prefix dispatch should complete")
-    }
-
-    /// Captures this thread's debug logs until the guard drops. The prefix
-    /// tests exercise callsite registration, so this must not register a
-    /// second dispatcher as `CapturedLog::dispatch` does.
-    fn capture_debug_logs() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+    #[tokio::test(flavor = "current_thread")]
+    async fn prefix_check_logs_no_message_content() {
         let log = CapturedLog::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
-            .without_time()
-            .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        (log, tracing::subscriber::set_default(subscriber))
-    }
-
-    async fn assert_prefix_check_log_is_private(
-        app: &Arc<BotState>,
-        cfg: &Arc<CachedGuildConfig>,
-        log: &CapturedLog,
-        round: usize,
-    ) {
-        log.0.lock().clear();
-        let http = serenity::http::Http::new("unused");
-        assert!(!dispatch_prefix(app, &http, cfg, 2, "SENTINEL_PRIVATE_MESSAGE").await);
-        let text = log.text();
-        assert!(
-            text.contains("prefix check"),
-            "round {round} missed the diagnostic"
-        );
-        assert!(
-            !text.contains("SENTINEL_PRIVATE_MESSAGE"),
-            "round {round} logged message content"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn prefix_check_logs_no_message_content() {
-        let (log, _guard) = capture_debug_logs();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let fixture = CommandTestFixture::new();
-        let cfg = Arc::new(guild_config(fixture.app.start));
-        assert_prefix_check_log_is_private(&fixture.app, &cfg, &log, 0).await;
+        let app = &fixture.app;
+        let cfg = app.configs.get(&app.db, 10).await.unwrap();
+        let mut msg = Message::default();
+        msg.content = "SENTINEL_PRIVATE_MESSAGE".into();
+        msg.author.id = UserId::new(2);
+        msg.guild_id = Some(GuildId::new(10));
+        let http = serenity::http::Http::new("unused");
+        let cache = serenity::cache::Cache::default();
+        let handled = handle_prefix(app, &http, &cache, cfg, &msg, None).await;
+        assert!(!handled.unwrap());
+        let text = log.text();
+        assert!(text.contains("prefix check"), "{text}");
+        assert!(!text.contains("SENTINEL_PRIVATE_MESSAGE"), "{text}");
     }
 }

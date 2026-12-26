@@ -34,6 +34,8 @@ fn spawn(envs: &[(&str, &str)]) -> Running {
         .env("JMODGUARD_CONFIG", "/no/such/jmodguard-config.toml")
         .env("JMODGUARD_LOG_LEVEL", "info")
         .env("JMODGUARD_LOG_DIRECTORY", "")
+        .env("JMODGUARD_DISCORD_TOKEN", "dummy-token")
+        .env("JMODGUARD_HEALTH_BIND", "127.0.0.1:0")
         .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -124,6 +126,13 @@ fn wait_exit(running: &mut Running, limit: Duration, failure: &str) -> std::proc
     status.expect(failure).unwrap()
 }
 
+fn terminate(running: &mut Running, failure: &str) -> std::process::ExitStatus {
+    let pid = running.child.id().to_string();
+    let sent = Command::new("kill").arg("-TERM").arg(pid).status().unwrap();
+    assert!(sent.success());
+    wait_exit(running, Duration::from_secs(5), failure)
+}
+
 /// `Err` when the lease row cannot be read; a readable database with no lease is `Ok(false)`.
 fn read_lease(path: &Path) -> Result<bool, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -169,11 +178,8 @@ fn old_or_unknown_launcher_child_is_refused_without_readiness_and_exits_cleanly(
         let root = temp_root("rev2");
         let db_path = root.join("core.db");
         let ready_file = root.join("ready");
-        let bind = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).to_string();
         let mut envs = vec![
-            ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
             ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
-            ("JMODGUARD_HEALTH_BIND", bind.as_str()),
             ("JMODGUARD_READY_FILE", ready_file.to_str().unwrap()),
             ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
         ];
@@ -200,19 +206,7 @@ fn old_or_unknown_launcher_child_is_refused_without_readiness_and_exits_cleanly(
             !ready_file.exists(),
             "refusal must not claim Discord readiness"
         );
-        assert!(
-            Command::new("kill")
-                .arg("-TERM")
-                .arg(running.child.id().to_string())
-                .status()
-                .unwrap()
-                .success()
-        );
-        let status = wait_exit(
-            &mut running,
-            Duration::from_secs(5),
-            "refused child did not stop",
-        );
+        let status = terminate(&mut running, "refused child did not stop");
         assert_eq!(
             status.code(),
             Some(0),
@@ -229,9 +223,7 @@ fn assert_child_claims_lease(root: &Path, launcher_env: &[(&str, &str)]) {
     let proxy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let mut envs = vec![
-        ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
         ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
-        ("JMODGUARD_HEALTH_BIND", "127.0.0.1:0"),
         ("HTTPS_PROXY", proxy_url.as_str()),
     ];
     envs.extend_from_slice(launcher_env);
@@ -301,11 +293,8 @@ fn guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart
             .unwrap();
     });
     let ready_file = root.join("ready");
-    let bind = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).to_string();
     let mut running = spawn(&[
-        ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
         ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
-        ("JMODGUARD_HEALTH_BIND", bind.as_str()),
         ("JMODGUARD_READY_FILE", ready_file.to_str().unwrap()),
         ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
         ("JMODGUARD_LAUNCHER_REVISION", "7"),
@@ -342,19 +331,7 @@ fn guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart
         !read_lease(&db_path).expect("the lease row must be readable to prove it is absent"),
         "the held bot must not claim the lease"
     );
-    assert!(
-        Command::new("kill")
-            .arg("-TERM")
-            .arg(running.child.id().to_string())
-            .status()
-            .unwrap()
-            .success()
-    );
-    let status = wait_exit(
-        &mut running,
-        Duration::from_secs(5),
-        "held child did not stop",
-    );
+    let status = terminate(&mut running, "held child did not stop");
     assert_eq!(status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&root);
 }

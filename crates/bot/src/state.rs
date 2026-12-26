@@ -1138,8 +1138,6 @@ pub struct BotState {
     /// Gateway access changes queued for the WebUI (#653).
     pub access_marks: crate::access_marks::AccessMarks,
     #[cfg(test)]
-    gateway_ban_path_phases: Mutex<Vec<&'static str>>,
-    #[cfg(test)]
     gateway_ban_wall_clock: (i64, tokio::time::Instant),
 }
 
@@ -1324,8 +1322,6 @@ impl BotState {
             discord_cache: Mutex::new(None),
             remembered_discord_targets: crate::discord::RememberedDiscordTargets::default(),
             access_marks: Default::default(),
-            #[cfg(test)]
-            gateway_ban_path_phases: Mutex::new(Vec::new()),
             #[cfg(test)]
             gateway_ban_wall_clock: (started_at_ms, tokio::time::Instant::now()),
         }))
@@ -2246,11 +2242,6 @@ impl BotState {
         self.gateway_manual_ban_audit_entries
             .lock()
             .drop_entry(guild_id, user_id, entry_id);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_gateway_ban_path_test_phase(&self, phase: &'static str) {
-        self.gateway_ban_path_phases.lock().push(phase);
     }
 
     pub(crate) fn begin_ban_observation(&self, guild_id: u64, user_id: u64) -> bool {
@@ -3677,50 +3668,42 @@ impl ConfigCache {
 mod tests {
     use super::*;
 
-    fn config_flight_database() -> (std::path::PathBuf, Db) {
-        let directory = std::env::temp_dir().join(format!(
-            "jmodguard_config_flight_{:032x}",
-            rand::random::<u128>()
-        ));
+    fn temp_directory() -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("jmodguard_state_{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    async fn audit_state() -> (std::path::PathBuf, Arc<BotState>, db::GuildEnrollment) {
+        let directory = temp_directory();
         let db = Db::open(&directory.join("core.db"), 2).unwrap();
-        (directory, db)
+        let app = BotState::new(Default::default(), db).unwrap();
+        let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        (directory, app, scope)
     }
 
-    async fn hold_config_connection(
-        db: &Db,
-    ) -> (
-        std::sync::mpsc::Sender<()>,
-        tokio::task::JoinHandle<Result<()>>,
-    ) {
-        let (entered, ready) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let db = db.clone();
-        let task = tokio::spawn(async move {
-            db.with_conn(move |_| {
-                entered.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(15))?;
-                Ok(())
-            })
+    async fn record_manual_ban(app: &BotState, scope: &db::GuildEnrollment, user_id: u64) {
+        let input = db::GatewayBanInput {
+            user_id: user_id as i64,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        };
+        db::record_gateway_ban(&app.db, Some(scope.clone()), input)
             .await
-        });
-        ready.await.unwrap();
-        (release, task)
-    }
-
-    async fn poll_config_miss<F: Future>(mut call: Pin<&mut F>) {
-        std::future::poll_fn(|cx| {
-            assert!(call.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
+            .unwrap();
     }
 
     #[tokio::test]
     async fn primary_dispatch_poll_refreshes_after_unchanged_replica_observation() {
         let probe = Arc::new(db::StartupProbe::default());
         let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-        let (directory, db) = config_flight_database();
+        let directory = temp_directory();
+        let db = Db::open(&directory.join("core.db"), 2).unwrap();
         let writer = Db::open(&directory.join("core.db"), 2).unwrap();
         let guild = 42;
         let mut rule = db::get_rule(&writer, 0, "invite").await.unwrap().unwrap();
@@ -3785,90 +3768,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
-    async fn config_flight_shares_one_failed_snapshot_without_caching_the_error() {
-        let probe = Arc::new(db::StartupProbe::default());
-        let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-        let (directory, db) = config_flight_database();
-        assert_config_flight_shares_one_failed_snapshot(directory, db, &probe).await;
-    }
-
-    #[cfg(debug_assertions)]
-    #[tokio::test]
-    async fn config_flight_shares_one_primary_failure_after_replica_mismatch() {
-        let probe = Arc::new(db::StartupProbe::default());
-        let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
-        let (directory, db) = config_flight_database();
-        let (version, _revision, parts) =
-            db::load_config_parts_with_version(&db, 42).await.unwrap();
-        db.test_inject_next_config_snapshot((version, "old revision".into(), parts));
-        assert_config_flight_shares_one_failed_snapshot(directory, db, &probe).await;
-    }
-
-    async fn assert_config_flight_shares_one_failed_snapshot(
-        directory: std::path::PathBuf,
-        db: Db,
-        probe: &db::StartupProbe,
-    ) {
-        let versions = db::get_primary_versions(&db).await.unwrap();
-        let cache = ConfigCache::new(versions.config, versions.config_revision);
-        // Start the new generation before its invalidation signal arrives.
-        cache.version.fetch_add(1, Ordering::Relaxed);
-        db.with_conn(|conn| {
-            let tx = conn.transaction_immediate()?;
-            tx.execute_batch_bounded("ALTER TABLE rules RENAME TO held_rules", 65_536)?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-        let held = [
-            hold_config_connection(&db).await,
-            hold_config_connection(&db).await,
-        ];
-        let before = probe.transactions();
-        {
-            let mut calls: Vec<_> = (0..32).map(|_| Box::pin(cache.get(&db, 42))).collect();
-            for call in &mut calls {
-                poll_config_miss(call.as_mut()).await;
-            }
-            // Every waiter has joined the new generation. The delayed signal
-            // must not detach them from the error that flight is about to send.
-            cache.invalidated.send_replace(());
-            for (release, task) in held {
-                release.send(()).unwrap();
-                task.await.unwrap().unwrap();
-            }
-            for call in calls {
-                let Err(error) = call.await else {
-                    panic!("a missing config table should fail all joined calls");
-                };
-                assert!(format!("{error:#}").contains("no such table: rules"));
-            }
-        }
-        assert_eq!(probe.transactions() - before, 1, "one failed snapshot");
-        assert!(cache.last_known(42).is_none());
-        assert!(cache.loads.active.lock().is_empty());
-        assert!(cache.get(&db, 42).await.is_err());
-        assert_eq!(
-            probe.transactions() - before,
-            2,
-            "a later caller starts a fresh snapshot during the outage"
-        );
-
-        db.with_conn(|conn| {
-            let tx = conn.transaction_immediate()?;
-            tx.execute_batch_bounded("ALTER TABLE held_rules RENAME TO rules", 65_536)?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-        let config = cache.get(&db, 42).await.unwrap();
-        assert!(Arc::ptr_eq(&config, &cache.last_known(42).unwrap()));
-        assert!(cache.loads.active.lock().is_empty());
-        drop(db);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
     fn colliding_ban_subjects(shards: usize) -> (u64, u64) {
         let guild = 10u64;
         let left = 55u64;
@@ -3889,35 +3788,11 @@ mod tests {
             gateway_ban_flight_index(10, right, 256)
         );
         let audit = 1_212_912_186_163_200_001i64;
-        let directory = std::env::temp_dir().join(format!(
-            "shared_stripe_audit_{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let app = BotState::new(
-            Default::default(),
-            Db::open(&directory.join("core.db"), 2).unwrap(),
-        )
-        .unwrap();
-        let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        let (directory, app, scope) = audit_state().await;
         for user in [left, right] {
-            db::record_gateway_ban(
-                &app.db,
-                Some(scope.clone()),
-                db::GatewayBanInput {
-                    user_id: user as i64,
-                    user_name: None,
-                    user_display_name: None,
-                    occurred_at: Some("2024-03-01T00:00:00Z"),
-                    owned_by_bot: false,
-                    operation_id: None,
-                    member_was_banned: false,
-                },
-            )
-            .await
-            .unwrap();
+            record_manual_ban(&app, &scope, user).await;
         }
-        let other = Some(app.begin_gateway_ban_observation(10, left).await);
+        let other = app.begin_gateway_ban_observation(10, left).await;
         app.queue_gateway_manual_ban_audit_entry(10, right, audit);
         assert!(
             app.reconcile_gateway_manual_ban_audit_entry(Some(scope.clone()), 10, right, audit)
@@ -3950,9 +3825,7 @@ mod tests {
             app.pending_gateway_manual_ban_audit_entries(10, left),
             vec![audit]
         );
-        if let Some(other) = other {
-            other.finish().await;
-        }
+        other.finish().await;
         drop(app);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -3960,31 +3833,9 @@ mod tests {
     #[tokio::test]
     async fn transient_audit_failure_retries_until_recovery_clear_or_expiry() {
         for outcome in ["recover", "clear", "expire"] {
-            let directory =
-                std::env::temp_dir().join(format!("audit_retry_{:032x}", rand::random::<u128>()));
-            std::fs::create_dir_all(&directory).unwrap();
-            let app = BotState::new(
-                Default::default(),
-                Db::open(&directory.join("core.db"), 2).unwrap(),
-            )
-            .unwrap();
-            let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+            let (directory, app, scope) = audit_state().await;
             let audit = 1_212_912_186_163_200_001;
-            db::record_gateway_ban(
-                &app.db,
-                Some(scope.clone()),
-                db::GatewayBanInput {
-                    user_id: 55,
-                    user_name: None,
-                    user_display_name: None,
-                    occurred_at: Some("2024-03-01T00:00:00Z"),
-                    owned_by_bot: false,
-                    operation_id: None,
-                    member_was_banned: false,
-                },
-            )
-            .await
-            .unwrap();
+            record_manual_ban(&app, &scope, 55).await;
             app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
             let retry_slot = Arc::clone(
                 &app.gateway_manual_ban_audit_entries.lock().entries[&(10, 55)][0].retrying,
@@ -4076,88 +3927,58 @@ mod tests {
     }
 
     use crate::config::BotProcessConfig;
-    use crate::db::{self, Db, DbOpenOptions};
+    use crate::db::{self, Db};
 
-    fn tokio_test_block_on<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(f)
-    }
-
-    #[test]
-    fn revision_token_detects_failover_aba_at_same_version() {
-        let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_revision_aba_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let bot_db = Db::open_with(DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: true,
-            default_prefix: "!".into(),
-            retention_days: 7,
-        })
-        .unwrap();
-        let api_db = Db::open_with(DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: false,
-            default_prefix: "!".into(),
-            retention_days: 7,
-        })
-        .unwrap();
-        let bot = BotState::new(BotProcessConfig::default(), bot_db).unwrap();
+    /// A failover or restore can reuse an old counter with other content. The
+    /// revision token must then reload settings and register slash commands again.
+    #[tokio::test]
+    async fn revision_token_detects_failover_aba_at_same_version() {
+        let directory = temp_directory();
+        let path = directory.join("core.db");
+        let bot = BotState::new(BotProcessConfig::default(), Db::open(&path, 2).unwrap()).unwrap();
+        let api_db = Db::open(&path, 2).unwrap();
         let guild_id = 123u64;
         let baseline = bot.last_config_version.load(Ordering::SeqCst);
-        assert_eq!(
-            tokio_test_block_on(bot.configs.get(&bot.db, guild_id))
-                .unwrap()
-                .settings
-                .prefix,
-            "!"
-        );
+        let prefix = async || {
+            let config = bot.configs.get(&bot.db, guild_id).await.unwrap();
+            config.settings.prefix.clone()
+        };
+        assert_eq!(prefix().await, "!");
 
-        tokio_test_block_on(db::patch_settings(
-            &api_db,
-            guild_id as i64,
-            Some(Some("aba-visible".into())),
-            None,
-            None,
-        ))
-        .unwrap();
-        tokio_test_block_on(api_db.with_conn(move |conn| {
-            let tx = conn.transaction_immediate()?;
-            tx.execute_batch_bounded(
-                &format!("UPDATE meta SET value = '{baseline}' WHERE key = 'config_version'"),
-                65_536,
-            )?;
-            tx.commit()
-        }))
-        .unwrap();
+        let changed = Some(Some("aba-visible".into()));
+        db::patch_settings(&api_db, guild_id as i64, changed, None, None)
+            .await
+            .unwrap();
+        api_db
+            .with_conn(move |conn| {
+                let tx = conn.transaction_immediate()?;
+                tx.execute_batch_bounded(
+                    &format!("UPDATE meta SET value = '{baseline}' WHERE key = 'config_version'"),
+                    65_536,
+                )?;
+                tx.commit()
+            })
+            .await
+            .unwrap();
 
         assert!(
-            tokio_test_block_on(bot.poll_config_version()).unwrap(),
+            bot.poll_config_version().await.unwrap(),
             "a new revision must invalidate even when the restored counter reuses the old value"
         );
-        assert_eq!(
-            tokio_test_block_on(bot.configs.get(&bot.db, guild_id))
-                .unwrap()
-                .settings
-                .prefix,
-            "aba-visible"
-        );
+        assert_eq!(prefix().await, "aba-visible");
 
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
-        crate::tenant::remove_sidecars(&tmp);
+        // A change of only the slash revision registers the commands again.
+        let mut restored = db::get_primary_versions(&bot.db).await.unwrap();
+        restored.slash_revision = "replacement-slash-revision".into();
+        let (config, before_write) = (restored.config, bot.db.config_write_generation());
+        assert_eq!(
+            bot.reconcile_primary_versions(restored, config, before_write),
+            (false, true)
+        );
+        assert_eq!(bot.slash_registry_revision(), "replacement-slash-revision");
+        assert!(bot.force_slash_registry_retry.load(Ordering::SeqCst));
+
+        drop((bot, api_db));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

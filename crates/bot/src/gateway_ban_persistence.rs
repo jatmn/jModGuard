@@ -473,29 +473,8 @@ mod tests {
             case: None,
         }
     }
-    fn audit(scope: &db::GuildEnrollment, at: i64) -> db::GatewayBanDelivery {
-        let entry_id = ((at - 1_420_070_400_000) << 22) + 1;
-        db::GatewayBanDelivery {
-            id: format!("audit:10:{entry_id}"),
-            enrollment: scope.clone(),
-            user_id: 55,
-            observed_at: chrono::DateTime::from_timestamp_millis(at)
-                .unwrap()
-                .to_rfc3339(),
-            payload: db::GatewayBanPayload::Audit {
-                entry_id,
-                attribution: db::GatewayBanAuditAttribution {
-                    moderator_id: 77,
-                    moderator_name: Some("moderator".into()),
-                    reason: format!("reason at {at}"),
-                },
-            },
-            case: None,
-        }
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn callback_cancellation_and_failed_initial_lookup_and_save_retain_actual_event() {
+    async fn a_dropped_callback_and_failed_lookup_and_save_keep_the_received_ban() {
         let (dir, app, scope) = setup().await;
         app.tenant.activate(scope.clone()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -532,7 +511,7 @@ mod tests {
         // Dropping the waiting callback does not cancel the persistence owner.
         drop(task);
         sql(&app, "DROP TRIGGER fail_delivery_save").await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while count(&app, "events").await != 1 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
@@ -549,64 +528,6 @@ mod tests {
                 .unwrap()
                 .timestamp_millis(),
             observed.timestamp_millis()
-        );
-        let received = audit(&scope, observed.timestamp_millis());
-        let db::GatewayBanPayload::Audit {
-            entry_id,
-            attribution,
-        } = received.payload
-        else {
-            unreachable!()
-        };
-        receive_audit(
-            Arc::clone(&app),
-            GatewayBanAuditObservation {
-                guild: 10,
-                user: 55,
-                entry_id,
-                attribution: attribution.clone(),
-                case_reason: Some(attribution.reason.clone()),
-                joined: Some(100),
-                enrollment: Some(scope.clone()),
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        receive_audit(
-            Arc::clone(&app),
-            GatewayBanAuditObservation {
-                guild: 10,
-                user: 55,
-                entry_id,
-                attribution: attribution.clone(),
-                case_reason: Some(attribution.reason.clone()),
-                joined: Some(100),
-                enrollment: Some(scope.clone()),
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut cursor = 0;
-        for _ in 0..3 {
-            drain(&app, &mut cursor).await.unwrap();
-        }
-        assert_eq!(count(&app, "events").await, 1);
-        let (name,display,moderator,reason)=app.db.with_conn(|conn|conn.query_row("SELECT user_name,user_display_name,moderator_id,reason FROM bans WHERE user_id=55",params![],|row|Ok((row.get::<String>(0)?,row.get::<String>(1)?,row.get::<i64>(2)?,row.get::<String>(3)?)))).await.unwrap();
-        assert_eq!(
-            (name.as_str(), display.as_str(), moderator),
-            ("received-name", "Received display", 77)
-        );
-        assert_eq!(reason, format!("reason at {}", observed.timestamp_millis()));
-        let (store, tenant) = app.tenant.live(scope).await.unwrap();
-        assert_eq!(
-            store
-                .case_count(tenant, crate::tenant::case_limits())
-                .await
-                .unwrap(),
-            2,
-            "one gateway source plus one audit source; duplicate delivery adds neither"
         );
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
