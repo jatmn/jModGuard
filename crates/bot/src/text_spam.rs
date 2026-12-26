@@ -1014,6 +1014,54 @@ fn consider(app: &Arc<BotState>, ctx: &Context, cfg: &CachedGuildConfig, obs: Te
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn gateway_repeated_text_deletes_every_copy_and_bans_the_author() {
+        let mut rule = crate::defaults::default_rules().remove(2);
+        (rule.dry_run, rule.skip_moderators) = (false, false);
+        rule.actions = serde_json::from_value(serde_json::json!([
+            {"action": "delete"}, {"action": "ban"}
+        ]))
+        .unwrap();
+        let f = crate::image_spam::tests::gateway_tests::Fixture::with_rule(
+            Default::default(),
+            "repeat_text",
+            rule,
+        )
+        .await;
+        for (channel, message) in [(11, 101), (12, 102), (13, 103)] {
+            f.post(99, channel, message, 0, 0).await;
+        }
+        // The spawned report owns a cloned app until its HTTP work is done.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&f.handler.app) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Gateway text handling must complete");
+
+        let mut seen = f.discord.requests.lock().clone();
+        seen.sort_unstable();
+        let ban = seen.pop().unwrap();
+        assert_eq!(
+            seen,
+            [
+                "DELETE /api/v10/channels/11/messages/101",
+                "DELETE /api/v10/channels/12/messages/102",
+                "DELETE /api/v10/channels/13/messages/103",
+                "GET /api/v10/guilds/1/bans/99",
+                "GET /api/v10/guilds/1/members/99",
+                "POST /api/v10/channels/999/messages",
+            ]
+        );
+        crate::spam_actions::tests::assert_ban_request(&ban, 1, 99, 0);
+        let report = crate::logging::tests::log_text(&f.discord.reports.lock()[0]);
+        assert!(
+            report.contains("ban Succeeded") && report.contains("deleted 3 messages"),
+            "{report}"
+        );
+    }
+
     fn policy() -> Policy {
         Policy {
             mode: "exact_text".into(),
