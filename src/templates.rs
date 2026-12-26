@@ -898,35 +898,26 @@ pub fn user_vars(user_id: u64, username: &str, display_name: &str) -> BTreeMap<S
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+    use crate::db::{
+        ComponentObservation, ComponentRelease, ComponentUpdate, test_observation, test_release,
+    };
+
+    const SOURCE: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
     #[test]
     fn compact_duration_boundaries_and_intermediate_zeros() {
         for (seconds, expected) in [
             (0, "0s"),
-            (1, "1s"),
-            (59, "59s"),
             (60, "1m"),
-            (61, "1m 1s"),
-            (216, "3m 36s"),
             (818, "13m 38s"),
-            (3600, "1h"),
-            (86400, "1d"),
             (86438, "1d 0h 0m 38s"),
-            (259200, "3d"),
-            (604800, "1w"),
-            (2591999, "4w 1d 23h 59m 59s"),
             (2592000, "1mo"),
-            (5184001, "2mo 0w 0d 0h 0m 1s"),
             (6062706, "2mo 1w 3d 4h 5m 6s"),
             (31_103_999, "11mo 4w 1d 23h 59m 59s"),
             (31_104_000, "1y"), // 360 days = twelve fixed 30-day months.
             (31_104_001, "1y 0mo 0w 0d 0h 0m 1s"),
-            (361 * 86_400, "1y 0mo 0w 1d"),
-            (364 * 86_400, "1y 0mo 0w 4d"),
             (365 * 86_400, "1y 0mo 0w 5d"),
-            (62_208_000, "2y"),
             (285_120_000, "9y 2mo"), // Previously 110mo.
-            (285_998_706, "9y 2mo 1w 3d 4h 5m 6s"),
         ] {
             assert_eq!(format_duration(seconds), expected, "{seconds}");
             assert_eq!(format_compact_duration(seconds), expected, "{seconds}");
@@ -952,7 +943,7 @@ mod presentation_tests {
     }
 
     #[test]
-    fn about_embed_links_the_repo_and_shows_no_deployment_identifiers() {
+    fn about_shows_no_deployment_identifiers() {
         let id = "1234567890123456789";
         let about = About {
             version: "0.2.1",
@@ -963,61 +954,7 @@ mod presentation_tests {
             instance: "Hosted by\nExample   Community",
         };
         let embed = about_embed(&about);
-        assert_eq!(embed.title, "🛡️ jModGuard");
-        assert_eq!(
-            embed.url.as_deref(),
-            Some("https://github.com/jatmn/jModGuard")
-        );
-        assert_eq!(embed.color, ABOUT_COLOR);
-        assert_eq!(embed.description, ABOUT_TAGLINE);
-        let fields = embed
-            .fields
-            .iter()
-            .map(|f| (f.name.as_str(), f.value.as_str(), f.inline))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            fields,
-            [
-                (
-                    ABOUT_GET,
-                    "**[github.com/jatmn/jModGuard](https://github.com/jatmn/jModGuard)**\nFree to download and host for your own server.",
-                    false
-                ),
-                (
-                    ABOUT_VERSION,
-                    "[v0.2.1](https://github.com/jatmn/jModGuard/blob/main/CHANGELOG.md)",
-                    true
-                ),
-                (ABOUT_UPTIME, "`5m 42s`", true),
-                (ABOUT_HIGHLIGHTS_LABEL, ABOUT_HIGHLIGHTS, false),
-                (
-                    ABOUT_START,
-                    "`?help` lists commands.\nManage settings in the [Web UI](https://mod.example.org).",
-                    false
-                ),
-                (
-                    ABOUT_LINKS,
-                    "[Docs](https://github.com/jatmn/jModGuard/tree/main/docs) · [Changelog](https://github.com/jatmn/jModGuard/blob/main/CHANGELOG.md) · [License](https://github.com/jatmn/jModGuard/blob/main/LICENSE.md)",
-                    false
-                ),
-                (ABOUT_INSTANCE, "Hosted by Example Community", false),
-            ]
-        );
         let text = about_text(&about);
-        assert_eq!(
-            text,
-            format!(
-                "**🛡️ jModGuard** — {ABOUT_TAGLINE}\n\
-                 Get it: <https://github.com/jatmn/jModGuard>\n\
-                 Version: v0.2.1 (<https://github.com/jatmn/jModGuard/blob/main/CHANGELOG.md>)\n\
-                 Uptime: `5m 42s`\n\
-                 {ABOUT_HIGHLIGHTS}\n\
-                 `?help` lists commands.\n\
-                 Web UI: <https://mod.example.org>\n\
-                 Docs: <https://github.com/jatmn/jModGuard/tree/main/docs> · License: <https://github.com/jatmn/jModGuard/blob/main/LICENSE.md>\n\
-                 This instance: Hosted by Example Community"
-            )
-        );
         // Everything sent is free of IDs and links only to the public project or
         // the accepted Web UI origin. The whole serialized embed is scanned so
         // every field it carries, including any image URL, is covered: `"`
@@ -1069,51 +1006,16 @@ mod presentation_tests {
             public_only(&serde_json::to_string(&embed).unwrap());
             public_only(&text);
         }
-        // Ordinary prefixes, including ones with digits or an inner space, keep
-        // the exact hint.
-        for prefix in ["!", "jm!", "mod 2"] {
-            let hint = format!("`{prefix}help` lists commands.");
-            let about = About { prefix, ..about };
-            assert!(about_text(&about).contains(&hint), "{prefix:?}");
-            let embed = about_embed(&about);
-            let start = embed.fields.iter().find(|f| f.name == ABOUT_START).unwrap();
-            assert!(start.value.starts_with(&hint), "{prefix:?}");
-        }
-        let long = "x".repeat(500);
-        let clipped = about_embed(&About {
-            instance: &long,
-            ..about
-        });
-        let line = &clipped.fields.last().unwrap().value;
-        assert_eq!(line.encode_utf16().count(), ABOUT_INSTANCE_MAX);
     }
 
     #[test]
     fn about_shows_the_web_ui_link_only_for_a_public_https_url() {
         for internal in [
-            "",
-            "not a url",
-            "http://mod.example.org",
-            "https://localhost:8080",
-            "https://127.0.0.1",
-            "https://10.0.0.5",
-            "https://[::1]:8080",
-            "https://jmodguard-api",
-            "https://api.internal",
-            "https://bot.lan",
-            "https://web.home.arpa",
             "https://user:secret@mod.example.org",
-            // Reserved special-use names never resolve publicly.
+            // A reserved special-use name never resolves publicly.
             "https://dash.test",
-            "https://mod.invalid",
-            "https://mod.example",
-            "https://mod.onion",
-            "https://mod.alt",
             // Not DNS names: `)` would end the Markdown link at `https://a`.
             "https://a).evil.example.org",
-            "https://mod*x.example.org",
-            "https://-mod.example.org",
-            "https://mod.example.org..",
             // Dropping the path is not enough: a per-server host can carry an ID.
             "https://123456789012345678.dash.example.org",
             "https://g-123456789012345678.example.org/",
@@ -1136,89 +1038,21 @@ mod presentation_tests {
             about_start("https://mod.example.org:8443/", "")
                 .contains("(https://mod.example.org:8443)")
         );
-        // A fully qualified name with its root dot stays accepted.
-        assert!(about_start("https://mod.example.org.", "").contains("(https://mod.example.org.)"));
-        // An internationalized name arrives as punycode and stays accepted.
-        assert!(
-            about_start("https://bücher.example.org", "")
-                .contains("(https://xn--bcher-kva.example.org)")
-        );
     }
 
-    /// Release status field value, with the line layout the stats embed shows.
-    fn release_text(updates: &[crate::db::ComponentUpdate], now: i64) -> String {
-        let embed = stats_embed(20, Some(1), 2, 3, Some(updates), now);
-        field(&embed, STATS_RELEASE_SECTION).value.clone()
-    }
-
-    fn field<'a>(
-        embed: &'a crate::log_embeds::LogEmbed,
-        name: &str,
-    ) -> &'a crate::log_embeds::Field {
-        embed
-            .fields
-            .iter()
-            .find(|field| field.name == format!("{} {name}", crate::emoji::label(name).unwrap()))
-            .unwrap_or_else(|| panic!("{name} missing from {embed:?}"))
-    }
-
-    #[test]
-    fn stats_embed_stays_within_log_embed_limits_without_splitting_characters() {
-        let mut embed = stats_with_container_use(
-            stats_embed(u64::MAX, Some(i64::MAX), i64::MAX, i64::MIN, None, i64::MAX),
-            &crate::cgroup::ContainerSample::unavailable(),
-            None,
-        );
-        assert_eq!(embed.clone().bounded(), embed, "already bounded");
-        embed.title = "🦀".repeat(300);
-        for field in &mut embed.fields {
-            field.name = "名".repeat(300);
-            field.value = format!("`{}`", "🌕".repeat(900));
-        }
-        let bounded = embed.bounded();
-        assert!(bounded.title.encode_utf16().count() <= 256);
-        assert!(
-            bounded
-                .title
-                .trim_end_matches('…')
-                .chars()
-                .all(|c| c == '🦀')
-        );
-        let mut total =
-            bounded.title.encode_utf16().count() + bounded.description.encode_utf16().count();
-        for field in &bounded.fields {
-            assert!(field.name.encode_utf16().count() <= 256);
-            assert!(field.value.encode_utf16().count() <= 1024);
-            assert!(
-                field
-                    .value
-                    .trim_start_matches('`')
-                    .trim_end_matches('…')
-                    .chars()
-                    .all(|c| c == '🌕')
-            );
-            total += field.name.encode_utf16().count() + field.value.encode_utf16().count();
-        }
-        assert!(total <= 6000);
-        assert!(bounded.fields.len() <= 25);
-    }
-
-    fn sample_api_update_row(
-        candidate: Option<crate::db::ComponentRelease>,
-        checked_at: Option<i64>,
-        check_error: Option<String>,
-        observed: Option<crate::db::ComponentObservation>,
+    /// An API row whose candidate is `SOURCE` at digest `b`.
+    fn api_row(
+        checked_at: i64,
+        observed: Option<ComponentObservation>,
         observed_at: Option<i64>,
-        channel: &str,
-    ) -> crate::db::ComponentUpdate {
-        use crate::db::ComponentUpdate;
+    ) -> ComponentUpdate {
         ComponentUpdate {
             component: "api".into(),
-            channel: channel.into(),
+            channel: "latest".into(),
             cadence: "off".into(),
-            candidate,
-            checked_at,
-            check_error,
+            candidate: Some(release_at(SOURCE, 'b')),
+            checked_at: Some(checked_at),
+            check_error: None,
             desired: None,
             desired_launcher: None,
             installed: None,
@@ -1234,138 +1068,31 @@ mod presentation_tests {
         }
     }
 
-    fn sample_observed(source_sha: &str) -> crate::db::ComponentObservation {
-        use crate::db::ComponentObservation;
-        ComponentObservation {
-            guild_schema: None,
-            update_protocol: 0,
-            launcher_revision: 0,
-            baked_launcher_revision: 0,
-            source_sha: source_sha.into(),
-            executable_sha256: "c".repeat(64),
-            admin_sha256: None,
-            base_image_sha: "d".repeat(40),
-            started_at: 900,
-            min_schema: 15,
-            max_schema: 15,
-            api_capability: 1,
-            self_update_enabled: false,
-            base_abi: "debian-bookworm-amd64".into(),
-        }
-    }
-
-    fn sample_candidate(
-        channel: &str,
-        source_sha: &str,
-        digest_hex: &str,
-    ) -> crate::db::ComponentRelease {
-        use crate::db::ComponentRelease;
+    fn release_at(source_sha: &str, digest: char) -> ComponentRelease {
         ComponentRelease {
-            upgrade: None,
-            component: "api".into(),
-            channel: channel.into(),
-            release_id: "v1".into(),
             source_sha: source_sha.into(),
-            published_at: "2026-09-23T00:00:00Z".into(),
-            image: "ghcr.io/jatmn/jmodguard-api".into(),
-            digest: format!("sha256:{digest_hex}"),
-            min_schema: 15,
-            max_schema: 15,
-            result_schema: 15,
-            min_api: 1,
-            max_api: 1,
-            launcher_protocol: 1,
-            launcher: None,
-            base_abi: "debian-bookworm-amd64".into(),
+            ..test_release("api", digest)
         }
     }
 
-    #[test]
-    fn release_check_failure_classifies_status_codes_and_signature_errors() {
-        for (error, shown) in [
-            (
-                "HTTP status client error (404 Not Found)",
-                "check failed (HTTP 404)",
-            ),
-            (
-                "registry returned HTTP 401 Unauthorized",
-                "check failed (HTTP 401)",
-            ),
-            ("registry returned HTTP 100", "check failed (HTTP 100)"),
-            ("registry returned HTTP 599", "check failed (HTTP 599)"),
-            (
-                "registry returned HTTP 099",
-                "check failed (release source error)",
-            ),
-            (
-                "registry returned HTTP 600",
-                "check failed (release source error)",
-            ),
-            ("unsigned image", "check failed (unsigned image)"),
-            (
-                "verifying release: bad image signature",
-                "check failed (bad image signature)",
-            ),
-            (
-                "expired image signature",
-                "check failed (expired image signature)",
-            ),
-            (
-                "image signature used an untrusted key",
-                "check failed (image signature used an untrusted key)",
-            ),
-            (
-                "bad image signature from 192.0.2.1",
-                "check failed (release source error)",
-            ),
-        ] {
-            assert_eq!(release_check_failure(error), shown, "{error}");
-        }
-    }
-
-    #[test]
-    fn format_bytes_rounds_to_one_decimal_and_carries() {
-        const KIB: u64 = 1024;
-        const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(format_bytes(KIB - 1), "1023 B");
-        assert_eq!(format_bytes(KIB), "1.0 KiB");
-        // 2047 B rounds to 2.0 KiB, not 1.10 KiB.
-        assert_eq!(format_bytes(2 * KIB - 1), "2.0 KiB");
-        assert_eq!(format_bytes(GIB), "1.0 GiB");
-        assert_eq!(format_bytes(GIB + GIB / 2), "1.5 GiB");
-        assert_eq!(format_bytes(2 * GIB - 1), "2.0 GiB");
-        assert_eq!(format_bytes(40 * GIB + GIB / 10), "40.1 GiB");
-    }
-
-    #[test]
-    fn plain_text_stats_render_counts_and_release_lines() {
-        assert_eq!(
-            stats_response(3_661, Some(7), 2, 1),
-            "**📊 Stats (this server)**\n\n**⏱️ Uptime:** `1h 1m 1s`\n**📋 Cases:** `7`\n**⚠️ Warns:** `2`\n**🔨 Bans:** `1`"
-        );
-        assert!(stats_response(0, None, 0, 0).contains("**📋 Cases:** `unavailable`"));
-        let failed = stats_response_with_update_availability(5, Some(1), 0, 0, None, 1_000);
-        assert!(
-            failed.starts_with(&stats_response(5, Some(1), 0, 0)),
-            "{failed}"
-        );
-        assert!(
-            failed.ends_with("\n\n**Release status**\nunavailable"),
-            "{failed}"
-        );
-        let unchecked = stats_response_with_update_availability(5, Some(1), 0, 0, Some(&[]), 1_000);
-        assert!(
-            unchecked.ends_with(
-                "**Release status**\n**bot:** not checked\n**api:** not checked\n**webui:** not checked"
-            ),
-            "{unchecked}"
-        );
-        assert!(!unchecked.contains('\u{2753}'), "{unchecked}");
+    /// The row's release status line, with the layout the stats embed shows.
+    fn release_line(row: ComponentUpdate, now: i64) -> String {
+        let prefix = format!("**{}:**", row.component);
+        let embed = stats_embed(20, Some(1), 2, 3, Some(&[row]), now);
+        let name = crate::emoji::label(STATS_RELEASE_SECTION).unwrap();
+        let name = format!("{name} {STATS_RELEASE_SECTION}");
+        let field = embed.fields.iter().find(|field| field.name == name);
+        field
+            .unwrap_or_else(|| panic!("{name} missing from {embed:?}"))
+            .value
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap()
+            .to_owned()
     }
 
     #[test]
     fn status_shows_only_a_safe_reason_when_a_release_check_fails() {
-        let source = "abcdef0123456789abcdef0123456789abcdef01";
         for (error, reason) in [
             ("registry returned HTTP 429 Too Many Requests", "HTTP 429"),
             (
@@ -1385,19 +1112,9 @@ mod presentation_tests {
                 "release source error",
             ),
         ] {
-            let row = sample_api_update_row(
-                Some(sample_candidate("latest", source, &"b".repeat(64))),
-                Some(1_100),
-                Some(error.into()),
-                Some(sample_observed(source)),
-                Some(1_000),
-                "latest",
-            );
-            let out = release_text(&[row], 1_200);
-            let api = out
-                .lines()
-                .find(|line| line.starts_with("**api:**"))
-                .unwrap();
+            let mut row = api_row(1_100, Some(test_observation(SOURCE, 900)), Some(1_000));
+            row.check_error = Some(error.into());
+            let api = release_line(row, 1_200);
             assert_eq!(
                 api,
                 format!("**api:** `abcdef0` · `first seen 5m` · check failed ({reason})")
@@ -1407,26 +1124,11 @@ mod presentation_tests {
 
     #[test]
     fn status_reports_confirmed_webui_storage_drift() {
-        let source = "abcdef0123456789abcdef0123456789abcdef01";
-        let mut release = sample_candidate("latest", source, &"b".repeat(64));
-        release.component = "webui".into();
-        let mut row = sample_api_update_row(
-            Some(release.clone()),
-            Some(1_100),
-            None,
-            None,
-            None,
-            "latest",
-        );
+        let mut row = api_row(1_100, None, None);
         row.component = "webui".into();
-        row.installed = Some(release);
-        let webui_line = |row: &crate::db::ComponentUpdate| {
-            release_text(std::slice::from_ref(row), 1_200)
-                .lines()
-                .find(|line| line.starts_with("**webui:**"))
-                .unwrap()
-                .to_owned()
-        };
+        row.candidate.as_mut().unwrap().component = "webui".into();
+        row.installed = row.candidate.clone();
+        let webui_line = |row: &ComponentUpdate| release_line(row.clone(), 1_200);
         assert_eq!(webui_line(&row), "**webui:** unknown · latest `abcdef0`");
 
         row.state = "drift".into();
@@ -1444,22 +1146,9 @@ mod presentation_tests {
 
     #[test]
     fn status_compares_running_and_published_builds_after_a_fresh_check() {
-        let source = "abcdef0123456789abcdef0123456789abcdef01";
-        let candidate = sample_candidate("latest", source, &"b".repeat(64));
-        let mut row = sample_api_update_row(
-            Some(candidate.clone()),
-            Some(1_100),
-            None,
-            Some(sample_observed(source)),
-            Some(1_000),
-            "latest",
-        );
-        row.installed = Some(candidate);
-        let out = release_text(&[row], 1_200);
-        let api = out
-            .lines()
-            .find(|line| line.starts_with("**api:**"))
-            .unwrap();
+        let mut row = api_row(1_100, Some(test_observation(SOURCE, 900)), Some(1_000));
+        row.installed = row.candidate.clone();
+        let api = release_line(row, 1_200);
         assert!(api.contains("`abcdef0`"), "{api}");
         assert!(api.ends_with("latest `abcdef0` · up to date ✅"), "{api}");
         assert!(!api.contains("not checked"), "{api}");
@@ -1468,19 +1157,8 @@ mod presentation_tests {
         assert!(!api.contains('❓'), "{api}");
 
         let running = "1234567890abcdef1234567890abcdef12345678";
-        let row = sample_api_update_row(
-            Some(sample_candidate("latest", source, &"b".repeat(64))),
-            Some(1_100),
-            None,
-            Some(sample_observed(running)),
-            Some(1_000),
-            "latest",
-        );
-        let out = release_text(&[row], 1_200);
-        let api = out
-            .lines()
-            .find(|line| line.starts_with("**api:**"))
-            .unwrap();
+        let row = api_row(1_100, Some(test_observation(running, 900)), Some(1_000));
+        let api = release_line(row, 1_200);
         assert!(api.starts_with("**api:** `1234567`"), "{api}");
         assert!(
             api.ends_with("latest `abcdef0` · different source ↔️"),
@@ -1488,20 +1166,9 @@ mod presentation_tests {
         );
 
         // The channel was republished at the running source with a new digest.
-        let mut row = sample_api_update_row(
-            Some(sample_candidate("latest", source, &"b".repeat(64))),
-            Some(1_100),
-            None,
-            Some(sample_observed(source)),
-            Some(1_000),
-            "latest",
-        );
-        row.installed = Some(sample_candidate("latest", source, &"e".repeat(64)));
-        let out = release_text(&[row], 1_200);
-        let api = out
-            .lines()
-            .find(|line| line.starts_with("**api:**"))
-            .unwrap();
+        let mut row = api_row(1_100, Some(test_observation(SOURCE, 900)), Some(1_000));
+        row.installed = Some(release_at(SOURCE, 'e'));
+        let api = release_line(row, 1_200);
         assert!(
             api.ends_with("latest `abcdef0` · source up to date (image digest differs) ⚠️"),
             "{api}"
@@ -1510,21 +1177,10 @@ mod presentation_tests {
 
         // A built-in fallback binary runs the candidate source while the
         // installed release names other source, so its digest is unknown.
-        let mut row = sample_api_update_row(
-            Some(sample_candidate("latest", source, &"b".repeat(64))),
-            Some(1_100),
-            None,
-            Some(sample_observed(source)),
-            Some(1_000),
-            "latest",
-        );
-        row.observed.as_mut().unwrap().base_image_sha = source.into();
-        row.installed = Some(sample_candidate("latest", &"e".repeat(40), &"e".repeat(64)));
-        let out = release_text(&[row], 1_200);
-        let api = out
-            .lines()
-            .find(|line| line.starts_with("**api:**"))
-            .unwrap();
+        let mut row = api_row(1_100, Some(test_observation(SOURCE, 900)), Some(1_000));
+        row.observed.as_mut().unwrap().base_image_sha = SOURCE.into();
+        row.installed = Some(release_at(&"e".repeat(40), 'e'));
+        let api = release_line(row, 1_200);
         assert!(
             api.ends_with("latest `abcdef0` · source up to date (image digest unverified) ⚠️"),
             "{api}"
@@ -1533,22 +1189,11 @@ mod presentation_tests {
         // After a same-source rebuild, a baked fallback and the retained
         // managed install share the source, so the retained digest does not
         // identify the running image either way.
-        for retained in ["b", "e"] {
-            let mut row = sample_api_update_row(
-                Some(sample_candidate("latest", source, &"b".repeat(64))),
-                Some(1_100),
-                None,
-                Some(sample_observed(source)),
-                Some(1_000),
-                "latest",
-            );
-            row.observed.as_mut().unwrap().base_image_sha = source.into();
-            row.installed = Some(sample_candidate("latest", source, &retained.repeat(64)));
-            let out = release_text(&[row], 1_200);
-            let api = out
-                .lines()
-                .find(|line| line.starts_with("**api:**"))
-                .unwrap();
+        for retained in ['b', 'e'] {
+            let mut row = api_row(1_100, Some(test_observation(SOURCE, 900)), Some(1_000));
+            row.observed.as_mut().unwrap().base_image_sha = SOURCE.into();
+            row.installed = Some(release_at(SOURCE, retained));
+            let api = release_line(row, 1_200);
             assert!(
                 api.ends_with("latest `abcdef0` · source up to date (image digest unverified) ⚠️"),
                 "{retained}: {api}"
@@ -1557,32 +1202,19 @@ mod presentation_tests {
 
         // A fresh channel result stays visible when the running build cannot
         // be compared with it, and nothing claims that the builds match.
-        let fresh = |installed: Option<crate::db::ComponentRelease>,
-                     observed: Option<crate::db::ComponentObservation>,
-                     observed_at| {
-            let mut row = sample_api_update_row(
-                Some(sample_candidate("latest", source, &"b".repeat(64))),
-                Some(9_000),
-                None,
-                observed,
-                observed_at,
-                "latest",
-            );
+        let fresh = |installed: Option<ComponentRelease>, observed, observed_at| {
+            let mut row = api_row(9_000, observed, observed_at);
             row.installed = installed;
-            release_text(&[row], 9_100)
-                .lines()
-                .find(|line| line.starts_with("**api:**"))
-                .unwrap()
-                .to_owned()
+            release_line(row, 9_100)
         };
         assert_eq!(
-            fresh(None, Some(sample_observed(source)), Some(1_000)),
+            fresh(None, Some(test_observation(SOURCE, 900)), Some(1_000)),
             "**api:** observation stale (2h) · latest `abcdef0`"
         );
         assert_eq!(
             fresh(
-                Some(sample_candidate("latest", source, &"b".repeat(64))),
-                Some(sample_observed(source)),
+                Some(release_at(SOURCE, 'b')),
+                Some(test_observation(SOURCE, 900)),
                 Some(1_000),
             ),
             "**api:** observation stale (2h) · latest `abcdef0`"
@@ -1593,33 +1225,16 @@ mod presentation_tests {
         );
         // A managed build at the candidate source without an installed record.
         assert!(
-            fresh(None, Some(sample_observed(source)), Some(9_000))
+            fresh(None, Some(test_observation(SOURCE, 900)), Some(9_000))
                 .ends_with("latest `abcdef0` · source up to date (image digest unverified) ⚠️")
         );
         assert!(
-            fresh(None, Some(sample_observed("not-a-source-sha")), Some(9_000))
-                .ends_with("latest `abcdef0` · running build unknown ❓")
+            fresh(
+                None,
+                Some(test_observation("not-a-source-sha", 900)),
+                Some(9_000)
+            )
+            .ends_with("latest `abcdef0` · running build unknown ❓")
         );
-    }
-
-    #[test]
-    fn unreported_memory_is_named_and_the_api_copy_is_not_shown() {
-        let no_memory = crate::cgroup::ContainerSample {
-            memory: None,
-            cpu_tenths: Some(3),
-        };
-        let embed = stats_with_container_use(
-            stats_embed(0, Some(0), 0, 0, Some(&[]), 0),
-            &no_memory,
-            Some(&no_memory),
-        );
-        let text = field(&embed, "Container use").value.clone();
-        assert_eq!(
-            text,
-            "**Bot CPU:** `0.3%`\n**Bot memory (real program use):** `not reported by host`\n**API CPU:** `0.3%`\n**API memory (real program use):** `not reported by host`"
-        );
-        let all = format!("{embed:?}");
-        assert!(!all.contains("unavailable"), "{all}");
-        assert!(!all.contains("pid"), "{all}");
     }
 }

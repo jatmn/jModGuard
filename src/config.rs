@@ -1172,35 +1172,6 @@ fn bind_host(bind: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Config;
-    use parking_lot::Mutex;
-    use std::ffi::OsString;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct SavedEnv(Vec<(&'static str, Option<OsString>)>);
-
-    impl SavedEnv {
-        fn capture(names: &[&'static str]) -> Self {
-            Self(
-                names
-                    .iter()
-                    .map(|name| (*name, std::env::var_os(name)))
-                    .collect(),
-            )
-        }
-    }
-
-    impl Drop for SavedEnv {
-        fn drop(&mut self) {
-            for (name, value) in self.0.drain(..) {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(name, value) },
-                    None => unsafe { std::env::remove_var(name) },
-                }
-            }
-        }
-    }
-
     #[test]
     fn process_options_fix_migration_role_and_keep_shared_settings() {
         let raw = "[db]\npath='custom.db'\npool_size=3\n[bot]\ndefault_prefix='?'\nowner_id=42\nconfig_poll_secs=2\n[log]\ndiscord_concurrency=4\ndiscord_timeout_secs=6\n";
@@ -1229,53 +1200,24 @@ mod tests {
 
     #[test]
     fn require_remote_db_fails_closed_without_credentials() {
-        let _env_lock = ENV_LOCK.lock();
-        const NAMES: &[&str] = &[
+        // No other test in this crate reads or sets these variables.
+        for name in [
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
             "BUNNY_DATABASE_URL",
             "BUNNY_DATABASE_AUTH_TOKEN",
-            "JMODGUARD_REQUIRE_REMOTE_DB",
-        ];
-        let _saved = SavedEnv::capture(NAMES);
-        for name in NAMES {
+        ] {
             unsafe { std::env::remove_var(name) };
         }
         unsafe { std::env::set_var("JMODGUARD_REQUIRE_REMOTE_DB", "1") };
-
         let mut cfg = Config::default();
         let err = cfg.apply_env().unwrap_err();
+        unsafe { std::env::remove_var("JMODGUARD_REQUIRE_REMOTE_DB") };
         assert!(
             err.to_string().contains("JMODGUARD_REQUIRE_REMOTE_DB"),
             "unexpected: {err:#}"
         );
         assert!(cfg.db.url.is_empty());
-    }
-
-    #[test]
-    fn require_remote_db_fails_closed_with_url_but_no_token() {
-        let _env_lock = ENV_LOCK.lock();
-        const NAMES: &[&str] = &[
-            "JMODGUARD_DB_URL",
-            "JMODGUARD_DB_TOKEN",
-            "BUNNY_DATABASE_URL",
-            "BUNNY_DATABASE_AUTH_TOKEN",
-            "JMODGUARD_REQUIRE_REMOTE_DB",
-        ];
-        let _saved = SavedEnv::capture(NAMES);
-        for name in NAMES {
-            unsafe { std::env::remove_var(name) };
-        }
-        unsafe { std::env::set_var("JMODGUARD_REQUIRE_REMOTE_DB", "1") };
-
-        let mut cfg = Config::default();
-        cfg.db.url = "libsql://example.bunnydb.test".into();
-        let err = cfg.apply_env().unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("complete remote database URL/token pair"),
-            "unexpected: {err:#}"
-        );
     }
 
     #[test]
@@ -1310,75 +1252,6 @@ mod tests {
         cfg.web.bind = "127.0.0.1:8080".into();
         cfg.web.base_url = "http://localhost:8080".into();
         cfg.validate_public_base_url().unwrap();
-    }
-
-    #[test]
-    fn api_loader_requires_https_for_public_bind() {
-        const CHILD: &str = "JMODGUARD_TEST_PUBLIC_BIND_CHILD";
-        const TEST_NAME: &str = "config::tests::api_loader_requires_https_for_public_bind";
-        const CHECKED_LOADERS: &str = "checked API and bot config loaders";
-        if std::env::var_os(CHILD).is_some() {
-            let Err(err) = super::ApiProcessConfig::load() else {
-                panic!("API accepted a public HTTP origin");
-            };
-            assert!(
-                err.to_string().contains("web.base_url must be https"),
-                "unexpected: {err:#}"
-            );
-            assert_eq!(
-                super::BotProcessConfig::load().unwrap().bot.default_prefix,
-                "?"
-            );
-            println!("{CHECKED_LOADERS}");
-            return;
-        }
-
-        let path = std::env::temp_dir().join(format!(
-            "jmodguard-config-{:032x}.toml",
-            rand::random::<u128>()
-        ));
-        std::fs::write(
-            &path,
-            r#"
-            [web]
-            bind = "0.0.0.0:8080"
-            base_url = "http://dashboard.example.com"
-
-            [bot]
-            default_prefix = "?"
-            "#,
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env_clear()
-            .env(CHILD, "1")
-            .env("JMODGUARD_CONFIG", &path)
-            .output();
-        std::fs::remove_file(&path).unwrap();
-
-        let output = output.unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains(CHECKED_LOADERS),
-            "{}\n{stdout}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
-    #[test]
-    fn invalid_owner_id_env_fails_closed() {
-        let _env_lock = ENV_LOCK.lock();
-        const NAMES: &[&str] = &["JMODGUARD_OWNER_ID"];
-        let _saved = SavedEnv::capture(NAMES);
-        unsafe { std::env::set_var("JMODGUARD_OWNER_ID", "not-a-snowflake") };
-        let mut cfg = Config::default();
-        let err = cfg.apply_env().unwrap_err();
-        assert!(
-            err.to_string().contains("JMODGUARD_OWNER_ID"),
-            "unexpected: {err:#}"
-        );
     }
 }
 

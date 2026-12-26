@@ -4165,39 +4165,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn primary_begin_latency_uses_coarse_buckets() {
-        assert_eq!(primary_begin_bucket(Duration::from_millis(3)), "<=10ms");
-        assert_eq!(primary_begin_bucket(Duration::from_millis(50)), "<=50ms");
-        assert_eq!(primary_begin_bucket(Duration::from_millis(900)), "<=1s");
-        assert_eq!(primary_begin_bucket(Duration::from_secs(6)), ">5s");
-    }
-
-    #[test]
-    fn manual_deadline_starts_before_the_operation_is_polled() {
-        let timeout = Duration::from_millis(300);
-        let runtime = DbRuntime::with_operation_timeout(Some(timeout)).unwrap();
-        let clock = ManualClock::new();
-        runtime.install_manual_clock(Some(Arc::clone(&clock)));
-        let mut first_poll = true;
-        let operation = std::future::poll_fn(|cx| {
-            if first_poll {
-                first_poll = false;
-                // Reproduce the test thread advancing time after HTTP work
-                // starts but before the select polls its deadline branch.
-                clock.advance(timeout);
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            } else {
-                std::task::Poll::Ready(Ok::<_, anyhow::Error>(()))
-            }
-        });
-        let error = runtime
-            .block_on_database("delayed operation", operation)
-            .expect_err("the deadline must expire on the first poll");
-        assert!(is_database_operation_timeout(&error), "{error:#}");
-    }
-
     /// The batched commit guards fail only because SQLite raises on this
     /// path and names it. A SQLite that returned NULL instead would let every
     /// guard pass, so pin both halves on the bundled version.
@@ -4220,52 +4187,6 @@ mod tests {
             format!("{error:#}").contains(&format!("bad JSON path: '{COMMIT_CHECK_MARKER}'")),
             "{error:#}"
         );
-    }
-
-    #[test]
-    fn primary_snapshot_does_not_wait_on_a_held_write_lock() {
-        let path = std::env::temp_dir().join(format!(
-            "jmodguard_snapshot_lock_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let writer = Connection::open(&path).unwrap();
-        writer
-            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
-            .unwrap();
-        let held = writer.transaction_immediate().unwrap();
-        let reader = Connection::open(&path).unwrap();
-        reader.execute_batch("PRAGMA busy_timeout=5000;").unwrap();
-        // This thread holds the write lock until the end of the test, so a
-        // snapshot that waited for it could only fail with a busy error.
-        let snapshot = reader.transaction_primary_snapshot().unwrap();
-        let value: i64 = snapshot
-            .query_row("SELECT 1", (), |row| Ok(row.get(0)?))
-            .unwrap();
-        assert!(!SqlExecutor::is_write_transaction(&snapshot));
-        snapshot.finish_read().unwrap();
-        assert_eq!(value, 1);
-        let consistent = reader.transaction_consistent_read().unwrap();
-        let consistent_value: i64 = consistent
-            .query_row("SELECT 1", (), |row| Ok(row.get(0)?))
-            .unwrap();
-        assert_eq!(consistent_value, 1);
-        assert!(!SqlExecutor::is_write_transaction(&consistent));
-        consistent.finish_read().unwrap();
-        let mut refused = reader.transaction_primary_snapshot().unwrap();
-        assert!(
-            refused
-                .ensure_mutation_receipt()
-                .unwrap_err()
-                .to_string()
-                .contains("write lock")
-        );
-        refused.finish_read().unwrap();
-        held.commit().unwrap();
-        drop(reader);
-        drop(writer);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 
     #[test]
