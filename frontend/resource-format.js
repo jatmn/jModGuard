@@ -73,27 +73,8 @@ export function formatInstant(ms) {
   return ms ? new Date(ms).toLocaleString(undefined, { timeZoneName: "short" }) : null;
 }
 
-/** @typedef {import("./api-types.d.ts").CpuLimit} CpuLimit */
 /** @typedef {import("./api-types.d.ts").MemoryLimit} MemoryLimit */
 /** @typedef {import("./api-types.d.ts").ResourceCurrentProcess} ResourceCurrentProcess */
-
-/**
- * CPU as a percentage of the container quota when one exists, otherwise of
- * one CPU. Tenths of a percent of one CPU come from the API.
- *
- * @param {CpuLimit | string | null | undefined} limit
- * @returns {{ divisor: number, of: string, max: number | null }}
- */
-export function cpuScale(limit) {
-  const millicores = limit && typeof limit === "object" ? limit.Millicores : undefined;
-  return typeof millicores === "number" && millicores > 0
-    ? { divisor: millicores / 1000, of: `of ${formatRate(millicores / 1000)} CPU limit`, max: 100 }
-    : {
-        divisor: 1,
-        of: limit === "Unlimited" ? "of one CPU (no CPU limit)" : "of one CPU (limit unavailable)",
-        max: null,
-      };
-}
 
 /**
  * @param {number | null | undefined} tenths

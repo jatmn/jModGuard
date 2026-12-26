@@ -16,7 +16,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::time::timeout;
 use tower_sessions::Session;
 
@@ -927,7 +926,7 @@ fn warn_record_release_check(component: &str, error: &anyhow::Error) {
     }
 }
 
-/// Outcome of one [`record_release_checks`] pass.
+/// Outcome of one release check pass.
 pub struct ReleaseCheckBatch {
     pub finished: bool,
     /// Components whose update lease was held; skip automatic install this tick.
@@ -960,28 +959,6 @@ async fn record_release_check(
             now,
         }
     )
-}
-
-/// Record configured-channel digest lookups through the bot writer. Discovery is
-/// injected so tests do not call the registry.
-pub async fn record_release_checks<F>(
-    app: &Arc<ApiState>,
-    discover: F,
-    lookup_timeout: Duration,
-    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-) -> ReleaseCheckBatch
-where
-    F: FnMut(&str, &str) -> Pin<Box<dyn Future<Output = anyhow::Result<ComponentRelease>> + Send>>,
-{
-    record_release_checks_with(
-        app,
-        discover,
-        lookup_timeout,
-        shutdown,
-        &mut InstalledWebuiInventory::default(),
-        verify_scheduled_webui,
-    )
-    .await
 }
 
 async fn verify_scheduled_webui(
@@ -1212,71 +1189,21 @@ pub async fn poll_scheduled_installs(
     }
 }
 
-/// Coalesced or interval-based tick source for [`run_release_check_loop`].
-pub struct ReleaseCheckTick {
-    inner: ReleaseCheckTickInner,
-}
-
-enum ReleaseCheckTickInner {
-    Interval(tokio::time::Interval),
-    Coalescing {
-        notify: Arc<Notify>,
-        parked: Option<tokio::sync::watch::Sender<u32>>,
-    },
-}
+/// Interval tick source for [`run_release_check_loop`].
+pub struct ReleaseCheckTick(tokio::time::Interval);
 
 impl ReleaseCheckTick {
     pub fn interval(duration: Duration) -> Self {
         let mut tick = tokio::time::interval(duration);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Self {
-            inner: ReleaseCheckTickInner::Interval(tick),
-        }
-    }
-
-    pub fn coalescing(notify: Arc<Notify>, parked: tokio::sync::watch::Sender<u32>) -> Self {
-        Self {
-            inner: ReleaseCheckTickInner::Coalescing {
-                notify,
-                parked: Some(parked),
-            },
-        }
-    }
-
-    pub fn fire(&self) {
-        if let ReleaseCheckTickInner::Coalescing { notify, .. } = &self.inner {
-            notify.notify_one();
-        }
+        Self(tick)
     }
 
     async fn wait_for_tick(&mut self, shutdown: Pin<Box<dyn Future<Output = ()> + Send>>) -> bool {
-        match &mut self.inner {
-            ReleaseCheckTickInner::Interval(tick) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown => false,
-                    _ = tick.tick() => true,
-                }
-            }
-            ReleaseCheckTickInner::Coalescing { notify, .. } => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown => false,
-                    _ = notify.notified() => true,
-                }
-            }
-        }
-    }
-
-    fn signal_parked(&self) {
-        if let ReleaseCheckTickInner::Coalescing {
-            parked: Some(tx), ..
-        } = &self.inner
-        {
-            let _ = tx.send_if_modified(|generation| {
-                *generation += 1;
-                true
-            });
+        tokio::select! {
+            biased;
+            _ = shutdown => false,
+            _ = self.0.tick() => true,
         }
     }
 }
@@ -1339,7 +1266,6 @@ async fn run_release_check_loop_with<F, S, I: Default>(
             break;
         }
         poll_scheduled_installs(&app, &batch.lease_held, policy).await;
-        tick.signal_parked();
     }
 }
 
@@ -1378,7 +1304,7 @@ pub async fn poll_releases(
 }
 
 /// Log-only registry poll plus the scheduled install. The hourly task does not
-/// call this: it records through [`record_release_checks`], then
+/// call this: it records through [`run_release_check_loop`], then
 /// [`poll_scheduled_installs`], so a second unrecorded lookup does not run.
 pub async fn poll_all(app: &Arc<ApiState>) {
     poll_releases(app, async |component, channel| {

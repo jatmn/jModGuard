@@ -594,7 +594,7 @@ grep -Fxq 'cargo update --workspace --locked' "$cargo_log" \
   || fail 'supply-chain must run cargo update --workspace --locked'
 
 # Dylint runs skip tools/webui build for bot-only scopes, but must still build
-# tools/webui when jmodguard-integration-tests is in scope (it depends on jmodguard-api embed-ui).
+# tools/webui when jmodguard-integration-tests is in scope.
 for dylint_stub in dylint-test.sh dylint.sh ci-dylint-libs.sh; do
   printf '#!/bin/bash\nexit 0\n' >"$frontend_root/scripts/$dylint_stub"
   chmod +x "$frontend_root/scripts/$dylint_stub"

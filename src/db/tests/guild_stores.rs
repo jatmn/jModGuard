@@ -3,7 +3,7 @@ use crate::db::guild_stores::*;
 
 #[tokio::test]
 async fn unfenced_guild_capabilities_refuse_fenced_and_cross_guild_writes() {
-    let f = DbFixture::new("guild_stores");
+    let f = TempDb::new();
     let store = StoreId::parse(&format!("{:032x}", 12u128)).unwrap();
     register_store(&f.db, store.clone(), StorePolicy::Shared)
         .await

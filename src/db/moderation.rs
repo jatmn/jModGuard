@@ -265,16 +265,6 @@ pub async fn list_warns(db: &Db, guild_id: i64, user_id: i64) -> Result<Vec<Warn
     .await
 }
 
-pub async fn clear_warns(db: &Db, guild_id: i64, user_id: i64) -> Result<usize> {
-    db.with_conn(move |conn| {
-        conn.execute_reclaim(
-            "DELETE FROM warns WHERE guild_id = ?1 AND user_id = ?2",
-            params![guild_id, user_id],
-        )
-    })
-    .await
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BanRow {
     pub id: i64,
@@ -352,7 +342,7 @@ const BAN_REASON_EDITS_SQL: &str = "SELECT CAST(json_extract(data, '$.ban_id') A
                    AND CAST(json_extract(data, '$.ban_id') AS INTEGER) BETWEEN ?2 AND ?3
                  GROUP BY CAST(json_extract(data, '$.ban_id') AS INTEGER))";
 
-/// Result of [`edit_enrolled_ban_reason`].
+/// Result of [`edit_enrolled_ban_reason_with_history`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BanReasonEdit {
     /// False when the reason already matched; nothing was written.
@@ -411,21 +401,10 @@ pub(super) struct PendingBanReasonHistory {
 /// membership. Only our record changes: the row keeps its original reason and
 /// each edit is one audit event (who, when, previous and new reason), written
 /// with its membership and fence checks in one primary transaction.
-pub async fn edit_enrolled_ban_reason(
-    db: &Db,
-    enrollment: GuildEnrollment,
-    ban_id: i64,
-    actor_id: i64,
-    reason: String,
-) -> Result<BanReasonEdit> {
-    edit_enrolled_ban_reason_with_history(db, enrollment, ban_id, actor_id, reason)
-        .await
-        .map(|(edit, _)| edit)
-}
-
-/// [`edit_enrolled_ban_reason`], also returning the edit to add to the ban's
-/// case history when the row has a stored case link. An unchanged reason
-/// returns the latest edit that set it, so a retry can still record it.
+///
+/// Also returns the edit to add to the ban's case history when the row has a
+/// stored case link. An unchanged reason returns the latest edit that set it,
+/// so a retry can still record it.
 pub async fn edit_enrolled_ban_reason_with_history(
     db: &Db,
     enrollment: GuildEnrollment,

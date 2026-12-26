@@ -182,15 +182,6 @@ pub fn read_cgroup(memory_dir: Option<&Path>, cpu_dir: Option<&Path>) -> CgroupR
     }
 }
 
-/// Read this process's cgroup. Unreadable layouts yield an empty reading.
-pub fn read_process_cgroup() -> CgroupReading {
-    read_proc_cgroup(Path::new("/proc"), Path::new("/sys/fs/cgroup"))
-}
-
-fn read_proc_cgroup(proc: &Path, mount_root: &Path) -> CgroupReading {
-    read_scoped_proc_cgroup(proc, mount_root, &mut CgroupLayout::default()).counters
-}
-
 #[derive(Default)]
 struct ScopedReading {
     counters: CgroupReading,
@@ -1150,7 +1141,7 @@ impl MemoryLayout {
 fn memory_layout(proc: &Path, mount_root: &Path) -> MemoryLayout {
     let cgroup = read_limited(&proc.join("self/cgroup"));
     let mountinfo = read_limited(&proc.join("self/mountinfo"));
-    // Name the directories read_process_cgroup reads from. Reading the
+    // Name the directories read_scoped_proc_cgroup reads from. Reading the
     // candidates here records the same first missing input as that read.
     let (dir, cpu_dir) = match (&cgroup, &mountinfo) {
         (None, _) => (

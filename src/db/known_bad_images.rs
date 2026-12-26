@@ -63,17 +63,6 @@ pub(super) fn safe_known_bad_rows(rows: Vec<KnownBadImage>) -> Vec<KnownBadImage
         .collect()
 }
 
-pub async fn add_enrolled_known_bad_image(
-    db: &Db,
-    scope: ConfigurationWriteScope,
-    hash: &str,
-    note: Option<String>,
-) -> Result<bool> {
-    add_enrolled_known_bad_image_change(db, scope, hash, note)
-        .await
-        .map(|change| change.value.0)
-}
-
 pub(super) async fn add_enrolled_known_bad_image_change(
     db: &Db,
     scope: ConfigurationWriteScope,
@@ -151,16 +140,6 @@ pub(super) async fn add_enrolled_known_bad_image_change(
         })
     })
     .await
-}
-
-pub async fn remove_enrolled_known_bad_image(
-    db: &Db,
-    scope: ConfigurationWriteScope,
-    hash: &str,
-) -> Result<bool> {
-    remove_enrolled_known_bad_image_change(db, scope, hash)
-        .await
-        .map(|change| change.value)
 }
 
 pub(super) async fn remove_enrolled_known_bad_image_change(

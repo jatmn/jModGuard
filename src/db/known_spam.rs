@@ -8,18 +8,6 @@ pub(super) struct SpamListChange<T> {
     pub revision: String,
 }
 
-pub async fn add_enrolled_known_spam(
-    db: &Db,
-    scope: ConfigurationWriteScope,
-    kind: &str,
-    value: &str,
-    note: Option<&str>,
-) -> Result<i64> {
-    add_enrolled_known_spam_change(db, scope, kind, value, note)
-        .await
-        .map(|change| change.value.id)
-}
-
 pub(super) async fn add_enrolled_known_spam_change(
     db: &Db,
     scope: ConfigurationWriteScope,
@@ -49,16 +37,6 @@ pub(super) async fn add_enrolled_known_spam_change(
         tx.commit()?;
         Ok(SpamListChange { value: entry, previous_revision, revision })
     }).await
-}
-
-pub async fn delete_enrolled_known_spam(
-    db: &Db,
-    scope: ConfigurationWriteScope,
-    id: i64,
-) -> Result<()> {
-    delete_enrolled_known_spam_change(db, scope, id)
-        .await
-        .map(|_| ())
 }
 
 pub(super) async fn delete_enrolled_known_spam_change(

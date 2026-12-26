@@ -179,37 +179,3 @@ export async function bundleFrontendEntry({
   }
   return output.text;
 }
-
-/**
- * Bundle a frontend module and expose named exports onto `__jmgExports`.
- *
- * @param {string} modulePath
- * @param {string[]} exportNames
- * @param {FrontendTestRuntime} runtime
- * @returns {Promise<string>}
- */
-export async function bundleFrontendExports(modulePath, exportNames, runtime) {
-  const absModule = path.resolve(modulePath);
-  const relImport = `./${path.basename(absModule)}`;
-  const entry =
-    `import { ${exportNames.join(", ")} } from ${JSON.stringify(relImport)};\n` +
-    `Object.assign(__jmgExports, { ${exportNames.join(", ")} });\n`;
-  const result = await esbuild.build({
-    stdin: {
-      contents: entry,
-      resolveDir: path.dirname(absModule),
-      sourcefile: "__jmg_exports_entry.js",
-    },
-    bundle: true,
-    write: false,
-    format: "iife",
-    platform: "browser",
-    target: "es2022",
-    plugins: [createTestRuntimePlugin(runtime, [])],
-  });
-  const output = result.outputFiles?.[0];
-  if (!output) {
-    throw new Error(`frontend-test-loader: esbuild produced no output for ${absModule}`);
-  }
-  return output.text;
-}

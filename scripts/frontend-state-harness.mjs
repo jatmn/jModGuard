@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { renderToStaticMarkup } from '../tools/webui/node_modules/react-dom/server.node.js';
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
 import React from '../tools/webui/node_modules/react/index.js';
-import { bundleFrontendEntry, bundleFrontendExports } from './frontend-test-loader.mjs';
+import { bundleFrontendEntry } from './frontend-test-loader.mjs';
 
 const shardSpec = process.env.JMODGUARD_TEST_SHARD ?? '';
 let shardIndex = 1;
@@ -104,26 +104,6 @@ const createFrontendApp = new Function(
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
   'confirm', 'alert', 'prompt', 'crypto', 'navigator',
   `const __jmgOut = { value: null };\n${appBundle}\nreturn __jmgOut.value;`,
-);
-
-const chartHelpersBundle = await bundleFrontendExports(
-  fileURLToPath(new URL('../frontend/charts.js', import.meta.url)),
-  ['formatCount', 'formatExact', 'formatDelta', 'niceTicks', 'dayTickIndices', 'heatLevel', 'layoutTicks', 'horizontalTicks', 'KpiTile'],
-  baseRuntime,
-);
-export const createChartHelpers = new Function(
-  '__jmgRuntime',
-  `const __jmgExports = {};\n${chartHelpersBundle}\nreturn __jmgExports;`,
-);
-
-const iconSetBundle = await bundleFrontendExports(
-  fileURLToPath(new URL('../frontend/icons.js', import.meta.url)),
-  ['ICON_PATHS', 'ICON_INTENTS', 'ACTION_ICONS', 'NAV_ICONS'],
-  baseRuntime,
-);
-export const createIconSet = new Function(
-  '__jmgRuntime',
-  `const __jmgExports = {};\n${iconSetBundle}\nreturn __jmgExports;`,
 );
 
 const pages = [];

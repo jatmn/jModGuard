@@ -1,7 +1,7 @@
 use super::*;
-use crate::bot_actions::{Action, Limits};
+use crate::bot_actions::{Action, Limits, RequestKeyError};
 
-impl DbFixture {
+impl TempDb {
     async fn enqueue(&self, guild: i64, label: &str, action: Action) -> BotAction {
         enqueue_bot_action(
             &self.db,
@@ -34,7 +34,7 @@ fn unban(user_id: i64) -> Action {
 
 #[tokio::test]
 async fn claims_are_exclusive_and_execution_is_consumed_once() {
-    let f = DbFixture::new("action_queue");
+    let f = TempDb::new();
     f.scope(10).await;
     let pending = f.enqueue(10, "claim", unban(99)).await;
     assert!(
@@ -71,11 +71,26 @@ async fn claims_are_exclusive_and_execution_is_consumed_once() {
             .unwrap()
             .is_empty()
     );
+    // A pruned request stays used, even when retention is raised afterwards.
+    let later = 4_102_444_800; // 2100-01-01, long after the real finish time
+    let pruned = prune_bot_action_history(&f.db, later, Limits::default());
+    assert_eq!(pruned.await.unwrap(), 1);
+    let longer = Limits {
+        history_retention_secs: u32::MAX,
+        ..Limits::default()
+    };
+    let error = enqueue_bot_action(&f.db, 10, 42, "1000_claim", unban(99), later, longer)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(RequestKeyError::Expired)
+    ));
 }
 
 #[tokio::test]
 async fn expiry_never_retries_running_work_and_pending_cancellation_releases_target() {
-    let f = DbFixture::new("action_queue");
+    let f = TempDb::new();
     f.scope(10).await;
     let pending = f.enqueue(10, "cancel", unban(99)).await;
     assert!(cancel_bot_action(&f.db, 10, &pending.id).await.unwrap());
@@ -120,7 +135,7 @@ async fn fenced_overdue_actions_do_not_wake_the_poller() {
     let probe = std::sync::Arc::new(StartupProbe::default());
     let f = {
         let _probe = enter_startup_probe(Some(probe.clone()));
-        DbFixture::new("action_queue")
+        TempDb::new()
     };
     enroll_guild(&f.db, 10, 100).await.unwrap();
     f.enqueue(10, "fenced_running", unban(97)).await;
@@ -172,7 +187,7 @@ async fn fenced_overdue_actions_do_not_wake_the_poller() {
 
 #[tokio::test]
 async fn completion_rolls_back_its_state_ban_change_and_audit_together() {
-    let f = DbFixture::new("action_queue");
+    let f = TempDb::new();
     f.scope(10).await;
     f.scope(20).await;
     record_ban(&f.db, 10, 99, Some(42), "spam").await.unwrap();
@@ -238,7 +253,7 @@ async fn completion_rolls_back_its_state_ban_change_and_audit_together() {
 
 #[tokio::test]
 async fn old_claim_and_completion_cannot_change_new_enrollment_or_another_guild() {
-    let f = DbFixture::new("action_queue");
+    let f = TempDb::new();
     enroll_guild(&f.db, 10, 100).await.unwrap();
     enroll_guild(&f.db, 20, 100).await.unwrap();
     let job = f

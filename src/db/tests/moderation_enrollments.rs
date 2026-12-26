@@ -23,7 +23,7 @@ async fn denied(db: &Db, enrollment: &GuildEnrollment) {
 
 #[tokio::test]
 async fn moderation_reads_refuse_retired_replaced_and_modified_scopes_even_when_empty() {
-    let f = DbFixture::new("moderation_scope");
+    let f = TempDb::new();
     let original = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     for changed in [
         GuildEnrollment {

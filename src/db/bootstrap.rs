@@ -631,48 +631,12 @@ pub fn get_slash_registry_version_sync(db: &Db) -> Result<u64> {
 /// Primary-routed startup baseline. A replica can expose schema metadata before
 /// the atomically seeded command registry has converged.
 pub fn get_primary_versions_sync(db: &Db) -> Result<VersionState> {
-    if let Some(path) = db.sqlite_path()
-        && take_starting_state_failure(path)
-    {
-        anyhow::bail!("database is locked");
-    }
     db.with_conn_sync(|conn| {
         let tx = conn.transaction_primary_snapshot()?;
         let state = get_version_state_conn(&tx)?;
         tx.finish_read()?;
         Ok(state)
     })
-}
-
-/// Durable terminal settings fallback (`bot.default_prefix` / `bot.retention_days`).
-///
-/// Stored in `meta` so bot and API share one source of truth when the global
-/// settings override is empty. Process-local config alone caused split-brain
-/// whenever the two processes loaded different config values.
-static STARTING_STATE_FAILURES: parking_lot::Mutex<Vec<(std::path::PathBuf, u32)>> =
-    parking_lot::Mutex::new(Vec::new());
-
-/// Fail the next `times` starting-state reads for this database path only.
-/// The error is the local startup lock text, so the production retry treats it
-/// as retryable. Other databases in the same process are unaffected.
-#[doc(hidden)]
-pub fn test_fail_starting_state_read(path: &std::path::Path, times: u32) {
-    STARTING_STATE_FAILURES
-        .lock()
-        .push((path.to_path_buf(), times));
-}
-
-fn take_starting_state_failure(path: &std::path::Path) -> bool {
-    let mut pending = STARTING_STATE_FAILURES.lock();
-    let Some(index) = pending.iter().position(|(candidate, _)| candidate == path) else {
-        return false;
-    };
-    if pending[index].1 <= 1 {
-        pending.remove(index);
-    } else {
-        pending[index].1 -= 1;
-    }
-    true
 }
 
 const ACTIVE_BOT_LEASE: &str = "active_bot_lease";
@@ -1041,6 +1005,11 @@ pub async fn release_active_bot(db: &Db, instance: &str) -> Result<()> {
     .await
 }
 
+/// Durable terminal settings fallback (`bot.default_prefix` / `bot.retention_days`).
+///
+/// Stored in `meta` so bot and API share one source of truth when the global
+/// settings override is empty. Process-local config alone caused split-brain
+/// whenever the two processes loaded different config values.
 pub(super) const META_TERMINAL_DEFAULTS: &str = "settings_terminal_defaults";
 /// Written only after a bot has completed the entire bootstrap sequence.
 /// The API must not treat schema version alone as a readiness signal.

@@ -55,7 +55,6 @@ unicode-normalization = "0.1"
 hyper = { version = "0.14", default-features = false, features = ["server"] }
 rustls-webpki = { version = "0.103.13", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["test-util"] }
-tower-sessions = { version = "0.15", default-features = false, features = ["memory-store"] }
 
 [patch.crates-io]
 libsql-sqlite3-parser = { git = "https://github.com/jatmn/jModGuard", rev = "f2391d613c4bb8018873964e779341f50ce05447" }

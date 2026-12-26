@@ -39,7 +39,7 @@ fn write_scope(request: &ConfigurationScope) -> ConfigurationWriteScope {
 // Run the admitted maximum through captured copy and the same SQL insertion path.
 #[tokio::test]
 async fn full_custom_rule_copy_batches_inserts_and_preserves_replacement() {
-    let f = DbFixture::new("custom_rules");
+    let f = TempDb::new();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     let mut replacement = Vec::new();

@@ -478,6 +478,7 @@ mod tests {
     async fn http_status(addr: std::net::SocketAddr, path: &str) -> u16 {
         jmodguard_updater::http_client_builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap()
             .get(format!("http://{addr}{path}"))

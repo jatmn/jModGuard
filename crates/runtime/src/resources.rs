@@ -77,21 +77,6 @@ pub fn count_labelled(family: &'static str, label: &str, n: u64) {
     add_label(labels, label, n, WORKING_LABELS);
 }
 
-/// The current minute's value of a counter, without taking it.
-pub fn peek_counter(name: &str) -> u64 {
-    activity().counters.get(name).copied().unwrap_or(0)
-}
-
-/// The current minute's value of one label in a labelled family, without taking it.
-pub fn peek_labelled(family: &str, label: &str) -> u64 {
-    activity()
-        .labelled
-        .get(family)
-        .and_then(|labels| labels.get(label))
-        .copied()
-        .unwrap_or(0)
-}
-
 fn latency_slot(ms: u64) -> usize {
     LATENCY_BOUNDS_MS
         .iter()
@@ -424,11 +409,6 @@ pub fn publish_recent(rollup: Rollup) {
     while recent.len() > RECENT_MINUTES {
         recent.pop_front();
     }
-}
-
-/// Completed minutes kept by [`publish_recent`], oldest first.
-pub fn recent_rollups() -> Vec<Rollup> {
-    recent_rollups_after(None)
 }
 
 /// Retained completed minutes newer than the bot's committed watermark.
