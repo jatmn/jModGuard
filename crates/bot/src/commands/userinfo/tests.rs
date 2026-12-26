@@ -669,3 +669,48 @@ async fn usage_custom_and_self_service_plans_advertise_valid_targets() {
         "{writes:?}"
     );
 }
+
+#[tokio::test]
+async fn stats_needs_a_system_admin_not_just_a_server_admin() {
+    let fx = StatsDispatch::open(None, Vec::new()).await;
+    fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    let (db, actor, guild) = (&fx.app().db, ACTOR as i64, GUILD as i64);
+    crate::db::enroll_guild(db, guild, 10).await.unwrap();
+    // An approved server and its server admin still do not open these commands.
+    crate::db::grant_server_admin(db, actor).await.unwrap();
+    let (grant, _) = crate::db::server_admin_enrollments(db, actor)
+        .await
+        .unwrap();
+    crate::db::request_server_enrollment(db, actor, grant.grant_id, guild, "Test".into())
+        .await
+        .unwrap();
+    let request = crate::db::pending_server_enrollments(db)
+        .await
+        .unwrap()
+        .remove(0)
+        .request_id;
+    crate::db::approve_server_enrollment(db, guild, request.clone(), 11)
+        .await
+        .unwrap();
+    crate::db::finish_server_enrollment(db, guild, actor, request)
+        .await
+        .unwrap();
+    for granted in [false, true] {
+        if granted {
+            let grant = crate::db::ControlOp::GrantSystemAdmin { user_id: actor };
+            crate::db::apply_control(db, None, grant, None)
+                .await
+                .unwrap();
+        }
+        for slash in [false, true] {
+            if slash {
+                fx.slash("stats").await;
+            } else {
+                fx.prefix("!stats").await;
+            }
+            let reply = fx.sent("stats");
+            let denied = reply["content"] == "you don't have permission to use that command";
+            assert_eq!(denied, !granted, "slash {slash}: {reply}");
+        }
+    }
+}
