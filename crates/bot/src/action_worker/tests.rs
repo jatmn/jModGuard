@@ -315,6 +315,7 @@ fn ban(user_id: i64, duration_minutes: Option<u32>) -> Action {
 }
 
 struct MockDiscord {
+    denied_check: Option<&'static str>,
     forbid_unban: bool,
     outcome: Outcome,
     calls: AtomicUsize,
@@ -333,6 +334,7 @@ impl MockDiscord {
 impl Default for MockDiscord {
     fn default() -> Self {
         Self {
+            denied_check: None,
             forbid_unban: false,
             outcome: Outcome::succeeded("unbanned"),
             calls: AtomicUsize::new(0),
@@ -347,13 +349,17 @@ impl Default for MockDiscord {
 #[serenity::async_trait]
 impl DiscordActions for MockDiscord {
     async fn membership_matches(&self, _: &BotAction) -> Result<bool> {
-        Ok(true)
+        Ok(self.denied_check != Some("bot_membership_changed"))
     }
     async fn guild_joined_at_ns(&self, _: i64) -> Result<Option<i64>> {
         Ok(self.live_joined_at_ns)
     }
     async fn authorized(&self, _: &BotAction) -> Result<bool> {
-        Ok(true)
+        anyhow::ensure!(
+            self.denied_check != Some("permission_check_unavailable"),
+            "no reply"
+        );
+        Ok(self.denied_check != Some("permission_revoked"))
     }
     async fn valid_log_channel(&self, _: i64, _: i64) -> Result<bool> {
         Ok(true)
@@ -1193,4 +1199,55 @@ async fn queued_ban_late_echo_preserves_a_consumed_deadline_and_its_dispatch() {
         assert_eq!(discord.calls(), 1, "echo_before={echo_before_dispatch}");
         assert!(f.next_expiry(now() + 1801).await.is_none());
     }
+}
+
+#[tokio::test]
+async fn a_denied_or_unavailable_check_never_dispatches() {
+    for outcome in [
+        "permission_revoked",
+        "permission_check_unavailable",
+        "bot_membership_changed",
+    ] {
+        let f = Fixture::new();
+        let job = f.enqueue(10, outcome, unban(99)).await;
+        let mock = MockDiscord {
+            denied_check: Some(outcome),
+            ..Default::default()
+        };
+        f.drain(&mock).await;
+        assert_eq!(mock.calls(), 0, "{outcome}");
+        f.assert_status(&job, "failed", Some(outcome), outcome)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_claimed_action_is_sent_once_and_a_lost_receipt_does_not_resend_it() {
+    let f = Fixture::new();
+    f.enqueue(10, "copied", unban(99)).await;
+    let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
+    let mock = MockDiscord::default();
+    let limits = WorkerLimits::default();
+    let (a, b) = tokio::join!(
+        execute(&f.db, &mock, &claim, &limits),
+        execute(&f.db, &mock, &claim, &limits)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(mock.calls(), 1);
+
+    f.db.with_conn(|conn| {
+        conn.execute_batch_bounded(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END",
+            1024,
+        )
+    })
+    .await
+    .unwrap();
+    let job = f.enqueue(10, "lost-receipt", unban(98)).await;
+    f.drain(&mock).await;
+    assert_eq!(f.status(&job).await.state, "running");
+    f.drain(&mock).await;
+    assert_eq!(mock.calls(), 2);
 }
