@@ -34,7 +34,6 @@ const DISPATCH_EVIDENCE_WINDOW: Duration = Duration::from_secs(5);
 #[cfg(test)]
 tokio::task_local! {
     static FIXTURE_NOW: std::cell::Cell<Timestamp>;
-    static REFRESH_RULE_ENTERED: Arc<Notify>;
 }
 
 fn now() -> Timestamp {
@@ -634,8 +633,6 @@ async fn refresh_rule(
     matched: &RuleDef,
     dry_run: &mut bool,
 ) -> Option<RuleDef> {
-    #[cfg(test)]
-    let _ = REFRESH_RULE_ENTERED.try_with(|notify| notify.notify_waiters());
     let (current, fenced) = db::get_onboarding_trap_for_dispatch(&app.db, enrollment.clone())
         .await
         .ok()?;
