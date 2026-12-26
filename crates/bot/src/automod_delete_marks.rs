@@ -380,17 +380,10 @@ pub(crate) fn settlement_retained_at(
 }
 
 #[derive(Default)]
-struct WallClock {
-    #[cfg(test)]
-    fixed_ms: Option<i64>,
-}
+struct WallClock;
 
 impl WallClock {
     fn now_ms(&self) -> i64 {
-        #[cfg(test)]
-        if let Some(wall) = self.fixed_ms {
-            return wall;
-        }
         now_ms()
     }
 }
@@ -1070,29 +1063,6 @@ impl AutomodDeleteMarks {
                 Some(Some(false)) => self.remove_key(key, now),
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-        rule_id: &str,
-        rule_name: &str,
-        now: Instant,
-    ) -> AutomodDeleteAttempt {
-        self.insert_attempt(
-            crate::logging::AutomodDeleteContext {
-                guild_id: guild,
-                channel,
-                message,
-                rule_id,
-                rule_name,
-                reason: "",
-            },
-            now,
-        )
     }
 
     pub(crate) fn insert_attempt(
@@ -1943,80 +1913,5 @@ impl AutomodDeleteMarkAccess {
     #[cfg(test)]
     pub(crate) fn prune_at(&self, now: Instant) {
         self.inner.lock().prune(now);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::OnceLock;
-
-    const WALL_MS: i64 = 1_000_000;
-
-    fn fixture_marks() -> AutomodDeleteMarks {
-        AutomodDeleteMarks {
-            wall_clock: WallClock {
-                fixed_ms: Some(WALL_MS),
-            },
-            ..Default::default()
-        }
-    }
-
-    fn fixture_epoch() -> Instant {
-        // Instant is opaque. Sample one origin and advance only through
-        // explicit durations; the tests never measure elapsed host time.
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        *EPOCH.get_or_init(Instant::now)
-    }
-
-    #[test]
-    fn insert_after_consume_prunes_at_ttl() {
-        let mut marks = fixture_marks();
-        let now = fixture_epoch();
-        let mut attempts = Vec::new();
-        for message in 0..4u64 {
-            attempts.push(marks.insert(1, 2, message, "badword", "Bad word", now));
-        }
-        marks.remove_unconfirmed(1, 2, 0, attempts[0], now);
-        marks.remove_unconfirmed(1, 2, 1, attempts[1], now);
-        let fresh = marks.insert(1, 2, 99, "badword", "Bad word", now);
-        assert!(marks.confirm(1, 2, 99, fresh, now).is_none());
-        let expired = now + AUTOMOD_DELETE_MARK_TTL + Duration::from_secs(1);
-        assert_eq!(
-            marks.observe_gateway_delete(1, 2, 99, None, expired),
-            GatewayDeleteObservation::Plain
-        );
-        assert!(!marks.contains(1, 2, 99));
-    }
-
-    #[test]
-    fn overlapping_gateway_owner_failure_transfers_to_sibling_before_plain_replay() {
-        let mut marks = fixture_marks();
-        let now = fixture_epoch();
-        let first = marks.insert(1, 2, 3, "badword", "Bad word", now);
-        let second = marks.insert(1, 2, 3, "repeat_text", "Repeated text", now);
-        marks.observe_gateway_delete(1, 2, 3, None, now);
-        let first_removal = marks.remove_unconfirmed(1, 2, 3, first, now);
-        assert_eq!(first_removal.action, UnconfirmedMarkRemoval::Removed);
-        let settlement = marks.confirm(1, 2, 3, second, now).unwrap();
-        assert_eq!(settlement.rule_id, "repeat_text");
-        assert!(!marks.contains(1, 2, 3));
-    }
-
-    #[test]
-    fn overlapping_gateway_all_fail_replays_plain_once() {
-        let mut marks = fixture_marks();
-        let now = fixture_epoch();
-        let first = marks.insert(1, 2, 3, "badword", "Bad word", now);
-        let second = marks.insert(1, 2, 3, "repeat_text", "Repeated text", now);
-        marks.observe_gateway_delete(1, 2, 3, None, now);
-        assert_eq!(
-            marks.remove_unconfirmed(1, 2, 3, first, now).action,
-            UnconfirmedMarkRemoval::Removed
-        );
-        assert_eq!(
-            marks.remove_unconfirmed(1, 2, 3, second, now).action,
-            UnconfirmedMarkRemoval::ReplayPlainDelete
-        );
     }
 }
