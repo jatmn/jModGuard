@@ -4102,6 +4102,26 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_fence_blocks_the_mutation_receipt() {
+        let connection = Connection::open(":memory:").unwrap();
+        connection
+            .execute_batch_bounded(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                 CREATE TABLE mutation_receipts(receipt_id TEXT PRIMARY KEY,created_at INTEGER);
+                 INSERT INTO meta VALUES('restore_fence','0');",
+                1024 * 1024,
+            )
+            .unwrap();
+        let mut tx = connection.transaction_primary_write().unwrap();
+        tx.insert_remote_mutation_receipt("open").unwrap();
+        tx.execute_unchecked("UPDATE meta SET value='1'", ())
+            .unwrap();
+        let error = tx.insert_remote_mutation_receipt("fenced").unwrap_err();
+        assert!(error.is::<QueryReturnedNoRows>(), "{error:#}");
+        tx.commit().unwrap();
+    }
+
+    #[test]
     fn advisory_read_keeps_the_interactive_budget_not_the_pool_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

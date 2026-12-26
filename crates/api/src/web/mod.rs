@@ -3515,6 +3515,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_restore_from_another_origin_is_refused() {
+        let mut cfg = crate::config::ApiProcessConfig::default();
+        cfg.bot.owner_id = 99;
+        cfg.web.base_url = "https://panel.example.test".into();
+        let app = test_app_with_config(cfg);
+        let store = MemoryStore::default();
+        let session = Session::new(None, Arc::new(store.clone()), None);
+        session.insert(SESSION_USER, 99u64).await.unwrap();
+        session.insert(SESSION_TOKEN, "fixture").await.unwrap();
+        session.save().await.unwrap();
+        seed_auth_caches(&app, 99, vec![]);
+        let cookie = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
+        let router = router_with_store(app, store);
+        for (origin, expected) in [
+            ("https://evil.example.test", StatusCode::FORBIDDEN),
+            // No preview is staged, so an allowed request finds nothing.
+            ("https://panel.example.test", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::post("/api/owner/backups/restore/apply")
+                .header("cookie", &cookie)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"preview_id":"x","confirmation":"RESTORE 00000000"}"#,
+                ))
+                .unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{origin}");
+        }
+    }
+
+    #[tokio::test]
     async fn cors_allows_only_listed_origins_and_never_a_wildcard() {
         let mut cfg = crate::config::ApiProcessConfig::default();
         cfg.web.cors_origins = vec!["*".into(), "https://admin.example.com".into()];
