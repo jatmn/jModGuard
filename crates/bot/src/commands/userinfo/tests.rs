@@ -708,9 +708,34 @@ async fn stats_needs_a_system_admin_not_just_a_server_admin() {
             } else {
                 fx.prefix("!stats").await;
             }
-            let reply = fx.sent("stats");
-            let denied = reply["content"] == "you don't have permission to use that command";
-            assert_eq!(denied, !granted, "slash {slash}: {reply}");
+            let private_ack = fx.captured.lock().iter().any(|raw| {
+                raw.lines()
+                    .next()
+                    .is_some_and(|route| route.contains("/interactions/1/token/callback"))
+                    && request_json(raw)["data"]["flags"]
+                        .as_u64()
+                        .is_some_and(|flags| flags & MessageFlags::EPHEMERAL.bits() != 0)
+            });
+            let replies = fx.replies();
+            let [(route, reply)] = &replies[..] else {
+                panic!("slash {slash}: {replies:?}");
+            };
+            let title = &reply["embeds"][0]["title"];
+            if !granted {
+                assert_eq!(
+                    reply["content"],
+                    "you don't have permission to use that command"
+                );
+                assert!(title.is_null(), "slash {slash}: {reply}");
+                continue;
+            }
+            assert_eq!(*title, format!("{} Status", jmodguard::emoji::STATUS));
+            let private = if slash {
+                private_ack && route.contains("/webhooks/")
+            } else {
+                route.contains(&format!("/channels/{DM}/messages"))
+            };
+            assert!(private, "slash {slash}: {route}");
         }
     }
 }
