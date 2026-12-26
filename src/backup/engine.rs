@@ -45,23 +45,10 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fence_at_evidence_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
-    /// Make the directory sync after a journal removal fail (the unlink
-    /// itself lands).
-    pub(crate) fail_journal_clear_sync: bool,
-    /// Make putting back a refused restore's pre-apply journal fail before
-    /// its rename.
-    pub(crate) fail_journal_put_back: bool,
     /// Make marking the pending-restore journal finished fail.
     pub(crate) fail_journal_finish: bool,
-    /// Make the directory sync after the pre-apply journal rename fail.
-    pub(crate) fail_journal_write_sync: bool,
     /// Make every journal write fail before its rename.
     pub(crate) fail_journal_write_before_rename: bool,
-    /// One-shot: make only the next journal write's directory sync fail.
-    pub(crate) fail_journal_write_sync_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Make the existence check after a refused restore's journal put-back
-    /// fail.
-    pub(crate) fail_journal_recheck: bool,
     /// The core restore_fence value when before-open recovery is about to
     /// prepare the core database.
     pub(crate) fence_at_core_prepare: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -962,18 +949,6 @@ fn write_journal_file(dir: &Path, journal: &impl serde::Serialize) -> Result<()>
         anyhow::bail!("injected journal write failure before rename");
     }
     std::fs::rename(&tmp, &final_path)?;
-    #[cfg(test)]
-    if RESTORE_TEST_HOOKS
-        .try_with(|hooks| {
-            hooks.fail_journal_write_sync
-                || hooks
-                    .fail_journal_write_sync_once
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-        })
-        .unwrap_or(false)
-    {
-        anyhow::bail!("injected journal directory sync failure");
-    }
     sync_dir(dir)?;
     // The recovery directory may itself be new: make its own entry durable.
     if let Some(parent) = dir.parent()
@@ -1475,15 +1450,6 @@ fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         other => other?,
     }
-    #[cfg(test)]
-    if RESTORE_TEST_HOOKS
-        .try_with(|hooks| hooks.fail_journal_clear_sync)
-        .unwrap_or(false)
-    {
-        return Err(std::io::Error::other(
-            "injected journal removal sync failure",
-        ));
-    }
     // Make the unlink durable, so the journal cannot reappear after power loss.
     sync_dir(dir)
 }
@@ -1895,16 +1861,6 @@ where
             // backup (nothing was written since, the fence was armed) and
             // clears the fence. The job error says what is on disk.
             let put_back = write_pending_journal(journal_dir, &journal);
-            #[cfg(test)]
-            let put_back = if RESTORE_TEST_HOOKS
-                .try_with(|hooks| hooks.fail_journal_put_back)
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_file(&pending_journal);
-                Err(anyhow::anyhow!("injected journal put-back failure"))
-            } else {
-                put_back
-            };
             let next_start = match put_back {
                 Ok(()) => "the journal was written back, so the next start replays the pre-restore backup and clears restore_fence".to_owned(),
                 Err(rewrite_error) => {
@@ -1912,15 +1868,6 @@ where
                         "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
                     );
                     let recheck = pending_journal_exists(&pending_journal);
-                    #[cfg(test)]
-                    let recheck = if RESTORE_TEST_HOOKS
-                        .try_with(|hooks| hooks.fail_journal_recheck)
-                        .unwrap_or(false)
-                    {
-                        Err(anyhow::anyhow!("injected journal check failure"))
-                    } else {
-                        recheck
-                    };
                     match recheck {
                         // Say what the next start does with the journal that
                         // is there: this restore's, or a finished one an
