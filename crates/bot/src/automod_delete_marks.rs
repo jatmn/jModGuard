@@ -1933,39 +1933,11 @@ impl AutomodDeleteMarkAccess {
     }
 
     #[cfg(test)]
-    pub(crate) fn gateway_observed_unsettled(
-        &self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-    ) -> bool {
-        self.inner
-            .lock()
-            .gateway
-            .get(&(guild, channel, message))
-            .is_some_and(|state| state.receipt.is_observed() && !state.report.is_settled())
-    }
-
-    #[cfg(test)]
     pub(crate) fn bulk_log_contains(&self, guild: u64, channel: u64, message: u64) -> bool {
         self.inner
             .lock()
             .bulk_logs
             .contains_key(&(guild, channel, message))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bulk_settled_at(
-        &self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-    ) -> Option<Instant> {
-        self.inner
-            .lock()
-            .bulk_logs
-            .get(&(guild, channel, message))?
-            .terminal_at
     }
 
     #[cfg(test)]
