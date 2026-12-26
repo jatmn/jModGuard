@@ -1203,12 +1203,13 @@ async fn queued_ban_late_echo_preserves_a_consumed_deadline_and_its_dispatch() {
 
 #[tokio::test]
 async fn a_denied_or_unavailable_check_never_dispatches() {
+    let core = CoreTemplate::new();
     for outcome in [
         "permission_revoked",
         "permission_check_unavailable",
         "bot_membership_changed",
     ] {
-        let f = Fixture::new();
+        let f = Fixture::from_core(&core);
         let job = f.enqueue(10, outcome, unban(99)).await;
         let mock = MockDiscord {
             denied_check: Some(outcome),
@@ -1248,6 +1249,151 @@ async fn a_claimed_action_is_sent_once_and_a_lost_receipt_does_not_resend_it() {
     let job = f.enqueue(10, "lost-receipt", unban(98)).await;
     f.drain(&mock).await;
     assert_eq!(f.status(&job).await.state, "running");
-    f.drain(&mock).await;
+    let reclaimed = db::claim_bot_action(&f.db, job.expires_at).await.unwrap();
+    assert!(reclaimed.is_none());
+    f.assert_status(&job, "uncertain", Some("worker_outcome_unknown"), "expired")
+        .await;
     assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
+    struct SlotProbe<'a>(&'a crate::state::BotState, Mutex<Vec<bool>>);
+    #[serenity::async_trait]
+    impl DiscordActions for SlotProbe<'_> {
+        async fn membership_matches(&self, _: &BotAction) -> Result<bool> {
+            panic!("expiry has no queued job")
+        }
+        async fn guild_joined_at_ns(&self, _: i64) -> Result<Option<i64>> {
+            Ok(Some(1))
+        }
+        async fn authorized(&self, _: &BotAction) -> Result<bool> {
+            panic!("expiry has no actor")
+        }
+        async fn valid_log_channel(&self, _: i64, _: i64) -> Result<bool> {
+            panic!("expiry has no log channel")
+        }
+        async fn unban(&self, guild: i64, user: i64, _: &str) -> Outcome {
+            let free = crate::member_directory::begin_command_ban_in_progress(
+                self.0,
+                guild as u64,
+                user as u64,
+            )
+            .is_ok();
+            self.1.lock().push(free);
+            Outcome::succeeded("unbanned")
+        }
+    }
+
+    let f = Fixture::new();
+    let app = f.app();
+    f.seed_timed_bans_on(&app, 10, &[20], 100).await;
+    let discord = SlotProbe(&app, Default::default());
+
+    let command = crate::member_directory::begin_command_ban_in_progress(&app, 10, 20).unwrap();
+    f.expire(Some(&app), &discord, 100).await;
+    assert!(discord.1.lock().is_empty());
+    assert!(f.next_expiry(100).await.is_some());
+    drop(command);
+
+    f.expire(Some(&app), &discord, 100).await;
+    assert_eq!(*discord.1.lock(), vec![false]);
+    assert!(!f.bans(10).await[0].active);
+    drop(crate::member_directory::begin_command_ban_in_progress(&app, 10, 20).unwrap());
+}
+
+#[tokio::test]
+async fn a_moderator_demoted_during_the_bot_lookup_cannot_ban() {
+    use hyper::service::{make_service_fn, service_fn};
+    use hyper::{Body, Request, Response, Server};
+    use serenity::model::guild::{Guild, Member, Role};
+    use serenity::model::id::RoleId;
+    use std::convert::Infallible;
+
+    let f = Fixture::new();
+    let joined_at = serenity::model::Timestamp::parse("2026-01-01T00:00:00Z").unwrap();
+    db::enroll_guild(&f.db, 10, joined_at.timestamp_nanos_opt().unwrap())
+        .await
+        .unwrap();
+    let mut guild = Guild::default();
+    guild.id = GuildId::new(10);
+    guild.owner_id = UserId::new(11);
+    // The target holds role 25: below role 27, above role 20.
+    for (position, permissions) in [
+        (20, Permissions::BAN_MEMBERS),
+        (25, Permissions::empty()),
+        (27, Permissions::BAN_MEMBERS),
+        (30, Permissions::BAN_MEMBERS),
+    ] {
+        let mut role = Role::default();
+        role.id = RoleId::new(u64::from(position));
+        role.permissions = permissions;
+        role.position = position;
+        guild.roles.insert(role.id, role);
+    }
+    let guild = serde_json::to_string(&guild).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requests);
+    let server = Server::bind(&([127, 0, 0, 1], 0).into());
+    let http = serenity::http::HttpBuilder::new("fixture")
+        .proxy(format!("http://{}", server.local_addr()))
+        .ratelimiter_disabled(true)
+        .build();
+    let server = tokio::spawn(server.serve(make_service_fn(move |_| {
+        let (seen, guild) = (Arc::clone(&seen), guild.clone());
+        async move {
+            Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                let route = format!("{} {}", request.method(), request.uri().path());
+                let mut seen = seen.lock();
+                seen.push(route.clone());
+                let bot = "GET /api/v10/guilds/10/members/7";
+                let member = |id: u64, role: u64| {
+                    let mut member = Member::default();
+                    member.user.id = UserId::new(id);
+                    member.roles = vec![RoleId::new(role)];
+                    member.joined_at = (id == 7).then_some(joined_at);
+                    serde_json::to_string(&member).unwrap()
+                };
+                let (status, body) = match route.as_str() {
+                    "GET /api/v10/guilds/10" => (200, guild.clone()),
+                    "GET /api/v10/guilds/10/members/7" => (200, member(7, 30)),
+                    // The moderator is demoted by the time of the second bot lookup.
+                    "GET /api/v10/guilds/10/members/42" => {
+                        let demoted = seen.iter().filter(|route| *route == bot).count() > 1;
+                        (200, member(42, if demoted { 20 } else { 27 }))
+                    }
+                    "GET /api/v10/guilds/10/members/99" => (200, member(99, 25)),
+                    _ => (400, r#"{"code":0,"message":"unexpected"}"#.into()),
+                };
+                std::future::ready(Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                ))
+            }))
+        }
+    })));
+    let activation = crate::activation::Activation::new();
+    activation.mark_lock_held(true);
+    let discord = LiveDiscord {
+        http: &http,
+        bot_user_id: UserId::new(7),
+        activation: &activation,
+    };
+    let job = f.enqueue(10, "demoted", ban(99, None)).await;
+    f.drain(&discord).await;
+    server.abort();
+    f.assert_status(&job, "failed", Some("target_role_not_below_moderator"), "")
+        .await;
+    let requests = requests.lock();
+    assert!(!requests.iter().any(|route| route.starts_with("PUT ")));
+    for once in [
+        "GET /api/v10/guilds/10",
+        "GET /api/v10/guilds/10/members/42",
+    ] {
+        let reads = requests.iter().filter(|route| *route == once).count();
+        assert_eq!(reads, 1, "{once}: {requests:?}");
+    }
 }
