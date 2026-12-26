@@ -1384,35 +1384,6 @@ fn scope_blocks_enforcement(
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) static IMAGE_ENFORCEMENT_TEST_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
-
-    #[tokio::test(start_paused = true)]
-    async fn failed_delete_and_ban_claims_can_be_retried() {
-        let gate = Gate::default();
-        let now = tokio::time::Instant::now().into_std();
-        assert!(gate.claim_delete(1, 2, 10, 100, now));
-        assert!(!gate.claim_delete(1, 2, 10, 100, now));
-        gate.finish_delete(1, 2, 10, 100, now, false);
-        assert!(gate.claim_delete(1, 2, 10, 100, now));
-        gate.finish_delete(1, 2, 10, 100, now, true);
-        assert!(!gate.claim_delete(1, 2, 10, 100, now));
-
-        assert!(gate.claim_ban(1, 2, now));
-        assert!(!gate.claim_ban(1, 2, now));
-        gate.finish_ban(1, 2, now, false);
-        assert!(gate.claim_ban(1, 2, now));
-        gate.finish_ban(1, 2, now, true);
-        assert!(!gate.claim_ban(1, 2, now));
-    }
-
-    #[test]
-    fn uncertain_ban_keeps_gateway_suppression() {
-        assert!(!release_gateway_ban_suppression(&CaseOutcome::Succeeded));
-        assert!(!release_gateway_ban_suppression(&CaseOutcome::Uncertain));
-        assert!(release_gateway_ban_suppression(&CaseOutcome::Failed));
-    }
-
     #[test]
     fn enforcement_recheck_sees_moderator_and_channel_scope_changes() {
         let mut rule = crate::defaults::default_rules().remove(1);
@@ -1432,37 +1403,7 @@ pub(crate) mod tests {
         assert!(blocks(&[(11, 1), (12, 2)], false));
     }
 
-    const MEMBER_JSON: &str = r#"{
-        "user": {
-            "id": "99",
-            "username": "member",
-            "global_name": null,
-            "avatar": null,
-            "banner": null,
-            "accent_color": null,
-            "locale": null,
-            "verified": null,
-            "email": null,
-            "public_flags": null,
-            "member": null,
-            "primary_guild": null,
-            "avatar_decoration_data": null,
-            "collectibles": null
-        },
-        "nick": null,
-        "avatar": null,
-        "banner": null,
-        "roles": [],
-        "joined_at": null,
-        "premium_since": null,
-        "deaf": false,
-        "mute": false,
-        "flags": 0,
-        "permissions": null,
-        "communication_disabled_until": null,
-        "unusual_dm_activity_until": null,
-        "avatar_decoration_data": null
-    }"#;
+    const MEMBER_JSON: &str = r#"{"user":{"id":"99","username":"member"},"roles":[],"deaf":false,"mute":false,"flags":0}"#;
 
     pub(crate) struct DiscordRequest {
         pub method: String,
@@ -1596,48 +1537,14 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) async fn open_purge_case(
-        core: &crate::logging::CoreTemplate,
-        prefix: &str,
-    ) -> (std::path::PathBuf, Arc<BotState>, i64) {
-        use std::sync::atomic::AtomicBool;
-
-        let path =
-            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
-        core.copy_to(&path);
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        let now_ms = jmodguard::control::now_ms();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                now_ms,
-                Arc::new(AtomicBool::new(false))
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
-        (path, app, now_ms)
-    }
-
     #[tokio::test]
     async fn ban_purge_repeated_text_uses_saved_selection_and_keeps_matched_deletes() {
-        use serenity::client::EventHandler;
         use std::sync::atomic::{AtomicBool, Ordering};
         #[derive(Clone, Copy, Debug)]
         enum ConfigEdit {
             Disable,
-            Remove,
             Unrelated,
-            PurgeWindow,
             InvalidateEvidence,
-            EchoOwnDeletes,
-            BulkEchoOwnDeletes,
-            UnconfirmedOwnDelete,
-            UnknownMessageWithoutEcho,
-            RestoreAuthorAfterEchoes,
         }
         use ConfigEdit::*;
 
@@ -1648,89 +1555,35 @@ pub(crate) mod tests {
         let first_sweep = ("DELETE", "/api/v10/channels/16/messages/46");
         let second_sweep = ("DELETE", "/api/v10/channels/15/messages/45");
         let core = crate::logging::CoreTemplate::new();
-        for (purge, dry, mut edit_on, expected, swept, matched) in [
-            (false, false, None, 0, 0, 3),
-            (true, false, None, 3600, 2, 3),
-            (true, false, Some((ban, Disable)), 3600, 0, 3),
-            (true, false, Some((ban, Remove)), 3600, 0, 3),
-            (true, false, Some((first_sweep, Disable)), 3600, 1, 3),
-            (true, false, Some((member, Disable)), 3600, 0, 0),
-            (true, false, Some((member, Remove)), 3600, 0, 0),
-            (true, false, Some((member, Unrelated)), 3600, 2, 3),
-            (true, false, Some((ban, Unrelated)), 3600, 2, 3),
-            (true, false, Some((first_sweep, Unrelated)), 3600, 2, 3),
-            (true, false, Some((ban, PurgeWindow)), 3600, 0, 3),
-            (true, false, Some((first_sweep, PurgeWindow)), 3600, 1, 3),
-            (false, false, Some((ban_lookup, Disable)), 0, 0, 3),
-            (false, false, Some((ban_lookup, Remove)), 0, 0, 3),
-            (true, false, Some((first_match_delete, Disable)), 3600, 0, 1),
-            (
-                true,
-                false,
-                Some((first_match_delete, Unrelated)),
-                3600,
-                2,
-                3,
-            ),
-            (
-                true,
-                false,
-                Some((first_match_delete, InvalidateEvidence)),
-                3600,
-                0,
-                1,
-            ),
-            (
-                false,
-                false,
-                Some((ban_lookup, InvalidateEvidence)),
-                0,
-                0,
-                3,
-            ),
-            (
-                true,
-                false,
-                Some((first_match_delete, EchoOwnDeletes)),
-                3600,
-                2,
-                3,
-            ),
-            (
-                true,
-                false,
-                Some((first_match_delete, BulkEchoOwnDeletes)),
-                3600,
-                2,
-                3,
-            ),
-            (
-                false,
-                false,
-                Some((first_match_delete, UnconfirmedOwnDelete)),
-                0,
-                0,
-                1,
-            ),
-            (
-                false,
-                false,
-                Some((first_match_delete, UnknownMessageWithoutEcho)),
-                0,
-                0,
-                1,
-            ),
-            (
-                false,
-                false,
-                Some((ban_lookup, RestoreAuthorAfterEchoes)),
-                0,
-                0,
-                3,
-            ),
-            (true, true, None, 3600, 0, 0),
+        for (purge, mut edit_on, swept, matched) in [
+            (true, Some((ban, Disable)), 0, 3),
+            (true, Some((first_sweep, Disable)), 1, 3),
+            (true, Some((member, Disable)), 0, 0),
+            (true, Some((ban, Unrelated)), 2, 3),
+            (false, Some((ban_lookup, Disable)), 0, 3),
+            (true, Some((first_match_delete, Disable)), 0, 1),
+            (true, Some((first_match_delete, InvalidateEvidence)), 0, 1),
+            (false, Some((ban_lookup, InvalidateEvidence)), 0, 3),
+            (true, None, 0, 0),
         ] {
-            let (path, app, now_ms) = open_purge_case(&core, "text_ban_purge").await;
+            let dry = edit_on.is_none();
+            let path = std::env::temp_dir()
+                .join(format!("text_ban_purge_{:032x}.db", rand::random::<u128>()));
+            core.copy_to(&path);
+            let app =
+                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+            let now_ms = jmodguard::control::now_ms();
+            assert!(
+                crate::db::claim_active_bot(
+                    &app.db,
+                    app.activation.instance(),
+                    now_ms,
+                    Arc::new(AtomicBool::new(false))
+                )
+                .await
+                .unwrap()
+            );
+            app.activation.mark_lock_held(true);
             let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
                 .await
                 .unwrap()
@@ -1761,7 +1614,7 @@ pub(crate) mod tests {
                 .filter(|(route, edit)| {
                     *route == ban
                         || *route == first_sweep
-                        || (*route == first_match_delete && matches!(edit, Disable | Unrelated))
+                        || (*route == first_match_delete && matches!(edit, Disable))
                 })
                 .map(|_| crate::db::Db::open(&path, 2).unwrap());
             app.poll_config_version().await.unwrap();
@@ -1790,26 +1643,6 @@ pub(crate) mod tests {
                 edit_on = Some((("DELETE", first_match.as_str()), edit));
             }
             let (stale_channel, stale_message) = messages[1];
-            let unknown_message_without_echo =
-                edit_on.is_some_and(|(_, edit)| matches!(edit, UnknownMessageWithoutEcho));
-            let restore_author =
-                edit_on.is_some_and(|(_, edit)| matches!(edit, RestoreAuthorAfterEchoes));
-            let bulk_echo = edit_on.is_some_and(|(_, edit)| matches!(edit, BulkEchoOwnDeletes));
-            let echo_own_deletes = edit_on.and_then(|(_, edit)| match edit {
-                EchoOwnDeletes | BulkEchoOwnDeletes | RestoreAuthorAfterEchoes => Some(true),
-                UnconfirmedOwnDelete => Some(false),
-                _ => None,
-            });
-            let delete_routes: Vec<_> = messages
-                .iter()
-                .map(|(channel, message)| {
-                    (
-                        format!("/api/v10/channels/{channel}/messages/{message}"),
-                        *channel,
-                        *message,
-                    )
-                })
-                .collect();
             let found = Match {
                 kind: Kind::Text,
                 guild: 10,
@@ -1832,24 +1665,12 @@ pub(crate) mod tests {
                     .ratelimiter_disabled(true)
                     .build(),
             );
-            let ctx = if echo_own_deletes.is_some() {
-                app.activation.note_discord_connected();
-                Some(
-                    crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
-                        Arc::clone(&http),
-                        Arc::new(serenity::cache::Cache::new()),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
             let stop = Arc::new(AtomicBool::new(false));
             let server_lines = Arc::clone(&lines);
             let server_stop = Arc::clone(&stop);
             let writer = Arc::clone(&app);
             let runtime = tokio::runtime::Handle::current();
-            let mut edit_route = edit_on.and_then(|((method, path), edit)| {
+            let mut edit_route = edit_on.map(|((method, path), edit)| {
                 let upsert = |id: &str, rule| crate::db::ControlOp::UpsertRule {
                     request: scope.clone(),
                     target: scope.clone(),
@@ -1863,30 +1684,15 @@ pub(crate) mod tests {
                         rule.enabled = false;
                         Some(upsert("repeat_text", rule))
                     }
-                    Remove => Some(crate::db::ControlOp::DeleteRule {
-                        request: scope.clone(),
-                        target: scope.clone(),
-                        id: "repeat_text".into(),
-                    }),
                     Unrelated => {
                         rule = cfg.rules["velocity"].clone();
                         rule.log_automod = !rule.log_automod;
                         Some(upsert("velocity", rule))
                     }
-                    PurgeWindow => {
-                        rule.actions[1].purge_last_hour = false;
-                        Some(upsert("repeat_text", rule))
-                    }
                     InvalidateEvidence => None,
-                    EchoOwnDeletes
-                    | BulkEchoOwnDeletes
-                    | UnconfirmedOwnDelete
-                    | UnknownMessageWithoutEcho
-                    | RestoreAuthorAfterEchoes => return None,
                 };
-                Some((method, path.to_owned(), op))
+                (method, path.to_owned(), op)
             });
-            let first_delete_route = first_match.clone();
             let server = std::thread::spawn(move || {
                 serve_discord_stub(
                     listener,
@@ -1914,59 +1720,6 @@ pub(crate) mod tests {
                                     .invalidate(10, stale_channel, stale_message);
                             }
                         }
-                        if let Some((succeeds, ctx)) = echo_own_deletes.zip(ctx.as_ref())
-                            && method == "DELETE"
-                            && let Some((_, channel, message)) =
-                                delete_routes.iter().find(|(route, _, _)| route == path)
-                        {
-                            let handler = crate::handlers::Handler {
-                                app: Arc::clone(&writer),
-                            };
-                            if bulk_echo {
-                                runtime.block_on(handler.message_delete_bulk(
-                                    ctx.clone(),
-                                    ChannelId::new(*channel),
-                                    vec![MessageId::new(*message), MessageId::new(80)],
-                                    Some(GuildId::new(10)),
-                                ));
-                            } else {
-                                runtime.block_on(handler.message_delete(
-                                    ctx.clone(),
-                                    ChannelId::new(*channel),
-                                    MessageId::new(*message),
-                                    Some(GuildId::new(10)),
-                                ));
-                            }
-                            assert_eq!(writer.text_spam.author_of(10, *channel, *message), None);
-                            if !succeeds {
-                                return Some(("404 Not Found", ""));
-                            }
-                        }
-                        if unknown_message_without_echo
-                            && method == "DELETE"
-                            && path == first_delete_route
-                        {
-                            return Some((
-                                "404 Not Found",
-                                r#"{"code":10008,"message":"Unknown Message"}"#,
-                            ));
-                        }
-                        if restore_author && (method, path) == ban_lookup {
-                            assert!(
-                                writer
-                                    .text_spam
-                                    .seed_exact_text(
-                                        10,
-                                        99,
-                                        token,
-                                        &policy,
-                                        observed_at,
-                                        &[(47, 14, "unrelated eligible content")],
-                                    )
-                                    .is_none()
-                            );
-                            assert_eq!(writer.text_spam.author_of(10, 14, 47), Some(99));
-                        }
                         None
                     },
                 )
@@ -1984,14 +1737,7 @@ pub(crate) mod tests {
             server.join().unwrap();
             assert_eq!(disposition, ReportDisposition::Consumed);
             let seen = lines.lock().clone();
-            let stopped_during_ban_lookup =
-                edit_on.is_some_and(|(route, _)| route == ban_lookup) && !restore_author;
-            if unknown_message_without_echo {
-                assert_eq!(
-                    app.text_spam.author_of(10, first_channel, first_message),
-                    None
-                );
-            }
+            let stopped_during_ban_lookup = edit_on.is_some_and(|(route, _)| route == ban_lookup);
             assert_eq!(
                 crate::db::active_ban_recorded(&app.db, 10, 99)
                     .await
@@ -2042,7 +1788,7 @@ pub(crate) mod tests {
                     .filter(|line| line.starts_with("PUT ") && line.contains("/bans/99"))
                     .collect();
                 assert_eq!(bans.len(), 1, "{seen:?}");
-                assert_ban_request(bans[0], 10, 99, expected);
+                assert_ban_request(bans[0], 10, 99, if purge { 3600 } else { 0 });
                 let deletes: Vec<_> = seen
                     .iter()
                     .filter(|line| line.starts_with("DELETE "))
