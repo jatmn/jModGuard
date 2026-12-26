@@ -1901,17 +1901,4 @@ impl AutomodDeleteMarkAccess {
             .lock()
             .take_stored_retained(guild, channel, message, Instant::now())
     }
-
-    #[cfg(test)]
-    pub(crate) fn bulk_log_contains(&self, guild: u64, channel: u64, message: u64) -> bool {
-        self.inner
-            .lock()
-            .bulk_logs
-            .contains_key(&(guild, channel, message))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prune_at(&self, now: Instant) {
-        self.inner.lock().prune(now);
-    }
 }
