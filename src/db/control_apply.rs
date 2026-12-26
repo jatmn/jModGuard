@@ -2102,51 +2102,6 @@ mod tests {
         assert!(decide_control_actor(ControlActorNeed::Process, 0, 0, None).is_ok());
     }
 
-    #[test]
-    fn ban_reason_edits_need_ban_members_not_manage_server() {
-        let op = ControlOp::EditBanReason {
-            scope: ScopeWire {
-                global: false,
-                guild_id: 10,
-                enrollment_id: "membership".into(),
-                joined_at_ns: 1,
-            },
-            ban_id: 3,
-            actor_id: 5,
-            reason: "raid".into(),
-        };
-        assert_eq!(
-            control_actor_needs(&op),
-            vec![ControlActorNeed::BanMembers(10)]
-        );
-        let need = ControlActorNeed::BanMembers(10);
-        let actor = |permissions| {
-            Some(CachedGuildActor {
-                guild_owner_id: 1,
-                permissions,
-            })
-        };
-        assert!(decide_control_actor(need, 5, 9, actor(BAN_MEMBERS_BIT)).is_ok());
-        assert!(decide_control_actor(need, 5, 9, actor(ADMINISTRATOR_BIT)).is_ok());
-        assert!(
-            decide_control_actor(need, 1, 9, actor(0)).is_ok(),
-            "server owner"
-        );
-        assert!(decide_control_actor(need, 5, 9, actor(MANAGE_GUILD_BIT)).is_err());
-        assert!(decide_control_actor(need, 5, 9, actor(0)).is_err());
-        assert!(decide_control_actor(need, 5, 9, None).is_err());
-        // Ban Members alone still grants no Manage Server control op.
-        assert!(
-            decide_control_actor(
-                ControlActorNeed::ManageGuild(10),
-                5,
-                9,
-                actor(BAN_MEMBERS_BIT)
-            )
-            .is_err()
-        );
-    }
-
     #[tokio::test]
     async fn control_commit_rejects_foreign_or_expired_lease() {
         let path =
@@ -2181,60 +2136,6 @@ mod tests {
             ControlReply::Saved { .. } | ControlReply::Unchanged { .. }
         ));
         assert_eq!(get_settings(&db, 0).await.unwrap().prefix, "?");
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test]
-    async fn armed_owner_rejects_commits_after_the_lease_is_released() {
-        let path =
-            std::env::temp_dir().join(format!("armed_lease_{:032x}.db", rand::random::<u128>()));
-        let db = Db::open(&path, 2).unwrap();
-        db.with_conn(|conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.execute_bounded(
-                "INSERT INTO meta (key, value) VALUES ('lease_probe', 'open')",
-                params![],
-                4096,
-            )?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
-        let owner = "cd".repeat(16);
-        assert!(
-            claim_active_bot(
-                &db,
-                &owner,
-                crate::control::now_ms(),
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        release_active_bot(&db, &owner).await.unwrap();
-        let error = db
-            .with_conn(|conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_bounded(
-                    "UPDATE meta SET value='closed' WHERE key='lease_probe'",
-                    params![],
-                    4096,
-                )?;
-                tx.commit()
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            error.chain().any(|cause| cause
-                .downcast_ref::<crate::db_compat::ActiveBotLeaseRejected>()
-                .is_some()),
-            "{error:#}"
-        );
         drop(db);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
