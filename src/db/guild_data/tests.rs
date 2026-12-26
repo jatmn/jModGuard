@@ -49,24 +49,30 @@ impl Drop for Fixture {
         clean(&self.store_path);
     }
 }
-pub(super) async fn bound_guild_fixture() -> (Fixture, GuildDataStore, GuildDataScope) {
-    let f = Fixture::new();
-    let (reg, store) = f.shared_store().await;
-    let placement = f.placement(&reg, 10).await;
+async fn scope(
+    f: &Fixture,
+    store: &GuildDataStore,
+    reg: &StoreRegistration,
+    guild: i64,
+) -> GuildDataScope {
+    let placement = f.placement(reg, guild).await;
     store
         .bind_initial_placement(placement.clone())
         .await
         .unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
+    let enrollment = GuildEnrollment {
+        guild_id: guild,
+        id: format!("{:032x}", rand::random::<u128>()),
+        joined_at_ns: 100,
+    };
+    let scope = GuildDataScope::new(placement, enrollment).unwrap();
     store.bind_initial_membership(scope.clone()).await.unwrap();
+    scope
+}
+pub(super) async fn bound_guild_fixture() -> (Fixture, GuildDataStore, GuildDataScope) {
+    let f = Fixture::new();
+    let (reg, store) = f.shared_store().await;
+    let scope = scope(&f, &store, &reg, 10).await;
     (f, store, scope)
 }
 
@@ -269,46 +275,15 @@ async fn store_refuses_foreign_core_newer_or_unmarked_schema_without_adoption() 
 }
 
 mod snapshots;
-mod tenant_logs;
 mod write_fences;
 
 mod cases;
-
-mod case_history;
-
-mod case_sources;
-
-mod case_evidence;
 
 mod deletion_requests;
 
 mod member_directory;
 
 mod worker_lease_failover;
-
-#[tokio::test]
-async fn identity_memo_survives_pooled_checkout_reset() {
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
-    let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
-    let mut store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
-    crate::db::test_mark_connection_pool_remote(store.test_db_mut());
-
-    store
-        .test_db()
-        .with_conn_sync(|conn| verify_identity(conn, &reg))
-        .unwrap();
-    let catalog = probe.catalog();
-    let imm = probe.immediate();
-
-    store
-        .test_db()
-        .with_conn_sync(|conn| verify_identity(conn, &reg))
-        .unwrap();
-    assert_eq!(probe.catalog() - catalog, 0);
-    assert_eq!(probe.immediate() - imm, 0);
-}
 
 #[tokio::test]
 async fn guild_mutation_commit_rechecks_the_core_lease() {

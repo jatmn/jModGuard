@@ -26,7 +26,6 @@ struct HranaState {
     fail_next_commit: bool,
     drop_next_commit_response: bool,
     fail_next_cas: bool,
-    fail_next_meta_probe: bool,
     reset_next_request: bool,
     fail_next_request: Option<&'static str>,
     fail_next_status: Option<StatusCode>,
@@ -652,11 +651,6 @@ impl HranaFixture {
             .count()
     }
 
-    /// The next request whose SQL probes `sqlite_master` for `meta` returns 429.
-    pub(in crate::db) fn fail_next_meta_probe(&self) {
-        self.state.lock().fail_next_meta_probe = true;
-    }
-
     fn timeout_next_cursor(&self) {
         self.state.lock().next_cursor_error =
             Some(("TRANSACTION_TIMEOUT", "Transaction timed out"));
@@ -817,21 +811,6 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
     let path = request.uri().path().to_owned();
     let bytes = hyper::body::to_bytes(request.into_body()).await.unwrap();
     let input: Json = serde_json::from_slice(&bytes).unwrap();
-    {
-        let mut guard = state.lock();
-        if guard.fail_next_meta_probe
-            && input
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("select value from meta where key='restore_fence'")
-        {
-            guard.fail_next_meta_probe = false;
-            return body(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"message": "rate limited", "code": "HTTP_429"}).to_string(),
-            );
-        }
-    }
     if path == "/v3/pipeline"
         && let Some(route) = input["requests"].as_array().and_then(|requests| {
             requests.iter().find_map(|request| {

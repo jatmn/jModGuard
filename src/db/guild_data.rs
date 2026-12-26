@@ -441,15 +441,6 @@ mod store_access {
             &self.db
         }
 
-        #[cfg(test)]
-        pub(super) fn test_db_mut(&mut self) -> &mut Db {
-            &mut self.db
-        }
-
-        pub(super) fn db_path(&self) -> &std::path::Path {
-            self.db.path()
-        }
-
         pub fn capacity_runtime_status(&self) -> crate::db::CapacityRuntimeStatus {
             self.db.capacity_runtime_status()
         }

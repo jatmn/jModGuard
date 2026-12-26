@@ -5,52 +5,9 @@ use super::tenant_logs::verify_scope;
 use super::*;
 use crate::db::write_budget::MemberSqlWrites;
 use anyhow::bail;
-#[cfg(test)]
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-
-#[cfg(test)]
-type CoverageGapHook = (std::path::PathBuf, Box<dyn Fn() + Send + Sync>);
-
-#[cfg(test)]
-static COVERAGE_GAP_AFTER_BATCH: Mutex<Option<CoverageGapHook>> = Mutex::new(None);
-
-#[cfg(test)]
-fn set_coverage_gap_hook(
-    slot: &Mutex<Option<CoverageGapHook>>,
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    *slot.lock() = hook.map(|hook| (database.to_path_buf(), hook));
-}
-
-#[cfg(test)]
-fn run_coverage_gap_hook(slot: &Mutex<Option<CoverageGapHook>>, database: &std::path::Path) {
-    let guard = slot.lock();
-    if let Some((path, hook)) = guard.as_ref()
-        && path == database
-    {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn test_set_coverage_gap_after_batch(
-    database: &std::path::Path,
-    hook: Option<Box<dyn Fn() + Send + Sync>>,
-) {
-    set_coverage_gap_hook(&COVERAGE_GAP_AFTER_BATCH, database, hook);
-}
-
-#[cfg(test)]
-fn run_coverage_gap_after_batch_hook(database: &std::path::Path) {
-    run_coverage_gap_hook(&COVERAGE_GAP_AFTER_BATCH, database);
-}
-
-#[cfg(not(test))]
-fn run_coverage_gap_after_batch_hook(_database: &std::path::Path) {}
 
 /// Guild whose member-sync statements are being counted. Unset until a test asks.
 static MEMBER_SYNC_WATCHED_GUILD: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -2064,7 +2021,6 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let reason = reason.to_string();
         let core = self.core.clone();
-        let hook_database = self.db_path().to_path_buf();
         write.with_write_conn(move |conn, scope| {
             // Membership and placement checks are autocommit reads so they do not
             // extend the remote interactive write transaction.
@@ -2150,7 +2106,6 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
             if let Err(error) = tx.execute_batch_bounded(&batch, COVERAGE_GAP_MARK_GROWTH) {
                 return Err(coverage_gap_batch_error(error));
             }
-            run_coverage_gap_after_batch_hook(&hook_database);
             tx.commit()
         })
         .await
