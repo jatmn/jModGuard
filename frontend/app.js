@@ -616,7 +616,8 @@ async function switchGuild(guildId) {
   state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : "analytics");
   pendingCase = null;
   writeWorkspaceLocation(workspaceQuery(), true);
-  await showWorkspacePage(previousGuild, previousTab);
+  // Awaiting the load would keep the page busy, which rejects Back until it ends.
+  void showWorkspacePage(previousGuild, previousTab);
 }
 
 /**

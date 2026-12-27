@@ -24,13 +24,15 @@ test('browser Back and Forward restore workspace pages, servers and case links',
     { id: '200000000000000002', name: 'First server' },
     { id: '200000000000000003', name: 'Second server' },
   ];
+  let secondConfig = Promise.resolve();
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json, res) => {
     if (url.pathname === '/before-workspace') {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<title>Before workspace</title>');
     } else if (url.pathname.endsWith('/config')) {
-      json({ enrollment_id: 'e1', settings: { prefix: '!' }, global_settings: { prefix: '!' },
-        rules: [], commands: [], log_channels: [], badwords: [] });
+      const ready = url.pathname.includes(guilds[1].id) ? secondConfig : Promise.resolve();
+      void ready.then(() => json({ enrollment_id: 'e1', settings: { prefix: '!' }, global_settings: { prefix: '!' },
+        rules: [], commands: [], log_channels: [], badwords: [] }));
     } else if (url.pathname.endsWith('/cases')) {
       json({ cases: [CASE_ID], summaries: { [CASE_ID]: caseRecord() } });
     } else if (url.pathname.endsWith(`/cases/${CASE_ID}`)) {
@@ -117,11 +119,14 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await wait(`${dialog} && ${caseQuery}`, 'Back from the list reopens the explicitly closed case');
   await read('history.forward()');
   await wait(`!${dialog} && !${query('case')}`, 'Forward returns to the list after an explicit Close');
+  const held = Promise.withResolvers();
+  secondConfig = held.promise;
   await click('[aria-label="Second server"]');
   const secondGuildQuery = `${query('guild')} === '${guilds[1].id}'`;
   await wait(`${secondGuildQuery} && ${page('command')} && !${query('q')}`, 'the new server opens without the Cases filter');
   await read('history.back()');
-  await wait(`${query('guild')} === '${guilds[0].id}' && ${search}?.value === 'lookup'`, 'Back restores the previous server and its filter');
+  await wait(`${query('guild')} === '${guilds[0].id}' && ${search}?.value === 'lookup'`, 'Back restores the previous server and its filter while the next one is still loading');
+  held.resolve();
   await read('history.forward()');
   await wait(secondGuildQuery, 'Forward restores the second server');
 
