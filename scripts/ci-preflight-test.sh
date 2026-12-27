@@ -27,9 +27,11 @@ esac
 SH
 cat >"$fixture/bin/cargo" <<'SH'
 #!/bin/bash
-case "$1 $2" in
-  'nextest run') if [ "$3" = --help ]; then echo --config-file; else exit "${NEXTEST_RC:-0}"; fi ;;
-  'update --workspace') exit "${UPDATE_RC:-0}" ;;
+case "$*" in
+  'nextest run --help') echo --config-file ;;
+  'nextest run --locked '*' --no-default-features'*) exit "${NEXTEST_RC:-0}" ;;
+  'update --workspace --locked') exit "${UPDATE_RC:-0}" ;;
+  nextest*|update*) exit 2 ;;
 esac
 SH
 chmod +x "$fixture/bin/"*
@@ -49,6 +51,18 @@ expect_exit 73 supply-chain UPDATE_RC=73
 shards=(JMODGUARD_FRONTEND_MODE=state "JMODGUARD_FRONTEND_STATE_SHARD_LIST=1/2,2/2")
 expect_exit 0 frontend "${shards[@]}"
 expect_exit 9 frontend "${shards[@]}" FAIL_SHARD=1/2
+
+# A downloaded tool with the wrong checksum must not be installed.
+tar -czf "$fixture/tool.tgz" -C "$fixture/bin" cargo
+# shellcheck source=scripts/ci-ensure-cargo-tool.sh
+source "$root/scripts/ci-ensure-cargo-tool.sh"
+rc=0
+download_and_extract_prebuilt_cargo_tool cargo tool 1.0 "$fixture/tools" "file://$fixture/tool.tgz" \
+  "$(printf '%064d' 0)" cargo >"$fixture/download.log" 2>&1 || rc=$?
+if [ "$rc" -ne 1 ] || [ -e "$fixture/tools/bin/cargo" ]; then
+  cat "$fixture/download.log" >&2
+  fail "wrong checksum: expected exit 1 and no install, got $rc"
+fi
 
 bash "$root/scripts/ci-preflight.sh" --audit-expiry-self-check
 echo 'ci-preflight test: ok'

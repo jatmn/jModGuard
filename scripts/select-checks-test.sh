@@ -40,6 +40,7 @@ src/db.rs|$shared
 migrations/guild/0016_baseline.sql|$shared
 src/types.rs|$shared frontend
 crates/api/src/lib.rs|contracts fmt dylint $api $integration boundaries supply-chain
+crates/api/src/web/template_preview_cases.json|contracts frontend fmt dylint $api $integration boundaries supply-chain
 crates/bot/src/main.rs|contracts fmt dylint $bot $api $updater $integration boundaries supply-chain remote-database
 crates/runtime/src/lib.rs|contracts fmt dylint $runtime $core $integration boundaries supply-chain
 crates/updater/src/lib.rs|contracts fmt dylint $updater $api api-build $bot bot-build boundaries supply-chain
