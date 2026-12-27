@@ -477,27 +477,7 @@ export function checkMakefileScripts(root) {
 }
 
 /**
- * Eval 4: Frontend strict TypeScript coverage stays at 100% (no unchecked allowlist entries).
- * @param {string} root
- */
-export function checkFrontendStrictTsComplete(root) {
-  const text = readIfExists(path.join(root, "scripts/frontend-api-contract-test.mjs"));
-  if (text === null) {
-    return { pass: false, details: ["missing scripts/frontend-api-contract-test.mjs"] };
-  }
-  const match = text.match(/const ALLOWED_UNCHECKED_FRONTEND_JS\s*=\s*(?:\/\*\*[^*]*\*\/\s*)?\(\s*\[([\s\S]*?)\]\s*\)|const ALLOWED_UNCHECKED_FRONTEND_JS\s*=\s*\[([\s\S]*?)\]/);
-  if (!match) {
-    return { pass: false, details: ["could not locate ALLOWED_UNCHECKED_FRONTEND_JS in scripts/frontend-api-contract-test.mjs"] };
-  }
-  const body = (match[1] ?? match[2] ?? "").trim();
-  if (body.length > 0) {
-    return { pass: false, details: [`ALLOWED_UNCHECKED_FRONTEND_JS is non-empty: [${body}]`] };
-  }
-  return { pass: true, details: ["ALLOWED_UNCHECKED_FRONTEND_JS is empty (100% strict TS coverage)"] };
-}
-
-/**
- * Eval 5: Workspace clippy.toml actively bans std::sync locks and zero
+ * Eval 4: Workspace clippy.toml actively bans std::sync locks and zero
  * `#[allow(clippy::too_many_arguments)]` suppressions exist under src/ or crates/.
  * @param {string} root
  */
@@ -562,7 +542,7 @@ function hasActiveRustTestFn(strippedSource, fnName) {
 }
 
 /**
- * Eval 6: Every Z3 `.smt2` model under tests/models/ (recursively) is registered in
+ * Eval 5: Every Z3 `.smt2` model under tests/models/ (recursively) is registered in
  * expected-verdicts.tsv and mapped to an active, non-ignored test in tests/smt_conformance.rs.
  * @param {string} root
  */
@@ -636,7 +616,7 @@ export function checkSmtConformanceRegistry(root) {
 }
 
 /**
- * Eval 7: `scripts/select-checks.sh` classifies every core repository surface without
+ * Eval 6: `scripts/select-checks.sh` classifies every core repository surface without
  * falling through to the unclassified-path wildcard.
  * @param {string} root
  */
@@ -686,7 +666,7 @@ export function checkSelectorRouting(root) {
 }
 
 /**
- * Eval 8: `.cargo/mutants.toml` targets valid files.
+ * Eval 7: `.cargo/mutants.toml` targets valid files.
  * @param {string} root
  */
 export function checkMutantsConfig(root) {
@@ -799,7 +779,7 @@ export function findBareTracingInstrumentFields(relPath, source) {
 }
 
 /**
- * Eval 9: Every `#[tracing::instrument(skip_all, fields(...))]` in src/ and crates/
+ * Eval 8: Every `#[tracing::instrument(skip_all, fields(...))]` in src/ and crates/
  * binds every field explicitly (no accidental bare `Empty` fields).
  * @param {string} root
  */
@@ -843,12 +823,6 @@ export const EVAL_CASES = [
     category: "docs-grounding",
     description: "Every script invoked by Makefile exists on disk",
     run: checkMakefileScripts,
-  },
-  {
-    id: "frontend-strict-ts-complete",
-    category: "architecture",
-    description: "ALLOWED_UNCHECKED_FRONTEND_JS remains empty (100% strict TS coverage)",
-    run: checkFrontendStrictTsComplete,
   },
   {
     id: "workspace-lock-and-arg-hygiene",

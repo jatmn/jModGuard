@@ -3,14 +3,12 @@
   "compilerOptions": {
     "lib": ["ES2024", "DOM"],
     "types": ["node"],
-    "resolveJsonModule": true,
     "paths": {
       "esbuild": ["../webui/node_modules/esbuild/lib/main.d.ts"]
     }
   },
   "include": [
     "../webui/build.mjs",
-    "../../scripts/frontend-api-contract-test.mjs",
     "../../scripts/frontend-test-loader.mjs"
   ]
 }

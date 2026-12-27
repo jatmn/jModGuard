@@ -687,13 +687,13 @@ done
 if grep -Eq 'JMODGUARD_TEST_SHARD=(1|2)/4 ' "$fixture/preflight.log"; then
   fail 'frontend state slice 3/4,4/4 must not run shards 1/4 or 2/4'
 fi
-if grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" || [ -s "$fixture/check-argv" ]; then
+if grep -Fq 'frontend-modules-test.mjs' "$fixture/preflight.log" || [ -s "$fixture/check-argv" ]; then
   fail 'JMODGUARD_FRONTEND_MODE=state must skip lint, type checks, and non-state frontend suites'
 fi
 
 # Verify JMODGUARD_FRONTEND_MODE=lint runs lint, type checks, and fast suites while skipping frontend-state-test.mjs.
 JMODGUARD_FRONTEND_MODE=lint run_fixture_preflight 26 'frontend lint mode' --only frontend
-grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" \
+grep -Fq 'frontend-modules-test.mjs' "$fixture/preflight.log" \
   || fail 'JMODGUARD_FRONTEND_MODE=lint must run fast frontend suites'
 if grep -Fq 'frontend-state-test.mjs' "$fixture/preflight.log"; then
   fail 'JMODGUARD_FRONTEND_MODE=lint must skip frontend-state-test.mjs'

@@ -58,6 +58,7 @@ export default defineConfig([
         },
         rules: {
             ...sharedRules,
+            "no-warning-comments": ["error", { terms: ["@ts-ignore", "@ts-nocheck", "@ts-expect-error"], location: "anywhere" }],
             "jmodguard/no-ad-hoc-api-error": "error",
             "jmodguard/no-app-tab": "error",
             "jmodguard/no-auth-status-substring": "error",
