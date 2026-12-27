@@ -13,9 +13,22 @@ Match the existing types and tests. Run focused verification via `Makefile` targ
 
 ## Test cost and review
 
-Aim for about 30 nonblank test and fixture lines per 100 production lines across
-the project. Reuse the existing implementation, runner and fixture. Extend a
-case before adding a suite. Preserve distinct failure coverage when consolidating.
+Test code stays at or below 30 nonblank lines per 100 production lines across the
+project. CI enforces the limit without exceptions. Only the owner changes it.
+
+Add a test only when one of these holds:
+
+- It reproduces a failure that happened in CI or on released code.
+- It guards a high-risk contract that nothing else checks: authorization, server
+  isolation, data erasure, migrations, rollback, failover, secrets, or a wrong or
+  duplicate Discord action.
+
+Most features, refactors and copy or layout changes need no new test. Do not test
+constants, static text, test helpers, cases production cannot reach, or variations
+of a case that is already covered. One check per behavior is enough.
+
+Reuse the existing implementation, runner and fixture. Extend a case before adding
+a suite, and remove a weaker test when a new one replaces it.
 For example, dashboard bans and unbans use `submitBotAction`, API handlers use
 `enqueue_action`, and the bot dispatches through `action_worker`. Test the
 selected target in the row UI and request recovery in the existing helper tests.
@@ -34,17 +47,16 @@ Explain any new implementation path or fixture that cannot reuse these owners.
 Reviewers should flag duplicate setup, unrelated test rewrites, a second path for
 an existing operation, and avoidable real waits or repeated browser and database
 startup. Cite the changed line, the existing case or helper to reuse and the
-smaller correction. For removals, identify any lost assertion. For timing claims,
-compare the same case on base and head or describe the extra work as a risk.
-Treat size warnings as prompts to inspect the diff. Never request deletion solely
-to meet a ratio.
+smaller correction. Flag tests that do not meet the rule above. Do not ask for a
+new test, or for a removed one back, unless it meets that rule. Name the recorded
+failure or the contract when you do. For timing claims, compare the same case on
+base and head or describe the extra work as a risk.
 
 When monitoring a PR, treat a **CHANGES REQUESTED** test cost report from
 `github-actions[bot]` for the current head as blocking. Check the latest report,
-open reviews and required CI after each edit. Preserve distinct assertions and
-consolidate duplication or supply the specific missing `Test cost:` reason.
+open reviews and required CI after each edit. Remove low-value or duplicate tests
+first. Supply a `Test cost:` reason only for a test that meets the rule above.
 Wait for the request to clear and CI to pass before declaring the PR ready.
-Advisory findings require inspection and never authorize deleting coverage.
 
 Run `node scripts/check-test-flakes.mjs cost` for the change estimate. Follow
-[the PR rules](docs/CI.md#test-cost) and report distinct failures and timing evidence.
+[the PR rules](docs/CI.md#test-cost).
