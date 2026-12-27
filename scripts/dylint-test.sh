@@ -168,15 +168,20 @@ lib_args=()
 for name in "${lib_names[@]}"; do
   lib_args+=(--lib-path "${lib_key%/key.txt}/lib$name$lib_suffix")
 done
+cached_lint="cargo dylint --no-metadata ${lib_args[*]} --fail-on-no-libraries --lib-path ${local_key%/key.txt}/libtest_flake$lib_suffix $lint_args"
 run dylint.sh JMODGUARD_DYLINT_RUN_FIXTURES=0 JMODGUARD_DYLINT_PACKAGES='jmodguard-api jmodguard-bot' \
   || fail 'the cached run failed'
 expect_calls 'cached run' <<CALLS
-cargo dylint --no-metadata ${lib_args[*]} --fail-on-no-libraries --lib-path ${local_key%/key.txt}/libtest_flake$lib_suffix $lint_args -p jmodguard-api -p jmodguard-bot
+$cached_lint -p jmodguard-api -p jmodguard-bot
 node rust
 CALLS
 # A full run must still prove the lints on their fixtures.
 run dylint.sh JMODGUARD_DYLINT_RUN_FIXTURES=1 || fail 'the full cached run failed'
-[ "$(head -n 1 "$calls")" = 'node rust-fixture' ] || fail 'a full cached run skipped the lint fixtures'
+expect_calls 'full cached run' <<CALLS
+node rust-fixture
+$cached_lint --workspace
+node rust
+CALLS
 
 # Libraries built for another key must not decide this run.
 echo stale >"$lib_key"
