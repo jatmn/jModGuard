@@ -33,7 +33,7 @@ The strict TypeScript checks use the checker shipped with the pinned Bun runtime
 
 ## Dependency updates
 
-- `.github/dependabot.yml` schedules weekly grouped minor/patch updates for Cargo and `tools/eslint` Bun (major updates remain separate, up to five open version-update PRs per ecosystem). `bash scripts/dependabot-config-test.sh` guards this YAML and the operator-copy contract.
+- `.github/dependabot.yml` schedules weekly grouped minor/patch updates for Cargo and `tools/eslint` Bun (major updates remain separate, up to five open version-update PRs per ecosystem).
 - Manual Rust dependency pins, revisit triggers (including Chrono, Serenity/reqwest, `tokio-tungstenite`, `libsql-sqlite3-parser`, and `h2`), and Docker builder/runtime digest alignment live in **[docs/DEPENDENCY-PINS.md](docs/DEPENDENCY-PINS.md)** (and base-image rollout rules in **[docs/BUNNY-UPDATES.md](docs/BUNNY-UPDATES.md)**).
 - Dependabot version updates run as **Actions → Dependabot Updates** dynamic workflows (`dynamic/dependabot/dependabot-updates`), not `.github/workflows` files. A missing Insights update log does not mean the schedule is idle: if a job stays **queued** on a `dependabot` label and is **cancelled** at 24 hours, no runner matched.
 - Keep **Settings → Advanced Security → Dependabot on self-hosted runners** **disabled** so standard GitHub-hosted runners execute the job. This repository has no GitHub Actions self-hosted runners; CI uses standard GitHub-hosted runners. Keep Dependabot alerts and security updates enabled under **Settings → Advanced Security → Dependabot**.

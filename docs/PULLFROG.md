@@ -102,9 +102,8 @@ bash scripts/ci-preflight.sh --only pullfrog --only contracts
 ```
 
 These are the groups CI selects for the Pullfrog workflow and helper. They
-include `scripts/pullfrog-command-check.test.mjs` and
-`scripts/dependabot-config-test.sh`; the full suite is not needed for a
-Pullfrog-only change.
+include `scripts/pullfrog-command-check.test.mjs`; the full suite is not needed
+for a Pullfrog-only change.
 
 ## Reviewing test cost
 

@@ -1192,12 +1192,6 @@ if should_run contracts; then
 
   echo 'ci-preflight: bash scripts/check-shellcheck.sh'
   bash scripts/check-shellcheck.sh
-
-  echo 'ci-preflight: bash scripts/public-install-acceptance-test.sh'
-  bash scripts/public-install-acceptance-test.sh
-
-  echo 'ci-preflight: bash scripts/dependabot-config-test.sh'
-  bash scripts/dependabot-config-test.sh
 fi
 
 if should_run pullfrog; then

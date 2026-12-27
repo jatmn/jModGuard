@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by scripts/ci-preflight.sh and scripts/ci-preflight-test.sh.
+# Sourced by scripts/ci-preflight.sh.
 if [ -z "${JMODGUARD_CI_PREFIX:-}" ]; then
   if [ -n "${HOME:-}" ]; then
     JMODGUARD_CI_PREFIX="$HOME/.cache/jmodguard-ci"
