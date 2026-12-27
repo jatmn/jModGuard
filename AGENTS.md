@@ -14,8 +14,7 @@ Match the existing types and tests. Run focused verification via `Makefile` targ
 ## Test cost and review
 
 Test code stays at or below 30 nonblank lines per 100 production lines across the
-project. CI enforces the limit. Never add the `test-limit-exception` label: only
-the owner does.
+project. CI enforces the limit without exceptions. Only the owner changes it.
 
 Add a test only when one of these holds:
 
