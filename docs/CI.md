@@ -166,7 +166,7 @@ see [Local validation](../development.md#local-validation). CI/build-control cha
 still require a full local preflight. Optional hooks check staged whitespace at
 commit and lightweight contracts at push, without repeating the full suite.
 The `runner-tests` group in the quick job also runs the real-Cargo timeout-runner
-and tool-installer regressions. Those exercises use the runner scripts and the
+and preflight failure checks. Those exercises use the runner scripts and the
 Rust toolchain pin. The ordinary integration suite runs the two
 in-process smoke cases; the post-build smoke invocation runs only the ignored
 executable case, so each case runs once. Separate `bash scripts/ci-remote-database.sh` starts disposable

@@ -43,7 +43,7 @@ set -euo pipefail
 printf 'docker %s\n' "$*" >>"$TRACE"
 fault() { [[ " $FAULT " == *" $1 "* ]]; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
-[[ "$1" != buildx || -z "${JMODGUARD_UPDATE_SIGNING_KEY:-}${JMODGUARD_UPDATE_SIGNING_PASSWORD:-}" ]] || die 'signing secrets reached docker'
+[[ "$1" != buildx || -z "${JMODGUARD_UPDATE_SIGNING_KEY:-}${JMODGUARD_UPDATE_SIGNING_PASSWORD:-}${COSIGN_PASSWORD:-}" ]] || die 'signing secrets reached docker'
 logged_in() { [[ -s "${DOCKER_CONFIG:-/nonexistent}/token" ]] || die 'unauthorized: log in first'; }
 case "$1 ${2:-} ${3:-}" in
   'login '*)

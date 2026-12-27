@@ -150,8 +150,7 @@ all_rust() {
 
 # Root data is consumed by bot, API, updater and integration tests. Runtime
 # deliberately does not import it.
-# publish-tests and bootstrap stay out too. Every all_rust group this function
-# does not add must stay listed in select-checks-test.sh core_omits.
+# publish-tests and bootstrap stay out too.
 core_consumers() {
   add_api
   add_bot
@@ -247,12 +246,12 @@ classify() {
       return
       ;;
     scripts/ci-frontend-node-timeout.sh|scripts/ci-slow-tests.mjs)
-      # Shared minimum for frontend --test-timeout gating and its runner self-test.
+      # Preflight reads both when it starts the frontend tests.
       add frontend
       add runner-tests
       return
       ;;
-    scripts/ci-cargo-log.sh|scripts/ci-preflight-test.sh|scripts/ci-preflight-node-test-files.txt|scripts/ci-run-timed-cargo-test.sh|scripts/ci-timed-cargo-test.sh)
+    scripts/ci-cargo-log.sh|scripts/ci-preflight-test.sh|scripts/ci-run-timed-cargo-test.sh|scripts/ci-timed-cargo-test.sh)
       add runner-tests
       return
       ;;
@@ -313,7 +312,7 @@ classify() {
       add boundaries
       return
       ;;
-    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|scripts/check-shellcheck.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh|.cargo/mutants.toml|tools/agent-evals/*)
+    scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|scripts/check-shellcheck.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh|.cargo/mutants.toml|tools/agent-evals/*)
       add contracts
       return
       ;;
