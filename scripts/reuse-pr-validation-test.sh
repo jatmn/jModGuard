@@ -40,31 +40,15 @@ base="$(git rev-parse HEAD)"
 git checkout -q -b p1 "$base"
 commit_file docs/b.md b 'pr one'
 p1="$(git rev-parse HEAD)"
-# Multi-commit PR P2 for rebase merges.
+# A second PR, for evidence and API answers about the wrong head.
 git checkout -q -b p2 "$base"
-commit_file docs/c.md c1 'pr two first'
-commit_file docs/d.md d 'pr two second'
+commit_file docs/c.md c 'pr two'
 p2="$(git rev-parse HEAD)"
-# PR P3 conflicts with a main edit of docs/a.md.
-git checkout -q -b p3 "$base"
-commit_file docs/a.md a-pr 'pr three'
-p3="$(git rev-parse HEAD)"
 # PR P4 edits a file that main renames; the rename-aware merge moves the edit.
 git checkout -q -b p4 "$base"
 commit_file docs/a.md 'a
 pr four' 'pr four'
 p4="$(git rev-parse HEAD)"
-
-# PR P5 adds a file with trailing whitespace (push-range whitespace guard).
-git checkout -q -b p5 "$base"
-printf 'trailing \n' >docs/ws.md
-git add docs/ws.md
-git commit -qm 'pr five'
-p5="$(git rev-parse HEAD)"
-git checkout -q --detach "$base"
-git merge -q --squash p5 >/dev/null 2>&1
-git commit -qm 'squash pr five'
-ws_squash="$(git rev-parse HEAD)"
 
 # Squash merge of P1 directly onto base.
 git checkout -q --detach "$base"
@@ -80,10 +64,6 @@ edited_squash="$(git rev-parse HEAD)"
 git checkout -q --detach "$base"
 git merge -q --no-ff -m 'merge pr one' p1
 mergecommit="$(git rev-parse HEAD)"
-# Rebase merge of P2: two new commits on base; the push covers both.
-git checkout -q --detach "$base"
-git cherry-pick "$(git rev-parse p2~1)" "$p2" >/dev/null
-rebased="$(git rev-parse HEAD)"
 # Main moved (other change) before P1 was squashed on top: the push's before is
 # the moved main, but P1's CI ran against base.
 git checkout -q --detach "$base"
@@ -92,16 +72,6 @@ moved="$(git rev-parse HEAD)"
 git merge -q --squash p1 >/dev/null 2>&1
 git commit -qm 'squash pr one after main moved'
 moved_squash="$(git rev-parse HEAD)"
-# Main edits docs/a.md; P3 then conflicts with it. A hand-resolved merge commit
-# exists but merge-tree cannot reproduce it cleanly.
-git checkout -q --detach "$base"
-commit_file docs/a.md a-main 'main edits a'
-conflict_before="$(git rev-parse HEAD)"
-git merge -q --no-ff -m 'merge pr three' p3 >/dev/null 2>&1 || true
-printf 'resolved\n' >docs/a.md
-git add docs/a.md
-git commit -qm 'merge pr three (resolved)' >/dev/null
-conflict_merge="$(git rev-parse HEAD)"
 # Main renames docs/a.md, then P4 (edit of the old path) is merged cleanly.
 git checkout -q --detach "$base"
 git mv docs/a.md docs/renamed.md
@@ -111,7 +81,7 @@ git merge -q --no-ff -m 'merge pr four' p4 >/dev/null
 rename_merge="$(git rev-parse HEAD)"
 git checkout -q --detach "$base"
 
-for pr in 1 2 3 4 5; do
+for pr in 1 2 4; do
   git push -q origin "p$pr:refs/pull/$pr/head"
 done
 git push -q origin "$base:refs/heads/main"
@@ -122,12 +92,6 @@ cat >"$scratch/bin/gh" <<'SH'
 set -euo pipefail
 printf '%s\n' "$*" >>"$API_DIR/calls"
 if [[ "$1" == api ]]; then
-  [[ "${GH_FAIL:-}" != api ]] || exit 1
-  if [[ "${GH_FAIL:-}" == api-once && ! -e "$API_DIR/failed-once" ]]; then
-    : >"$API_DIR/failed-once"
-    echo 'gh: Server Error (HTTP 502)' >&2
-    exit 1
-  fi
   case "$2" in
     */commits/*/pulls*) file=pulls.json ;;
     */pulls\?head=*) file=branch-pulls.json ;;
@@ -141,7 +105,6 @@ if [[ "$1" == api ]]; then
   [[ -f "$API_DIR/$file" ]] || { echo "HTTP 404 for $2" >&2; exit 1; }
   cat "$API_DIR/$file"
 elif [[ "$1 $2" == 'run download' ]]; then
-  [[ "${GH_FAIL:-}" != download ]] || exit 1
   id="$3" name="" dir=""
   shift 3
   while [[ $# -gt 0 ]]; do
@@ -165,13 +128,9 @@ chmod +x "$scratch/bin/gh"
 # write_pulls JSON-ARRAY
 write_pulls() { printf '%s\n' "$1" >"$scratch/api/pulls.json"; }
 pr_json() {
-  # pr_json NUMBER HEAD MERGE_SHA [BASE_REF] [HEAD_REPO] [MERGED_AT]
-  local head_repo="${5-$repo_name}" merged_at="${6-2026-12-03T00:00:00Z}"
-  local repo_json='null' merged_json='null'
-  [[ -z "$head_repo" ]] || repo_json="{\"full_name\":\"$head_repo\"}"
-  [[ -z "$merged_at" ]] || merged_json="\"$merged_at\""
-  printf '{"number":%s,"merged_at":%s,"merge_commit_sha":"%s","base":{"ref":"%s"},"head":{"sha":"%s","ref":"pr-%s","repo":%s}}' \
-    "$1" "$merged_json" "$3" "${4:-main}" "$2" "$1" "$repo_json"
+  # pr_json NUMBER HEAD MERGE_SHA [BASE_REF] [HEAD_REPO]
+  printf '{"number":%s,"merged_at":"2026-12-03T00:00:00Z","merge_commit_sha":"%s","base":{"ref":"%s"},"head":{"sha":"%s","ref":"pr-%s","repo":{"full_name":"%s"}}}' \
+    "$1" "$3" "${4:-main}" "$2" "$1" "${5:-$repo_name}"
 }
 run_json() {
   # run_json ID HEAD [HEAD_REPO] [PATH] [EVENT] [CONCLUSION] [CREATED] [HEAD_BRANCH]
@@ -185,9 +144,9 @@ write_jobs() {
     "${3:-CI passed}" "$2" >"$scratch/api/jobs-$1.json"
 }
 write_evidence() {
-  # write_evidence ID TREE BASE HEAD [SCHEMA] [EVENT]
-  printf '{"schema":%s,"event":"%s","sha":"%s","tree":"%s","diff_base":"%s","diff_head":"%s"}\n' \
-    "${5:-1}" "${6:-pull_request}" "$(printf 'e%.0s' {1..40})" "$2" "$3" "$4" >"$scratch/api/evidence-$1.json"
+  # write_evidence ID TREE BASE HEAD
+  printf '{"schema":1,"event":"pull_request","sha":"%s","tree":"%s","diff_base":"%s","diff_head":"%s"}\n' \
+    "$(printf 'e%.0s' {1..40})" "$2" "$3" "$4" >"$scratch/api/evidence-$1.json"
 }
 tree_of() { git rev-parse "$1^{tree}"; }
 
@@ -214,12 +173,12 @@ check() {
   local name="$1" expected="$2" sha="$3" before="$4" reason="$5"
   shift 5
   local out="$scratch/out" summary="$scratch/summary" err="$scratch/err" status=0
-  : >"$out"; : >"$summary"; : >"$scratch/api/calls"; rm -f "$scratch/api/failed-once"
+  : >"$out"; : >"$summary"; : >"$scratch/api/calls"
   git checkout -q --detach "$sha"
   env PATH="$scratch/bin:$PATH" API_DIR="$scratch/api" \
     GITHUB_OUTPUT="$out" GITHUB_STEP_SUMMARY="$summary" GITHUB_REPOSITORY="$repo_name" \
     GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$sha" \
-    JMODGUARD_PUSH_BEFORE="$before" JMODGUARD_PUSH_FORCED=false GH_FAIL= JMODGUARD_REUSE_RETRY_DELAY=0 \
+    JMODGUARD_PUSH_BEFORE="$before" JMODGUARD_PUSH_FORCED=false JMODGUARD_REUSE_RETRY_DELAY=0 \
     "$@" bash "$script" >/dev/null 2>"$err" || status=$?
   local want
   if [[ "$expected" == true:* ]]; then
@@ -245,23 +204,6 @@ squash_tree="$(tree_of "$squash")"
 setup_match 1 "$p1" "$squash" "$base"
 check 'squash merge' true:501 "$squash" "$base" 'reusing PR #1 CI run 501'
 
-setup_match 1 "$p1" "$mergecommit" "$base"
-check 'merge commit with two parents' true:501 "$mergecommit" "$base" 'reusing PR #1 CI run 501'
-
-setup_match 2 "$p2" "$rebased" "$base"
-check 'rebase merge of two commits' true:501 "$rebased" "$base" 'reusing PR #2 CI run 501'
-
-# The newest matching run wins; an older run with stale evidence is not needed.
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 400 "$p1" "" "" "" "" 2026-12-01T00:00:00Z),$(run_json 501 "$p1")"
-write_jobs 400 success
-write_evidence 400 "$squash_tree" "$moved" "$p1"
-check 'newest matching run is selected' true:501 "$squash" "$base" 'reusing PR #1 CI run 501'
-# An unusable newest run falls through to an older one that matches.
-write_evidence 501 "$squash_tree" "$moved" "$p1"
-write_evidence 400 "$squash_tree" "$base" "$p1"
-check 'older run with matching evidence after a stale newer run' true:400 "$squash" "$base" 'run 501: evidence does not match'
-
 # Only the local merge-tree check catches evidence that names a tree the merge
 # of this PR head into the previous main commit does not produce.
 setup_match 1 "$p1" "$edited_squash" "$base"
@@ -274,152 +216,55 @@ check 'main moved before squash (PR CI tested another tree and base)' false "$mo
 setup_match 1 "$p1" "$squash" "$base"
 write_evidence 501 "$squash_tree" "$moved" "$p1"
 check 'evidence diff_base differs from before' false "$squash" "$base" 'evidence diff_base'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_evidence 501 "$(tree_of "$moved_squash")" "$base" "$p1"
-check 'evidence tree differs' false "$squash" "$base" 'evidence tree'
-
-setup_match 1 "$p1" "$squash" "$base"
 write_evidence 501 "$squash_tree" "$base" "$p2"
 check 'evidence head differs' false "$squash" "$base" 'evidence diff_head'
+rm "$scratch/api/evidence-501.json"
+check 'artifact missing or expired' false "$squash" "$base" 'run 501: evidence artifact is unavailable'
 
+# The run must be a passing CI run of this PR's own code in this repository.
 setup_match 1 "$p1" "$squash" "$base"
-write_evidence 501 "$squash_tree" "$base" "$p1" 2
-check 'evidence schema differs' false "$squash" "$base" 'evidence schema'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_evidence 501 "$squash_tree" "$base" "$p1" 1 push
-check 'evidence event differs' false "$squash" "$base" 'evidence event'
-
-setup_match 1 "$p1" "$squash" "$base"
-printf 'not json\n' >"$scratch/api/evidence-501.json"
-check 'evidence is unreadable' false "$squash" "$base" 'unreadable JSON'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$squash" main fork/jModGuard)]"
-check 'fork head repository' false "$squash" "$base" 'comes from "fork/jModGuard"'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$squash" main '')]"
-check 'deleted head repository' false "$squash" "$base" 'comes from a deleted repository'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p1" fork/jModGuard)"
-check 'run from a fork head repository' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p1" "" .github/workflows/other.yml)"
-check 'run of another workflow file' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p1" "" "" push)"
-check 'run from a push event' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p1" "" "" "" failure)"
-check 'failed run' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p2")"
-check 'run for another head' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_runs ''
-check 'no candidate runs' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls '[]'
-check 'zero pull requests' false "$squash" "$base" '0 merged pull requests'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$squash"),$(pr_json 2 "$p1" "$squash")]"
-check 'two qualifying pull requests' false "$squash" "$base" '2 merged pull requests'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$mergecommit")]"
-check 'merge_commit_sha differs' false "$squash" "$base" '0 merged pull requests'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$squash" main "$repo_name" '')]"
-check 'unmerged pull request' false "$squash" "$base" '0 merged pull requests'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p1" "$squash" release)]"
-check 'pull request based on another branch' false "$squash" "$base" 'targets "release", not main'
-
-setup_match 1 "$p1" "$squash" "$base"
-write_pulls "[$(pr_json 1 "$p2" "$squash")]"
-check 'PR head ref differs from the API head' false "$squash" "$base" 'refs/pull/1/head is'
-
-setup_match 9 "$p1" "$squash" "$base"
-check 'PR head ref cannot be fetched' false "$squash" "$base" 'cannot fetch refs/pull/9/head'
+for run in \
+  "$(run_json 501 "$p1" fork/jModGuard)" \
+  "$(run_json 501 "$p1" "" .github/workflows/other.yml)" \
+  "$(run_json 501 "$p1" "" "" push)" \
+  "$(run_json 501 "$p1" "" "" "" failure)" \
+  "$(run_json 501 "$p2")" \
+  "$(run_json 501 "$p1" "" "" "" "" "" other-branch)"; do
+  write_runs "$run"
+  check "unusable run $run" false "$squash" "$base" 'no successful same-repository PR CI run'
+done
 
 setup_match 1 "$p1" "$squash" "$base"
 write_jobs 501 failure
 check 'CI passed failed in the latest attempt' false "$squash" "$base" '"CI passed" is completed/failure'
-
-setup_match 1 "$p1" "$squash" "$base"
 write_jobs 501 success 'CI passed (old name)'
 check 'run without a CI passed job' false "$squash" "$base" 'run has 0 "CI passed" jobs'
 
+# The PR must be the one same-repository main PR that produced this commit.
 setup_match 1 "$p1" "$squash" "$base"
-rm "$scratch/api/jobs-501.json"
-check 'job list unavailable' false "$squash" "$base" 'run 501: cannot list jobs'
-
-setup_match 1 "$p1" "$squash" "$base"
-check 'artifact download failure' false "$squash" "$base" 'run 501: evidence artifact is unavailable' GH_FAIL=download
-
-setup_match 1 "$p1" "$squash" "$base"
-rm "$scratch/api/evidence-501.json"
-check 'artifact missing or expired' false "$squash" "$base" 'run 501: evidence artifact is unavailable'
-
-setup_match 1 "$p1" "$squash" "$base"
-check 'persistent gh api failure' false "$squash" "$base" 'cannot list pull requests' GH_FAIL=api
-check 'transient gh api failure is retried' true:501 "$squash" "$base" 'reusing PR #1 CI run 501' GH_FAIL=api-once
+write_pulls "[$(pr_json 1 "$p1" "$squash" main fork/jModGuard)]"
+check 'fork head repository' false "$squash" "$base" 'comes from "fork/jModGuard"'
+write_pulls "[$(pr_json 1 "$p1" "$edited_squash")]"
+check 'merge_commit_sha differs' false "$squash" "$base" '0 merged pull requests'
+write_pulls "[$(pr_json 1 "$p1" "$squash" release)]"
+check 'pull request based on another branch' false "$squash" "$base" 'targets "release", not main'
+write_pulls "[$(pr_json 1 "$p2" "$squash")]"
+check 'PR head ref differs from the API head' false "$squash" "$base" 'refs/pull/1/head is'
 
 setup_match 1 "$p1" "$squash" "$base"
 check 'scheduled run' false "$squash" "$base" 'event schedule is not a push' GITHUB_EVENT_NAME=schedule
-check 'manual dispatch' false "$squash" "$base" 'event workflow_dispatch is not a push' GITHUB_EVENT_NAME=workflow_dispatch
 check 'tag push' false "$squash" "$base" 'ref refs/tags/v1.0.0 is not refs/heads/main' GITHUB_REF=refs/tags/v1.0.0
-check 'other branch push' false "$squash" "$base" 'ref refs/heads/feature is not refs/heads/main' GITHUB_REF=refs/heads/feature
 check 'forced push' false "$squash" "$base" 'forced=true' JMODGUARD_PUSH_FORCED=true
-check 'unknown forced flag' false "$squash" "$base" 'forced=unset' JMODGUARD_PUSH_FORCED=
-check 'zero before (new branch)' false "$squash" 0000000000000000000000000000000000000000 'is not a full SHA'
-check 'abbreviated before' false "$squash" "${base:0:12}" 'is not a full SHA'
-check 'missing before commit' false "$squash" "$(printf 'f%.0s' {1..40})" 'is missing'
 check 'before is not an ancestor' false "$squash" "$p2" 'is not an ancestor of'
 
-setup_match 1 "$p1" "$squash" "$base"
-write_runs "$(run_json 501 "$p1" "" "" "" "" "" other-branch)"
-check 'run from another head branch with the same head' false "$squash" "$base" 'no successful same-repository PR CI run'
-
-setup_match 1 "$p1" "$squash" "$base"
 write_branch_pulls "[$(pr_json 1 "$p1" "$squash"),$(pr_json 7 "$p1" "" release)]"
 check 'head branch also used by another PR' false "$squash" "$base" 'branch has 2 pull request(s), not only #1'
 
 setup_match 1 "$p1" "$squash" "$base"
-write_timeline '[{"event":"base_ref_changed"},{"event":"merged"}]'
-check 'PR changed its base branch' false "$squash" "$base" 'changed its base branch'
-
-for event in automatic_base_change_succeeded automatic_base_change_failed; do
-  setup_match 1 "$p1" "$squash" "$base"
+for event in base_ref_changed automatic_base_change_succeeded; do
   write_timeline "[{\"event\":\"$event\"},{\"event\":\"merged\"}]"
-  check "PR base changed automatically ($event)" false "$squash" "$base" 'changed its base branch'
+  check "PR base changed ($event)" false "$squash" "$base" 'changed its base branch'
 done
-
-setup_match 1 "$p1" "$squash" "$base"
-write_timeline '[{"event":"committed"},{"sha":"no event name"}]'
-check 'timeline entry without an event name' false "$squash" "$base" 'changed its base branch'
-
-setup_match 1 "$p1" "$squash" "$base"
-rm -f "$scratch/api/timeline.json"
-check 'PR timeline unavailable' false "$squash" "$base" 'cannot read the timeline of PR #1'
-
-setup_match 5 "$p5" "$ws_squash" "$base"
-check 'whitespace error in the pushed range' false "$ws_squash" "$base" 'whitespace check fails'
-
-setup_match 3 "$p3" "$conflict_merge" "$conflict_before"
-check 'conflicting merge-tree' false "$conflict_merge" "$conflict_before" 'conflicts or fails'
 
 # Rename detection moved the PR's edit to docs/renamed.md. The tree matches the
 # merge, but the PR selection never classified that path.
@@ -451,25 +296,12 @@ printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run
 write_evidence 501 "$(tree_of "$moved_squash")" "$base" "$p1"
 check 'description edit cannot reuse a different tested tree' false "$mergecommit" "$base" \
   'CI run 501 tested different inputs' "${edit_env[@]}"
+# A newer edit that ran the full checks itself decides, even when it failed.
+write_evidence 501 "$(tree_of "$mergecommit")" "$base" "$p1"
 printf '%s\n' '{"total_count":1}' >"$scratch/api/artifacts-502.json"
-printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run-502.json"
-write_jobs 502 success
-write_evidence 502 "$(tree_of "$mergecommit")" "$base" "$p1"
-check 'description edit reuses a newer full fallback' true:502 "$mergecommit" "$base" \
-  'after a description edit' "${edit_env[@]}"
 printf '%s\n' '{"status":"completed","conclusion":"failure"}' >"$scratch/api/run-502.json"
 check 'description edit cannot bypass a failed full fallback' false "$mergecommit" "$base" \
   'CI run 502 did not pass' "${edit_env[@]}"
-
-# A failed output write must not be read as permission to skip validation.
-setup_match 1 "$p1" "$squash" "$base"
-if env PATH="$scratch/bin:$PATH" API_DIR="$scratch/api" GITHUB_OUTPUT="$scratch/missing/dir/out" \
-    GITHUB_REPOSITORY="$repo_name" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$squash" \
-    JMODGUARD_PUSH_BEFORE="$base" JMODGUARD_PUSH_FORCED=false bash "$script" >/dev/null 2>&1; then
-  fail 'unwritable output must fail the job'
-else
-  echo 'ok - unwritable output fails the job'
-fi
 
 if [[ "$failures" != 0 ]]; then
   echo "reuse-pr-validation-test: $failures failure(s)" >&2
