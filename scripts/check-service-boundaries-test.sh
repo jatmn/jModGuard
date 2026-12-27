@@ -112,7 +112,9 @@ BOUNDARY_TEST_BOT_DEP=axum rejects_added 'jmodguard-bot: forbidden production de
 # Remote smoke tests share one database, so each must hold the lock.
 rejects_added 'takes_no_lock must call shared_remote()' "$smoke" \
   $'#[tokio::test]\nasync fn takes_no_lock() {}'
+rejects_added 'ignores_the_lock must call shared_remote()' "$smoke" \
+  $'#[tokio::test]\nasync fn ignores_the_lock() {\n    let _ = shared_remote().await;\n}'
 rejects_added 'drops_the_lock must call shared_remote()' "$smoke" \
   $'#[tokio::test]\nasync fn drops_the_lock() {\n    let shared = shared_remote().await;\n    drop(shared);\n}'
 
-echo 'check-service-boundaries-test: current tree accepted and 12 violations rejected'
+echo 'check-service-boundaries-test: current tree accepted and 13 violations rejected'

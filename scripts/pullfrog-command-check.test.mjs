@@ -94,16 +94,20 @@ test('automatic review requires a pull request opened by the owner', async (t) =
 
   assert.equal(await isAuthorizedReview({ ...review, event: { ...review.event, trigger: 'issue_comment_created' } }, api), false);
   assert.equal(fetch.mock.callCount(), 0);
-  for (const [user, authorized] of [[owner, true], [{ ...owner, id: 1 }, false], [{ ...owner, login: 'other' }, false]]) {
+  for (const trigger of ['pull_request_opened', 'pull_request_ready_for_review', 'pull_request_synchronize']) {
+    response = Response.json({ user: owner });
+    assert.equal(await isAuthorizedReview({ ...review, event: { ...review.event, trigger } }, api), true, trigger);
+  }
+  for (const user of [{ ...owner, id: 1 }, { ...owner, login: 'other' }]) {
     response = Response.json({ user });
-    assert.equal(await isAuthorizedReview(review, api), authorized, JSON.stringify(user));
+    assert.equal(await isAuthorizedReview(review, api), false, JSON.stringify(user));
   }
   assert.equal(fetch.mock.calls[0].arguments[0], 'https://api.github.test/repos/jatmn/jModGuard/pulls/7');
   response = new Response(null, { status: 403 });
   await assert.rejects(isAuthorizedReview(review, api), /Could not verify PR #7 author/);
 });
 
-test('both workflow jobs run trusted code and start the agent only after authorization', () => {
+test('both workflow jobs run trusted code and give the agent only the authorized prompt', () => {
   const workflow = readFileSync(new URL('../.github/workflows/pullfrog.yml', import.meta.url), 'utf8');
   const steps = workflow.split(/^ {6}- /m);
   const agents = steps.filter((step) => step.includes('uses: pullfrog/pullfrog@'));
@@ -111,7 +115,9 @@ test('both workflow jobs run trusted code and start the agent only after authori
   for (const step of agents) {
     assert.match(step, /^ {8}if: steps\.authorize\.outputs\.authorized == 'true'$/m);
   }
-  const refs = steps.filter((step) => step.includes('uses: actions/checkout@'))
-    .map((step) => step.match(/^ {10}ref: (.*)$/m)?.[1]);
+  const values = (key, among) => among.map((step) => step.match(new RegExp(`^ {10}${key}: (.*)$`, 'm'))?.[1]);
+  assert.deepEqual(values('prompt', agents), ['${{ steps.authorize.outputs.payload }}', '${{ inputs.prompt }}']);
+  assert.deepEqual(values('PULLFROG_PROMPT', steps).filter(Boolean), ['${{ inputs.prompt }}']);
+  const refs = values('ref', steps.filter((step) => step.includes('uses: actions/checkout@')));
   assert.deepEqual(refs, ['${{ github.event.repository.default_branch }}', '${{ github.sha }}']);
 });
