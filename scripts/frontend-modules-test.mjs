@@ -17,6 +17,7 @@ import {
 } from "../frontend/deletions-model.js";
 import { previewInline, previewMarkdown } from "../frontend/markdown-preview.js";
 import { parseSnowflake } from "../frontend/snowflake.js";
+import { discoveryRecheckMs } from "../frontend/workspace-model.js";
 
 test("api-client canonicalizes save bodies, scopes enrollment headers, and classifies save/job states", () => {
   assert.deepEqual(
@@ -43,6 +44,10 @@ test("api-client canonicalizes save bodies, scopes enrollment headers, and class
   assert.equal(botActionPhase({ state: "uncertain" }), "terminal");
   assert.equal(botActionPhase({ state: "mystery" }), "invalid");
   assert.equal(botActionPhase(null), "invalid");
+});
+
+test("a rate-limited role check waits as long as Discord asks", () => {
+  assert.equal(discoveryRecheckMs([{ retry_after: 30 }]), 30_000);
 });
 
 test("snowflake parses raw IDs, mentions, and channel URLs", () => {

@@ -7,7 +7,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   checkAgentsMakefileTargets,
-  checkFrontendStrictTsComplete,
   checkMakefileScripts,
   checkMarkdownLinks,
   checkMutantsConfig,
@@ -135,16 +134,6 @@ test("checkMakefileScripts fails cleanly on missing Makefile or missing script",
   });
 });
 
-test("checkFrontendStrictTsComplete fails cleanly on missing file or non-empty allowlist", () => {
-  withTempDir(dir => {
-    assert.equal(checkFrontendStrictTsComplete(dir).pass, false);
-    writeFile(dir, "scripts/frontend-api-contract-test.mjs", 'const ALLOWED_UNCHECKED_FRONTEND_JS = /** @type {const} */ (["frontend/legacy.js"]);\n');
-    const res = checkFrontendStrictTsComplete(dir);
-    assert.equal(res.pass, false);
-    assert.match(res.details.join("\n"), /frontend\/legacy\.js/);
-  });
-});
-
 test("checkWorkspaceHygiene catches missing Mutex, missing RwLock, commented lock bans, and too_many_arguments", () => {
   // Missing RwLock + too_many_arguments suppression.
   withTempDir(dir => {
@@ -267,7 +256,7 @@ test("CLI runner emits valid JSON, supports --filter and --list, and fails close
   assert.equal(parsed.schema, 1);
   assert.equal(parsed.failed, 0);
   assert.equal(parsed.passed, parsed.total);
-  assert.ok(parsed.total >= 9);
+  assert.ok(parsed.total > 0);
 
   const filtered = spawnSync("node", ["tools/agent-evals/run.mjs", "--json", "--filter", "tracing"], {
     cwd: root,

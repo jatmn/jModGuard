@@ -1,9 +1,7 @@
 /**
- * Canonical Rust <-> Frontend JSON wire contract types.
+ * JSON shapes the API sends and the Web UI reads.
  *
- * Verified at compile time against `crates/api/src/web/api_contract_fixtures.json`
- * by `scripts/frontend-api-contract-test.mjs`. No test compares the fixtures with
- * the Rust serializers. Update both by hand when the Rust types change.
+ * Nothing compares these with the Rust types. Update them by hand when those change.
  */
 
 export type DeletionOrigin = "guild" | "operator";
@@ -76,14 +74,6 @@ export interface GuildDeletionListResponseWire {
   readonly retention: DeletionRetentionWire;
 }
 
-export interface DeletionRequestResponseWire {
-  readonly request: DeletionRequest;
-}
-
-export interface DeletionStepResponseWire {
-  readonly request: DeletionRequest | null;
-}
-
 export interface DeletionPreviewResponseWire {
   readonly subject_id: string;
   readonly guild: ErasurePreview;
@@ -123,20 +113,6 @@ export type OwnerGuildOutcomeWire<T> =
       readonly error: string;
       readonly code?: string;
       readonly request_id?: string;
-    };
-
-export type OwnerCreateResponseWire =
-  | {
-      readonly request_id: string;
-      readonly guilds: readonly OwnerGuildOutcomeWire<DeletionRequest>[];
-    }
-  | {
-      readonly error: string;
-      readonly code: string;
-      readonly request_id: string;
-      readonly written: boolean;
-      readonly existing_guilds: readonly string[];
-      readonly guilds: readonly OwnerGuildOutcomeWire<DeletionRequest>[];
     };
 
 export interface OwnerGuildsResponseWire<T> {
@@ -197,14 +173,6 @@ export interface BotActionRecord {
 }
 
 export type SaveErrorCode = "save_pending" | "save_unknown" | "save_expired";
-
-export interface SaveErrorWire {
-  readonly status: number;
-  readonly body: {
-    readonly code: SaveErrorCode;
-    readonly error: string;
-  };
-}
 
 export type CpuLimit = "Unlimited" | { readonly Millicores: number };
 
@@ -274,8 +242,6 @@ export type CaseAction =
 export type CaseOutcome = "attempted" | "succeeded" | "failed" | "uncertain";
 
 export type CaseSourceKind = "application" | "gateway_observation" | "discord_audit";
-
-export type CaseSort = "date" | "case" | "action" | "subject" | "actor" | "outcome";
 
 export type CaseSource =
   | { readonly application: { readonly operation_id: string } }
@@ -380,10 +346,6 @@ export interface CaseHistoryItemWire {
 export interface CaseHistoryResponseWire {
   readonly history: readonly CaseHistoryItemWire[];
   readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
-}
-
-export interface CaseNoteResponseWire {
-  readonly result: string;
 }
 
 export interface RemoveCaseResponseWire {
@@ -687,18 +649,6 @@ export type ActivityLogEventType =
   | "automod_delete"
   | "member_rejoin";
 
-export interface GuildSettingsWire {
-  readonly prefix: string;
-  readonly bot_name: string;
-  readonly retention_days: number;
-}
-
-export interface GuildSettingsOverrideWire {
-  readonly prefix?: string;
-  readonly bot_name?: string;
-  readonly retention_days?: number;
-}
-
 export interface RuleActionDefWire {
   readonly at: number;
   readonly action: string;
@@ -795,10 +745,6 @@ export interface SettingsWire {
 export interface SettingsOverrideWire {
   readonly prefix?: string;
   readonly bot_name?: string;
-}
-
-export interface OkResponseWire {
-  readonly ok: boolean;
 }
 
 export type NicknameReconcileStateWire = "pending" | "dormant" | "terminal" | (string & {});
@@ -948,111 +894,8 @@ export interface UpdateSettingsResponseWire {
   readonly config_patch: SettingsConfigPatchWire;
 }
 
-export interface RuleDetailResponseWire {
-  readonly effective: RuleDefWire;
-  readonly guild_override: RuleDefWire | null;
-  readonly global: RuleDefWire | null;
-}
-
-export interface RuleConfigPatchWire {
-  readonly kind: "rule";
-  readonly id: string;
-  readonly scope: ConfigScopeWire;
-  readonly value: RuleDefWire | null;
-  readonly cleared_guild_override?: boolean;
-}
-
-export interface RuleMutationResponseWire {
-  readonly ok: boolean;
-  readonly config_patch?: RuleConfigPatchWire;
-}
-
-export interface BadwordAddConfigPatchWire {
-  readonly kind: "badword";
-  readonly operation: "add";
-  readonly value: BadwordViewWire;
-}
-
-export interface BadwordAddManyConfigPatchWire {
-  readonly kind: "badword";
-  readonly operation: "add_many";
-  readonly ids: readonly number[];
-}
-
-export type AddBadwordResponseWire =
-  | {
-      readonly ok: boolean;
-      readonly id: number;
-      readonly config_patch: BadwordAddConfigPatchWire;
-    }
-  | {
-      readonly ok: boolean;
-      readonly config_patch: BadwordAddManyConfigPatchWire;
-    };
-
-export interface BadwordDeleteConfigPatchWire {
-  readonly kind: "badword";
-  readonly operation: "delete";
-  readonly id: number;
-}
-
-export interface DeleteBadwordResponseWire {
-  readonly ok: boolean;
-  readonly config_patch: BadwordDeleteConfigPatchWire;
-}
-
-export interface CommandListResponseWire {
-  readonly guild: readonly (readonly [string, CommandDefWire])[];
-  readonly global: readonly (readonly [string, CommandDefWire])[];
-  readonly commands: readonly CommandConfigRowWire[];
-}
-
-export interface CommandDetailResponseWire {
-  readonly effective: CommandDefWire | null;
-  readonly guild_override: CommandDefWire | null;
-  readonly global: CommandDefWire | null;
-}
-
-export interface CreateCommandResponseWire {
-  readonly ok: boolean;
-  readonly name: string;
-}
-
-export interface TemplateListResponseWire {
-  readonly guild: readonly (readonly [string, string])[];
-  readonly global: readonly (readonly [string, string])[];
-}
-
-export interface TemplateDetailResponseWire {
-  readonly effective: string | null;
-  readonly guild_override: string | null;
-  readonly global: string | null;
-}
-
-export interface TemplateConfigPatchWire {
-  readonly kind: "template";
-  readonly event: string;
-  readonly scope: ConfigScopeWire;
-  readonly value: string | null;
-}
-
-export interface TemplateMutationResponseWire {
-  readonly ok: boolean;
-  readonly config_patch: TemplateConfigPatchWire;
-}
-
 export interface LogFilterResponseWire {
   readonly ignore: LogFilterWire;
-}
-
-export interface LogChannelEntryWire {
-  readonly event: string;
-  readonly channel_id: string;
-}
-
-export interface LogChannelListResponseWire {
-  readonly guild: readonly LogChannelEntryWire[];
-  readonly global: readonly LogChannelEntryWire[];
 }
 
 export interface LogChannelDetailResponseWire {
@@ -1080,19 +923,6 @@ export interface TestBadwordsResponseWire {
   readonly matched: boolean;
   readonly matches: readonly BadwordMatchItemWire[];
   readonly invalid_patterns: number;
-}
-
-export interface TestRegexResponseWire {
-  readonly raw_match: boolean;
-  readonly normalized_match: boolean;
-  readonly normalized_sample: string;
-}
-
-export interface GuildStatsResponseWire {
-  readonly events: number;
-  readonly warns: number;
-  readonly bans: number;
-  readonly cases?: number;
 }
 
 export interface RankedCountWire {
@@ -1131,13 +961,6 @@ export type UpgradePhase =
   | "starting_api"
   | "complete"
   | "aborted";
-
-export type LauncherStatusState =
-  | "unknown"
-  | "blocked"
-  | "required_first"
-  | "optional"
-  | "satisfied";
 
 export interface LauncherCompatibilityWire {
   readonly revision: number;
@@ -1279,25 +1102,6 @@ export interface UpdatesSnapshotWire {
   readonly queued?: boolean;
 }
 
-export interface UpdateInstallQueuedResponseWire {
-  readonly queued: boolean;
-  readonly component: UpdateComponentName;
-  readonly digest: string;
-}
-
-export interface RecoveryStatusResponseWire {
-  readonly operation: ServiceUpgradeWire | null;
-  readonly boot_mismatches: Readonly<Partial<Record<UpdateComponentName, BootMismatchRecordWire>>>;
-  readonly launchers: Readonly<Partial<Record<UpdateComponentName, LauncherStatusWire>>>;
-  readonly components: readonly ComponentUpdateWire[];
-  readonly core_schema: number;
-  readonly apply_enabled: boolean;
-}
-
-export interface RecoveryOperationResponseWire {
-  readonly operation: ServiceUpgradeWire;
-}
-
 export type BackupAuditAction =
   | "export_created"
   | "export_downloaded"
@@ -1433,39 +1237,7 @@ export interface BackupPreviewWire {
   readonly warnings: readonly string[];
 }
 
-export interface BackupJobResponseWire {
-  readonly job: BackupJobSnapshotWire;
-}
-
-export type BackupRestorePreviewResponseWire =
-  | {
-      readonly preview_id: string;
-      readonly encrypted: boolean;
-      readonly needs_password: boolean;
-      readonly archive_sha256: string;
-      readonly archive_bytes: number;
-    }
-  | {
-      readonly preview_id: string;
-      readonly encrypted: boolean;
-      readonly needs_password: boolean;
-      readonly preview: BackupPreviewWire;
-    };
-
-export interface BackupRestoreUnlockResponseWire {
-  readonly preview_id: string;
-  readonly encrypted: boolean;
-  readonly needs_password: boolean;
-  readonly preview: BackupPreviewWire;
-}
-
-export interface BackupRestoreCancelResponseWire {
-  readonly cancelled: boolean;
-}
-
 export type MemberStatusFilter = "current" | "banned" | "previously_banned" | "all";
-
-export type MemberSort = "name" | "user_id" | "joined" | "status";
 
 export type MemberSyncPhase = "members" | "bans" | "verify" | "audit" | "complete";
 
@@ -1582,12 +1354,6 @@ export interface MemberSyncStatusWire {
   readonly unseen_candidate_count: number;
 }
 
-export type BanListSort = "subject" | "id" | "reason" | "actor" | "date" | "status";
-
-export type BanListStatus = "active" | "unbanned";
-
-export type EventListSort = "date" | "event" | "user" | "actor";
-
 export interface BanRowWire {
   readonly id: number;
   readonly guild_id: string;
@@ -1651,13 +1417,6 @@ export type EventsResponseWire =
       readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
       readonly next_cursor: string | null;
     };
-
-export type BunnyService =
-  | "magic_containers"
-  | "core_database"
-  | "guild_database"
-  | "storage"
-  | "cdn";
 
 export type BunnyCurrentStatus = "available" | "partial" | "unavailable";
 
@@ -1747,17 +1506,6 @@ export type ManagedServerStatus = "set_up" | "pending" | "bot_not_invited" | "no
 
 export type ManagedGuildRole = "owner" | "administrator" | "manage_server";
 
-export type AdminReviewDecision = "approve" | "deny";
-
-export type ServerAdminErrorCode =
-  | "server_admin_grant_required"
-  | "server_admin_changed"
-  | "server_admin_guild_in_use"
-  | "server_admin_limit"
-  | "server_admin_awaiting_membership"
-  | "server_admin_approval_required"
-  | "server_enrollment_rate_limited";
-
 export interface MeUserWire {
   readonly id: string;
   readonly username: string;
@@ -1843,42 +1591,6 @@ export interface AccessRolesResponseWire {
 export interface AccessRolesSaveResponseWire {
   readonly revision: string;
   readonly roles: readonly AccessRoleWire[];
-}
-
-export interface AccessRolesBodyWire {
-  readonly roles: readonly AccessRoleWire[];
-  readonly revision: string;
-}
-
-export interface GrantBodyWire {
-  readonly user_id: string;
-}
-
-export interface GrantRevisionWire {
-  readonly grant_id: string;
-}
-
-export interface RequestRevisionWire {
-  readonly request_id: string;
-}
-
-export interface EnrollmentSubmissionWire {
-  readonly grant_id?: string | null;
-}
-
-export interface RemoveEnrollmentBodyWire {
-  readonly enrollment_id: string;
-  readonly request_id?: string | null;
-}
-
-export interface SetLimitBodyWire {
-  readonly grant_id: string;
-  readonly server_limit: number;
-}
-
-export interface RevokeGuildBodyWire {
-  readonly grant_id: string;
-  readonly request_id: string;
 }
 
 export interface ServerAdminGrantWire {
@@ -1971,14 +1683,6 @@ export interface SystemAdminsListResponseWire {
   readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
 }
 
-export interface SystemAdminGrantBodyWire {
-  readonly user_id: string;
-}
-
-export interface SystemAdminRevokeBodyWire {
-  readonly grant_id: string;
-}
-
 export interface GuildEnrollmentWire {
   readonly guild_id: string;
   readonly id: string;
@@ -1997,34 +1701,11 @@ export interface SystemLogDestinationsResponseWire {
   readonly destinations: readonly SystemLogDestinationRowWire[];
 }
 
-export interface SaveSystemLogDestinationBodyWire {
-  readonly enrollment_id: string;
-  readonly channel_id: string | null;
-}
-
-export interface PreviewLaunchBodyWire {
-  readonly guild_id: string;
-  readonly profile?: PreviewProfile | null;
-}
-
 export interface PreviewLaunchResponseWire {
   readonly token: string;
   readonly guild_id: string;
   readonly profile: PreviewProfile;
   readonly expires_in: number;
-}
-
-export interface PreviewExitResponseWire {
-  readonly ok: boolean;
-}
-
-export interface PublicLegalDetailsWire {
-  readonly operator_name: string | null;
-  readonly privacy_contact: string | null;
-  readonly deletion_instructions: string | null;
-  readonly subprocessors: readonly string[];
-  readonly jurisdiction: string | null;
-  readonly effective_date: string | null;
 }
 
 export interface OwnerServerRowWire {
@@ -2084,239 +1765,4 @@ export interface ServerNamesResponseWire {
   readonly onboarding_trap?: OnboardingTrapSetupWire;
   readonly observed_at_ms?: number;
   readonly media_preset_channel_kinds: readonly MediaPresetChannelKind[];
-}
-
-export interface ApiContractFixtures {
-  readonly deletions: {
-    readonly origins: readonly DeletionOrigin[];
-    readonly states: readonly DeletionState[];
-    readonly verification_methods: readonly VerificationMethod[];
-    readonly sample_complete_request: DeletionRequest;
-    readonly sample_active_request: DeletionRequest;
-    readonly sample_preview: ErasurePreview;
-    readonly sample_guild_list_response: GuildDeletionListResponseWire;
-    readonly sample_request_response: DeletionRequestResponseWire;
-    readonly sample_step_responses: readonly DeletionStepResponseWire[];
-    readonly sample_preview_response: DeletionPreviewResponseWire;
-    readonly sample_owner_list_response: OwnerDeletionListResponseWire;
-    readonly sample_owner_create_responses: readonly OwnerCreateResponseWire[];
-    readonly sample_owner_step_response: OwnerGuildsResponseWire<DeletionRequest | null>;
-    readonly sample_owner_preview_response: OwnerGuildsResponseWire<DeletionPreviewResponseWire>;
-  };
-  readonly bot_actions: {
-    readonly states: readonly BotActionState[];
-    readonly member_sync_operations: readonly MemberSyncOperation[];
-    readonly sample_action_payloads: readonly BotActionPayload[];
-    readonly sample_action: BotActionRecord;
-  };
-  readonly save_errors: {
-    readonly pending: SaveErrorWire;
-    readonly unknown: SaveErrorWire;
-    readonly expired: SaveErrorWire;
-  };
-  readonly resources: {
-    readonly now_ms: number;
-    readonly cpu_limits: readonly CpuLimit[];
-    readonly memory_limits: readonly MemoryLimit[];
-    readonly memory_sources: readonly MemorySource[];
-    readonly current_available: ResourceCurrentAvailable;
-    readonly current_stale: ResourceCurrentAvailable;
-    readonly current_unavailable: ResourceCurrentUnavailable;
-  };
-  readonly list_controls: {
-    readonly sort_directions: readonly SortDirection[];
-  };
-  readonly cases: {
-    readonly actions: readonly CaseAction[];
-    readonly outcomes: readonly CaseOutcome[];
-    readonly source_kinds: readonly CaseSourceKind[];
-    readonly sorts: readonly CaseSort[];
-    readonly reason_corrections: readonly CaseReasonCorrectionWire[];
-    readonly sample_sources: readonly CaseSource[];
-    readonly sample_summary: CaseSummary;
-    readonly sample_redacted_summary: CaseSummary;
-    readonly sample_case: CaseData;
-    readonly sample_redacted_case: CaseData;
-    readonly sample_list_response: CaseListResponseWire;
-    readonly sample_detail_response: CaseDetailResponseWire;
-    readonly sample_history_response: CaseHistoryResponseWire;
-    readonly sample_note_response: CaseNoteResponseWire;
-    readonly sample_remove_response: RemoveCaseResponseWire;
-    readonly sample_evidence_list_response: CaseEvidenceListResponseWire;
-    readonly sample_delete_roles_response: CaseDeleteRolesResponseWire;
-    readonly sample_delete_roles_revision_response: CaseDeleteRolesRevisionResponseWire;
-  };
-  readonly database_usage: {
-    readonly now_ms: number;
-    readonly database_kinds: readonly DatabaseUsageKind[];
-    readonly health_statuses: readonly DatabaseUsageStatus[];
-    readonly breakdown_qualities: readonly BreakdownQuality[];
-    readonly policies: readonly DatabaseStorePolicy[];
-    readonly sample_measured_guild: DatabaseUsageRecordWire;
-    readonly sample_unavailable_core: DatabaseUsageRecordWire;
-    readonly sample_overview: DatabaseUsageOverviewResponseWire;
-  };
-  readonly platform_analytics: {
-    readonly ranges: readonly number[];
-    readonly directory_coverages: readonly DirectoryCoverage[];
-    readonly sample_analytics: PlatformAnalytics;
-    readonly sample_members_responses: readonly PlatformMembersResponseWire[];
-    readonly sample_analytics_with_members: PlatformAnalyticsResponseWire;
-    readonly sample_analytics_without_members: PlatformAnalyticsResponseWire;
-  };
-  readonly config: {
-    readonly rule_ids: readonly BuiltinRuleId[];
-    readonly automod_window_max_secs: number;
-    readonly automod_velocity_max_messages: number;
-    readonly event_types: readonly CoreLogEventType[];
-    readonly activity_log_events: readonly ActivityLogEventType[];
-    readonly nickname_reconcile_states: readonly NicknameReconcileStateWire[];
-    readonly default_settings: GuildSettingsWire;
-    readonly sample_settings_override: GuildSettingsOverrideWire;
-    readonly sample_rule: RuleDefWire;
-    readonly sample_behaviors: readonly CommandBehaviorWire[];
-    readonly sample_plan_steps: readonly PlanStepWire[];
-    readonly sample_builtin_command: CommandDefWire;
-    readonly sample_plan_command: CommandDefWire;
-    readonly sample_ok_response: OkResponseWire;
-    readonly sample_guild_config: GuildConfigResponseWire;
-    readonly sample_update_settings_response: UpdateSettingsResponseWire;
-    readonly sample_rule_detail_response: RuleDetailResponseWire;
-    readonly sample_rule_mutation_responses: readonly RuleMutationResponseWire[];
-    readonly sample_add_badword_responses: readonly AddBadwordResponseWire[];
-    readonly sample_delete_badword_response: DeleteBadwordResponseWire;
-    readonly sample_command_list_response: CommandListResponseWire;
-    readonly sample_command_detail_response: CommandDetailResponseWire;
-    readonly sample_create_command_response: CreateCommandResponseWire;
-    readonly sample_template_list_response: TemplateListResponseWire;
-    readonly sample_template_detail_response: TemplateDetailResponseWire;
-    readonly sample_template_mutation_response: TemplateMutationResponseWire;
-    readonly sample_log_filter_response: LogFilterResponseWire;
-    readonly sample_log_channel_list_response: LogChannelListResponseWire;
-    readonly sample_log_channel_detail_response: LogChannelDetailResponseWire;
-    readonly sample_copy_config_response: CopyConfigResponseWire;
-    readonly sample_test_badwords_response: TestBadwordsResponseWire;
-    readonly sample_test_regex_response: TestRegexResponseWire;
-    readonly sample_guild_stats_responses: readonly GuildStatsResponseWire[];
-    readonly sample_guild_analytics_response: GuildAnalyticsResponseWire;
-  };
-  readonly administration: {
-    readonly now_secs: number;
-    readonly update_components: readonly UpdateComponentName[];
-    readonly update_channels: readonly UpdateChannel[];
-    readonly update_cadences: readonly UpdateCadence[];
-    readonly upgrade_phases: readonly UpgradePhase[];
-    readonly active_upgrade_phases: readonly UpgradePhase[];
-    readonly launcher_states: readonly LauncherStatusState[];
-    readonly sample_launcher_statuses: readonly LauncherStatusWire[];
-    readonly sample_component_update: ComponentUpdateWire;
-    readonly sample_boot_mismatch: BootMismatchRecordWire;
-    readonly sample_service_upgrade: ServiceUpgradeWire;
-    readonly sample_updates_snapshot: UpdatesSnapshotWire;
-    readonly sample_update_install_queued: UpdateInstallQueuedResponseWire;
-    readonly sample_recovery_status: RecoveryStatusResponseWire;
-    readonly sample_recovery_operation: RecoveryOperationResponseWire;
-    readonly backup_audit_actions: readonly BackupAuditAction[];
-    readonly backup_audit_outcomes: readonly BackupAuditOutcome[];
-    readonly sample_backup_artifact: BackupArtifactRecordWire;
-    readonly sample_backup_job: BackupJobSnapshotWire;
-    readonly sample_backup_job_response: BackupJobResponseWire;
-    readonly sample_backup_audit: BackupAuditEntryWire;
-    readonly sample_backup_preview: BackupPreviewWire;
-    readonly sample_backup_restore_previews: readonly BackupRestorePreviewResponseWire[];
-    readonly sample_backup_restore_unlock: BackupRestoreUnlockResponseWire;
-    readonly sample_backup_restore_cancel: BackupRestoreCancelResponseWire;
-    readonly sample_backups_overview: BackupsOverviewWire;
-  };
-  readonly members: {
-    readonly now_ms: number;
-    readonly status_filters: readonly MemberStatusFilter[];
-    readonly sorts: readonly MemberSort[];
-    readonly sync_phases: readonly MemberSyncPhase[];
-    readonly sync_states: readonly MemberSyncState[];
-    readonly sample_profile: MemberProfileWire;
-    readonly sample_list_response: MemberListResponseWire;
-    readonly sample_directory_totals: DirectoryTotalsWire;
-    readonly sample_clean_directory_totals: DirectoryTotalsWire;
-    readonly sample_history_page: MemberHistoryPageWire;
-    readonly sample_sync_status: MemberSyncStatusWire;
-  };
-  readonly bans: {
-    readonly sorts: readonly BanListSort[];
-    readonly statuses: readonly BanListStatus[];
-    readonly event_sorts: readonly EventListSort[];
-    readonly sample_ban: BanRowWire;
-    readonly sample_moderator: BanListModeratorWire;
-    readonly sample_reason_edit: BanReasonEditWire;
-    readonly sample_bans_response: BansResponseWire;
-  };
-  readonly audit: {
-    readonly extra_event_types: readonly AuditExtraEventType[];
-    readonly sample_event: EventRowWire;
-    readonly sample_events_responses: readonly EventsResponseWire[];
-  };
-  readonly bunny_costs: {
-    readonly services: readonly BunnyService[];
-    readonly current_statuses: readonly BunnyCurrentStatus[];
-    readonly sample_not_configured: Extract<BunnyCostProviderWire, { readonly status: "not_configured" }>;
-    readonly sample_unavailable: Extract<BunnyCostProviderWire, { readonly status: "unavailable" }>;
-    readonly sample_configured: Extract<BunnyCostProviderWire, { readonly status: "configured" }>;
-  };
-  readonly session: {
-    readonly guild_access_levels: readonly MeGuildAccess[];
-    readonly access_levels: readonly AccessLevel[];
-    readonly preview_profiles: readonly PreviewProfile[];
-    readonly discovery_checks: readonly DiscoveryCheck[];
-    readonly discovery_failure_reasons: readonly DiscoveryFailureReason[];
-    readonly sample_me: MeResponseWire;
-    readonly sample_logout: LogoutResponseWire;
-    readonly sample_access_roles: AccessRolesResponseWire;
-    readonly sample_access_roles_without_delete: AccessRolesResponseWire;
-    readonly sample_access_roles_save: AccessRolesSaveResponseWire;
-    readonly sample_access_roles_body: AccessRolesBodyWire;
-  };
-  readonly enrollments: {
-    readonly enrollment_statuses: readonly ServerEnrollmentStatus[];
-    readonly managed_server_statuses: readonly ManagedServerStatus[];
-    readonly managed_guild_roles: readonly ManagedGuildRole[];
-    readonly admin_reviews: readonly AdminReviewDecision[];
-    readonly error_codes: readonly ServerAdminErrorCode[];
-    readonly sample_enrollments: EnrollmentsResponseWire;
-    readonly sample_review_queue: ServerEnrollmentReviewQueueWire;
-    readonly sample_admins_list: ServerAdminsListResponseWire;
-    readonly sample_request_bodies: {
-      readonly grant: GrantBodyWire;
-      readonly grant_revision: GrantRevisionWire;
-      readonly request_revision: RequestRevisionWire;
-      readonly submission: EnrollmentSubmissionWire;
-      readonly remove: RemoveEnrollmentBodyWire;
-      readonly set_limit: SetLimitBodyWire;
-      readonly revoke_guild: RevokeGuildBodyWire;
-    };
-  };
-  readonly system_ops: {
-    readonly sample_changed: ChangedResponseWire;
-    readonly sample_install_url: InstallUrlResponseWire;
-    readonly sample_system_admins: SystemAdminsListResponseWire;
-    readonly sample_system_admin_bodies: {
-      readonly grant: SystemAdminGrantBodyWire;
-      readonly revoke: SystemAdminRevokeBodyWire;
-    };
-    readonly sample_system_log_destinations: SystemLogDestinationsResponseWire;
-    readonly sample_system_log_bodies: {
-      readonly set: SaveSystemLogDestinationBodyWire;
-      readonly clear: SaveSystemLogDestinationBodyWire;
-    };
-    readonly sample_preview_launch_body: PreviewLaunchBodyWire;
-    readonly sample_preview_launch: PreviewLaunchResponseWire;
-    readonly sample_preview_exit: PreviewExitResponseWire;
-    readonly sample_legal: PublicLegalDetailsWire;
-    readonly sample_directory_overview: DirectoryOverviewResponseWire;
-  };
-  readonly server_names: {
-    readonly channel_kinds: readonly ServerChannelKind[];
-    readonly media_preset_channel_kinds: readonly MediaPresetChannelKind[];
-    readonly sample_names: ServerNamesResponseWire;
-    readonly sample_empty_names: ServerNamesResponseWire;
-  };
 }

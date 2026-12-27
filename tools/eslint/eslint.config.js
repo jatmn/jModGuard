@@ -32,6 +32,7 @@ const sharedRules = {
     "eqeqeq": ["error", "always", { null: "ignore" }],
     "no-var": "error",
     "prefer-const": "error",
+    "no-warning-comments": ["error", { terms: ["@ts-ignore", "@ts-nocheck", "@ts-expect-error"], location: "anywhere" }],
 };
 
 export default defineConfig([
