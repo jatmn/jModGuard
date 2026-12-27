@@ -42,7 +42,6 @@ function verdictTitle(state, diff) {
     if (diff.over) return "📝 Explanation provided";
     if (diff.growth < 0) return "🧹 Cleanup";
     if (diff.warn) return "⚠️ Review test churn";
-    if (state === "ADVISORY") return "🔍 Uncounted tests grew";
     return "✅ No explanation required";
 }
 
@@ -52,13 +51,12 @@ function requiredChange(diff, pr) {
 }
 
 export function report(diff, before, after, pr) {
-    const { added, removed, growth, churn, productAdded, productRemoved, product, over, uncounted, warn } = diff;
+    const { added, removed, growth, churn, productAdded, productRemoved, product, over, warn } = diff;
     const state = testCostVerdict(diff, pr);
     const notes = [];
     if (over && state === "ADVISORY") notes.push("Check that the explanation identifies a distinct risk and rules out a cheaper fixture.");
     if (warn) notes.push("Check for duplicated setup, unrelated rewrites and avoidable waits.");
     if (growth < 0) notes.push("Check that no removed test guarded a recorded failure or a high-risk contract listed in AGENTS.md.");
-    if (uncounted >= 30) notes.push(`Tooling tests and data fixtures, which the limit does not count, grew by ${lines(uncounted)} lines.`);
     const table = [
         "| Nonblank lines | Base | Added | Removed | Net | After merge |",
         "|:--|--:|--:|--:|--:|--:|",
@@ -70,14 +68,14 @@ export function report(diff, before, after, pr) {
         marker + `\n<!-- test-cost state=${state} head=${pr.head.sha} -->`,
         `### ${verdictTitle(state, diff)} · Test cost · \`${pr.head.sha.slice(0, 8)}\``,
         state === "CHANGES_REQUESTED" ? requiredChange(diff, pr) :
-            state === "NO_CHANGES" ? "General tooling is outside the Rust and Web UI count." : "",
+            state === "NO_CHANGES" ? "Only docs, workflows or manifests changed." : "",
         table,
         `${warn && !over ? "⚠️ " : ""}**Test churn** · ${lines(churn)} lines added + removed`,
         notes.length ? "#### 🔎 Reviewer checks\n\n" + notes.map(note => "- " + note).join("\n") : "",
         "---",
         projectLimit(before, after),
         "---",
-        "[Test cost policy](https://github.com/jatmn/jModGuard/blob/main/docs/CI.md#test-cost) · Rust and Web UI estimates only. No executed-line coverage measured. Net ratio needs positive production growth.",
+        "[Test cost policy](https://github.com/jatmn/jModGuard/blob/main/docs/CI.md#test-cost) · Estimated from file names and Rust test markers. No executed-line coverage measured. Net ratio needs positive production growth.",
     ].filter(Boolean).join("\n\n");
 }
 
@@ -95,7 +93,7 @@ export function updateComment(api, number, body) {
     const path = `issues/${number}/comments`;
     const [existing] = botEntries(api, path, marker);
     if (!existing && !body) return;
-    const next = (body ?? marker + "\nℹ️ No Rust or Web UI line changes remain.") + "\n\n" + refresh;
+    const next = (body ?? marker + "\nℹ️ No measured line changes remain.") + "\n\n" + refresh;
     if (existing?.body === next) return;
     api(existing ? `issues/comments/${existing.id}` : path, "-X", existing ? "PATCH" : "POST", "-f", "body=" + next);
 }
