@@ -24,7 +24,7 @@ The strict TypeScript checks use the checker shipped with the pinned Bun runtime
 
 - `--only` runs only the named group without affected consumers or boundary checks; inspect full CI selection for paths with `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.
 - After a follow-up edit (such as a review repair), rerun only checks for the touched code rather than re-running `--affected` or the full suite.
-- Test code stays at or below 30% of production code, and CI fails a PR that would exceed it. Add a test only for a recorded failure or a high-risk contract. The rule is in [AGENTS.md](AGENTS.md#test-cost-and-review). Check your change with `node scripts/check-test-flakes.mjs cost`.
+- Test code stays at or below 30% of production code, and CI fails a PR that adds tests beyond it. This covers all code in the repository, including scripts and tooling. Add a test only for a recorded failure or a high-risk contract. The rule is in [AGENTS.md](AGENTS.md#test-cost-and-review). Check your change with `node scripts/check-test-flakes.mjs cost`.
 - Use `make check-affected` (`bash scripts/ci-preflight.sh --affected`, or `--base origin/<base-branch>` for non-`main` PRs) only to reproduce a CI failure locally or when CI cannot run. Run `bash scripts/ci-remote-database.sh` when changing remote SQL/transaction behavior and local libSQL container feedback is needed.
 - Reserve full `bash scripts/ci-preflight.sh` for CI orchestration, toolchain, or workspace-wide build changes.
 - Optional worktree-local hooks (`bash scripts/install-git-hooks.sh`, or `bash scripts/install-git-hooks.sh --base origin/<base-branch>` for PRs whose base is not `main`) check staged whitespace on commit and run `contracts` on push.

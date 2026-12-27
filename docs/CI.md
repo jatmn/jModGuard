@@ -202,15 +202,15 @@ another check, cannot fail, or guard something that has never failed.
 
 There is no exception, and a `Test cost:` line does not lift the limit. Only the
 owner changes the 30% itself, in `scripts/check-test-flakes.mjs`. Two PRs that
-pass at the same time can together end slightly over it. The next PR that adds
-tests is then blocked.
+pass at the same time can together end slightly over it. A later PR is then
+blocked if its own test growth is more than 30% of its production growth.
 
 The PR plan checks the merge checkout against its base parent before validation reuse, even
 on description edits. Locally the checker uses the same base as the flake checks.
-It estimates nonblank Rust and Web UI lines, including test helpers and inline
-Rust test sections recognized by the timeout scanner. It excludes general tooling.
-Tooling tests and data fixtures are recognized by file name and reported
-separately. Growth of 30 lines or more there shows in the PR comment.
+It counts nonblank lines of all Rust, SQL, shell, JavaScript, TypeScript, HTML
+and CSS, including scripts and tooling. Rust test sections are recognized by the
+timeout scanner and other tests by file name. Test data of any type counts as
+tests. Workflows, manifests, docs and vendored code are not counted.
 Moves count as removal and addition. Computed or macro-generated tests can be missed.
 
 - At 100 test additions plus deletions, CI warns even on a net reduction.
@@ -230,7 +230,7 @@ Moves count as removal and addition. Computed or macro-generated tests can be mi
 On PRs to `main`, GitHub Actions updates one **Test cost** comment when the PR
 opens, reopens, changes commits or gets edited. It skips PRs with no measured
 changes and clears the previous report if those changes are reverted. A nonempty
-`Test cost:` line in the description requests a report even for tooling-only PRs.
+`Test cost:` line in the description requests a report even when nothing measured changed.
 The comment uses the default branch's checker. The PR plan remains the merge gate,
 including on PRs that change the checker itself.
 
@@ -249,8 +249,8 @@ the SHA stays the same. A missing or stale report cannot establish a pass.
 - 🚫 **CHANGES_REQUESTED** means the project would be over its limit or the
   required explanation is missing. CI fails and the bot requests changes on the
   PR. The comment names the change that is needed.
-- 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup,
-  explained growth and growth in uncounted tests.
+- 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup
+  and explained growth.
 - ✅ **PASS** means this policy has no finding. ℹ️ **NO_CHANGES** means the
   PR has no measured changes. Neither establishes overall CI success.
 

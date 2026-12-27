@@ -141,12 +141,18 @@ function frontendTest(file) {
     return /^scripts\/(?:frontend.*|administration-state-test|package-webui-test)\.mjs$/.test(file);
 }
 
-// Tooling tests and data fixtures sit outside the 30% limit. Report them by file
-// name so that counted tests cannot move there unnoticed.
-function uncountedTest(file) {
-    // ci-run-timed-cargo-test.sh runs tests and is not one.
-    return !/^vendor\/|\.lock$|\/ci-run-/.test(file) &&
-        /(?:^|\/)(?:tests|fixtures|test_fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?)\.\w+$/.test(file);
+// Rust tests are found inside each file. Everything else is a test by its name.
+function testFile(file) {
+    // This one runs tests and is not one.
+    return frontendTest(file) || file !== "scripts/ci-run-timed-cargo-test.sh" &&
+        /(?:^|\/)(?:tests|agent-evals|(?:test_)?fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?|cases)\.\w+$/.test(file);
+}
+
+// Count all code, and test data of any type. Workflows, manifests and docs are
+// neither, but Markdown in a fixture folder is test data.
+function countedFile(file) {
+    return !/^vendor\/|\.lock$/.test(file) &&
+        (/\.(?:rs|sql|sh|js|mjs|ts|html|css)$/.test(file) || testFile(file) && (!file.endsWith(".md") || file.includes("fixtures/")));
 }
 
 export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10);
@@ -155,18 +161,12 @@ export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10
 // Count each side independently so a rewrite cannot hide behind zero net growth.
 export function testCost(base, head) {
     const repo = repository(base ?? git("hash-object", "-t", "tree", "--stdin").trim(), head);
-    let added = 0, removed = 0, productAdded = 0, productRemoved = 0, uncounted = 0;
+    let added = 0, removed = 0, productAdded = 0, productRemoved = 0;
     const touched = [];
-    const nonblank = text => text.split("\n").filter(line => line.trim()).length;
     for (const [file, hunks] of repo.files) {
-        const rust = /^(?:src|crates|tests)\/.*\.rs$/.test(file);
-        const uiTest = frontendTest(file);
-        if (!rust && !uiTest && !/^frontend\/.*\.(?:js|d\.ts|html|css)$/.test(file)) {
-            if (uncountedTest(file)) uncounted += nonblank(repo.after(file)) - nonblank(repo.before(file));
-            continue;
-        }
+        if (!countedFile(file)) continue;
         function count(text, side) {
-            const isTest = rust ? rustTestSection(file, text) : () => uiTest;
+            const isTest = file.endsWith(".rs") ? rustTestSection(file, text) : () => testFile(file);
             const ranges = new Set();
             for (const h of hunks) {
                 const start = side === 1 ? h.start : h.oldStart;
@@ -190,9 +190,7 @@ export function testCost(base, head) {
         if (plus + minus) touched.push({ file, churn: plus + minus, plus, minus });
     }
     const product = productAdded - productRemoved;
-    const growth = added - removed, churn = added + removed;
-    const over = growth >= 30 && growth > testAllowance(product);
-    return { added, removed, growth, churn, productAdded, productRemoved, product, touched, over, uncounted, warn: over || churn >= 100 };
+    return { added, removed, churn: added + removed, productAdded, productRemoved, product, touched };
 }
 
 // Lines left before the project reaches 30%. Negative when it is over.
@@ -201,10 +199,11 @@ export const room = inventory => testAllowance(inventory.product) - inventory.ad
 // Past the limit, a PR may only add tests within 30% of its own production growth.
 // `limited` is the number of test lines the PR must still remove. Compare whole
 // inventories: a new cfg(test) can turn unchanged production lines into tests.
-export const withLimit = (diff, before, after) => ({
-    ...diff,
-    limited: Math.max(0, Math.min(-room(after), after.added - before.added - testAllowance(after.product - before.product))),
-});
+export function withLimit(diff, before, after) {
+    const growth = after.added - before.added, product = after.product - before.product;
+    const excess = growth - testAllowance(product), over = growth >= 30 && excess > 0;
+    return { ...diff, growth, product, over, warn: over || diff.churn >= 100, limited: Math.max(0, Math.min(-room(after), excess)) };
+}
 
 export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
 
@@ -220,7 +219,7 @@ export function requiredFix({ over, limited }, pr) {
 
 export function testCostVerdict(diff, pr) {
     if (requiredFix(diff, pr)) return "CHANGES_REQUESTED";
-    if (diff.warn || diff.growth < 0 || diff.uncounted >= 30) return "ADVISORY";
+    if (diff.warn || diff.growth < 0) return "ADVISORY";
     return diff.churn || diff.productAdded || diff.productRemoved ? "PASS" : "NO_CHANGES";
 }
 
@@ -228,10 +227,7 @@ function checkCost(inventory) {
     const project = testCost(null);
     const ratio = project.product ? (100 * project.added / project.product).toFixed(1) + "%" : "n/a";
     const summary = `Tests and fixtures: ${project.added}, product: ${project.product} nonblank lines. Test/product: ${ratio} (limit 30%, ${room(project)} lines left).`;
-    if (inventory) {
-        console.log(`${summary}\nNot counted: ${project.uncounted} lines of tooling tests and data fixtures.`);
-        return;
-    }
+    if (inventory) return console.log(summary);
     const base = baseRevision();
     const diff = withLimit(testCost(base), testCost(null, base), project);
     const { added, removed, growth, churn, product, touched, over, warn, limited } = diff;
@@ -262,7 +258,7 @@ const rustDuration = String.raw`(?:(?:std|tokio)::time::)?Duration::from_(nanos|
 const budgetName = String.raw`\w*(?:timeout|deadline|time_budget)`;
 
 function rustTestSection(file, text) {
-    if (/^(?:tests\/|crates\/integration-tests\/)|\/(?:test_support\/|signing_fixture\.rs$|process_ready_test_lock\.rs$)/.test(file)) return () => true;
+    if (/^(?:tests\/|crates\/integration-tests\/)|(?:^|\/)(?:test_support\/|(?:test_)?fixtures\/|signing_fixture\.rs$|process_ready_test_lock\.rs$)/.test(file)) return () => true;
     if (/(?:\/tests?[/.]|(?:^|\/)(?:test(?:s|_\w*)|\w+_tests?)\.rs$)/.test(file)) return () => true;
     // Repository Rust is rustfmt-formatted. Recognize inline test functions and
     // cfg(test) fixture modules by the indentation of their closing brace.

@@ -324,9 +324,13 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     const file = "scripts/frontend-state-tests/01-cases.mjs";
     const env = { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(cwd, "event.json") };
     write(file, "newCase();\n".repeat(50));
+    const tooling = ["scripts/deploy-test.sh", "tests/api.json", "tools/agent-evals/checks.mjs", "tools/fixtures/a.rs",
+        "tools/fixtures/a.md", "scripts/deploy.sh", "docs/test.md", "vendor/a.rs"];
+    for (const path of tooling) write(path, "line\n");
     const inventory = run("cost", { env }, "--inventory");
+    for (const path of tooling) rmSync(join(cwd, path));
     assert.equal(inventory.status, 0, inventory.stderr);
-    assert.match(inventory.stdout, /Tests and fixtures: 69, product: 3 nonblank lines.*-69 lines left/);
+    assert.match(inventory.stdout, /Tests and fixtures: 74, product: 4 nonblank lines.*-73 lines left/);
     const rewrite = run("cost", { env });
     assert.equal(rewrite.status, 0, rewrite.stderr);
     assert.match(rewrite.stdout, /::warning.*net 0, churn 100/);
@@ -351,8 +355,8 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     const previous = process.cwd();
     process.chdir(cwd);
     t.after(() => process.chdir(previous));
-    const diff = testCost("HEAD", tree);
     const before = testCost(null, "HEAD"), after = testCost(null, tree);
+    const diff = { ...withLimit(testCost("HEAD", tree), before, after), limited: 0 };
     const render = body => report(diff, before, after, { head: { sha: tree }, body });
     const blocked = render("");
     assert.ok(blocked.includes(`state=CHANGES_REQUESTED head=${tree}`));
@@ -381,10 +385,10 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
 });
 
 test("past the project limit only tests beyond a PR's own allowance are blocked", () => {
-    const render = (growth, product, tests, uncounted = 0) => {
+    const render = (growth, product, tests) => {
         const after = { added: tests, product: 1000 }, before = { added: tests - growth, product: 1000 - product };
-        const diff = { added: Math.max(0, growth), removed: Math.max(0, -growth), growth, churn: Math.abs(growth),
-            productAdded: product, productRemoved: 0, product, uncounted };
+        const diff = { added: Math.max(0, growth), removed: Math.max(0, -growth), churn: Math.abs(growth),
+            productAdded: product, productRemoved: 0 };
         return report(withLimit(diff, before, after), before, after, { head: { sha: "abc" }, body: "Test cost: restart" });
     };
     assert.match(render(1, 0, 300), /state=PASS[\s\S]*room for \*\*0\*\*/);
@@ -393,7 +397,6 @@ test("past the project limit only tests beyond a PR's own allowance are blocked"
     assert.match(render(3, 10, 400), /state=PASS/);
     assert.match(render(-5, 0, 400), /state=ADVISORY[\s\S]*Cleanup/);
     assert.match(render(0, 100, 200), /state=PASS/);
-    assert.match(render(0, 0, 200, 30), /state=ADVISORY[\s\S]*Uncounted tests grew/);
 });
 
 test("one test cost comment survives edits and a reverted diff", () => {
@@ -408,7 +411,7 @@ test("one test cost comment survives edits and a reverted diff", () => {
     for (const body of [null, marker, marker, marker + " changed", null, null]) updateComment(api, 42, body);
     assert.deepEqual(writes, [["POST", "issues/42/comments"], ["PATCH", "issues/comments/7"], ["PATCH", "issues/comments/7"]]);
     const comment = comments[100], from = comment.body;
-    assert.match(from, /No Rust or Web UI[\s\S]*- \[ \] 🔄 \*\*Re-run test cost\*\*$/);
+    assert.match(from, /No measured line changes[\s\S]*- \[ \] 🔄 \*\*Re-run test cost\*\*$/);
     const click = { action: "edited", issue: { number: 42, pull_request: {}, state: "open" }, comment, changes: { body: { from } } };
     comment.body = from.replace("[ ]", "[x]").replaceAll("\n", "\r\n");
     assert.equal(reportNumber(click), 42);
