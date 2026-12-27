@@ -174,6 +174,9 @@ expect_calls 'cached run' <<CALLS
 cargo dylint --no-metadata ${lib_args[*]} --fail-on-no-libraries --lib-path ${local_key%/key.txt}/libtest_flake$lib_suffix $lint_args -p jmodguard-api -p jmodguard-bot
 node rust
 CALLS
+# A full run must still prove the lints on their fixtures.
+run dylint.sh JMODGUARD_DYLINT_RUN_FIXTURES=1 || fail 'the full cached run failed'
+[ "$(head -n 1 "$calls")" = 'node rust-fixture' ] || fail 'a full cached run skipped the lint fixtures'
 
 # Libraries built for another key must not decide this run.
 echo stale >"$lib_key"

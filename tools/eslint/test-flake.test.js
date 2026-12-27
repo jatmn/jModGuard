@@ -91,7 +91,7 @@ test('legacy', () => {
             GITHUB_EVENT_NAME: "pull_request",
             JMODGUARD_DIFF_BASE: "",
             JMODGUARD_DIFF_HEAD: "",
-            JMODGUARD_PREFLIGHT_BASE: "HEAD",
+            JMODGUARD_PREFLIGHT_BASE: "origin/main",
         },
     });
     git("init", "-q");
@@ -107,7 +107,14 @@ test('legacy', () => {
         "scripts/package-webui-test.mjs",
     ]) write(stub, "");
     git("add", ".");
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qm", "base");
+    const commit = (message) => git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qam", message);
+    commit("base");
+    // Main moves on after this branch started. Its newer findings are not inherited.
+    write(file, source.replace(mock, ""));
+    git("checkout", "-qb", "main-moved");
+    commit("main removes the mock");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("checkout", "-q", "-");
 
     write(file, "\n" + source);
     const shifted = check();
