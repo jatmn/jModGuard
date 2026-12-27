@@ -25,11 +25,14 @@ hang_rc=0
 JMODGUARD_TEST_TIMEOUT_SEC=1 run_with_test_timeout hang-probe bash "$fixture/hang.sh" "$fixture/child.pid" || hang_rc=$?
 [ "$hang_rc" -eq 124 ] || fail "hung test: expected exit 124, got $hang_rc"
 child_pid="$(cat "$fixture/child.pid")"
-if kill -0 "$child_pid" 2>/dev/null; then
-  fail "hung test: child $child_pid still alive after the timeout"
-fi
+# Without an init process, a killed child stays behind as a zombie.
+case "$(ps -o stat= -p "$child_pid")" in
+  '' | Z*) ;;
+  *) fail "hung test: child $child_pid still alive after the timeout" ;;
+esac
 
-# A failing test must fail the run even though a later test passes.
+# A failing test must fail the run even though a later test passes. Nextest
+# lanes use only the doctest runner.
 mkdir -p "$fixture/probe/src"
 cat >"$fixture/probe/Cargo.toml" <<'EOT'
 [package]
@@ -40,6 +43,11 @@ edition = "2021"
 [workspace]
 EOT
 cat >"$fixture/probe/src/lib.rs" <<'RS'
+/// ```
+/// assert!(std::env::var_os("TIMED_PROBE_FAIL").is_none());
+/// ```
+pub fn documented() {}
+
 #[test]
 fn a_fails() {
     assert!(std::env::var_os("TIMED_PROBE_FAIL").is_none(), "probe failure");
@@ -50,12 +58,14 @@ fn b_passes() {}
 RS
 cd "$fixture/probe"
 export CARGO_TARGET_DIR="$fixture/target"
-for expected_rc in 0 101; do
-  if [ "$expected_rc" -ne 0 ]; then export TIMED_PROBE_FAIL=1; fi
-  probe_rc=0
-  (run_timed_cargo_test_gnu -p timed-runner-probe) >"$fixture/probe.log" 2>&1 || probe_rc=$?
-  [ "$probe_rc" -eq "$expected_rc" ] || { cat "$fixture/probe.log" >&2; fail "probe: expected exit $expected_rc, got $probe_rc"; }
-  grep -q "a_fails" "$fixture/probe.log" || fail 'probe: the test did not run'
+for probe in 'run_timed_cargo_test_gnu a_fails' 'run_timed_cargo_test_doctests documented'; do
+  for expected_rc in 0 101; do
+    probe_rc=0
+    if [ "$expected_rc" -ne 0 ]; then export TIMED_PROBE_FAIL=1; else unset TIMED_PROBE_FAIL; fi
+    ("${probe% *}" -p timed-runner-probe) >"$fixture/probe.log" 2>&1 || probe_rc=$?
+    [ "$probe_rc" -eq "$expected_rc" ] || { cat "$fixture/probe.log" >&2; fail "$probe: expected exit $expected_rc, got $probe_rc"; }
+    grep -q "${probe#* }" "$fixture/probe.log" || fail "$probe: the test did not run"
+  done
 done
 
 echo 'ci-timed-cargo-test: ok'
