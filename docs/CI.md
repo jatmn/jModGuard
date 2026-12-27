@@ -190,22 +190,35 @@ runs still fail closed on every other advisory.
 Run `node scripts/check-test-flakes.mjs cost` from the repo root to inspect a change.
 For a repository baseline, run `node scripts/check-test-flakes.mjs cost --inventory`
 on a clean checkout and record the commit. The inventory includes local edits
-and nonignored new files. It reports test and fixture lines per 100 product lines.
-The 30% goal applies across the repository. Preserve distinct regression checks.
+and nonignored new files. It reports test and fixture lines per 100 product lines
+and how many more test lines fit under the limit.
 
-The PR plan
-checks the merge checkout against its base parent before validation reuse, even
+**The project limit is 30 test lines per 100 production lines.** CI fails a PR
+when the project would be over the limit after the merge and the PR adds more
+net test lines than 30% of its own net production growth. The 30-line exemption
+below does not apply then. A PR that adds no net tests always passes, so removing
+production code never blocks. To get under the limit, remove tests that repeat
+another check, cannot fail, or guard something that has never failed.
+
+There is no exception, and a `Test cost:` line does not lift the limit. Only the
+owner changes the 30% itself, in `scripts/check-test-flakes.mjs`. Two PRs that
+pass at the same time can together end slightly over it. The next PR that adds
+tests is then blocked.
+
+The PR plan checks the merge checkout against its base parent before validation reuse, even
 on description edits. Locally the checker uses the same base as the flake checks.
 It estimates nonblank Rust and Web UI lines, including test helpers and inline
 Rust test sections recognized by the timeout scanner. It excludes general tooling.
+Tooling tests and data fixtures are recognized by file name and reported
+separately. Growth of 30 lines or more there shows in the PR comment.
 Moves count as removal and addition. Computed or macro-generated tests can be missed.
 
 - At 100 test additions plus deletions, CI warns even on a net reduction.
 - At 30 or more net new test lines exceeding 30% of net product growth, CI
   warns and requires a nonempty line beginning with `Test cost:` in the PR
   description. This also covers test-only additions. CI checks presence and
-  reviewers assess the reason. Explain the distinct failure and why cheaper
-  coverage cannot reach it. For example, `Test cost: the existing in-memory
+  reviewers assess the reason. Name the recorded failure or high-risk contract
+  and why cheaper coverage cannot reach it. For example, `Test cost: the existing in-memory
   fixture cannot reproduce recovery after a process restart.` Keep it on one line.
 - Frontend CI reports the slowest passing Node test per file or shard when it
   takes at least 10 seconds. Nextest retains its 60-second SLOW signal.
@@ -233,11 +246,11 @@ For automation, read the latest `github-actions[bot]` comment beginning with
 Match the full PR head and refresh the comment on description edits even when
 the SHA stays the same. A missing or stale report cannot establish a pass.
 
-- 🚫 **CHANGES_REQUESTED** means the required explanation is missing. CI fails
-  and the bot requests changes on the PR. Consolidate equivalent tests or
-  explain the distinct risk and why a cheaper case cannot cover it.
+- 🚫 **CHANGES_REQUESTED** means the project would be over its limit or the
+  required explanation is missing. CI fails and the bot requests changes on the
+  PR. The comment names the change that is needed.
 - 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup,
-  explained growth and production additions without test edits.
+  explained growth and growth in uncounted tests.
 - ✅ **PASS** means this policy has no finding. ℹ️ **NO_CHANGES** means the
   PR has no measured changes. Neither establishes overall CI success.
 
@@ -253,16 +266,9 @@ Read the **Added** ratio as added test lines per 100 added production lines.
 **Base** and **After merge** use independent inventories, so moving code into
 a test module can reclassify unchanged lines. These estimates describe test
 size. They cannot establish which lines executed or whether a regression
-would fail. Reviewers should check the surviving assertion on cleanup PRs and
-ask which existing test covers production changes with no test edits.
-
-The cleanup gap is test lines above 30% of production lines, rounded up to
-whole lines and floored at zero. A PR gets credit for net test lines removed,
-capped by the decrease in that gap. For example, removing 10 test lines and
-10 production lines closes 7 lines of a 50-line gap (14%). The overall change
-since [#1378](https://github.com/jatmn/jModGuard/issues/1378) uses its initial
-`ede9f5f` snapshot and includes production changes. Neither measure authorizes
-discarding distinct tests.
+would fail. A production change without test edits is normal. The project limit
+section shows the ratio after the merge and the remaining room, with a warning
+from 29%.
 
 The separate `test-cost.yml` workflow uses `pull_request_target` and
 `issue_comment` edits with read access to contents and write access to PR

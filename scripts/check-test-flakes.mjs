@@ -141,18 +141,30 @@ function frontendTest(file) {
     return /^scripts\/(?:frontend.*|administration-state-test|package-webui-test)\.mjs$/.test(file);
 }
 
+// Tooling tests and data fixtures sit outside the 30% limit. Report them by file
+// name so that counted tests cannot move there unnoticed.
+function uncountedTest(file) {
+    // ci-run-timed-cargo-test.sh runs tests and is not one.
+    return !/^vendor\/|\.lock$|\/ci-run-/.test(file) &&
+        /(?:^|\/)(?:tests|fixtures|test_fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?)\.\w+$/.test(file);
+}
+
 export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10);
 
 // The same zero-context Git hunks and Rust test ranges drive timeout checks.
 // Count each side independently so a rewrite cannot hide behind zero net growth.
 export function testCost(base, head) {
     const repo = repository(base ?? git("hash-object", "-t", "tree", "--stdin").trim(), head);
-    let added = 0, removed = 0, productAdded = 0, productRemoved = 0;
+    let added = 0, removed = 0, productAdded = 0, productRemoved = 0, uncounted = 0;
     const touched = [];
+    const nonblank = text => text.split("\n").filter(line => line.trim()).length;
     for (const [file, hunks] of repo.files) {
         const rust = /^(?:src|crates|tests)\/.*\.rs$/.test(file);
         const uiTest = frontendTest(file);
-        if (!rust && !uiTest && !/^frontend\/.*\.(?:js|d\.ts|html|css)$/.test(file)) continue;
+        if (!rust && !uiTest && !/^frontend\/.*\.(?:js|d\.ts|html|css)$/.test(file)) {
+            if (uncountedTest(file)) uncounted += nonblank(repo.after(file)) - nonblank(repo.before(file));
+            continue;
+        }
         function count(text, side) {
             const isTest = rust ? rustTestSection(file, text) : () => uiTest;
             const ranges = new Set();
@@ -180,39 +192,61 @@ export function testCost(base, head) {
     const product = productAdded - productRemoved;
     const growth = added - removed, churn = added + removed;
     const over = growth >= 30 && growth > testAllowance(product);
-    return { added, removed, growth, churn, productAdded, productRemoved, product, touched, over, warn: over || churn >= 100 };
+    return { added, removed, growth, churn, productAdded, productRemoved, product, touched, over, uncounted, warn: over || churn >= 100 };
 }
+
+// Lines left before the project reaches 30%. Negative when it is over.
+export const room = inventory => testAllowance(inventory.product) - inventory.added;
+
+// Past the limit, a PR may only add tests within 30% of its own production growth.
+// `limited` is the number of test lines the PR must still remove. Compare whole
+// inventories: a new cfg(test) can turn unchanged production lines into tests.
+export const withLimit = (diff, before, after) => ({
+    ...diff,
+    limited: Math.max(0, Math.min(-room(after), after.added - before.added - testAllowance(after.product - before.product))),
+});
 
 export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
 
-export const testCostFix = "Add a `Test cost:` line to the PR description naming the distinct risk and why cheaper tests cannot cover it.";
+const testCostFix = "Add a `Test cost:` line to the PR description naming the recorded failure or high-risk contract and why cheaper tests cannot cover it.";
+const limitFix = limited => "The project would be over its limit of 30 test lines per 100 production lines. " +
+    `Remove at least ${limited} low-value test line${limited === 1 ? "" : "s"}, here or elsewhere in the project.`;
 
-export function testCostVerdict({ over, warn, churn, growth, productAdded, productRemoved }, body) {
-    if (over && !explained(body)) return "CHANGES_REQUESTED";
-    if (!churn && !productAdded && !productRemoved) return "NO_CHANGES";
-    if (warn || growth < 0 || (productAdded && !churn)) return "ADVISORY";
-    return "PASS";
+// The change a PR still needs, or an empty string.
+export function requiredFix({ over, limited }, pr) {
+    if (limited) return limitFix(limited);
+    return over && !explained(pr.body) ? testCostFix : "";
+}
+
+export function testCostVerdict(diff, pr) {
+    if (requiredFix(diff, pr)) return "CHANGES_REQUESTED";
+    if (diff.warn || diff.growth < 0 || diff.uncounted >= 30) return "ADVISORY";
+    return diff.churn || diff.productAdded || diff.productRemoved ? "PASS" : "NO_CHANGES";
 }
 
 function checkCost(inventory) {
-    const diff = testCost(inventory ? null : baseRevision());
-    const { added, removed, growth, churn, product, touched, warn, over } = diff;
+    const project = testCost(null);
+    const ratio = project.product ? (100 * project.added / project.product).toFixed(1) + "%" : "n/a";
+    const summary = `Tests and fixtures: ${project.added}, product: ${project.product} nonblank lines. Test/product: ${ratio} (limit 30%, ${room(project)} lines left).`;
     if (inventory) {
-        const ratio = product ? (100 * added / product).toFixed(1) + "%" : "n/a";
-        console.log(`Tests and fixtures: ${added}, product: ${product} nonblank lines. Test/product: ${ratio} (target ~30%).`);
+        console.log(`${summary}\nNot counted: ${project.uncounted} lines of tooling tests and data fixtures.`);
         return;
     }
+    const base = baseRevision();
+    const diff = withLimit(testCost(base), testCost(null, base), project);
+    const { added, removed, growth, churn, product, touched, over, warn, limited } = diff;
     const message = `Tests +${added}/-${removed} (net ${growth}, churn ${churn}), product net ${product} nonblank lines.`;
-    console.log(message);
+    console.log(`${message}\n${summary}`);
     for (const { file, plus, minus } of touched.sort((a, b) => b.churn - a.churn).slice(0, 5)) {
         console.log(`  ${JSON.stringify(file)} +${plus}/-${minus}`);
     }
-    if (!warn) return;
-    console.log(`::warning title=Review test cost::${message} Check fixture reuse, unique failures and timing.`);
-    if (over && process.env.GITHUB_EVENT_NAME === "pull_request") {
+    if (!warn && !limited) return;
+    console.log(`::warning title=Review test cost::${message} ${limited ? limitFix(limited) : "Check fixture reuse, unique failures and timing."}`);
+    if ((over || limited) && process.env.GITHUB_EVENT_NAME === "pull_request") {
         const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-        if (testCostVerdict(diff, pr.body) === "CHANGES_REQUESTED") {
-            console.error(`::error title=Test cost — CHANGES_REQUESTED::${message} ${testCostFix}`);
+        const fix = requiredFix(diff, pr);
+        if (fix) {
+            console.error(`::error title=Test cost — CHANGES_REQUESTED::${message} ${fix}`);
             process.exitCode = 1;
         }
     }

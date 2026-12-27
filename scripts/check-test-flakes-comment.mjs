@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { explained, testAllowance, testCost, testCostFix, testCostVerdict } from "./check-test-flakes.mjs";
+import { explained, requiredFix, room, testCost, testCostVerdict, withLimit } from "./check-test-flakes.mjs";
 
 const marker = "<!-- jmodguard-test-cost -->";
 const refresh = "- [ ] 🔄 **Re-run test cost**";
@@ -29,26 +29,11 @@ function percent(numerator, denominator) {
 const lines = n => n.toLocaleString("en-US");
 const signed = n => n > 0 ? "+" + lines(n) : lines(n);
 
-const gap = inventory => Math.max(0, inventory.added - testAllowance(inventory.product));
-// Initial snapshot in #1378. Keep the reference fixed across PRs.
-const initialGap = gap({ added: 217711, product: 156748 });
-
-function progress(before, after) {
-    const start = gap(before), end = gap(after);
-    const reduction = Math.max(0, before.added - after.added);
-    const contribution = Math.min(reduction, Math.max(0, start - end));
-    const change = before.product && after.product ?
-        signed(Number((100 * (after.added / after.product - before.added / before.product)).toFixed(3))) + " percentage points" : "n/a";
-    const overall = initialGap - end;
-    const summary = overall ? `has ${overall < 0 ? "grown" : "shrunk"} by ${lines(Math.abs(overall))} lines (${percent(Math.abs(overall), initialGap)})` : "is unchanged";
-    return [
-        "#### 🎯 Progress toward 30%",
-        `**${lines(start)} → ${lines(end)}** lines above goal · ${change}`,
-        reduction ? `🧹 This PR removes **${lines(reduction)}** net test lines` +
-            (start ? ` and closes ${lines(contribution)} lines (${percent(contribution, start)}) of the prior gap.` : ".") :
-            "This PR makes no net test reduction.",
-        `Since [#1378](https://github.com/jatmn/jModGuard/issues/1378) (\`ede9f5f\`), the gap ${summary}, including production changes.`,
-    ].join("\n\n");
+function projectLimit(before, after) {
+    const left = room(after);
+    const icon = left < 0 ? "🚫" : 100 * after.added > 29 * after.product ? "⚠️" : "✅";
+    return `#### 🎯 Project limit: 30%\n\n${icon} **${percent(after.added, after.product)}** after merge · ` +
+        (left < 0 ? `**${lines(-left)}** lines over the limit` : `room for **${lines(left)}** more test lines (was ${lines(room(before))})`);
 }
 
 function verdictTitle(state, diff) {
@@ -57,25 +42,23 @@ function verdictTitle(state, diff) {
     if (diff.over) return "📝 Explanation provided";
     if (diff.growth < 0) return "🧹 Cleanup";
     if (diff.warn) return "⚠️ Review test churn";
-    if (state === "ADVISORY") return "🔍 Check existing coverage";
+    if (state === "ADVISORY") return "🔍 Uncounted tests grew";
     return "✅ No explanation required";
 }
 
-function requiredChange(diff) {
-    return [
-        `Tests grew by **${lines(diff.growth)} lines** (production net **${signed(diff.product)}**). The PR exceeds the 30% allowance for changes adding at least 30 net test lines.`,
-        `**Required change** — ${testCostFix} You can also consolidate redundant tests while preserving distinct coverage.`,
-    ].join("\n\n");
+function requiredChange(diff, pr) {
+    return `Net lines: tests **${signed(diff.growth)}**, production **${signed(diff.product)}**.\n\n` +
+        `**Required change** — ${requiredFix(diff, pr)}`;
 }
 
 export function report(diff, before, after, pr) {
-    const { added, removed, growth, churn, productAdded, productRemoved, product, over, warn } = diff;
-    const state = testCostVerdict(diff, pr.body);
+    const { added, removed, growth, churn, productAdded, productRemoved, product, over, uncounted, warn } = diff;
+    const state = testCostVerdict(diff, pr);
     const notes = [];
     if (over && state === "ADVISORY") notes.push("Check that the explanation identifies a distinct risk and rules out a cheaper fixture.");
     if (warn) notes.push("Check for duplicated setup, unrelated rewrites and avoidable waits.");
-    if (productAdded && !churn) notes.push("Production changed without test edits. Identify the existing regression check or the missing case.");
-    if (growth < 0) notes.push("Verify that each removed assertion is covered elsewhere or the behavior was retired.");
+    if (growth < 0) notes.push("Check that no removed test guarded a recorded failure or a high-risk contract listed in AGENTS.md.");
+    if (uncounted >= 30) notes.push(`Tooling tests and data fixtures, which the limit does not count, grew by ${lines(uncounted)} lines.`);
     const table = [
         "| Nonblank lines | Base | Added | Removed | Net | After merge |",
         "|:--|--:|--:|--:|--:|--:|",
@@ -86,13 +69,13 @@ export function report(diff, before, after, pr) {
     return [
         marker + `\n<!-- test-cost state=${state} head=${pr.head.sha} -->`,
         `### ${verdictTitle(state, diff)} · Test cost · \`${pr.head.sha.slice(0, 8)}\``,
-        state === "CHANGES_REQUESTED" ? requiredChange(diff) :
+        state === "CHANGES_REQUESTED" ? requiredChange(diff, pr) :
             state === "NO_CHANGES" ? "General tooling is outside the Rust and Web UI count." : "",
         table,
         `${warn && !over ? "⚠️ " : ""}**Test churn** · ${lines(churn)} lines added + removed`,
         notes.length ? "#### 🔎 Reviewer checks\n\n" + notes.map(note => "- " + note).join("\n") : "",
         "---",
-        progress(before, after),
+        projectLimit(before, after),
         "---",
         "[Test cost policy](https://github.com/jatmn/jModGuard/blob/main/docs/CI.md#test-cost) · Rust and Web UI estimates only. No executed-line coverage measured. Net ratio needs positive production growth.",
     ].filter(Boolean).join("\n\n");
@@ -123,16 +106,16 @@ const reviewMarker = "<!-- jmodguard-test-cost-review -->";
 export function syncReview(api, number, pr, diff) {
     const path = `pulls/${number}/reviews`;
     const active = [...botEntries(api, path, reviewMarker)].filter(r => r.state === "CHANGES_REQUESTED");
-    if (testCostVerdict(diff, pr.body) === "CHANGES_REQUESTED") {
+    if (testCostVerdict(diff, pr) === "CHANGES_REQUESTED") {
         if (active.length || pr.user?.login === "github-actions[bot]") return;
-        const body = `${reviewMarker}\n### 🚫 Test cost · CHANGES REQUESTED\n\n${requiredChange(diff)}`;
+        const body = `${reviewMarker}\n### 🚫 Test cost · CHANGES REQUESTED\n\n${requiredChange(diff, pr)}\n\nThe Test cost comment shows the current requirement.`;
         const review = api(path, "-X", "POST", "-f", "event=REQUEST_CHANGES", "-f", "commit_id=" + pr.head.sha, "-f", "body=" + body);
         if (review.state !== "CHANGES_REQUESTED" || review.commit_id !== pr.head.sha) {
             throw new Error("Could not verify the test cost change request for this commit");
         }
     } else {
         for (const review of active) {
-            api(`${path}/${review.id}/dismissals`, "-X", "PUT", "-f", "message=The test cost explanation requirement is satisfied.");
+            api(`${path}/${review.id}/dismissals`, "-X", "PUT", "-f", "message=The test cost requirement is satisfied.");
         }
     }
 }
@@ -169,12 +152,12 @@ async function main() {
         }
         const [merge, base, head] = run("git", "rev-parse", "FETCH_HEAD", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
         if (!matchesMerge(pr, merge, head)) continue;
-        const diff = testCost(base, merge);
-        const showReport = Boolean(event.issue) || testCostVerdict(diff, pr.body) !== "NO_CHANGES" || explained(pr.body);
-        const before = showReport && testCost(null, base);
-        const after = showReport && testCost(null, merge);
+        const before = testCost(null, base), after = testCost(null, merge);
+        const diff = withLimit(testCost(base, merge), before, after);
+        const showReport = Boolean(event.issue) || testCostVerdict(diff, pr) !== "NO_CHANGES" || explained(pr.body);
         const live = current();
-        if (!matchesMerge(live, merge, head) || explained(live.body) !== explained(pr.body)) return;
+        if (!matchesMerge(live, merge, head) || explained(live.body) !== explained(pr.body) ||
+            requiredFix(diff, live) !== requiredFix(diff, pr)) return;
         updateComment(api, number, showReport ? report(diff, before, after, live) : null);
         return syncReview(api, number, live, diff);
     }

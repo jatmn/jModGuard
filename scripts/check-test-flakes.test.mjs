@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import slowTests from "./ci-slow-tests.mjs";
 import { matchesMerge, report, reportNumber, syncReview, updateComment } from "./check-test-flakes-comment.mjs";
-import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
+import { testCost, timeoutBudgets, withLimit } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
 const allowlist = "tools/test-flake-allowlist.tsv";
@@ -326,7 +326,7 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     write(file, "newCase();\n".repeat(50));
     const inventory = run("cost", { env }, "--inventory");
     assert.equal(inventory.status, 0, inventory.stderr);
-    assert.match(inventory.stdout, /Tests and fixtures: 69, product: 3 nonblank lines/);
+    assert.match(inventory.stdout, /Tests and fixtures: 69, product: 3 nonblank lines.*-69 lines left/);
     const rewrite = run("cost", { env });
     assert.equal(rewrite.status, 0, rewrite.stderr);
     assert.match(rewrite.stdout, /::warning.*net 0, churn 100/);
@@ -336,11 +336,14 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     assert.equal(boundary.status, 0, "exactly 30% is allowed");
     assert.match(boundary.stdout, /net 30, churn 130.*product net 100/);
     write("tests/extra.rs", "case!();\n");
-    const over = run("cost", { env });
-    assert.equal(over.status, 1, over.stdout + over.stderr);
-    assert.match(over.stderr, /::error .*CHANGES_REQUESTED.*Test cost:/);
     write("event.json", JSON.stringify({ pull_request: { body: "Test cost: exercise restart recovery" } }));
-    assert.equal(run("cost", { env }).status, 0);
+    const limited = run("cost", { env });
+    assert.equal(limited.status, 1, "an explanation cannot pass the project limit");
+    assert.match(limited.stderr, /::error .*CHANGES_REQUESTED.*Remove at least 1 low-value test line,/);
+    write("src/product.rs", "fn f() {}\n".repeat(300));
+    write("event.json", JSON.stringify({ pull_request: { body: "" } }));
+    assert.equal(run("cost", { env }).status, 0, "enough production growth lifts the limit");
+    rmSync(join(cwd, "src/product.rs"));
 
     git("add", "src", "scripts", "tests");
     const tree = git("write-tree");
@@ -377,17 +380,20 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     assert.deepEqual(writes, [["pulls/42/reviews", "POST"], ["pulls/42/reviews/2/dismissals", "PUT"]]);
 });
 
-test("cleanup credits test reductions only up to the gap closed", () => {
-    const before = { added: 80, product: 100 };
-    const render = (removed, product) => report({
-        added: 0, removed, growth: -removed, churn: removed, productAdded: Math.max(0, product),
-        productRemoved: Math.max(0, -product), product,
-    }, before, { added: 80 - removed, product: 100 + product }, { head: { sha: "abc" } });
-    assert.match(render(10, 0), /50 → 40.*-10 percentage points[\s\S]*10 lines \(20.00%\)/);
-    assert.match(render(10, -10), /closes 7 lines/);
-    assert.match(render(60, 0), /closes 50 lines \(100.00%\)/);
-    assert.match(render(0, 0), /state=NO_CHANGES[\s\S]*No measured changes/);
-    assert.match(render(0, 100), /state=ADVISORY[\s\S]*without test edits/);
+test("past the project limit only tests beyond a PR's own allowance are blocked", () => {
+    const render = (growth, product, tests, uncounted = 0) => {
+        const after = { added: tests, product: 1000 }, before = { added: tests - growth, product: 1000 - product };
+        const diff = { added: Math.max(0, growth), removed: Math.max(0, -growth), growth, churn: Math.abs(growth),
+            productAdded: product, productRemoved: 0, product, uncounted };
+        return report(withLimit(diff, before, after), before, after, { head: { sha: "abc" }, body: "Test cost: restart" });
+    };
+    assert.match(render(1, 0, 300), /state=PASS[\s\S]*room for \*\*0\*\*/);
+    assert.match(render(1, 0, 301), /state=CHANGES_REQUESTED[\s\S]*at least 1 low-value test line,/);
+    assert.match(render(5, 10, 400), /at least 2 low-value test lines/);
+    assert.match(render(3, 10, 400), /state=PASS/);
+    assert.match(render(-5, 0, 400), /state=ADVISORY[\s\S]*Cleanup/);
+    assert.match(render(0, 100, 200), /state=PASS/);
+    assert.match(render(0, 0, 200, 30), /state=ADVISORY[\s\S]*Uncounted tests grew/);
 });
 
 test("one test cost comment survives edits and a reverted diff", () => {
