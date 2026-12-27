@@ -14,8 +14,7 @@
 # exits non-zero, because actions/cache saves only after a successful job and
 # never re-saves a primary key, so an incomplete entry would otherwise stay
 # for every later run on that key.
-# dylint.sh itself never mutates this layout (contract in dylint-test.sh);
-# this script is the only writer.
+# dylint.sh itself never mutates this layout; this script is the only writer.
 # shellcheck disable=SC2154  # version, dylint_pinned_root, dylint_build_key,
 # dylint_local_build_key, CARGO_HOME, CARGO_TARGET_DIR and the key/library
 # helpers come from the sourced prefix of scripts/dylint.sh.
@@ -30,8 +29,6 @@ cd "$root"
 # Load dylint.sh's helpers and the environment it used (tag version,
 # CARGO_HOME, CARGO_TARGET_DIR, library names, key helpers) without running
 # the dylint driver: everything before dylint.sh's own pinned_root lookup.
-# dylint-test.sh cuts the same file at `mapfile -t library_tags`; both cuts
-# must stay before dylint.sh starts resolving its pinned tools and libraries.
 dylint_setup="$(mktemp)"
 trap 'rm -f "$dylint_setup"' EXIT
 sed '/^pinned_root=/,$d' scripts/dylint.sh >"$dylint_setup"

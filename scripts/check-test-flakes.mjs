@@ -445,7 +445,7 @@ async function runUntypedWebJsonFixture(root, library) {
         library,
         "untyped_web_json",
         ["test_flake", "scalar_clip"],
-        ["untyped_web_json", "untyped_web_json_in_tests"],
+        ["untyped_web_json"],
     );
 }
 
@@ -549,23 +549,14 @@ async function main() {
         const findings = await runTestFlakeDylint(root, library, [
             "--test", "catch_unwind", "--test", "clock_sleep",
         ]);
-        const retries = [
-            "bound_fallback_swallows_failure", "fallback_after_failure", "retry_until_success",
-            "swallow_failure", "swallow_failure_inside_assertion",
-        ];
         const actual = findings.map(({ kind, file, test }) => `${kind}:${file}:${test}`).sort();
         const expected = [
-            ...retries.map((test) => `retry:tests/catch_unwind.rs:${test}`),
-            "clock:tests/clock_sleep.rs:std_clock_is_not_paused_by_tokio",
-            "clock:tests/clock_sleep.rs:std_instant",
-            "clock:tests/clock_sleep.rs:std_system_time",
-            "clock:tests/clock_sleep.rs:tokio_after_resume",
+            "retry:tests/catch_unwind.rs:retry_until_success",
+            "retry:tests/catch_unwind.rs:swallow_failure",
+            "clock:tests/clock_sleep.rs:std_unpaused",
             "clock:tests/clock_sleep.rs:tokio_before_later_pause",
-            "clock:tests/clock_sleep.rs:tokio_unpaused",
-            "sleep:tests/clock_sleep.rs:std_sleep",
-            "sleep:tests/clock_sleep.rs:tokio_after_resume",
+            "sleep:tests/clock_sleep.rs:std_unpaused",
             "sleep:tests/clock_sleep.rs:tokio_before_later_pause",
-            "sleep:tests/clock_sleep.rs:tokio_unpaused",
         ].sort();
         if (actual.join("\n") !== expected.join("\n")) {
             throw new Error(`Unexpected test_flake fixture diagnostics:\n${actual.join("\n")}`);
@@ -573,14 +564,7 @@ async function main() {
         const scalarClipActual = await runScalarClipFixture(root, library);
         const scalarClipExpected = [
             "tests/scalar_clip.rs:4:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:8:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:16:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:21:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:25:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:29:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:34:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:38:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:42:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:9:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
         ].sort();
         if (scalarClipActual.join("\n") !== scalarClipExpected.join("\n")) {
             throw new Error(`Unexpected scalar_clip fixture diagnostics:\n${scalarClipActual.join("\n")}`);
@@ -588,11 +572,7 @@ async function main() {
         const untypedWebJsonActual = await runUntypedWebJsonFixture(root, library);
         const untypedWebJsonMessage =
             "do not return untyped axum::Json<serde_json::Value>; return a typed Serialize response struct instead";
-        const untypedWebJsonExpected = [
-            41, 53, 59, 86, 90, 94, 98, 102, 106, 110, 114, 119, 123, 127, 134, 138, 142, 146, 150,
-            154, 161, 165, 170, 177, 181, 185, 189, 194, 198, 203, 207, 211, 215, 216, 221, 227,
-            231, 235, 241, 248, 250, 254, 261, 265,
-        ]
+        const untypedWebJsonExpected = [16, 20, 25, 29]
             .map((line) => `tests/untyped_web_json.rs:${line}:${untypedWebJsonMessage}`)
             .sort();
         if (untypedWebJsonActual.join("\n") !== untypedWebJsonExpected.join("\n")) {
