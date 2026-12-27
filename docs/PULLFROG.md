@@ -113,8 +113,10 @@ Set **Review PRs → Custom instructions** in Pullfrog to the following text.
 which feedback the review requests. Keep the repository rules in AGENTS.md.
 
 > In addition to behavioral defects, review test cost using the Test cost and
-> review section of AGENTS.md. Flag avoidable test rewrites, duplicated setup,
-> expensive waits and lost coverage. Cite a changed line and a concrete fix.
+> review section of AGENTS.md. Flag low-value or duplicate tests, avoidable test
+> rewrites, duplicated setup and expensive waits. Cite a changed line and a
+> concrete fix. Ask for a new or restored test only when it guards a recorded
+> failure or a high-risk contract from that section, and name which one.
 > Treat a current test cost CHANGES_REQUESTED verdict as blocking. Verify the
 > fix on the latest head and description. Inspect advisory findings for concrete
 > defects before requesting changes.
