@@ -3,7 +3,7 @@ name: Test cost report
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   issue_comment:
     types: [edited]
 

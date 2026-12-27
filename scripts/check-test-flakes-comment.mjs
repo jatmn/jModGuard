@@ -39,7 +39,6 @@ function projectLimit(before, after) {
 function verdictTitle(state, diff) {
     if (state === "CHANGES_REQUESTED") return "🚫 CHANGES REQUESTED";
     if (state === "NO_CHANGES") return "ℹ️ No measured changes";
-    if (diff.limited) return "🔑 Exception granted";
     if (diff.over) return "📝 Explanation provided";
     if (diff.growth < 0) return "🧹 Cleanup";
     if (diff.warn) return "⚠️ Review test churn";
@@ -48,7 +47,7 @@ function verdictTitle(state, diff) {
 }
 
 function requiredChange(diff, pr) {
-    return `Tests grew by **${lines(diff.growth)} lines** (production net **${signed(diff.product)}**).\n\n` +
+    return `Net lines: tests **${signed(diff.growth)}**, production **${signed(diff.product)}**.\n\n` +
         `**Required change** — ${requiredFix(diff, pr)}`;
 }
 
@@ -154,7 +153,7 @@ async function main() {
         const [merge, base, head] = run("git", "rev-parse", "FETCH_HEAD", "FETCH_HEAD^1", "FETCH_HEAD^2").split("\n");
         if (!matchesMerge(pr, merge, head)) continue;
         const before = testCost(null, base), after = testCost(null, merge);
-        const diff = withLimit(testCost(base, merge), after);
+        const diff = withLimit(testCost(base, merge), before, after);
         const showReport = Boolean(event.issue) || testCostVerdict(diff, pr) !== "NO_CHANGES" || explained(pr.body);
         const live = current();
         if (!matchesMerge(live, merge, head) || explained(live.body) !== explained(pr.body) ||

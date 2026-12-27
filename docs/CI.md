@@ -200,10 +200,10 @@ below does not apply then. A PR that adds no net tests always passes, so removin
 production code never blocks. To get under the limit, remove tests that repeat
 another check, cannot fail, or guard something that has never failed.
 
-A `Test cost:` line does not lift the limit. The owner can grant an exception by
-adding the `test-limit-exception` label **and** having a `Test cost:` line in the
-description. CI reads the label when it starts, so edit the description after
-labelling. Only the owner applies this label. Agents must never add it.
+There is no exception, and a `Test cost:` line does not lift the limit. Only the
+owner changes the 30% itself, in `scripts/check-test-flakes.mjs`. Two PRs that
+pass at the same time can together end slightly over it. The next PR that adds
+tests is then blocked.
 
 The PR plan checks the merge checkout against its base parent before validation reuse, even
 on description edits. Locally the checker uses the same base as the flake checks.
@@ -229,8 +229,7 @@ Moves count as removal and addition. Computed or macro-generated tests can be mi
 
 On PRs to `main`, GitHub Actions updates one **Test cost** comment when the PR
 opens, reopens, changes commits or gets edited. It skips PRs with no measured
-changes and clears the previous report if those changes are reverted. Adding or
-removing a label also refreshes it. A nonempty
+changes and clears the previous report if those changes are reverted. A nonempty
 `Test cost:` line in the description requests a report even for tooling-only PRs.
 The comment uses the default branch's checker. The PR plan remains the merge gate,
 including on PRs that change the checker itself.
@@ -251,7 +250,7 @@ the SHA stays the same. A missing or stale report cannot establish a pass.
   required explanation is missing. CI fails and the bot requests changes on the
   PR. The comment names the change that is needed.
 - 🔎 **ADVISORY** calls for inspection, including large rewrites, cleanup,
-  explained growth, granted exceptions and growth in uncounted tests.
+  explained growth and growth in uncounted tests.
 - ✅ **PASS** means this policy has no finding. ℹ️ **NO_CHANGES** means the
   PR has no measured changes. Neither establishes overall CI success.
 

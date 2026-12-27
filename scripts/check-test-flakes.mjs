@@ -199,28 +199,28 @@ export function testCost(base, head) {
 export const room = inventory => testAllowance(inventory.product) - inventory.added;
 
 // Past the limit, a PR may only add tests within 30% of its own production growth.
-// `limited` is the number of test lines the PR must still remove.
-export const withLimit = (diff, after) => (
-    { ...diff, limited: Math.max(0, Math.min(-room(after), diff.growth - testAllowance(diff.product))) }
-);
+// `limited` is the number of test lines the PR must still remove. Compare whole
+// inventories: a new cfg(test) can turn unchanged production lines into tests.
+export const withLimit = (diff, before, after) => ({
+    ...diff,
+    limited: Math.max(0, Math.min(-room(after), after.added - before.added - testAllowance(after.product - before.product))),
+});
 
 export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
 
-const limitLabel = "test-limit-exception";
 const testCostFix = "Add a `Test cost:` line to the PR description naming the recorded failure or high-risk contract and why cheaper tests cannot cover it.";
 const limitFix = limited => "The project would be over its limit of 30 test lines per 100 production lines. " +
-    `Remove at least ${limited} low-value test line${limited === 1 ? "" : "s"}, here or elsewhere in the project. ` +
-    `Only the owner can grant an exception, with the \`${limitLabel}\` label and a \`Test cost:\` line.`;
+    `Remove at least ${limited} low-value test line${limited === 1 ? "" : "s"}, here or elsewhere in the project.`;
 
 // The change a PR still needs, or an empty string.
 export function requiredFix({ over, limited }, pr) {
-    if (limited && !(explained(pr.body) && pr.labels?.some(label => label.name === limitLabel))) return limitFix(limited);
+    if (limited) return limitFix(limited);
     return over && !explained(pr.body) ? testCostFix : "";
 }
 
 export function testCostVerdict(diff, pr) {
     if (requiredFix(diff, pr)) return "CHANGES_REQUESTED";
-    if (diff.warn || diff.limited || diff.growth < 0 || diff.uncounted >= 30) return "ADVISORY";
+    if (diff.warn || diff.growth < 0 || diff.uncounted >= 30) return "ADVISORY";
     return diff.churn || diff.productAdded || diff.productRemoved ? "PASS" : "NO_CHANGES";
 }
 
@@ -232,7 +232,8 @@ function checkCost(inventory) {
         console.log(`${summary}\nNot counted: ${project.uncounted} lines of tooling tests and data fixtures.`);
         return;
     }
-    const diff = withLimit(testCost(baseRevision()), project);
+    const base = baseRevision();
+    const diff = withLimit(testCost(base), testCost(null, base), project);
     const { added, removed, growth, churn, product, touched, over, warn, limited } = diff;
     const message = `Tests +${added}/-${removed} (net ${growth}, churn ${churn}), product net ${product} nonblank lines.`;
     console.log(`${message}\n${summary}`);
