@@ -44,13 +44,13 @@ edition = "2021"
 EOT
 cat >"$fixture/probe/src/lib.rs" <<'RS'
 /// ```
-/// assert!(std::env::var_os("TIMED_PROBE_FAIL").is_none());
+/// assert_ne!(std::env::var("TIMED_PROBE_FAIL").as_deref(), Ok("documented"));
 /// ```
 pub fn documented() {}
 
 #[test]
 fn a_fails() {
-    assert!(std::env::var_os("TIMED_PROBE_FAIL").is_none(), "probe failure");
+    assert_ne!(std::env::var("TIMED_PROBE_FAIL").as_deref(), Ok("a_fails"));
 }
 
 #[test]
@@ -61,7 +61,8 @@ export CARGO_TARGET_DIR="$fixture/target"
 for probe in 'run_timed_cargo_test_gnu a_fails' 'run_timed_cargo_test_doctests documented'; do
   for expected_rc in 0 101; do
     probe_rc=0
-    if [ "$expected_rc" -ne 0 ]; then export TIMED_PROBE_FAIL=1; else unset TIMED_PROBE_FAIL; fi
+    # Only the named test fails, so no other failure can supply the status.
+    if [ "$expected_rc" -ne 0 ]; then export TIMED_PROBE_FAIL="${probe#* }"; else unset TIMED_PROBE_FAIL; fi
     ("${probe% *}" -p timed-runner-probe) >"$fixture/probe.log" 2>&1 || probe_rc=$?
     [ "$probe_rc" -eq "$expected_rc" ] || { cat "$fixture/probe.log" >&2; fail "$probe: expected exit $expected_rc, got $probe_rc"; }
     grep -q "${probe#* }" "$fixture/probe.log" || fail "$probe: the test did not run"
