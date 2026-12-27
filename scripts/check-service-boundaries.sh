@@ -486,7 +486,8 @@ require_clippy_entries() {
   local parsed entry
   parsed="$(parse_clippy_toml "$root/$config")"
   for entry in "$@"; do
-    if ! printf '%s\n' "$parsed" | grep -Fxq -- "$entry"; then
+    # A pipe can end in SIGPIPE under pipefail when grep -q exits first.
+    if ! grep -Fxq -- "$entry" <<<"$parsed"; then
       fail "$config must declare $entry"
     fi
   done
