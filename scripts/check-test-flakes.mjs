@@ -144,7 +144,8 @@ function frontendTest(file) {
 // Tooling tests and data fixtures sit outside the 30% limit. Report them by file
 // name so that counted tests cannot move there unnoticed.
 function uncountedTest(file) {
-    return !file.startsWith("vendor/") && !file.endsWith(".lock") &&
+    // ci-run-timed-cargo-test.sh runs tests and is not one.
+    return !/^vendor\/|\.lock$|\/ci-run-/.test(file) &&
         /(?:^|\/)(?:tests|fixtures|test_fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?)\.\w+$/.test(file);
 }
 
