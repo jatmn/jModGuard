@@ -12,17 +12,19 @@ sed -e "s#/usr/local/bin/jmodguard-launcher#$scratch/baked#g" \
     "$root/scripts/bootstrap-container.sh" >"$scratch/bootstrap"
 cat >"$scratch/baked" <<'SH'
 #!/bin/sh
-# After a failed replacement the baked launcher runs again and is told which one failed.
+# After a failed replacement the baked launcher runs again and is told which one
+# failed. The owner then asks for the same one once more.
 if [ -e "$TEST_ROOT/candidate-ran" ]; then
   [ "${JMODGUARD_LAUNCHER_FAILED:-}" = "$TEST_RELEASE" ] || exit 2
-  exit 0
+  [ ! -e "$TEST_ROOT/retried" ] || exit 0
+  : >"$TEST_ROOT/retried"
 fi
 printf '%s\n%s\n%s\n' "$TEST_CANDIDATE" "$TEST_HASH" "$TEST_RELEASE" >"$TEST_ROOT/control"
 exit 77
 SH
 cat >"$scratch/updates/next" <<'SH'
 #!/bin/sh
-printf '%s\n' "${JMODGUARD_LAUNCHER_RELEASE:-}" >"$TEST_ROOT/candidate-ran"
+printf '%s\n' "${JMODGUARD_LAUNCHER_RELEASE:-}${JMODGUARD_LAUNCHER_FAILED:+ marked as failed}" >>"$TEST_ROOT/candidate-ran"
 exit 42
 SH
 chmod 700 "$scratch/baked" "$scratch/updates/next"
@@ -39,5 +41,6 @@ hand_off 77 "$scratch/updates/next" "$(printf '%064d' 0)"
 hand_off 77 "$scratch/outside" "$hash"
 [ ! -e "$scratch/candidate-ran" ] || { echo 'bootstrap executed an ineligible launcher' >&2; exit 1; }
 hand_off 0 "$scratch/updates/next" "$hash"
-[ "$(cat "$scratch/candidate-ran")" = "$release" ] || { echo 'the replacement launcher did not receive its release ID' >&2; exit 1; }
+[ "$(cat "$scratch/candidate-ran")" = "$release"$'\n'"$release" ] \
+  || { echo 'both starts of the replacement launcher must get its release ID and no failure marker' >&2; exit 1; }
 echo 'bootstrap-container-test: ok'
