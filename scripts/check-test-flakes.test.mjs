@@ -324,12 +324,13 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     const file = "scripts/frontend-state-tests/01-cases.mjs";
     const env = { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(cwd, "event.json") };
     write(file, "newCase();\n".repeat(50));
-    const tooling = ["scripts/deploy-test.sh", "tests/fixtures/api.json", "scripts/deploy.sh", "docs/test.md", "vendor/a.rs"];
+    const tooling = ["scripts/deploy-test.sh", "tests/api.json", "tools/agent-evals/checks.mjs", "tools/fixtures/a.rs",
+        "tools/fixtures/a.md", "scripts/deploy.sh", "docs/test.md", "vendor/a.rs"];
     for (const path of tooling) write(path, "line\n");
     const inventory = run("cost", { env }, "--inventory");
     for (const path of tooling) rmSync(join(cwd, path));
     assert.equal(inventory.status, 0, inventory.stderr);
-    assert.match(inventory.stdout, /Tests and fixtures: 71, product: 4 nonblank lines.*-70 lines left/);
+    assert.match(inventory.stdout, /Tests and fixtures: 74, product: 4 nonblank lines.*-73 lines left/);
     const rewrite = run("cost", { env });
     assert.equal(rewrite.status, 0, rewrite.stderr);
     assert.match(rewrite.stdout, /::warning.*net 0, churn 100/);

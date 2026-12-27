@@ -145,13 +145,14 @@ function frontendTest(file) {
 function testFile(file) {
     // This one runs tests and is not one.
     return frontendTest(file) || file !== "scripts/ci-run-timed-cargo-test.sh" &&
-        /(?:^|\/)(?:tests|fixtures|test_fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?|cases)\.\w+$/.test(file);
+        /(?:^|\/)(?:tests|agent-evals|(?:test_)?fixtures)\/|[-_.](?:self)?(?:tests?|fixtures?|cases)\.\w+$/.test(file);
 }
 
-// Count all code, and test data of any type. Workflows, manifests and docs are neither.
+// Count all code, and test data of any type. Workflows, manifests and docs are
+// neither, but Markdown in a fixture folder is test data.
 function countedFile(file) {
     return !/^vendor\/|\.lock$/.test(file) &&
-        (/\.(?:rs|sql|sh|js|mjs|ts|html|css)$/.test(file) || !file.endsWith(".md") && testFile(file));
+        (/\.(?:rs|sql|sh|js|mjs|ts|html|css)$/.test(file) || testFile(file) && (!file.endsWith(".md") || file.includes("fixtures/")));
 }
 
 export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10);
@@ -257,7 +258,7 @@ const rustDuration = String.raw`(?:(?:std|tokio)::time::)?Duration::from_(nanos|
 const budgetName = String.raw`\w*(?:timeout|deadline|time_budget)`;
 
 function rustTestSection(file, text) {
-    if (/^(?:tests\/|crates\/integration-tests\/)|\/(?:test_support\/|signing_fixture\.rs$|process_ready_test_lock\.rs$)/.test(file)) return () => true;
+    if (/^(?:tests\/|crates\/integration-tests\/)|(?:^|\/)(?:test_support\/|(?:test_)?fixtures\/|signing_fixture\.rs$|process_ready_test_lock\.rs$)/.test(file)) return () => true;
     if (/(?:\/tests?[/.]|(?:^|\/)(?:test(?:s|_\w*)|\w+_tests?)\.rs$)/.test(file)) return () => true;
     // Repository Rust is rustfmt-formatted. Recognize inline test functions and
     // cfg(test) fixture modules by the indentation of their closing brace.
