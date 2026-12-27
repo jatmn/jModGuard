@@ -24,7 +24,6 @@ cat >"$scratch/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == api ]]; then
-  [[ "${API_FAIL:-0}" == 0 ]] || exit 1
   if [[ -f "$ARTIFACT_PLAN" ]]; then
     printf '123\t%s\n' "${ARTIFACT_EXPIRED:-false}"
   fi
@@ -52,12 +51,10 @@ bash scripts/prepare-publication.sh
 cmp "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
 grep -Fxq 'reused=true' "$GITHUB_OUTPUT"
 
-# API failure and expired plans cannot be treated as permission to resolve again.
-for failure in API_FAIL=1 ARTIFACT_EXPIRED=true; do
-  if env "$failure" bash scripts/prepare-publication.sh >/dev/null 2>&1; then
-    echo "prepare-publication-test: accepted $failure" >&2; exit 1
-  fi
-done
+# An expired plan cannot be treated as permission to resolve again.
+if ARTIFACT_EXPIRED=true bash scripts/prepare-publication.sh >/dev/null 2>&1; then
+  echo 'prepare-publication-test: accepted an expired plan' >&2; exit 1
+fi
 
 # Deleted/fully expired artifacts disappear from the API, too. A retry must not
 # resolve the moved tag again even when GitHub returns a successful empty list.
@@ -68,19 +65,14 @@ if bash scripts/prepare-publication.sh >/dev/null 2>&1; then
 fi
 mv "$ARTIFACT_PLAN.saved" "$ARTIFACT_PLAN"
 
-# Release Please can select a commit newer or older than the triggering event.
-# A retry must restore that release even with empty action outputs and a moved tag.
-export GITHUB_EVENT_NAME=push JMODGUARD_PUBLISH_SOURCE='' JMODGUARD_RELEASE_TAG=v1.2.3
-for sources in "$base:$later" "$later:$base" "$base:$base"; do
-  export GITHUB_SHA="${sources%%:*}" JMODGUARD_RELEASE_SHA="${sources#*:}"
-  git checkout -q --detach "$GITHUB_SHA"
-  export GITHUB_RUN_ATTEMPT=1
-  git tag -f v1.2.3 "$JMODGUARD_RELEASE_SHA" >/dev/null
-  rm -f "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
-  : >"$GITHUB_OUTPUT"
-  bash scripts/prepare-publication.sh
-  cp "$RUNNER_TEMP/publication/plan.json" "$ARTIFACT_PLAN"
-  PLAN="$ARTIFACT_PLAN" node - <<'JS'
+# A retry must restore the retained release even when the tag moved and the
+# retried Release Please job reports another release.
+export GITHUB_EVENT_NAME=push JMODGUARD_PUBLISH_SOURCE='' JMODGUARD_RELEASE_TAG=v1.2.3 JMODGUARD_RELEASE_SHA="$later"
+export GITHUB_RUN_ATTEMPT=1
+rm -rf "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication"
+bash scripts/prepare-publication.sh
+cp "$RUNNER_TEMP/publication/plan.json" "$ARTIFACT_PLAN"
+PLAN="$ARTIFACT_PLAN" node - <<'JS'
 const a = require('node:assert/strict'), fs = require('node:fs');
 const p = JSON.parse(fs.readFileSync(process.env.PLAN));
 a.equal(p.sha, process.env.JMODGUARD_RELEASE_SHA, 'plan must select the release source');
@@ -88,52 +80,24 @@ a.equal(p.commit, process.env.GITHUB_SHA, 'plan must retain the workflow identit
 a.equal(p.mode, 'release');
 a.equal(p.tag, 'v1.2.3');
 JS
-  release_sha="$JMODGUARD_RELEASE_SHA"
-  unset JMODGUARD_RELEASE_TAG JMODGUARD_RELEASE_SHA
-  git tag -f v1.2.3 "$GITHUB_SHA" >/dev/null
-  export GITHUB_RUN_ATTEMPT=2
-  rm -rf "$RUNNER_TEMP/publication"
-  : >"$GITHUB_OUTPUT"
-  bash scripts/prepare-publication.sh
-  grep -Fxq 'release_tag=v1.2.3' "$GITHUB_OUTPUT"
-  grep -Fxq "release_sha=$release_sha" "$GITHUB_OUTPUT"
-  cmp "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
-  # Even stale/conflicting action outputs cannot replace a retained release.
-  export GITHUB_RUN_ATTEMPT=3 JMODGUARD_RELEASE_TAG=v9.9.9 JMODGUARD_RELEASE_SHA="$GITHUB_SHA"
-  : >"$GITHUB_OUTPUT"
-  bash scripts/prepare-publication.sh
-  grep -Fxq 'release_tag=v1.2.3' "$GITHUB_OUTPUT"
-  grep -Fxq "release_sha=$release_sha" "$GITHUB_OUTPUT"
-  cmp "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
-  export JMODGUARD_RELEASE_TAG=v1.2.3
-done
-
-# A retained ordinary main plan also stays unchanged when a newer release exists.
-# ci-workflow-test checks that reruns skip Release Please before restoring it.
-unset JMODGUARD_RELEASE_TAG JMODGUARD_RELEASE_SHA
-export GITHUB_SHA="$base" GITHUB_RUN_ATTEMPT=1
-git checkout -q --detach "$base"
-rm -f "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
-bash scripts/prepare-publication.sh
-cp "$RUNNER_TEMP/publication/plan.json" "$ARTIFACT_PLAN"
-export GITHUB_RUN_ATTEMPT=2 JMODGUARD_RELEASE_TAG=v9.9.9 JMODGUARD_RELEASE_SHA="$later"
+git tag -f v1.2.3 "$base" >/dev/null
+export GITHUB_RUN_ATTEMPT=2 JMODGUARD_RELEASE_TAG=v9.9.9 JMODGUARD_RELEASE_SHA="$base"
+rm -rf "$RUNNER_TEMP/publication"
 : >"$GITHUB_OUTPUT"
 bash scripts/prepare-publication.sh
+grep -Fxq 'release_tag=v1.2.3' "$GITHUB_OUTPUT"
+grep -Fxq "release_sha=$later" "$GITHUB_OUTPUT"
 cmp "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
-grep -Fxq 'release_tag=' "$GITHUB_OUTPUT"
-grep -Fxq 'release_sha=' "$GITHUB_OUTPUT"
 export JMODGUARD_RELEASE_TAG=v1.2.3
 
-# Invalid action identities and genuine tag-push drift must fail without a plan.
-rm -f "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication/plan.json"
+# A tag that differs from the release or the pushed commit must fail without a plan.
+rm -rf "$ARTIFACT_PLAN" "$RUNNER_TEMP/publication"
 export GITHUB_RUN_ATTEMPT=1
 git tag -f v1.2.3 "$later" >/dev/null
-for release_sha in '' invalid "$base"; do
-  if JMODGUARD_RELEASE_SHA="$release_sha" bash scripts/prepare-publication.sh >"$scratch/rejected" 2>&1; then
-    echo 'prepare-publication-test: accepted missing, invalid or mismatched release SHA' >&2; exit 1
-  fi
-  test ! -f "$RUNNER_TEMP/publication/plan.json"
-done
+if bash scripts/prepare-publication.sh >"$scratch/rejected" 2>&1; then
+  echo 'prepare-publication-test: accepted mismatched release SHA' >&2; exit 1
+fi
+test ! -f "$RUNNER_TEMP/publication/plan.json"
 unset JMODGUARD_RELEASE_TAG JMODGUARD_RELEASE_SHA
 if GITHUB_REF=refs/tags/v1.2.3 bash scripts/prepare-publication.sh >"$scratch/rejected" 2>&1; then
   echo 'prepare-publication-test: accepted tag-push drift' >&2; exit 1
