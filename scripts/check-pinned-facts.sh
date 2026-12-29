@@ -22,8 +22,6 @@ section_body() {
   ' "$file"
 }
 
-# grep -q in a pipefail pipeline returns success before awk finishes, so a
-# large section makes awk die with SIGPIPE and the match is reported missing.
 section_matches() {
   local file="$1"
   local section="$2"

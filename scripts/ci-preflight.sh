@@ -718,8 +718,6 @@ run_timed_cargo_test() {
   local nextest_help nextest_ok=0 cfg
   if command -v cargo-nextest >/dev/null 2>&1; then
     nextest_help="$(cargo nextest run --help 2>&1 || true)"
-    # Match in the shell: piping the multi-KB help into grep -q can end in
-    # SIGPIPE (141) under pipefail, which would look like a missing option.
     if [[ "$nextest_help" == *--config-file* ]]; then
       nextest_ok=1
     fi

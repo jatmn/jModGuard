@@ -10,7 +10,6 @@ ci_cargo_log_strip_ansi() {
 ci_cargo_log_has_compiling() {
   local log_file=$1 stripped
   stripped="$(mktemp "${TMPDIR:-/tmp}/jmodguard-cargo-log.XXXXXX")"
-  # Avoid sed|grep pipes: under pipefail, grep -q closing early yields SIGPIPE/141.
   ci_cargo_log_strip_ansi <"$log_file" >"$stripped"
   if grep -qE '^[[:space:]]*Compiling ' "$stripped"; then
     rm -f "$stripped"

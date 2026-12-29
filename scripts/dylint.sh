@@ -36,18 +36,18 @@ jmodguard_dylint_lib_metadata() {
   ' "$toml") || return 1
   [ -n "$version" ] || return 1
   [ "$(printf '%s\n' "$version" | sort -u | wc -l)" -eq 1 ] || return 1
-  version=$(printf '%s\n' "$version" | head -n 1)
+  version="${version%%$'\n'*}"
   toml_sha=$(sha256sum "$toml" | awk '{print $1}') || return 1
   remote_lines=$(git ls-remote https://github.com/trailofbits/dylint.git "refs/tags/v${version}") || return 1
-  peeled=$(printf '%s\n' "$remote_lines" | awk '$2 ~ /\^\{\}$/ {print $1; exit}')
+  peeled=$(awk '$2 ~ /\^\{\}$/ {print $1; exit}' <<<"$remote_lines")
   if [ -n "$peeled" ]; then
     lints_rev=$peeled
   else
-    lints_rev=$(printf '%s\n' "$remote_lines" | awk 'NR==1 {print $1}')
+    lints_rev=$(awk 'NR==1 {print $1}' <<<"$remote_lines")
   fi
   [ -n "$lints_rev" ] || return 1
   toolchain_toml=$(curl -fsSL "https://raw.githubusercontent.com/trailofbits/dylint/${lints_rev}/examples/general/rust-toolchain.toml") || return 1
-  channel=$(printf '%s\n' "$toolchain_toml" | awk -F'"' '/^channel = / {print $2; exit}')
+  channel=$(awk -F'"' '/^channel = / {print $2; exit}' <<<"$toolchain_toml")
   [ -n "$channel" ] || return 1
   printf 'dylint_toml_sha256=%s\n' "$toml_sha"
   printf 'lints_rev=%s\n' "$lints_rev"
@@ -60,7 +60,7 @@ jmodguard_dylint_lib_key_from_metadata() {
   local metadata=$1 channel vv commit_hash
   channel=$(printf '%s\n' "$metadata" | sed -n 's/^toolchain=//p')
   vv=$(rustc "+${channel}" -vV) || return 1
-  commit_hash=$(printf '%s\n' "$vv" | awk '/^commit-hash: / {print $2; exit}')
+  commit_hash=$(awk '/^commit-hash: / {print $2; exit}' <<<"$vv")
   [ -n "$commit_hash" ] || return 1
   printf '%s %s\n' "$metadata" "$commit_hash" >"$2"
 }
@@ -82,9 +82,6 @@ dylint_lib_names=(
   wrong_serialize_struct_arg
 )
 
-# Capture a command's whole listing before matching it. Piping the command into
-# a reader that exits at the first match can kill the writer with SIGPIPE, and
-# pipefail then turns a found entry into a failure (exit 141).
 # Without RUSTUP_AUTO_INSTALL=0, rustup auto-installs a missing toolchain to
 # answer `component list`, which it deprecates. A missing toolchain must fail
 # the check instead, so ensure_dylint_toolchain installs it explicitly. The
@@ -231,9 +228,10 @@ dylint_lib_key_digest() {
 
 dylint_lib_toolchain_from_key() {
   local key_file=$1 channel host vv
-  channel=$(awk '/^toolchain=/ { line=$0; sub(/^toolchain=/, "", line); print line; exit }' "$key_file" | awk '{print $1}')
+  channel=$(awk '/^toolchain=/ { line=$0; sub(/^toolchain=/, "", line); print line; exit }' "$key_file")
+  channel=${channel%% *}
   vv=$(rustc "+${channel}" -vV)
-  host=$(printf '%s\n' "$vv" | awk '/^host: / {print $2; exit}')
+  host=$(awk '/^host: / {print $2; exit}' <<<"$vv")
   printf '%s-%s' "$channel" "$host"
 }
 
@@ -264,7 +262,7 @@ jmodguard_dylint_local_lib_key() {
   [ -s "$build_key" ] || return 1
   [ -f tools/dylint/test-flake/Cargo.toml ] || return 1
   [ -f tools/dylint/test-flake/Cargo.lock ] || return 1
-  toolchain_line=$(grep '^toolchain=' "$build_key" | head -n 1)
+  toolchain_line=$(grep -m1 '^toolchain=' "$build_key")
   [ -n "$toolchain_line" ] || return 1
   hash_input="$(
     sha256sum tools/dylint/test-flake/Cargo.toml tools/dylint/test-flake/Cargo.lock
@@ -359,7 +357,8 @@ else
     elif ! dylint_prebuilt_lib_dir_valid "$lib_dir" "$key_file"; then
       echo "dylint: prebuilt libs skipped: $JMODGUARD_CI_PREFIX/dylint-libs/$KEY does not contain exactly the 6 libraries; using metadata build"
     else
-      if cargo dylint --help >/dev/null 2>&1 && cargo dylint --help | grep -Fq -- '--no-metadata'; then
+      if cargo dylint --help >/dev/null 2>&1 && dylint_help="$(cargo dylint --help)" \
+        && grep -Fq -- '--no-metadata' <<<"$dylint_help"; then
         use_prebuilt=1
       else
         echo "dylint: prebuilt libs skipped: cargo dylint --help has no --no-metadata; using metadata build"

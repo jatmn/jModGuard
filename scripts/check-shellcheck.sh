@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Lint tracked shell scripts and Git hooks with shellcheck at warning severity.
+# Also reject pipefail pipelines whose reader can exit before the writer finishes.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -14,6 +15,313 @@ if [ "${#scripts[@]}" -eq 0 ]; then
   echo 'check-shellcheck: no tracked shell scripts found' >&2
   exit 1
 fi
+
+# Under pipefail, grep -q, head, and awk that exits before END can SIGPIPE the
+# writer, so a match is reported as failure. Capture the writer, use a
+# here-string, or grep without -q and redirect to /dev/null.
+check_early_exit_readers() {
+  local hits status=0
+  local -a scan_files=()
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo 'check-shellcheck: python3 is required to reject early-exit pipe readers' >&2
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    scan_files+=("$path")
+  done < <(git ls-files -z '*.sh' '.githooks/*' '.github/workflows/*.yml')
+
+  hits="$(python3 - "${scan_files[@]}" <<'PY'
+
+import sys
+
+
+def awk_early_exit(prog: str) -> bool:
+    s = prog
+    while True:
+        idx = 0
+        found = -1
+        while True:
+            pos = s.find("END", idx)
+            if pos < 0:
+                break
+            before = s[pos - 1] if pos else ""
+            after = s[pos + 3 :].lstrip()
+            if (pos == 0 or not (before.isalnum() or before == "_")) and after.startswith("{"):
+                found = pos
+                brace = s.find("{", pos)
+                break
+            idx = pos + 3
+        if found < 0:
+            break
+        i = brace + 1
+        depth = 1
+        quote = ""
+        while i < len(s) and depth:
+            c = s[i]
+            if quote:
+                if c == quote:
+                    quote = ""
+            elif c in "'\"":
+                quote = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        s = s[:found] + s[i:]
+    token = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c.isalnum() or c == "_":
+            token.append(c)
+        else:
+            if "".join(token) == "exit":
+                return True
+            token = []
+        i += 1
+    return "".join(token) == "exit"
+
+
+def grep_quiet(text: str, i: int) -> bool:
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t\n":
+            i += 1
+        if i >= n or text[i] in ";&|)}\n":
+            return False
+        if text[i] in "'\"":
+            quote = text[i]
+            i += 1
+            tok = []
+            while i < n and text[i] != quote:
+                tok.append(text[i])
+                i += 1
+            if i < n:
+                i += 1
+            token = "".join(tok)
+        else:
+            start = i
+            while i < n and text[i] not in " \t\n|;&(){}":
+                i += 1
+            token = text[start:i]
+        if token in ("--quiet", "--silent"):
+            return True
+        if token.startswith("-") and not token.startswith("--") and "q" in token:
+            return True
+        if token == "--" or not token.startswith("-"):
+            return False
+    return False
+
+
+def read_word(text: str, i: int) -> tuple[str, int]:
+    n = len(text)
+    start = i
+    while i < n and text[i] not in " \t\n|;&(){}":
+        i += 1
+    return text[start:i], i
+
+
+def skip_space(text: str, i: int) -> tuple[int, int]:
+    n = len(text)
+    lines = 0
+    while i < n and text[i] in " \t\n":
+        if text[i] == "\n":
+            lines += 1
+        i += 1
+    return i, lines
+
+
+def awk_program(text: str, i: int) -> str:
+    n = len(text)
+    while i < n:
+        i, _ = skip_space(text, i)
+        if i >= n or text[i] in ";&|)}\n":
+            return ""
+        if text[i] == "-":
+            word, i = read_word(text, i)
+            if word in ("-F", "-v"):
+                i, _ = skip_space(text, i)
+                if i < n and text[i] in "'\"":
+                    quote = text[i]
+                    i += 1
+                    while i < n and text[i] != quote:
+                        i += 1
+                    if i < n:
+                        i += 1
+                else:
+                    _, i = read_word(text, i)
+            continue
+        if text[i] in "'\"":
+            quote = text[i]
+            i += 1
+            prog = []
+            while i < n and text[i] != quote:
+                prog.append(text[i])
+                i += 1
+            return "".join(prog)
+        return ""
+    return ""
+
+
+def heredoc_delimiter(text: str, i: int) -> tuple[str, int] | None:
+    n = len(text)
+    if i > 0 and text[i - 1] == "<":
+        return None
+    if text.startswith("<<<", i) or not text.startswith("<<", i):
+        return None
+    i += 2
+    if i < n and text[i] == "-":
+        i += 1
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n:
+        return None
+    if text[i] in "'\"":
+        quote = text[i]
+        i += 1
+        start = i
+        while i < n and text[i] != quote:
+            i += 1
+        delim = text[start:i]
+        if i < n:
+            i += 1
+        return delim, i
+    start = i
+    while i < n and (text[i].isalnum() or text[i] in "_"):
+        i += 1
+    if i == start:
+        return None
+    return text[start:i], i
+
+
+def scan(path: str, text: str) -> list[str]:
+    hits: list[str] = []
+    i = 0
+    n = len(text)
+    line = 1
+    stack = ["code"]
+    pending_heredoc = ""
+
+    def mode() -> str:
+        return stack[-1]
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            if pending_heredoc:
+                while i < n:
+                    line_start = i
+                    while i < n and text[i] != "\n":
+                        i += 1
+                    body = text[line_start:i].lstrip("\t")
+                    if i < n:
+                        i += 1
+                    line += 1
+                    if body == pending_heredoc:
+                        pending_heredoc = ""
+                        break
+            continue
+        current = mode()
+        if current == "squote":
+            if c == "'":
+                stack.pop()
+            i += 1
+            continue
+        if current == "dquote":
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == '"':
+                stack.pop()
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and text[i + 1] == "(":
+                stack.append("code")
+                i += 2
+                continue
+            i += 1
+            continue
+        # code
+        if c == "#" and (i == 0 or text[i - 1] in " \t\n"):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "'":
+            stack.append("squote")
+            i += 1
+            continue
+        if c == '"':
+            stack.append("dquote")
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            stack.append("code")
+            i += 2
+            continue
+        if c == ")" and len(stack) > 1:
+            stack.pop()
+            i += 1
+            continue
+        parsed = heredoc_delimiter(text, i)
+        if parsed is not None:
+            pending_heredoc, i = parsed
+            continue
+        if c == "|":
+            if (i + 1 < n and text[i + 1] == "|") or (i > 0 and text[i - 1] == "|"):
+                i += 1
+                continue
+            start_line = text[:i].count("\n") + 1
+            i, _ = skip_space(text, i + 1)
+            cmd, i = read_word(text, i)
+            if cmd == "grep" and grep_quiet(text, i):
+                hits.append(
+                    f"{path}:{start_line}: pipe into grep -q can SIGPIPE under pipefail; "
+                    "use a here-string or grep without -q >/dev/null"
+                )
+            elif cmd == "head":
+                hits.append(
+                    f"{path}:{start_line}: pipe into head can SIGPIPE under pipefail; "
+                    "capture the writer or use grep -m1 on a file"
+                )
+            elif cmd == "awk" and awk_early_exit(awk_program(text, i)):
+                hits.append(
+                    f"{path}:{start_line}: pipe into awk that exits early can SIGPIPE under pipefail; "
+                    "pass a here-string or read the file directly"
+                )
+            continue
+        i += 1
+    return hits
+
+
+def main(argv: list[str]) -> int:
+    hits: list[str] = []
+    for path in argv[1:]:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            hits.extend(scan(path, fh.read()))
+    if hits:
+        sys.stdout.write("\n".join(hits) + "\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+PY
+)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    printf '%s\n' "$hits" >&2
+    echo 'check-shellcheck: replace early-exit pipe readers so pipefail cannot turn SIGPIPE into a false failure' >&2
+    return 1
+  fi
+}
+
+check_early_exit_readers
 
 if ! command -v shellcheck >/dev/null 2>&1; then
   if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_REQUIRE_SHELLCHECK:-0}" = 1 ]; then
