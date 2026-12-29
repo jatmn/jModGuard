@@ -183,6 +183,37 @@ def awk_program(text: str, i: int) -> str:
     return ""
 
 
+def fold_yaml_block(block: list[str]) -> str:
+    raw_lines = [line[:-1] if line.endswith("\n") else line for line in block]
+    content_indent = None
+    for line in raw_lines:
+        if line.strip():
+            content_indent = len(line) - len(line.lstrip(" "))
+            break
+    if content_indent is None:
+        return "".join(block)
+    out: list[str] = []
+    prev_empty = True
+    prev_more = False
+    for line in raw_lines:
+        if line.strip() == "":
+            out.append("\n")
+            prev_empty = True
+            prev_more = False
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        text = line[content_indent:] if indent >= content_indent else line.lstrip(" ")
+        more = indent > content_indent
+        if out and not prev_empty and not prev_more and not more:
+            out.append(" ")
+        elif out and not prev_empty:
+            out.append("\n")
+        out.append(text)
+        prev_empty = False
+        prev_more = more
+    return "".join(out) + "\n"
+
+
 def workflow_shell_chunks(text: str) -> list[str]:
     lines = text.splitlines(keepends=True)
     chunks: list[str] = []
@@ -214,7 +245,8 @@ def workflow_shell_chunks(text: str) -> list[str]:
                     break
                 block.append(cur)
                 i += 1
-            chunks.append("\n" * block_start + "".join(block))
+            body = fold_yaml_block(block) if marker.startswith(">") else "".join(block)
+            chunks.append("\n" * block_start + body)
             continue
         inline = rest.split(" #", 1)[0]
         chunks.append("\n" * i + inline)
