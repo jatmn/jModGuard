@@ -16,9 +16,9 @@ if [ "${#scripts[@]}" -eq 0 ]; then
   exit 1
 fi
 
-# Under pipefail, grep -q, head, and awk that exits before END can SIGPIPE the
-# writer, so a match is reported as failure. Capture the writer, use a
-# here-string, or grep without -q and redirect to /dev/null.
+# Under pipefail, grep -q, grep -m, head, and awk that exits before END can
+# SIGPIPE the writer, so a match is reported as failure. Capture the writer,
+# use a here-string, or grep without -q and redirect to /dev/null.
 check_early_exit_readers() {
   local hits status=0
   local -a scan_files=()
@@ -83,85 +83,143 @@ def awk_early_exit(prog: str) -> bool:
     return "".join(token) == "exit"
 
 
-def grep_quiet(text: str, i: int) -> bool:
+def skip_gap(text: str, i: int, newlines: bool) -> int:
     n = len(text)
     while i < n:
-        while i < n and text[i] in " \t\n":
+        if text[i] in " \t" or (newlines and text[i] == "\n"):
             i += 1
-        if i >= n or text[i] in ";&|)}\n":
-            return False
-        if text[i] in "'\"":
-            quote = text[i]
-            i += 1
-            tok = []
-            while i < n and text[i] != quote:
-                tok.append(text[i])
+            continue
+        if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
+            continue
+        if text[i] == "#" and (i == 0 or text[i - 1] in " \t\n"):
+            while i < n and text[i] != "\n":
                 i += 1
-            if i < n:
-                i += 1
-            token = "".join(tok)
-        else:
-            start = i
-            while i < n and text[i] not in " \t\n|;&(){}":
-                i += 1
-            token = text[start:i]
-        if token in ("--quiet", "--silent"):
-            return True
-        if token.startswith("-") and not token.startswith("--") and "q" in token:
-            return True
-        if token == "--" or not token.startswith("-"):
-            return False
-    return False
+            continue
+        break
+    return i
 
 
-def read_word(text: str, i: int) -> tuple[str, int]:
+def read_token(text: str, i: int) -> tuple[str, int]:
     n = len(text)
+    if i < n and text[i] in "'\"":
+        quote = text[i]
+        i += 1
+        tok = []
+        while i < n and text[i] != quote:
+            tok.append(text[i])
+            i += 1
+        if i < n:
+            i += 1
+        return "".join(tok), i
     start = i
     while i < n and text[i] not in " \t\n|;&(){}":
         i += 1
     return text[start:i], i
 
 
-def skip_space(text: str, i: int) -> tuple[int, int]:
+def grep_early_exit(text: str, i: int) -> bool:
     n = len(text)
-    lines = 0
-    while i < n and text[i] in " \t\n":
-        if text[i] == "\n":
-            lines += 1
-        i += 1
-    return i, lines
+    arg_opts = {
+        "-e", "--regexp", "-f", "--file", "-m", "--max-count",
+        "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+        "-D", "--devices", "-d", "--directories", "--label",
+    }
+    while i < n:
+        i = skip_gap(text, i, False)
+        if i >= n or text[i] in ";&|)}":
+            return False
+        token, i = read_token(text, i)
+        if token in ("--quiet", "--silent") or token in ("-m", "--max-count") or token.startswith("--max-count="):
+            return True
+        if token.startswith("--") and "=" in token:
+            continue
+        if token in arg_opts:
+            i = skip_gap(text, i, False)
+            if i < n and text[i] not in ";&|)}":
+                _, i = read_token(text, i)
+            if token in ("-m", "--max-count"):
+                return True
+            continue
+        if token.startswith("-") and not token.startswith("--") and token != "-":
+            takes_arg = ""
+            for ch in token[1:]:
+                if ch in "qm":
+                    return True
+                if ch in "efABCDd":
+                    takes_arg = ch
+                    break
+            if takes_arg and token.endswith(takes_arg):
+                i = skip_gap(text, i, False)
+                if i < n and text[i] not in ";&|)}":
+                    _, i = read_token(text, i)
+            continue
+        if token == "--" or not token.startswith("-"):
+            return False
+    return False
+
+
+def read_word(text: str, i: int) -> tuple[str, int]:
+    return read_token(text, i)
 
 
 def awk_program(text: str, i: int) -> str:
     n = len(text)
     while i < n:
-        i, _ = skip_space(text, i)
-        if i >= n or text[i] in ";&|)}\n":
+        i = skip_gap(text, i, False)
+        if i >= n or text[i] in ";&|)}":
             return ""
         if text[i] == "-":
             word, i = read_word(text, i)
             if word in ("-F", "-v"):
-                i, _ = skip_space(text, i)
-                if i < n and text[i] in "'\"":
-                    quote = text[i]
-                    i += 1
-                    while i < n and text[i] != quote:
-                        i += 1
-                    if i < n:
-                        i += 1
-                else:
-                    _, i = read_word(text, i)
+                i = skip_gap(text, i, False)
+                if i < n and text[i] not in ";&|)}":
+                    _, i = read_token(text, i)
             continue
         if text[i] in "'\"":
-            quote = text[i]
-            i += 1
-            prog = []
-            while i < n and text[i] != quote:
-                prog.append(text[i])
-                i += 1
-            return "".join(prog)
+            prog, _ = read_token(text, i)
+            return prog
         return ""
     return ""
+
+
+def workflow_shell_chunks(text: str) -> list[str]:
+    lines = text.splitlines(keepends=True)
+    chunks: list[str] = []
+    i = 0
+    n = len(lines)
+    markers = {"|", "|-", "|+", ">", ">-", ">+"}
+    while i < n:
+        raw = lines[i]
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+        body = stripped[2:].lstrip(" ") if stripped.startswith("- ") else stripped
+        if not body.startswith("run:"):
+            i += 1
+            continue
+        rest = body[4:]
+        marker = rest.split("#", 1)[0].strip()
+        if marker in markers:
+            i += 1
+            block_start = i
+            block: list[str] = []
+            while i < n:
+                cur = lines[i]
+                if cur.strip() == "":
+                    block.append(cur)
+                    i += 1
+                    continue
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if cur_indent <= indent:
+                    break
+                block.append(cur)
+                i += 1
+            chunks.append("\n" * block_start + "".join(block))
+            continue
+        inline = rest.split(" #", 1)[0]
+        chunks.append("\n" * i + inline)
+        i += 1
+    return chunks
 
 
 def heredoc_delimiter(text: str, i: int) -> tuple[str, int] | None:
@@ -277,11 +335,14 @@ def scan(path: str, text: str) -> list[str]:
                 i += 1
                 continue
             start_line = text[:i].count("\n") + 1
-            i, _ = skip_space(text, i + 1)
+            i += 1
+            if i < n and text[i] == "&":
+                i += 1
+            i = skip_gap(text, i, True)
             cmd, i = read_word(text, i)
-            if cmd == "grep" and grep_quiet(text, i):
+            if cmd == "grep" and grep_early_exit(text, i):
                 hits.append(
-                    f"{path}:{start_line}: pipe into grep -q can SIGPIPE under pipefail; "
+                    f"{path}:{start_line}: pipe into grep -q or grep -m can SIGPIPE under pipefail; "
                     "use a here-string or grep without -q >/dev/null"
                 )
             elif cmd == "head":
@@ -303,7 +364,12 @@ def main(argv: list[str]) -> int:
     hits: list[str] = []
     for path in argv[1:]:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            hits.extend(scan(path, fh.read()))
+            text = fh.read()
+        if path.endswith((".yml", ".yaml")):
+            for chunk in workflow_shell_chunks(text):
+                hits.extend(scan(path, chunk))
+        else:
+            hits.extend(scan(path, text))
     if hits:
         sys.stdout.write("\n".join(hits) + "\n")
         return 1
