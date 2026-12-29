@@ -392,12 +392,13 @@ for component in bot api webui; do
   [[ ! -e "$STATES/publish-state-$component/$component.json" ]] || fail "$component build state was not cleared"
 done
 last_signature="$(grep -n '^cosign verify' "$TRACE" | tail -n 1 | cut -d: -f1)"
-first_write="$(grep -n 'imagetools create' "$TRACE" | head -n 1 | cut -d: -f1)"
+first_write="$(grep -n -m1 'imagetools create' "$TRACE")"
+first_write="${first_write%%:*}"
 (( last_signature < first_write )) || fail 'a tag moved before every image was signed'
 for mask in registry-secret source-secret 'private 100%25%0Akey' signing-password; do
   grep -Fxq "::add-mask::$mask" "$log" || fail "missing log mask: $mask"
 done
-if grep -v '^::add-mask::' "$log" "$TRACE" | grep -Eq 'registry-secret|source-secret|private 100|signing-password|private diagnostic'; then
+if grep -v '^::add-mask::' "$log" "$TRACE" | grep -E 'registry-secret|source-secret|private 100|signing-password|private diagnostic' >/dev/null; then
   fail 'a secret or registry response reached the log or a command line'
 fi
 

@@ -486,7 +486,6 @@ require_clippy_entries() {
   local parsed entry
   parsed="$(parse_clippy_toml "$root/$config")"
   for entry in "$@"; do
-    # A pipe can end in SIGPIPE under pipefail when grep -q exits first.
     if ! grep -Fxq -- "$entry" <<<"$parsed"; then
       fail "$config must declare $entry"
     fi
@@ -838,8 +837,6 @@ for event in guild_ban_addition guild_ban_removal; do
     receiver='receive_ban'
     case_guard='record_unresolved_gateway_observation(echo.suppress_case)'
   fi
-  # Match in the shell: piping a multi-KB function into grep -q can end in
-  # SIGPIPE (141) under pipefail when grep exits before printf finishes.
   [[ "$function" == *"$suppression"* ]] \
     || fail "Gateway $event must capture bot echo suppression"
   [[ "$function" == *"gateway_ban_persistence::$receiver("* ]] \
@@ -850,8 +847,8 @@ for event in guild_ban_addition guild_ban_removal; do
       || fail "Gateway $event retained owner must suppress echoes and durably retain external cases: $required"
   done
 done
-sed -n '/^async fn apply(/,/^}/p' "$root/crates/bot/src/gateway_ban_persistence.rs" \
-  | grep -Fq '.record_selected_case(delivery.enrollment.clone(), case)' \
+apply_fn="$(sed -n '/^async fn apply(/,/^}/p' "$root/crates/bot/src/gateway_ban_persistence.rs")"
+grep -Fq '.record_selected_case(delivery.enrollment.clone(), case)' <<<"$apply_fn" \
   || fail 'Saved gateway deliveries must record their original selected case'
 echo 'Gateway ban events suppress bot echoes and durably retain external cases'
 
